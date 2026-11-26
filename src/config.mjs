@@ -1,0 +1,338 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { getPreset } from './presets.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const ROOT_DIR = path.resolve(__dirname, '..');
+export const PUBLIC_DIR = path.join(__dirname, 'public');
+export const VERSION = '1.0.0';
+
+export const DEFAULT_ALIASES = {
+  claude: 'claude',
+  'claude-code': 'claude',
+  codex: 'codex',
+  openai: 'codex',
+  gemini: 'gemini',
+  antigravity: 'gemini',
+  agy: 'gemini',
+  cursor: 'cursor',
+  windsurf: 'windsurf',
+  grok: 'grok',
+  xai: 'grok',
+  opencode: 'opencode',
+  aider: 'aider',
+  human: 'human',
+  user: 'human',
+  me: 'human',
+  system: 'system',
+};
+
+const AGENT_PALETTE = [
+  '#e06c4b', // vermilion
+  '#3b9eff', // cobalt
+  '#2eb886', // emerald
+  '#d49b35', // ochre
+  '#9b7bff', // iris
+  '#d95d89', // rose
+  '#2aa8b8', // teal
+  '#8cb84a', // olive
+];
+
+export function deterministicAgentColor(agentId) {
+  const id = String(agentId || 'system').toLowerCase();
+  if (id === 'system') return '#7d8590';
+  let hash = 0;
+  for (let i = 0; i < id.length; i++) {
+    hash = ((hash << 5) - hash + id.charCodeAt(i)) | 0;
+  }
+  return AGENT_PALETTE[Math.abs(hash) % AGENT_PALETTE.length];
+}
+
+function readJsonFileIfExists(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+  return JSON.parse(raw);
+}
+
+/**
+ * Resolve runtime configuration cleanly with explicit layering:
+ *   defaults -> preset -> hub.config.json -> environment variables -> programmatic options
+ */
+export function loadConfig(options = {}) {
+  const dataDir = path.resolve(
+    options.dataDir ||
+      process.env.AGENT_HUB_DATA_DIR ||
+      path.join(ROOT_DIR, 'data'),
+  );
+
+  const explicitConfigPath = options.configPath || process.env.AGENT_HUB_CONFIG || '';
+  const candidateConfigPaths = explicitConfigPath
+    ? [path.resolve(explicitConfigPath)]
+    : [
+        path.join(ROOT_DIR, 'hub.config.json'),
+        path.join(dataDir, 'hub.config.json'),
+      ];
+
+  let loadedFilePath = null;
+  let fileConfig = {};
+  for (const p of candidateConfigPaths) {
+    if (fs.existsSync(p)) {
+      fileConfig = readJsonFileIfExists(p) || {};
+      loadedFilePath = p;
+      break;
+    }
+  }
+
+  const presetName =
+    options.preset ||
+    process.env.AGENT_HUB_PRESET ||
+    fileConfig.preset ||
+    'general';
+  const preset = getPreset(presetName);
+
+  const host = options.host || process.env.AGENT_HUB_HOST || fileConfig.host || '127.0.0.1';
+  const port =
+    options.port !== undefined
+      ? Number(options.port)
+      : process.env.AGENT_HUB_PORT !== undefined
+        ? Number(process.env.AGENT_HUB_PORT)
+        : fileConfig.port !== undefined
+          ? Number(fileConfig.port)
+          : 18790;
+
+  const aliases = {
+    ...DEFAULT_ALIASES,
+    ...(fileConfig.aliases || {}),
+    ...(options.aliases || {}),
+  };
+
+  const normalizedAliases = {};
+  for (const [k, v] of Object.entries(aliases)) {
+    const cleanKey = String(k).trim().toLowerCase().replace(/^@/, '');
+    const cleanVal = String(v).trim().toLowerCase().replace(/^@/, '').replace(/[^a-z0-9_-]/g, '');
+    if (cleanKey && cleanVal) normalizedAliases[cleanKey] = cleanVal;
+  }
+
+  const defaultHuman = normalizeAgentWithAliases(
+    options.defaultHuman ||
+      process.env.AGENT_HUB_HUMAN ||
+      fileConfig.defaultHuman ||
+      'human',
+    normalizedAliases,
+  ) || 'human';
+
+  const busDir =
+    options.busDir !== undefined
+      ? options.busDir
+      : process.env.AGENT_BUS_DIR ||
+        fileConfig.bridge?.dir ||
+        '';
+
+  let bridgeEnabled = false;
+  if (options.bridgeEnabled !== undefined) {
+    bridgeEnabled = Boolean(options.bridgeEnabled);
+  } else if (process.env.AGENT_HUB_BRIDGE !== undefined) {
+    bridgeEnabled = process.env.AGENT_HUB_BRIDGE !== '0' && process.env.AGENT_HUB_BRIDGE !== 'false';
+  } else if (fileConfig.bridge?.enabled !== undefined) {
+    bridgeEnabled = Boolean(fileConfig.bridge.enabled);
+  } else {
+    // Opt-in automatically if a busDir was explicitly provided
+    bridgeEnabled = Boolean(busDir);
+  }
+
+  const bridgeRoutingRules = Array.isArray(options.bridgeRoutingRules)
+    ? options.bridgeRoutingRules
+    : Array.isArray(fileConfig.bridge?.routingRules)
+      ? fileConfig.bridge.routingRules
+      : [];
+
+  const bridgeWakeableAgents = Array.isArray(options.bridgeWakeableAgents)
+    ? options.bridgeWakeableAgents.map((a) => normalizeAgentWithAliases(a, normalizedAliases)).filter(Boolean)
+    : Array.isArray(fileConfig.bridge?.wakeableAgents)
+      ? fileConfig.bridge.wakeableAgents.map((a) => normalizeAgentWithAliases(a, normalizedAliases)).filter(Boolean)
+      : null; // null = any non-human, non-system agent
+
+  const webhookUrl =
+    options.webhookUrl ||
+    process.env.AGENT_HUB_WEBHOOK_URL ||
+    fileConfig.webhook?.url ||
+    '';
+  const webhookSecret =
+    options.webhookSecret ||
+    process.env.AGENT_HUB_WEBHOOK_SECRET ||
+    fileConfig.webhook?.secret ||
+    '';
+
+  const dbPath = options.dbPath || path.join(dataDir, 'hub.sqlite');
+  const tokenPath = options.tokenPath || path.join(dataDir, 'secret.token');
+  const pidPath = options.pidPath || path.join(dataDir, 'hub.pid');
+  const logPath = options.logPath || path.join(dataDir, 'hub.log');
+
+  return {
+    rootDir: ROOT_DIR,
+    publicDir: PUBLIC_DIR,
+    dataDir,
+    configPath: loadedFilePath,
+    hubName: options.hubName || process.env.AGENT_HUB_NAME || fileConfig.hubName || 'Agent Hub',
+    preset: preset.id,
+    presetSpec: preset,
+    labels: {
+      ...preset.labels,
+      ...(fileConfig.labels || {}),
+    },
+    host,
+    port,
+    baseUrl: `http://${host}:${port}`,
+    dbPath,
+    tokenPath,
+    pidPath,
+    logPath,
+    aliases: normalizedAliases,
+    defaultHuman,
+    channels: Array.isArray(fileConfig.channels) ? fileConfig.channels : preset.channels,
+    roster: Array.isArray(fileConfig.agents) ? fileConfig.agents : preset.agents,
+    welcomeMessage: fileConfig.welcomeMessage !== undefined ? fileConfig.welcomeMessage : preset.welcomeMessage,
+    presence: {
+      onlineMinutes: Number(fileConfig.presence?.onlineMinutes || 5),
+      idleMinutes: Number(fileConfig.presence?.idleMinutes || 30),
+    },
+    bridge: {
+      enabled: bridgeEnabled && Boolean(busDir),
+      dir: busDir,
+      pollMs: Math.max(500, Number(fileConfig.bridge?.pollMs || 2500)),
+      routingRules: bridgeRoutingRules,
+      wakeableAgents: bridgeWakeableAgents,
+      cliCommand: fileConfig.bridge?.cliCommand || `node "${path.join(ROOT_DIR, 'cli.mjs')}"`,
+    },
+    webhook: {
+      url: webhookUrl,
+      secret: webhookSecret,
+      events: Array.isArray(fileConfig.webhook?.events)
+        ? fileConfig.webhook.events
+        : ['mention', 'alert', 'handoff'],
+    },
+  };
+}
+
+export function normalizeAgentWithAliases(name, aliases = DEFAULT_ALIASES) {
+  if (!name || typeof name !== 'string') return '';
+  const cleaned = name.trim().toLowerCase().replace(/^@/, '');
+  if (!cleaned) return '';
+  if (aliases[cleaned]) return aliases[cleaned];
+  return cleaned.replace(/[^a-z0-9_-]/g, '');
+}
+
+export function normalizeAgent(name, aliases = DEFAULT_ALIASES) {
+  return normalizeAgentWithAliases(name, aliases);
+}
+
+export function normalizeChannel(name) {
+  if (!name || typeof name !== 'string') return 'general';
+  const cleaned = name
+    .trim()
+    .toLowerCase()
+    .replace(/^#/, '')
+    .replace(/[^a-z0-9_-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 64);
+  return cleaned || 'general';
+}
+
+export function extractMentions(text, explicitTo = [], { aliases = DEFAULT_ALIASES, knownAgents = [], defaultHuman = 'human' } = {}) {
+  const found = new Set();
+  let mentionAll = false;
+
+  const knownSet = new Set(
+    (knownAgents || [])
+      .map((a) => (typeof a === 'string' ? a : a?.id))
+      .map((id) => normalizeAgentWithAliases(id, aliases))
+      .filter(Boolean),
+  );
+
+  const list = Array.isArray(explicitTo)
+    ? explicitTo
+    : typeof explicitTo === 'string' && explicitTo.trim()
+      ? explicitTo.split(/[,\s]+/)
+      : [];
+
+  for (const item of list) {
+    const raw = String(item || '').trim().toLowerCase().replace(/^@/, '');
+    if (!raw) continue;
+    if (raw === 'all' || raw === 'everyone' || raw === 'team') {
+      mentionAll = true;
+      continue;
+    }
+    const norm = normalizeAgentWithAliases(raw, aliases);
+    if (norm) found.add(norm);
+  }
+
+  if (typeof text === 'string' && text) {
+    // Strip fenced code blocks and inline code so code annotations like @override don't trigger mentions
+    const stripped = text
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/`[^`\n]+`/g, ' ');
+    const re = /(?:^|[^a-zA-Z0-9_.-])@([a-zA-Z][a-zA-Z0-9_-]{0,31})\b/g;
+    let m;
+    while ((m = re.exec(stripped)) !== null) {
+      const raw = m[1].toLowerCase();
+      if (raw === 'all' || raw === 'everyone' || raw === 'team') {
+        mentionAll = true;
+      } else if (aliases[raw]) {
+        found.add(aliases[raw]);
+      } else if (knownSet.has(raw)) {
+        found.add(raw);
+      }
+    }
+  }
+
+  if (mentionAll) {
+    for (const id of knownSet) {
+      if (id !== 'system' && id !== defaultHuman) found.add(id);
+    }
+  }
+
+  return { mentions: [...found], mentionAll };
+}
+
+export function ensureDataDir(dataDir) {
+  fs.mkdirSync(dataDir, { recursive: true });
+}
+
+export function loadOrCreateToken(config) {
+  ensureDataDir(config.dataDir);
+  if (process.env.AGENT_HUB_TOKEN && process.env.AGENT_HUB_TOKEN.trim().length >= 16) {
+    return process.env.AGENT_HUB_TOKEN.trim();
+  }
+  if (fs.existsSync(config.tokenPath)) {
+    const existing = fs.readFileSync(config.tokenPath, 'utf8').trim();
+    if (existing.length >= 16) return existing;
+  }
+  const token = `ahub_${crypto.randomBytes(24).toString('hex')}`;
+  fs.writeFileSync(config.tokenPath, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
+  return token;
+}
+
+export function readExistingToken(config) {
+  if (process.env.AGENT_HUB_TOKEN && process.env.AGENT_HUB_TOKEN.trim().length >= 16) {
+    return process.env.AGENT_HUB_TOKEN.trim();
+  }
+  if (config?.tokenPath && fs.existsSync(config.tokenPath)) {
+    return fs.readFileSync(config.tokenPath, 'utf8').trim();
+  }
+  return '';
+}
+
+export function timingSafeTokenEqual(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string') return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+export function nowIso() {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+}

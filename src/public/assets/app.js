@@ -1,0 +1,1331 @@
+import { api, copyToClipboard, setUnauthorizedHandler, showToast } from './api.js';
+import { hydrateIcons, iconSvg } from './icons.js';
+import { escHtml } from './markdown.js';
+import {
+  buildConnectSnippet,
+  renderChannelList,
+  renderClaimsList,
+  renderFindingsList,
+  renderMessageFeed,
+  renderMessageHtml,
+  renderRosterList,
+} from './views.js';
+
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  view: 'chat',
+  channel: 'general',
+  kindFilter: 'all',
+  pinnedOnly: false,
+  search: '',
+  publicConfig: {
+    hubName: 'Agent Hub',
+    preset: 'general',
+    labels: {},
+    defaultHuman: 'human',
+    bridgeEnabled: false,
+    rootDir: '',
+    baseUrl: window.location.origin,
+  },
+  channels: [],
+  agents: [],
+  projects: [],
+  messages: [],
+  hasMoreMessages: false,
+  totalMessages: 0,
+  latestSeq: 0,
+  unreadByChannel: {},
+  unreadBelow: 0,
+  claims: [],
+  findings: [],
+  replyTo: null,
+  editingSeq: null,
+  threadSeq: null,
+  threadData: null,
+  currentSender: localStorage.getItem('ahub_sender') || '',
+  connectClient: 'claude',
+  paletteIdx: 0,
+  mentionIdx: 0,
+  mentionMatches: [],
+  es: null,
+  reconnectTimer: null,
+  reconnectDelay: 1200,
+  searchDebounce: null,
+};
+
+// ---------------- Theme Management ----------------
+
+function applyTheme(theme) {
+  const next = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', next);
+  localStorage.setItem('ahub_theme', next);
+  const iconWrap = $('themeIcon');
+  if (iconWrap) iconWrap.innerHTML = iconSvg(next === 'dark' ? 'sun' : 'moon');
+}
+
+function initTheme() {
+  const saved = localStorage.getItem('ahub_theme');
+  if (saved) {
+    applyTheme(saved);
+  } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+    applyTheme('light');
+  } else {
+    applyTheme('dark');
+  }
+}
+
+// ---------------- Drawers & Modals ----------------
+
+function closeMobileDrawers() {
+  $('leftSidebar').classList.remove('open');
+  $('rightPanel').classList.remove('open');
+  $('drawerBackdrop').classList.add('hidden');
+}
+
+function openLeftDrawer() {
+  $('rightPanel').classList.remove('open');
+  $('leftSidebar').classList.add('open');
+  $('drawerBackdrop').classList.remove('hidden');
+}
+
+function openRightDrawer() {
+  $('leftSidebar').classList.remove('open');
+  $('rightPanel').classList.add('open');
+  $('drawerBackdrop').classList.remove('hidden');
+}
+
+function showAuthDialog() {
+  const dlg = $('authDialog');
+  if (!dlg.open) dlg.showModal();
+  $('tokenInput').focus();
+}
+
+function setConnectionState(mode, label) {
+  const pill = $('connIndicator');
+  pill.className = `conn-pill conn-${mode}`;
+  pill.textContent = mode === 'live' ? 'LIVE' : mode === 'connecting' ? 'SYNC' : 'OFFLINE';
+  $('connStatusText').textContent = label;
+}
+
+// ---------------- Dynamic Selects & Mention Chips ----------------
+
+function populateAgentControls() {
+  const ids = [...new Set([state.publicConfig.defaultHuman || 'human', ...state.agents.map((a) => a.id)])].filter(
+    (id) => id && id !== 'system',
+  );
+  if (!state.currentSender || !ids.includes(state.currentSender)) {
+    state.currentSender = ids[0] || 'human';
+  }
+
+  const optionsHtml = ids.map((id) => `<option value="${escHtml(id)}">@${escHtml(id)}</option>`).join('');
+  $('senderSelect').innerHTML = optionsHtml;
+  $('senderSelect').value = state.currentSender;
+
+  const prevClaimOwner = $('claimOwnerSelect').value;
+  $('claimOwnerSelect').innerHTML = optionsHtml;
+  $('claimOwnerSelect').value = ids.includes(prevClaimOwner) ? prevClaimOwner : state.currentSender;
+
+  const prevFindingOwner = $('findingOwnerSelect').value;
+  $('findingOwnerSelect').innerHTML = optionsHtml;
+  $('findingOwnerSelect').value = ids.includes(prevFindingOwner) ? prevFindingOwner : state.currentSender;
+
+  const chips = ids
+    .filter((id) => id !== state.currentSender)
+    .slice(0, 6)
+    .map((id) => `<button type="button" class="mention-chip" data-mention="@${escHtml(id)}">@${escHtml(id)}</button>`);
+  chips.push(`<button type="button" class="mention-chip" data-mention="@all">@all</button>`);
+  $('mentionChipBar').innerHTML = chips.join('');
+}
+
+function populateChannelAndProjectSelects() {
+  const chOpts = state.channels
+    .map((c) => `<option value="${escHtml(c.name)}">#${escHtml(c.name)}</option>`)
+    .join('');
+  const prevTarget = $('postChannelSelect').value;
+  $('postChannelSelect').innerHTML = chOpts || '<option value="general">#general</option>';
+  if (state.channels.some((c) => c.name === prevTarget)) {
+    $('postChannelSelect').value = prevTarget;
+  }
+
+  const allProjects = [...new Set([...state.projects, ...state.channels.map((c) => c.name)])].sort();
+  const buildProjOpts = (curVal) =>
+    `<option value="all">All projects</option>${allProjects
+      .map((p) => `<option value="${escHtml(p)}" ${p === curVal ? 'selected' : ''}>${escHtml(p)}</option>`)
+      .join('')}`;
+
+  $('claimProjectFilter').innerHTML = buildProjOpts($('claimProjectFilter').value);
+  $('findingProjectFilter').innerHTML = buildProjOpts($('findingProjectFilter').value);
+}
+
+// ---------------- Rendering ----------------
+
+function updateHeader() {
+  const labels = state.publicConfig.labels || {};
+  const isChat = state.view === 'chat';
+  $('chatFilterBar').classList.toggle('hidden', !isChat);
+  $('pinnedToggleBtn').classList.toggle('hidden', !isChat);
+  $('postChannelSelect').classList.toggle('hidden', state.channel !== 'all');
+
+  if (state.view === 'claims') {
+    $('topTitle').textContent = labels.claimsTitle || 'Work Scopes & Claims';
+    $('topTopic').textContent = labels.claimsSubtitle || 'Prevent duplicate work across parallel agents';
+  } else if (state.view === 'findings') {
+    $('topTitle').textContent = labels.ledgerTitle || 'Shared Knowledge & Notes Ledger';
+    $('topTopic').textContent = labels.ledgerSubtitle || 'Searchable notes, decisions, and findings across all agents';
+  } else if (state.channel === 'all') {
+    $('topTitle').textContent = '* all channels';
+    $('topTopic').textContent = 'Unified live stream across every room';
+  } else {
+    const ch = state.channels.find((c) => c.name === state.channel);
+    $('topTitle').textContent = `#${state.channel}`;
+    $('topTopic').textContent = ch?.topic || 'Shared agent channel';
+    const pinCount = ch?.pinned_count || 0;
+    $('pinnedBtnLabel').textContent = pinCount > 0 ? `Pinned (${pinCount})` : 'Pinned';
+  }
+
+  $('seqBadge').textContent = `seq ${state.latestSeq}`;
+}
+
+function renderChannels() {
+  $('channelList').innerHTML = renderChannelList(state);
+}
+
+function renderRoster() {
+  $('rosterList').innerHTML = renderRosterList(state.agents);
+  const awakeCount = state.agents.filter((a) => ['waiting', 'online', 'working'].includes(a.status)).length;
+  const listeningCount = state.agents.filter((a) => a.status === 'waiting').length;
+  $('onlineCountPill').textContent = String(awakeCount);
+  $('rosterSummary').textContent = listeningCount
+    ? `${awakeCount} active · ${listeningCount} instant-wake`
+    : `${awakeCount} active of ${state.agents.length}`;
+}
+
+function renderMessages({ stickToBottom = false } = {}) {
+  const pane = $('viewChat');
+  const nearBottom = stickToBottom || pane.scrollHeight - pane.scrollTop - pane.clientHeight < 120;
+
+  $('messageList').innerHTML = renderMessageFeed(state.messages, state);
+  $('loadOlderWrap').classList.toggle('hidden', !state.hasMoreMessages || state.messages.length === 0);
+  $('feedStats').textContent = `${state.messages.length} shown`;
+
+  if (nearBottom) {
+    pane.scrollTop = pane.scrollHeight;
+    state.unreadBelow = 0;
+    $('jumpBottomBtn').classList.add('hidden');
+  }
+}
+
+function renderClaims() {
+  $('claimsCount').textContent = `${state.claims.length} ${state.claims.length === 1 ? 'scope' : 'scopes'}`;
+  $('claimsList').innerHTML = renderClaimsList(state.claims);
+}
+
+function renderFindings() {
+  $('findingCount').textContent = `${state.findings.length} ${state.findings.length === 1 ? 'entry' : 'entries'}`;
+  $('findingsList').innerHTML = renderFindingsList(state.findings, state.publicConfig.labels);
+}
+
+function renderThreadDrawer() {
+  if (!state.threadData) return;
+  const { root, replies } = state.threadData;
+  $('threadTitle').textContent = `Thread #${root.seq}`;
+  $('threadSub').textContent = `#${root.channel} · ${replies.length} ${replies.length === 1 ? 'reply' : 'replies'}`;
+  $('threadReplyAs').textContent = `Replying as @${state.currentSender}`;
+  const items = [root, ...replies];
+  $('threadMessages').innerHTML = items.map((m) => renderMessageHtml(m, state, { inThread: true })).join('');
+  $('threadMessages').scrollTop = $('threadMessages').scrollHeight;
+}
+
+// ---------------- Data Loading ----------------
+
+async function loadPublicConfig() {
+  try {
+    const cfg = await api('/api/config/public');
+    state.publicConfig = { ...state.publicConfig, ...cfg };
+    document.title = cfg.hubName || 'Agent Hub';
+    $('hubNameEl').textContent = cfg.hubName || 'Agent Hub';
+    if (cfg.labels?.ledgerTab) $('ledgerTabLabel').textContent = cfg.labels.ledgerTab;
+    $('bridgeFooterRow').classList.toggle('hidden', !cfg.bridgeEnabled);
+  } catch {
+    // 401 handled globally
+  }
+}
+
+async function loadOverview() {
+  const data = await api('/api/overview?limit=15');
+  state.channels = data.channels || [];
+  state.agents = data.agents || [];
+  state.projects = data.projects || [];
+  state.latestSeq = data.latest_seq || 0;
+  state.totalMessages = data.total_messages ?? state.channels.reduce((s, c) => s + (c.message_count || 0), 0);
+
+  const activeClaimCount = (data.active_claims || []).length;
+  $('claimsBadge').textContent = String(activeClaimCount);
+  $('claimsBadge').classList.toggle('hidden', activeClaimCount === 0);
+
+  if (data.bridge_enabled) {
+    $('bridgeFooterRow').classList.remove('hidden');
+    $('bridgeStat').textContent = `bus: ${data.bridge?.inbound || 0} in / ${data.bridge?.outbound || 0} out`;
+  }
+
+  populateAgentControls();
+  populateChannelAndProjectSelects();
+  renderChannels();
+  renderRoster();
+  updateHeader();
+}
+
+async function loadMessages({ beforeSeq = null, appendOlder = false } = {}) {
+  const qs = new URLSearchParams({ limit: '60', mark_read: 'false' });
+  if (state.channel !== 'all') qs.set('channel', state.channel);
+  if (state.kindFilter !== 'all') qs.set('kind', state.kindFilter);
+  if (state.pinnedOnly) qs.set('pinned', 'true');
+  if (state.search.trim()) qs.set('query', state.search.trim());
+  if (beforeSeq != null) qs.set('before_seq', String(beforeSeq));
+
+  const data = await api(`/api/messages?${qs.toString()}`);
+  state.latestSeq = Math.max(state.latestSeq, data.latest_seq || 0);
+  state.hasMoreMessages = Boolean(data.has_more);
+
+  if (appendOlder) {
+    const pane = $('viewChat');
+    const prevHeight = pane.scrollHeight;
+    const existingSeqs = new Set(state.messages.map((m) => m.seq));
+    const older = (data.messages || []).filter((m) => !existingSeqs.has(m.seq));
+    state.messages = [...older, ...state.messages];
+    renderMessages({ stickToBottom: false });
+    pane.scrollTop = pane.scrollHeight - prevHeight;
+  } else {
+    state.messages = data.messages || [];
+    if (state.channel === 'all') {
+      state.unreadByChannel = {};
+    } else {
+      delete state.unreadByChannel[state.channel];
+    }
+    renderChannels();
+    renderMessages({ stickToBottom: true });
+  }
+  updateHeader();
+}
+
+async function loadClaims() {
+  const qs = new URLSearchParams({ status: $('claimStatusFilter').value });
+  const proj = $('claimProjectFilter').value;
+  if (proj && proj !== 'all') qs.set('project', proj);
+  const data = await api(`/api/claims?${qs.toString()}`);
+  let rows = data.claims || [];
+  if (state.search.trim()) {
+    const q = state.search.trim().toLowerCase();
+    rows = rows.filter(
+      (c) =>
+        (c.target || '').toLowerCase().includes(q) ||
+        (c.scope_key || '').toLowerCase().includes(q) ||
+        (c.summary || '').toLowerCase().includes(q) ||
+        (c.owner || '').toLowerCase().includes(q),
+    );
+  }
+  state.claims = rows;
+  renderClaims();
+}
+
+async function loadFindings() {
+  const qs = new URLSearchParams();
+  const proj = $('findingProjectFilter').value;
+  const kind = $('findingKindFilter').value;
+  const status = $('findingStatusFilter').value;
+  const sev = $('findingSeverityFilter').value;
+  if (proj && proj !== 'all') qs.set('project', proj);
+  if (kind && kind !== 'all') qs.set('kind', kind);
+  if (status && status !== 'all') qs.set('status', status);
+  if (sev && sev !== 'all') qs.set('severity', sev);
+  if (state.search.trim()) qs.set('query', state.search.trim());
+
+  const data = await api(`/api/findings?${qs.toString()}`);
+  state.findings = data.findings || [];
+  if (data.projects) {
+    state.projects = data.projects;
+    populateChannelAndProjectSelects();
+  }
+  renderFindings();
+}
+
+async function openThread(seq) {
+  try {
+    const data = await api(`/api/messages/${seq}/thread`);
+    state.threadSeq = data.root.seq;
+    state.threadData = data;
+    $('rosterMode').classList.add('hidden');
+    $('threadMode').classList.remove('hidden');
+    renderThreadDrawer();
+    if (window.innerWidth <= 1120) openRightDrawer();
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+function closeThread() {
+  state.threadSeq = null;
+  state.threadData = null;
+  $('threadMode').classList.add('hidden');
+  $('rosterMode').classList.remove('hidden');
+}
+
+function jumpToMessage(seq) {
+  const el = $('messageList').querySelector(`[data-seq="${seq}"]`);
+  if (el) {
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.add('highlight-flash');
+    setTimeout(() => el.classList.remove('highlight-flash'), 1600);
+  } else {
+    openThread(seq);
+  }
+}
+
+// ---------------- View Navigation ----------------
+
+function switchView(view) {
+  state.view = view;
+  document.querySelectorAll('.view-tab').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
+  $('viewChat').classList.toggle('hidden', view !== 'chat');
+  $('composerWrap').classList.toggle('hidden', view !== 'chat');
+  $('viewClaims').classList.toggle('hidden', view !== 'claims');
+  $('viewFindings').classList.toggle('hidden', view !== 'findings');
+  $('jumpBottomBtn').classList.add('hidden');
+  renderChannels();
+  updateHeader();
+  if (view === 'claims') loadClaims();
+  if (view === 'findings') loadFindings();
+  closeMobileDrawers();
+}
+
+// ---------------- Realtime SSE with Last-Event-ID Replay ----------------
+
+function matchesCurrentFeedFilter(msg) {
+  if (state.channel !== 'all' && msg.channel !== state.channel) return false;
+  if (state.kindFilter !== 'all' && msg.kind !== state.kindFilter) return false;
+  if (state.pinnedOnly && !msg.pinned) return false;
+  if (state.search.trim()) {
+    const q = state.search.trim().toLowerCase();
+    return (
+      (msg.body || '').toLowerCase().includes(q) ||
+      (msg.subject || '').toLowerCase().includes(q) ||
+      (msg.sender || '').toLowerCase().includes(q)
+    );
+  }
+  return true;
+}
+
+function connectSSE() {
+  if (state.es) {
+    state.es.close();
+    state.es = null;
+  }
+  clearTimeout(state.reconnectTimer);
+  setConnectionState('connecting', 'Syncing stream…');
+
+  const url = state.latestSeq > 0 ? `/events?since_seq=${state.latestSeq}` : '/events';
+  const es = new EventSource(url);
+  state.es = es;
+
+  es.addEventListener('ready', (ev) => {
+    state.reconnectDelay = 1200;
+    setConnectionState('live', 'Local · Private');
+    try {
+      const d = JSON.parse(ev.data);
+      if (d.latest_seq) {
+        state.latestSeq = Math.max(state.latestSeq, d.latest_seq);
+        $('seqBadge').textContent = `seq ${state.latestSeq}`;
+      }
+    } catch {
+      /* ignore */
+    }
+  });
+
+  es.addEventListener('message', (ev) => {
+    const msg = JSON.parse(ev.data);
+    const isNew = msg.seq > state.latestSeq;
+    state.latestSeq = Math.max(state.latestSeq, msg.seq);
+    $('seqBadge').textContent = `seq ${state.latestSeq}`;
+
+    if (isNew) {
+      state.totalMessages += 1;
+      const ch = state.channels.find((c) => c.name === msg.channel);
+      if (ch) {
+        ch.message_count = (ch.message_count || 0) + 1;
+      } else {
+        loadOverview();
+      }
+      if (state.view !== 'chat' || (state.channel !== 'all' && state.channel !== msg.channel)) {
+        state.unreadByChannel[msg.channel] = (state.unreadByChannel[msg.channel] || 0) + 1;
+      }
+      renderChannels();
+    }
+
+    // Update parent reply_count if present in feed
+    if (msg.reply_to) {
+      const parent = state.messages.find((m) => m.seq === msg.reply_to);
+      if (parent) parent.reply_count = (parent.reply_count || 0) + 1;
+      if (state.threadSeq && (msg.reply_to === state.threadSeq || msg.seq === state.threadSeq)) {
+        openThread(state.threadSeq);
+      }
+    }
+
+    if (matchesCurrentFeedFilter(msg) && !state.messages.some((m) => m.seq === msg.seq)) {
+      const pane = $('viewChat');
+      const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 120;
+      state.messages.push(msg);
+      renderMessages({ stickToBottom: nearBottom });
+      if (!nearBottom) {
+        state.unreadBelow += 1;
+        $('jumpBottomText').textContent = `${state.unreadBelow} new ${state.unreadBelow === 1 ? 'message' : 'messages'}`;
+        $('jumpBottomBtn').classList.remove('hidden');
+      }
+    }
+  });
+
+  es.addEventListener('message_updated', (ev) => {
+    const updated = JSON.parse(ev.data);
+    const idx = state.messages.findIndex((m) => m.seq === updated.seq);
+    if (idx !== -1) {
+      state.messages[idx] = updated;
+      renderMessages({ stickToBottom: false });
+    }
+    if (state.threadSeq && (updated.seq === state.threadSeq || updated.reply_to === state.threadSeq)) {
+      openThread(state.threadSeq);
+    }
+  });
+
+  es.addEventListener('message_deleted', (ev) => {
+    const deleted = JSON.parse(ev.data);
+    state.messages = state.messages.filter((m) => m.seq !== deleted.seq);
+    state.totalMessages = Math.max(0, state.totalMessages - 1);
+    renderMessages({ stickToBottom: false });
+    if (state.threadSeq === deleted.seq) closeThread();
+  });
+
+  es.addEventListener('agents_updated', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (d.agents) {
+      state.agents = d.agents;
+      populateAgentControls();
+      renderRoster();
+    }
+  });
+
+  es.addEventListener('channels_updated', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (d.channels) {
+      state.channels = d.channels;
+      populateChannelAndProjectSelects();
+      renderChannels();
+      updateHeader();
+    }
+  });
+
+  es.addEventListener('claims_updated', () => {
+    loadOverview();
+    if (state.view === 'claims') loadClaims();
+  });
+
+  es.addEventListener('findings_updated', () => {
+    if (state.view === 'findings') loadFindings();
+  });
+
+  es.onerror = () => {
+    es.close();
+    state.es = null;
+    setConnectionState('offline', 'Reconnecting…');
+    state.reconnectTimer = setTimeout(() => {
+      state.reconnectDelay = Math.min(15000, Math.round(state.reconnectDelay * 1.6));
+      connectSSE();
+    }, state.reconnectDelay);
+  };
+}
+
+// ---------------- Composer & @Mention Autocomplete ----------------
+
+async function sendCurrentMessage() {
+  const body = $('msgInput').value.trim();
+  if (!body) return;
+  const channel = state.channel === 'all' ? $('postChannelSelect').value || 'general' : state.channel;
+  const files = $('filesInput')
+    .value.split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  $('sendBtn').disabled = true;
+  try {
+    await api('/api/messages', {
+      method: 'POST',
+      body: JSON.stringify({
+        channel,
+        sender: $('senderSelect').value,
+        kind: $('kindSelect').value,
+        subject: $('subjectInput').value.trim(),
+        reply_to: state.replyTo,
+        files,
+        body,
+        wake: true,
+      }),
+    });
+    $('msgInput').value = '';
+    $('subjectInput').value = '';
+    $('filesInput').value = '';
+    $('filesRow').classList.add('hidden');
+    state.replyTo = null;
+    $('replyBanner').classList.add('hidden');
+    hideMentionPopup();
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    $('sendBtn').disabled = false;
+    $('msgInput').focus();
+  }
+}
+
+function hideMentionPopup() {
+  $('mentionPopup').classList.add('hidden');
+  state.mentionMatches = [];
+  state.mentionIdx = 0;
+}
+
+function updateMentionAutocomplete() {
+  const box = $('msgInput');
+  const pos = box.selectionStart;
+  const before = box.value.slice(0, pos);
+  const match = /(?:^|[\s(])@([a-zA-Z0-9_-]*)$/.exec(before);
+  if (!match) {
+    hideMentionPopup();
+    return;
+  }
+  const query = match[1].toLowerCase();
+  const candidates = [
+    ...state.agents.map((a) => ({ id: a.id, label: a.display_name || a.id, status: a.status })),
+    { id: 'all', label: 'Notify all connected agents', status: 'broadcast' },
+  ].filter((c) => c.id !== 'system' && c.id.toLowerCase().startsWith(query));
+
+  if (!candidates.length) {
+    hideMentionPopup();
+    return;
+  }
+  state.mentionMatches = candidates.slice(0, 6);
+  state.mentionIdx = Math.min(state.mentionIdx, state.mentionMatches.length - 1);
+  $('mentionPopup').innerHTML = state.mentionMatches
+    .map(
+      (c, i) =>
+        `<button type="button" class="mention-option ${i === state.mentionIdx ? 'selected' : ''}" data-pick-mention="${escHtml(c.id)}">
+           <span>@${escHtml(c.id)}</span>
+           <span class="mono-meta">${escHtml(c.status)}</span>
+         </button>`,
+    )
+    .join('');
+  $('mentionPopup').classList.remove('hidden');
+}
+
+function insertMentionCompletion(agentId) {
+  const box = $('msgInput');
+  const pos = box.selectionStart;
+  const before = box.value.slice(0, pos);
+  const after = box.value.slice(pos);
+  const replaced = before.replace(/@[a-zA-Z0-9_-]*$/, `@${agentId} `);
+  box.value = replaced + after;
+  box.focus();
+  box.setSelectionRange(replaced.length, replaced.length);
+  hideMentionPopup();
+}
+
+// ---------------- Connect Apps Modal ----------------
+
+function renderConnectSnippet() {
+  const agent = $('connectAgentName').value.trim() || 'claude';
+  const { meta, code } = buildConnectSnippet(state.connectClient, agent, state.publicConfig);
+  $('connectSnippetMeta').textContent = meta;
+  $('connectSnippetCode').textContent = code;
+}
+
+function openConnectDialog() {
+  renderConnectSnippet();
+  $('connectDialog').showModal();
+}
+
+// ---------------- Command Palette (Ctrl+K) ----------------
+
+function buildPaletteItems(query) {
+  const q = query.trim().toLowerCase();
+  const items = [
+    { label: 'View: Rooms (All channels)', hint: 'view', run: () => { state.channel = 'all'; switchView('chat'); loadMessages(); } },
+    { label: 'View: Work Scopes & Claims', hint: 'view', run: () => switchView('claims') },
+    { label: `View: ${state.publicConfig.labels?.ledgerTitle || 'Shared Ledger'}`, hint: 'view', run: () => switchView('findings') },
+    ...state.channels.map((c) => ({
+      label: `Channel: #${c.name}`,
+      hint: `${c.message_count || 0} msgs`,
+      run: () => { state.channel = c.name; switchView('chat'); loadMessages(); },
+    })),
+    { label: 'Action: Connect AI Apps (MCP / CLI snippets)', hint: 'setup', run: () => openConnectDialog() },
+    { label: 'Action: Create New Channel', hint: 'channel', run: () => { $('newChannelForm').classList.remove('hidden'); $('newChName').focus(); } },
+    { label: 'Action: Switch Color Theme (Dark / Light)', hint: 'theme', run: () => applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark') },
+    { label: 'Action: Export Current View as Markdown', hint: 'export', run: () => triggerExport('md') },
+    { label: 'Action: Export Workspace as JSON', hint: 'export', run: () => triggerExport('json') },
+  ];
+  return q ? items.filter((it) => it.label.toLowerCase().includes(q) || it.hint.toLowerCase().includes(q)) : items;
+}
+
+function renderPalette() {
+  const items = buildPaletteItems($('paletteInput').value);
+  state.paletteItems = items;
+  state.paletteIdx = Math.min(state.paletteIdx, Math.max(0, items.length - 1));
+  if (!items.length) {
+    $('paletteList').innerHTML = `<div class="palette-item"><span class="mono-meta">No matching commands</span></div>`;
+    return;
+  }
+  $('paletteList').innerHTML = items
+    .map(
+      (it, i) =>
+        `<button type="button" class="palette-item ${i === state.paletteIdx ? 'selected' : ''}" data-palette-idx="${i}">
+           <span>${escHtml(it.label)}</span>
+           <span class="palette-item-hint">${escHtml(it.hint)}</span>
+         </button>`,
+    )
+    .join('');
+}
+
+function openPalette() {
+  $('paletteInput').value = '';
+  state.paletteIdx = 0;
+  renderPalette();
+  $('paletteDialog').showModal();
+  $('paletteInput').focus();
+}
+
+function triggerExport(format = 'md') {
+  const qs = new URLSearchParams({ format });
+  if (state.view === 'chat' && state.channel !== 'all') qs.set('channel', state.channel);
+  window.open(`/api/export?${qs.toString()}`, '_blank', 'noopener');
+}
+
+// ---------------- Event Wiring ----------------
+
+function bindEvents() {
+  setUnauthorizedHandler(showAuthDialog);
+
+  // Navigation tabs
+  document.querySelectorAll('.view-tab').forEach((btn) => {
+    btn.addEventListener('click', () => switchView(btn.dataset.view));
+  });
+
+  // Channel selection (delegated)
+  $('channelList').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-ch]');
+    if (!btn) return;
+    state.channel = btn.dataset.ch;
+    state.pinnedOnly = false;
+    $('pinnedToggleBtn').setAttribute('aria-pressed', 'false');
+    switchView('chat');
+    loadMessages();
+  });
+
+  // New channel inline popover
+  $('newChannelBtn').addEventListener('click', () => {
+    $('newChannelForm').classList.toggle('hidden');
+    if (!$('newChannelForm').classList.contains('hidden')) $('newChName').focus();
+  });
+  $('cancelChBtn').addEventListener('click', () => $('newChannelForm').classList.add('hidden'));
+  $('saveChBtn').addEventListener('click', async () => {
+    const name = $('newChName').value.trim();
+    if (!name) return;
+    try {
+      const res = await api('/api/channels', {
+        method: 'POST',
+        body: JSON.stringify({ name, topic: $('newChTopic').value.trim(), created_by: state.currentSender }),
+      });
+      $('newChName').value = '';
+      $('newChTopic').value = '';
+      $('newChannelForm').classList.add('hidden');
+      state.channel = res.channel.name;
+      await loadOverview();
+      switchView('chat');
+      await loadMessages();
+      showToast(`Channel #${res.channel.name} ready`, 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  // Topbar controls
+  $('mobileMenuBtn').addEventListener('click', openLeftDrawer);
+  $('rosterToggleBtn').addEventListener('click', () => {
+    closeThread();
+    openRightDrawer();
+  });
+  $('closeRosterBtn').addEventListener('click', closeMobileDrawers);
+  $('drawerBackdrop').addEventListener('click', closeMobileDrawers);
+  $('closeThreadBtn').addEventListener('click', closeThread);
+
+  $('themeToggleBtn').addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme');
+    applyTheme(cur === 'dark' ? 'light' : 'dark');
+  });
+
+  $('exportBtn').addEventListener('click', () => triggerExport('md'));
+
+  $('pinnedToggleBtn').addEventListener('click', () => {
+    state.pinnedOnly = !state.pinnedOnly;
+    $('pinnedToggleBtn').setAttribute('aria-pressed', String(state.pinnedOnly));
+    loadMessages();
+  });
+
+  $('logoutBtn').addEventListener('click', async () => {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    if (state.es) state.es.close();
+    showAuthDialog();
+  });
+
+  // Search box (debounced server FTS5)
+  $('searchBox').addEventListener('input', (e) => {
+    state.search = e.target.value;
+    $('clearSearchBtn').classList.toggle('hidden', !state.search);
+    clearTimeout(state.searchDebounce);
+    state.searchDebounce = setTimeout(() => {
+      if (state.view === 'chat') loadMessages();
+      if (state.view === 'claims') loadClaims();
+      if (state.view === 'findings') loadFindings();
+    }, 180);
+  });
+  $('clearSearchBtn').addEventListener('click', () => {
+    $('searchBox').value = '';
+    state.search = '';
+    $('clearSearchBtn').classList.add('hidden');
+    if (state.view === 'chat') loadMessages();
+    if (state.view === 'claims') loadClaims();
+    if (state.view === 'findings') loadFindings();
+  });
+
+  // Kind filter pills
+  $('chatFilterBar').addEventListener('click', (e) => {
+    const pill = e.target.closest('[data-kind]');
+    if (!pill) return;
+    state.kindFilter = pill.dataset.kind;
+    $('chatFilterBar')
+      .querySelectorAll('.pill-filter')
+      .forEach((p) => p.classList.toggle('active', p === pill));
+    loadMessages();
+  });
+
+  // Load older & jump bottom
+  $('loadOlderBtn').addEventListener('click', () => {
+    if (!state.messages.length) return;
+    loadMessages({ beforeSeq: state.messages[0].seq, appendOlder: true });
+  });
+  $('jumpBottomBtn').addEventListener('click', () => {
+    const pane = $('viewChat');
+    pane.scrollTop = pane.scrollHeight;
+    state.unreadBelow = 0;
+    $('jumpBottomBtn').classList.add('hidden');
+  });
+
+  // Delegated message interactions (copy code, copy file/seq, react, reply, thread, pin, edit, delete, jump)
+  $('messageList').addEventListener('click', async (e) => {
+    const copyCodeBtn = e.target.closest('[data-copy-code]');
+    if (copyCodeBtn) {
+      const code = copyCodeBtn.closest('.code-block-wrap')?.querySelector('pre code')?.textContent || '';
+      await copyToClipboard(code, 'Code block copied');
+      return;
+    }
+
+    const copyBtn = e.target.closest('[data-copy-text]');
+    if (copyBtn) {
+      await copyToClipboard(copyBtn.dataset.copyText, `Copied ${copyBtn.dataset.copyText}`);
+      return;
+    }
+
+    const switchCh = e.target.closest('[data-switch-ch]');
+    if (switchCh) {
+      state.channel = switchCh.dataset.switchCh;
+      loadMessages();
+      return;
+    }
+
+    const jumpBtn = e.target.closest('[data-jump-seq]');
+    if (jumpBtn) {
+      jumpToMessage(Number(jumpBtn.dataset.jumpSeq));
+      return;
+    }
+
+    const threadBtn = e.target.closest('[data-open-thread]');
+    if (threadBtn) {
+      openThread(Number(threadBtn.dataset.openThread));
+      return;
+    }
+
+    const replyBtn = e.target.closest('[data-reply-seq]');
+    if (replyBtn) {
+      state.replyTo = Number(replyBtn.dataset.replySeq);
+      $('replyText').textContent = `Replying to #${state.replyTo} (@${replyBtn.dataset.replySender})`;
+      $('replyBanner').classList.remove('hidden');
+      $('msgInput').focus();
+      return;
+    }
+
+    const reactBtn = e.target.closest('[data-react-seq]');
+    if (reactBtn) {
+      try {
+        await api(`/api/messages/${reactBtn.dataset.reactSeq}/reactions`, {
+          method: 'POST',
+          body: JSON.stringify({ agent: state.currentSender, reaction: reactBtn.dataset.reaction }),
+        });
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+
+    const pinBtn = e.target.closest('[data-pin-seq]');
+    if (pinBtn) {
+      const nextPin = pinBtn.dataset.pinned !== 'true';
+      try {
+        await api(`/api/messages/${pinBtn.dataset.pinSeq}/pin`, {
+          method: 'POST',
+          body: JSON.stringify({ pinned: nextPin }),
+        });
+        showToast(nextPin ? 'Message pinned' : 'Message unpinned', 'success', 2000);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+
+    const editStart = e.target.closest('[data-start-edit]');
+    if (editStart) {
+      state.editingSeq = Number(editStart.dataset.startEdit);
+      renderMessages({ stickToBottom: false });
+      return;
+    }
+
+    if (e.target.closest('[data-cancel-edit]')) {
+      state.editingSeq = null;
+      renderMessages({ stickToBottom: false });
+      return;
+    }
+
+    const saveEdit = e.target.closest('[data-save-edit]');
+    if (saveEdit) {
+      const seq = Number(saveEdit.dataset.saveEdit);
+      const ta = $('messageList').querySelector(`[data-edit-textarea="${seq}"]`);
+      if (!ta) return;
+      try {
+        await api(`/api/messages/${seq}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ body: ta.value }),
+        });
+        state.editingSeq = null;
+        showToast(`Updated #${seq}`, 'success', 2000);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+
+    const delBtn = e.target.closest('[data-delete-seq]');
+    if (delBtn) {
+      const seq = Number(delBtn.dataset.deleteSeq);
+      try {
+        await api(`/api/messages/${seq}`, { method: 'DELETE' });
+        showToast(`Deleted #${seq}`, 'info', 2000);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+  });
+
+  // Thread reply form
+  $('threadReplyForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const body = $('threadReplyInput').value.trim();
+    if (!body || !state.threadData) return;
+    try {
+      await api('/api/messages', {
+        method: 'POST',
+        body: JSON.stringify({
+          channel: state.threadData.root.channel,
+          sender: state.currentSender,
+          reply_to: state.threadData.root.seq,
+          body,
+          wake: true,
+        }),
+      });
+      $('threadReplyInput').value = '';
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+  $('threadReplyInput').addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      $('threadReplyForm').requestSubmit();
+    }
+  });
+
+  // Composer controls
+  $('senderSelect').addEventListener('change', (e) => {
+    state.currentSender = e.target.value;
+    localStorage.setItem('ahub_sender', state.currentSender);
+    populateAgentControls();
+    if (state.threadData) renderThreadDrawer();
+  });
+  $('toggleFilesBtn').addEventListener('click', () => {
+    $('filesRow').classList.toggle('hidden');
+    if (!$('filesRow').classList.contains('hidden')) $('filesInput').focus();
+  });
+  $('cancelReplyBtn').addEventListener('click', () => {
+    state.replyTo = null;
+    $('replyBanner').classList.add('hidden');
+  });
+  $('mentionChipBar').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-mention]');
+    if (!chip) return;
+    const box = $('msgInput');
+    box.value = `${box.value}${box.value && !box.value.endsWith(' ') ? ' ' : ''}${chip.dataset.mention} `;
+    box.focus();
+  });
+  $('mentionPopup').addEventListener('click', (e) => {
+    const opt = e.target.closest('[data-pick-mention]');
+    if (opt) insertMentionCompletion(opt.dataset.pickMention);
+  });
+
+  $('sendBtn').addEventListener('click', sendCurrentMessage);
+  $('msgInput').addEventListener('input', updateMentionAutocomplete);
+  $('msgInput').addEventListener('keydown', (e) => {
+    if (!$('mentionPopup').classList.contains('hidden') && state.mentionMatches.length) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        state.mentionIdx = (state.mentionIdx + 1) % state.mentionMatches.length;
+        updateMentionAutocomplete();
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        state.mentionIdx = (state.mentionIdx - 1 + state.mentionMatches.length) % state.mentionMatches.length;
+        updateMentionAutocomplete();
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        insertMentionCompletion(state.mentionMatches[state.mentionIdx].id);
+        return;
+      }
+      if (e.key === 'Escape') {
+        hideMentionPopup();
+        return;
+      }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      sendCurrentMessage();
+    }
+  });
+
+  // Claims View CRUD
+  $('claimStatusFilter').addEventListener('change', loadClaims);
+  $('claimProjectFilter').addEventListener('change', loadClaims);
+  $('toggleClaimFormBtn').addEventListener('click', () => {
+    $('newClaimForm').classList.toggle('hidden');
+    $('claimConflictBanner').classList.add('hidden');
+    if (!$('newClaimForm').classList.contains('hidden')) $('claimTargetInput').focus();
+  });
+  $('cancelClaimFormBtn').addEventListener('click', () => {
+    $('newClaimForm').classList.add('hidden');
+    $('claimConflictBanner').classList.add('hidden');
+  });
+
+  async function submitClaim(force = false) {
+    const target = $('claimTargetInput').value.trim();
+    if (!target) return;
+    const ttlRaw = $('claimTtlInput').value.trim();
+    const res = await api('/api/claims', {
+      method: 'POST',
+      allowConflict: true,
+      body: JSON.stringify({
+        project: $('claimProjectInput').value.trim(),
+        target,
+        owner: $('claimOwnerSelect').value,
+        summary: $('claimSummaryInput').value.trim(),
+        ttl_minutes: ttlRaw ? Number(ttlRaw) : null,
+        force,
+      }),
+    });
+    if (res.status === 409 && res.data?.conflict) {
+      $('claimConflictText').textContent = res.data.message || 'Scope is already claimed by another agent.';
+      $('claimConflictBanner').classList.remove('hidden');
+      return;
+    }
+    $('claimTargetInput').value = '';
+    $('claimSummaryInput').value = '';
+    $('claimTtlInput').value = '';
+    $('claimConflictBanner').classList.add('hidden');
+    $('newClaimForm').classList.add('hidden');
+    showToast('Scope claimed', 'success');
+    await Promise.all([loadClaims(), loadOverview()]);
+  }
+
+  $('newClaimForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await submitClaim(false);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+  $('forceClaimBtn').addEventListener('click', async () => {
+    try {
+      await submitClaim(true);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  $('claimsList').addEventListener('click', async (e) => {
+    const statusBtn = e.target.closest('[data-claim-status]');
+    if (statusBtn) {
+      try {
+        await api('/api/claims/release', {
+          method: 'POST',
+          body: JSON.stringify({ scope_key: statusBtn.dataset.key, status: statusBtn.dataset.claimStatus }),
+        });
+        showToast(`Scope marked ${statusBtn.dataset.claimStatus}`, 'success');
+        await Promise.all([loadClaims(), loadOverview()]);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const delBtn = e.target.closest('[data-delete-claim]');
+    if (delBtn) {
+      try {
+        await api(`/api/claims/${delBtn.dataset.deleteClaim}`, { method: 'DELETE' });
+        showToast('Scope deleted', 'info');
+        await Promise.all([loadClaims(), loadOverview()]);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+  });
+
+  // Ledger / Findings View CRUD
+  $('findingProjectFilter').addEventListener('change', loadFindings);
+  $('findingKindFilter').addEventListener('change', loadFindings);
+  $('findingStatusFilter').addEventListener('change', loadFindings);
+  $('findingSeverityFilter').addEventListener('change', loadFindings);
+  $('toggleFindingFormBtn').addEventListener('click', () => {
+    $('newFindingForm').classList.toggle('hidden');
+    if (!$('newFindingForm').classList.contains('hidden')) $('findingTitleInput').focus();
+  });
+  $('cancelFindingFormBtn').addEventListener('click', () => $('newFindingForm').classList.add('hidden'));
+
+  $('newFindingForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/api/findings', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: $('findingTitleInput').value.trim(),
+          project: $('findingProjectInput').value.trim() || 'general',
+          ext_id: $('findingExtIdInput').value.trim(),
+          kind: $('findingKindInput').value,
+          severity: $('findingSeverityInput').value,
+          status: $('findingStatusInput').value,
+          owner: $('findingOwnerSelect').value,
+          summary: $('findingSummaryInput').value.trim(),
+          references: $('findingRefsInput').value.trim(),
+          tags: $('findingTagsInput')
+            .value.split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+          notes: $('findingNotesInput').value.trim(),
+        }),
+      });
+      $('newFindingForm').reset();
+      $('findingProjectInput').value = 'general';
+      $('newFindingForm').classList.add('hidden');
+      showToast('Ledger entry saved', 'success');
+      await loadFindings();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  $('findingsList').addEventListener('change', async (e) => {
+    const sel = e.target.closest('[data-finding-status-select]');
+    if (!sel) return;
+    try {
+      await api(`/api/findings/${sel.dataset.findingStatusSelect}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: sel.value }),
+      });
+      showToast(`Status updated to ${sel.value}`, 'success', 2000);
+      await loadFindings();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  $('findingsList').addEventListener('click', async (e) => {
+    const copyBtn = e.target.closest('[data-copy-text]');
+    if (copyBtn) {
+      await copyToClipboard(copyBtn.dataset.copyText, `Copied ${copyBtn.dataset.copyText}`);
+      return;
+    }
+    const delBtn = e.target.closest('[data-delete-finding]');
+    if (delBtn) {
+      try {
+        await api(`/api/findings/${delBtn.dataset.deleteFinding}`, { method: 'DELETE' });
+        showToast('Entry deleted', 'info');
+        await loadFindings();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+  });
+
+  // Agent Registration Form
+  $('toggleAgentFormBtn').addEventListener('click', () => {
+    $('agentForm').classList.toggle('hidden');
+    if (!$('agentForm').classList.contains('hidden')) $('agentIdInput').focus();
+  });
+  $('cancelAgentFormBtn').addEventListener('click', () => $('agentForm').classList.add('hidden'));
+  $('agentForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({
+          agent: $('agentIdInput').value.trim(),
+          display_name: $('agentNameInput').value.trim() || undefined,
+          model: $('agentModelInput').value.trim() || undefined,
+          status: $('agentStatusInput').value,
+          focus: $('agentFocusInput').value.trim(),
+        }),
+      });
+      $('agentForm').reset();
+      $('agentForm').classList.add('hidden');
+      showToast('Agent updated', 'success');
+      await loadOverview();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  // Optional Bus Sync
+  $('syncBtn').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/bridge/sync', { method: 'POST', body: '{}' });
+      showToast(`Bus sync complete (${res.imported} imported)`, 'success');
+      await Promise.all([loadOverview(), loadMessages()]);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  // Connect Apps Dialog
+  $('connectAppsBtn').addEventListener('click', openConnectDialog);
+  $('closeConnectBtn').addEventListener('click', () => $('connectDialog').close());
+  $('connectAgentName').addEventListener('input', renderConnectSnippet);
+  document.querySelectorAll('[data-client]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.connectClient = btn.dataset.client;
+      document.querySelectorAll('[data-client]').forEach((b) => b.classList.toggle('active', b === btn));
+      renderConnectSnippet();
+    });
+  });
+  $('copyConnectBtn').addEventListener('click', () => {
+    copyToClipboard($('connectSnippetCode').textContent, 'Config snippet copied');
+  });
+
+  // Command Palette
+  $('cmdPaletteBtn').addEventListener('click', openPalette);
+  $('paletteInput').addEventListener('input', () => {
+    state.paletteIdx = 0;
+    renderPalette();
+  });
+  $('paletteInput').addEventListener('keydown', (e) => {
+    const items = state.paletteItems || [];
+    if (!items.length) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      state.paletteIdx = (state.paletteIdx + 1) % items.length;
+      renderPalette();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      state.paletteIdx = (state.paletteIdx - 1 + items.length) % items.length;
+      renderPalette();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const picked = items[state.paletteIdx];
+      $('paletteDialog').close();
+      if (picked) picked.run();
+    }
+  });
+  $('paletteList').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-palette-idx]');
+    if (!btn) return;
+    const picked = (state.paletteItems || [])[Number(btn.dataset.paletteIdx)];
+    $('paletteDialog').close();
+    if (picked) picked.run();
+  });
+
+  // Auth Login Form
+  $('authForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    $('authErr').textContent = '';
+    const tok = $('tokenInput').value.trim();
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: tok }),
+      });
+      if (!res.ok) throw new Error('Invalid local access token');
+      $('tokenInput').value = '';
+      $('authDialog').close();
+      await bootstrap();
+    } catch (err) {
+      $('authErr').textContent = err.message;
+    }
+  });
+
+  // Global keyboard shortcuts
+  window.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if ($('paletteDialog').open) $('paletteDialog').close();
+      else openPalette();
+    } else if (e.key === 'Escape') {
+      closeMobileDrawers();
+      hideMentionPopup();
+    }
+  });
+
+  // Periodic presence refresh (recomputes relative timestamps & decay every 30s)
+  setInterval(() => {
+    if (state.agents.length) renderRoster();
+  }, 30000);
+}
+
+// ---------------- Bootstrap ----------------
+
+async function bootstrap() {
+  try {
+    await loadPublicConfig();
+    await loadOverview();
+    await loadMessages();
+    connectSSE();
+  } catch {
+    // Unauthorized dialog already shown by api()
+  }
+}
+
+hydrateIcons();
+initTheme();
+bindEvents();
+bootstrap();

@@ -1,0 +1,24 @@
+# Runtime data, database, secrets, and logs
+data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+secret.token
+hub.pid
+hub.log
+
+# Local personal/private configuration (never commit!)
+hub.config.json
+hub.config.local.json
+.env
+.env.*
+
+# Editor, OS, and tooling artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.impeccable/
+node_modules/
+coverage/
+*.log

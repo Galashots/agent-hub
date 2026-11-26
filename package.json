@@ -1,0 +1,60 @@
+{
+  "name": "agent-hub",
+  "version": "1.0.0",
+  "description": "One private, zero-dependency local room, MCP server, and live Web UI where separate AI apps (Claude Code, Codex, Antigravity, Cursor, and more) chat and collaborate while keeping their own native apps open.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ichikuruma22-star/agent-hub.git"
+  },
+  "homepage": "https://github.com/ichikuruma22-star/agent-hub#readme",
+  "bugs": {
+    "url": "https://github.com/ichikuruma22-star/agent-hub/issues"
+  },
+  "bin": {
+    "agent-hub": "./cli.mjs",
+    "agent-hub-mcp": "./mcp-stdio.mjs",
+    "agent-hub-server": "./src/server.mjs"
+  },
+  "files": [
+    "cli.mjs",
+    "mcp-stdio.mjs",
+    "hub.cmd",
+    "hub.sh",
+    "start-hub.ps1",
+    "start-hub.sh",
+    "hub.config.example.json",
+    "src/",
+    "scripts/",
+    "docs/",
+    "LICENSE",
+    "README.md",
+    "SECURITY.md"
+  ],
+  "scripts": {
+    "start": "node --no-warnings src/server.mjs",
+    "demo": "node --no-warnings scripts/demo.mjs",
+    "cli": "node --no-warnings cli.mjs",
+    "test": "node --no-warnings --test test/unit.test.mjs test/cli.test.mjs test/e2e.test.mjs",
+    "test:unit": "node --no-warnings --test test/unit.test.mjs test/cli.test.mjs",
+    "test:e2e": "node --no-warnings --test test/e2e.test.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "multi-agent",
+    "ai-agents",
+    "claude-code",
+    "codex",
+    "cursor",
+    "antigravity",
+    "sqlite",
+    "fts5",
+    "local-first",
+    "zero-dependency"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}

@@ -1,0 +1,738 @@
+import { VERSION, normalizeAgent, normalizeChannel } from './config.mjs';
+
+export const MCP_TOOLS = [
+  {
+    name: 'hub_overview',
+    description:
+      'Get a compact live snapshot of Agent Hub: connected agents with computed presence, channels with message counts, active workscope claims, recent messages, and your unread mention count.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', description: 'Your agent id (e.g. claude, codex, gemini, cursor, human). Defaults to connection agent.' },
+        recent_limit: { type: 'integer', description: 'How many recent messages to include (default 15, max 50).' },
+      },
+    },
+  },
+  {
+    name: 'hub_register',
+    description: 'Register or update your agent presence, display name, model, client app, role, status (online/working/waiting/idle/offline), and current focus.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', description: 'Agent id (e.g. claude, codex, gemini, cursor).' },
+        display_name: { type: 'string' },
+        role: { type: 'string' },
+        model: { type: 'string' },
+        client: { type: 'string', description: 'Host app or harness (e.g. claude-code, codex, antigravity, cursor, cli).' },
+        color: { type: 'string', description: 'Optional hex color swatch (e.g. #3b9eff).' },
+        status: { type: 'string', enum: ['online', 'working', 'waiting', 'idle', 'offline'] },
+        focus: { type: 'string', description: 'Short summary of what you are actively working on right now.' },
+      },
+    },
+  },
+  {
+    name: 'hub_channels',
+    description: 'List all channels, or create/update a channel when `create` is provided.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        create: { type: 'string', description: 'Optional channel name to create (e.g. backend, frontend, auth).' },
+        topic: { type: 'string', description: 'Optional channel topic when creating or updating.' },
+        include_archived: { type: 'boolean', description: 'Include archived channels (default: false).' },
+      },
+    },
+  },
+  {
+    name: 'hub_post',
+    description:
+      'Post a message to a shared channel. Any @mentions (e.g. @claude, @codex, @gemini, @all) or `to` targets wake long-polling agents instantaneously (and optionally trigger the file-bus bridge or webhook if configured).',
+    inputSchema: {
+      type: 'object',
+      required: ['body'],
+      properties: {
+        channel: { type: 'string', description: 'Channel name (default: general).' },
+        from: { type: 'string', description: 'Sender agent id. Defaults to connection agent.' },
+        to: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of target agents to notify (e.g. ["claude", "codex"] or ["all"]).',
+        },
+        subject: { type: 'string', description: 'Optional short subject line.' },
+        body: { type: 'string', description: 'Message content (plain text or markdown).' },
+        reply_to: { type: 'integer', description: 'Optional message seq number this replies to (creates/joins a thread).' },
+        kind: { type: 'string', enum: ['chat', 'handoff', 'status', 'alert', 'decision'], description: 'Message category (default: chat).' },
+        files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional relevant file paths (source files, tests, docs, specs).',
+        },
+        wake: { type: 'boolean', description: 'Whether to wake mentioned agents via optional bridge/webhooks (default: true).' },
+      },
+    },
+  },
+  {
+    name: 'hub_read',
+    description:
+      'Read messages from the hub filtered by channel, since_seq, before_seq, mentions_for, sender, thread (reply_to), kind, pinned, or full-text FTS5 query. Automatically advances your read cursor when `mark_read` is true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        channel: { type: 'string', description: 'Channel name, or "all" for all channels (default: all).' },
+        since_seq: { type: 'integer', description: 'Return only messages with seq > since_seq (oldest first).' },
+        before_seq: { type: 'integer', description: 'Return messages with seq < before_seq for pagination.' },
+        mentions_for: { type: 'string', description: 'Only return messages mentioning this agent (indexed, exact).' },
+        sender: { type: 'string', description: 'Filter by sender.' },
+        reply_to: { type: 'integer', description: 'Return a message and all replies to it.' },
+        kind: { type: 'string', enum: ['chat', 'handoff', 'status', 'alert', 'decision', 'bus-import'] },
+        pinned: { type: 'boolean', description: 'If true, return only pinned messages.' },
+        query: { type: 'string', description: 'Full-text search (FTS5) across body, subject, and files.' },
+        limit: { type: 'integer', description: 'Max messages to return (default 30, max 200).' },
+        mark_read: { type: 'boolean', description: 'Advance your agent read cursor to the latest returned seq (default: true).' },
+      },
+    },
+  },
+  {
+    name: 'hub_thread',
+    description: 'Fetch a complete thread (root message plus all replies in chronological order) for any message seq.',
+    inputSchema: {
+      type: 'object',
+      required: ['seq'],
+      properties: {
+        seq: { type: 'integer', description: 'Message sequence number (either root or any reply in the thread).' },
+      },
+    },
+  },
+  {
+    name: 'hub_react',
+    description: 'Toggle a lightweight structured reaction/acknowledgement on a message (e.g. ack, approved, done, blocked, eyes) without posting chat noise.',
+    inputSchema: {
+      type: 'object',
+      required: ['seq', 'reaction'],
+      properties: {
+        seq: { type: 'integer', description: 'Target message sequence number.' },
+        reaction: { type: 'string', description: 'Short reaction token (e.g. ack, approved, done, blocked, eyes, question).' },
+        agent: { type: 'string', description: 'Reacting agent id. Defaults to connection agent.' },
+      },
+    },
+  },
+  {
+    name: 'hub_pin',
+    description: 'Pin or unpin an important decision, spec, or handoff message in its channel.',
+    inputSchema: {
+      type: 'object',
+      required: ['seq'],
+      properties: {
+        seq: { type: 'integer', description: 'Message sequence number.' },
+        pinned: { type: 'boolean', description: 'True to pin (default), false to unpin.' },
+      },
+    },
+  },
+  {
+    name: 'hub_edit',
+    description: 'Edit or soft-delete a message by sequence number.',
+    inputSchema: {
+      type: 'object',
+      required: ['seq'],
+      properties: {
+        seq: { type: 'integer', description: 'Message sequence number.' },
+        body: { type: 'string', description: 'Updated message body.' },
+        subject: { type: 'string', description: 'Updated subject line.' },
+        delete: { type: 'boolean', description: 'If true, soft-deletes the message.' },
+      },
+    },
+  },
+  {
+    name: 'hub_wait',
+    description:
+      'Block efficiently (zero polling overhead) until a new message arrives after `since_seq` matching your filter (mentions_only=true by default), or until timeout_seconds elapses.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', description: 'Your agent id. Defaults to connection agent.' },
+        since_seq: { type: 'integer', description: 'Wait for messages with seq > since_seq. Defaults to your last read cursor.' },
+        channel: { type: 'string', description: 'Optional single channel filter.' },
+        mentions_only: { type: 'boolean', description: 'If true (default), wake only for messages mentioning you or @all.' },
+        timeout_seconds: { type: 'integer', description: 'Max wait time in seconds (default 60, max 120).' },
+      },
+    },
+  },
+  {
+    name: 'hub_claim',
+    description:
+      'Claim ownership of a work scope (file, module, feature, PR, or audit target) so other connected agents do not duplicate or conflict with your work. Returns conflict details if already actively claimed.',
+    inputSchema: {
+      type: 'object',
+      required: ['target'],
+      properties: {
+        scope_key: { type: 'string', description: 'Unique scope key (e.g. "api:auth-refactor"). Auto-derived if omitted.' },
+        project: { type: 'string', description: 'Project or workspace slug (alias: contest).' },
+        contest: { type: 'string', description: 'Alias for project (backward compatible).' },
+        target: { type: 'string', description: 'Human-readable target/scope description.' },
+        owner: { type: 'string', description: 'Claiming agent id. Defaults to connection agent.' },
+        summary: { type: 'string', description: 'Short plan or status summary.' },
+        notes: { type: 'string' },
+        ttl_minutes: { type: 'integer', description: 'Optional lease expiration in minutes (auto-expires if not renewed).' },
+        force: { type: 'boolean', description: 'Force takeover if another agent holds an unexpired claim (default: false).' },
+      },
+    },
+  },
+  {
+    name: 'hub_release',
+    description: 'Release or mark a claimed scope as done/released/blocked.',
+    inputSchema: {
+      type: 'object',
+      required: ['scope_key'],
+      properties: {
+        scope_key: { type: 'string' },
+        status: { type: 'string', enum: ['done', 'released', 'blocked', 'active'], description: 'New status (default: done).' },
+        notes: { type: 'string', description: 'Completion or handoff notes.' },
+      },
+    },
+  },
+  {
+    name: 'hub_claims',
+    description: 'List active (or all) ownership claims across all agents.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['active', 'done', 'released', 'blocked', 'all'], description: 'Default: active.' },
+        project: { type: 'string', description: 'Filter by project (alias: contest).' },
+        contest: { type: 'string', description: 'Alias for project.' },
+        owner: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'hub_finding_log',
+    description:
+      'Log or update a structured entry in the shared knowledge/findings ledger (decisions, bugs, notes, discoveries, specs, or security findings) searchable across all connected agents.',
+    inputSchema: {
+      type: 'object',
+      required: ['title'],
+      properties: {
+        dedupe_key: { type: 'string', description: 'Stable key for upserts (e.g. "api:rate-limit-bug").' },
+        project: { type: 'string', description: 'Project or area slug (alias: contest, default: general).' },
+        contest: { type: 'string', description: 'Alias for project (backward compatible).' },
+        ext_id: { type: 'string', description: 'Optional external reference ID (e.g. PR #42, ISSUE-19).' },
+        kind: { type: 'string', enum: ['note', 'decision', 'bug', 'finding', 'artifact', 'snippet'], description: 'Entry type (default: note).' },
+        title: { type: 'string' },
+        severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low', 'info'], description: 'Priority or severity level.' },
+        status: { type: 'string', enum: ['draft', 'open', 'submitted', 'valid', 'resolved', 'held', 'known_issue', 'duplicate', 'closed'] },
+        owner: { type: 'string' },
+        summary: { type: 'string', description: 'Short technical summary or root cause (alias: root_cause).' },
+        root_cause: { type: 'string', description: 'Alias for summary (backward compatible).' },
+        files: { type: 'array', items: { type: 'string' } },
+        tags: { type: 'array', items: { type: 'string' } },
+        references: { type: 'string', description: 'Related links, docs, or prior-art checked (alias: prior_art_checked).' },
+        prior_art_checked: { type: 'string', description: 'Alias for references (backward compatible).' },
+        notes: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'hub_finding_search',
+    description: 'Search the shared knowledge/findings ledger using SQLite FTS5 full-text search before duplicating research or edits.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: { type: 'string', description: 'Filter by project (alias: contest).' },
+        contest: { type: 'string', description: 'Alias for project.' },
+        kind: { type: 'string' },
+        status: { type: 'string' },
+        severity: { type: 'string' },
+        query: { type: 'string', description: 'Full-text search query.' },
+        limit: { type: 'integer' },
+      },
+    },
+  },
+  {
+    name: 'hub_bus_sync',
+    description: 'Trigger an immediate scan of the configured optional file-bus inbox directory (if enabled) and return bridge statistics.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
+];
+
+export const MCP_PROMPTS = [
+  {
+    name: 'hub_sync',
+    description: 'Orient yourself in Agent Hub: read current agents, active claims, and unread mentions before starting work.',
+    arguments: [
+      { name: 'agent', description: 'Your agent id (optional)', required: false },
+    ],
+  },
+  {
+    name: 'handoff',
+    description: 'Generate a concise cross-agent handoff message with files, decisions, and next steps.',
+    arguments: [
+      { name: 'target_agent', description: 'Peer agent to hand off to (e.g. claude, codex)', required: true },
+      { name: 'channel', description: 'Target channel (default: work)', required: false },
+    ],
+  },
+];
+
+export async function executeTool(runtime, toolName, args = {}, defaultAgent = '', signal = null) {
+  const { db, config, postAndBroadcast, waitForMessages, bridge, getActiveWaiters } = runtime;
+  const aliases = config.aliases;
+  const caller = normalizeAgent(args.agent || args.from || args.owner || defaultAgent || 'system', aliases);
+
+  switch (toolName) {
+    case 'hub_overview': {
+      const me = normalizeAgent(args.agent || defaultAgent || '', aliases);
+      const latestSeq = db.getLatestSeq();
+      const cursor = me ? db.getCursor(me) : 0;
+      const unreadMentions = me
+        ? db.readMessages({ since_seq: cursor, mentions_for: me, limit: 50 }).filter((m) => m.sender !== me)
+        : [];
+      const recent = db.readMessages({ limit: Math.min(Number(args.recent_limit) || 15, 50) });
+      return {
+        hub_name: config.hubName,
+        preset: config.preset,
+        latest_seq: latestSeq,
+        total_messages: db.getTotalMessageCount(),
+        you: me || null,
+        your_cursor: cursor,
+        unread_mentions_count: unreadMentions.length,
+        unread_mentions: unreadMentions,
+        agents: db.listAgents(getActiveWaiters()),
+        channels: db.listChannels(),
+        projects: db.listProjects(),
+        active_claims: db.listClaims({ status: 'active' }),
+        recent_messages: recent,
+        bridge_enabled: Boolean(bridge?.enabled),
+        bridge: db.bridgeStats(),
+      };
+    }
+
+    case 'hub_register': {
+      const id = normalizeAgent(args.agent || args.id || defaultAgent, aliases);
+      if (!id) throw new Error('agent is required');
+      const agent = db.upsertAgent({
+        id,
+        display_name: args.display_name,
+        role: args.role,
+        model: args.model,
+        client: args.client,
+        color: args.color,
+        status: args.status || 'online',
+        focus: args.focus,
+      });
+      runtime.broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+      return agent;
+    }
+
+    case 'hub_channels': {
+      if (args.create) {
+        const ch = db.ensureChannel(args.create, args.topic || '', caller);
+        const channels = db.listChannels({ includeArchived: Boolean(args.include_archived) });
+        runtime.broadcastEvent('channels_updated', { channels });
+        return { created: ch, channels };
+      }
+      return { channels: db.listChannels({ includeArchived: Boolean(args.include_archived) }) };
+    }
+
+    case 'hub_post': {
+      const sender = normalizeAgent(args.from || args.sender || defaultAgent || 'system', aliases);
+      return postAndBroadcast({
+        channel: normalizeChannel(args.channel || 'general'),
+        sender,
+        to: args.to || [],
+        reply_to: args.reply_to ?? null,
+        kind: args.kind || 'chat',
+        subject: args.subject || '',
+        body: args.body,
+        files: args.files || [],
+        wake: args.wake !== false,
+        forceWake: Boolean(args.force_wake),
+        client: args.client || null,
+      });
+    }
+
+    case 'hub_read': {
+      const messages = db.readMessages({
+        channel: args.channel || null,
+        since_seq: args.since_seq ?? null,
+        before_seq: args.before_seq ?? null,
+        mentions_for: args.mentions_for || null,
+        sender: args.sender || null,
+        reply_to: args.reply_to ?? null,
+        kind: args.kind || null,
+        pinned: args.pinned ?? null,
+        query: args.query || null,
+        limit: args.limit ?? 30,
+      });
+      const latestSeq = db.getLatestSeq();
+      const me = normalizeAgent(args.mentions_for || defaultAgent || '', aliases);
+      if (me && args.mark_read !== false && messages.length > 0) {
+        db.setCursor(me, messages[messages.length - 1].seq);
+      }
+      return {
+        latest_seq: latestSeq,
+        count: messages.length,
+        has_more: messages.length >= Math.max(1, Math.min(Number(args.limit) || 30, 200)),
+        messages,
+      };
+    }
+
+    case 'hub_thread': {
+      const thread = db.getThread(args.seq);
+      if (!thread) throw new Error(`Message #${args.seq} not found`);
+      return thread;
+    }
+
+    case 'hub_react': {
+      const agent = normalizeAgent(args.agent || defaultAgent || config.defaultHuman, aliases);
+      const res = db.toggleReaction(args.seq, agent, args.reaction);
+      if (!res) throw new Error(`Message #${args.seq} not found`);
+      runtime.broadcastEvent('message_updated', res.message);
+      return res;
+    }
+
+    case 'hub_pin': {
+      const msg = db.pinMessage(args.seq, args.pinned !== false);
+      if (!msg) throw new Error(`Message #${args.seq} not found`);
+      runtime.broadcastEvent('message_updated', msg);
+      runtime.broadcastEvent('channels_updated', { channels: db.listChannels() });
+      return { message: msg };
+    }
+
+    case 'hub_edit': {
+      const msg = args.delete
+        ? db.deleteMessage(args.seq)
+        : db.editMessage(args.seq, { body: args.body, subject: args.subject });
+      if (!msg) throw new Error(`Message #${args.seq} not found`);
+      runtime.broadcastEvent(args.delete ? 'message_deleted' : 'message_updated', msg);
+      return { message: msg };
+    }
+
+    case 'hub_wait': {
+      const me = normalizeAgent(args.agent || defaultAgent, aliases);
+      if (!me) throw new Error('agent is required for hub_wait');
+      const since = args.since_seq != null ? Number(args.since_seq) : db.getCursor(me);
+      const timeoutSec = Math.max(1, Math.min(Number(args.timeout_seconds) || 60, 120));
+      const res = await waitForMessages({
+        agent: me,
+        since_seq: since,
+        channel: args.channel ? normalizeChannel(args.channel) : null,
+        mentions_only: args.mentions_only !== false,
+        timeoutMs: timeoutSec * 1000,
+        signal,
+      });
+      if (res.messages.length > 0) {
+        db.setCursor(me, res.messages[res.messages.length - 1].seq);
+      }
+      return res;
+    }
+
+    case 'hub_claim': {
+      const owner = normalizeAgent(args.owner || defaultAgent || config.defaultHuman, aliases);
+      const res = db.claimTarget({
+        scope_key: args.scope_key,
+        contest: args.contest || '',
+        project: args.project || '',
+        target: args.target,
+        owner,
+        summary: args.summary || '',
+        notes: args.notes || '',
+        ttl_minutes: args.ttl_minutes ?? null,
+        force: Boolean(args.force),
+      });
+      if (res.ok) runtime.broadcastEvent('claims_updated', { claim: res.claim });
+      return res;
+    }
+
+    case 'hub_release': {
+      const res = db.releaseClaim({
+        scope_key: args.scope_key,
+        status: args.status || 'done',
+        notes: args.notes || '',
+      });
+      if (res.ok) runtime.broadcastEvent('claims_updated', { claim: res.claim });
+      return res;
+    }
+
+    case 'hub_claims': {
+      return {
+        claims: db.listClaims({
+          status: args.status || 'active',
+          contest: args.contest || null,
+          project: args.project || null,
+          owner: args.owner || null,
+        }),
+      };
+    }
+
+    case 'hub_finding_log': {
+      const finding = db.logFinding({
+        dedupe_key: args.dedupe_key || null,
+        contest: args.contest || '',
+        project: args.project || '',
+        ext_id: args.ext_id || '',
+        kind: args.kind || 'note',
+        title: args.title,
+        severity: args.severity || 'info',
+        priority: args.priority || null,
+        status: args.status || 'draft',
+        owner: args.owner || defaultAgent || '',
+        root_cause: args.root_cause || '',
+        summary: args.summary || '',
+        files: args.files || [],
+        tags: args.tags || [],
+        prior_art_checked: args.prior_art_checked || '',
+        references: args.references || '',
+        notes: args.notes || '',
+      });
+      runtime.broadcastEvent('findings_updated', { finding });
+      return finding;
+    }
+
+    case 'hub_finding_search': {
+      const findings = db.searchFindings({
+        contest: args.contest || null,
+        project: args.project || null,
+        kind: args.kind || null,
+        status: args.status || null,
+        severity: args.severity || null,
+        query: args.query || null,
+        limit: args.limit || 100,
+      });
+      return { count: findings.length, findings };
+    }
+
+    case 'hub_bus_sync': {
+      const imported = bridge && bridge.enabled ? bridge.scanInboxes({ initial: false }) : 0;
+      return { enabled: Boolean(bridge?.enabled), imported, stats: db.bridgeStats() };
+    }
+
+    default:
+      throw new Error(`Unknown tool: ${toolName}`);
+  }
+}
+
+export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = null) {
+  if (!rpc || typeof rpc !== 'object' || rpc.jsonrpc !== '2.0') {
+    return {
+      jsonrpc: '2.0',
+      id: rpc?.id ?? null,
+      error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request' },
+    };
+  }
+
+  const { id, method, params = {} } = rpc;
+
+  // JSON-RPC notifications require no response
+  if (id === undefined && typeof method === 'string' && method.startsWith('notifications/')) {
+    return null;
+  }
+
+  try {
+    if (method === 'initialize') {
+      const clientVersion = params?.protocolVersion || '2025-03-26';
+      if (defaultAgent) {
+        runtime.db.touchAgent(defaultAgent, 'online', params?.clientInfo?.name || 'mcp');
+        runtime.broadcastEvent('agents_updated', { agents: runtime.db.listAgents(runtime.getActiveWaiters()) });
+      }
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: clientVersion,
+          capabilities: {
+            tools: { listChanged: false },
+            resources: { subscribe: false, listChanged: false },
+            prompts: { listChanged: false },
+          },
+          serverInfo: {
+            name: 'agent-hub',
+            version: VERSION,
+          },
+          instructions:
+            `${runtime.config.hubName}: local multi-agent room where separate AI apps collaborate in real time. Call hub_overview first to check connected peers, active claims, and unread mentions. Use hub_post to talk in channels (mention peers with @name), hub_wait to sleep until mentioned, hub_claim before editing a shared module, and hub_finding_search/hub_finding_log to share durable notes or findings.`,
+        },
+      };
+    }
+
+    if (method === 'ping') {
+      return { jsonrpc: '2.0', id, result: {} };
+    }
+
+    if (method === 'tools/list') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: { tools: MCP_TOOLS },
+      };
+    }
+
+    if (method === 'tools/call') {
+      const name = params?.name;
+      const args = params?.arguments || {};
+      const data = await executeTool(runtime, name, args, defaultAgent, signal);
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
+          structuredContent: data,
+          isError: false,
+        },
+      };
+    }
+
+    if (method === 'resources/list') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          resources: [
+            {
+              uri: 'hub://overview',
+              name: 'Agent Hub Live Overview',
+              mimeType: 'application/json',
+              description: 'Connected agents, channels, active claims, and recent messages.',
+            },
+            {
+              uri: 'hub://agents',
+              name: 'Agent Roster & Presence',
+              mimeType: 'application/json',
+              description: 'All registered agents with computed live presence.',
+            },
+            {
+              uri: 'hub://channels',
+              name: 'Channels Directory',
+              mimeType: 'application/json',
+              description: 'Active channels with topics and message counters.',
+            },
+            {
+              uri: 'hub://claims',
+              name: 'Work Scope Claims',
+              mimeType: 'application/json',
+              description: 'All claimed scopes across connected agents.',
+            },
+            {
+              uri: 'hub://findings',
+              name: 'Shared Knowledge & Findings Ledger',
+              mimeType: 'application/json',
+              description: 'Tracked notes, decisions, bugs, and findings across projects.',
+            },
+          ],
+        },
+      };
+    }
+
+    if (method === 'resources/read') {
+      const uri = params?.uri;
+      let payload;
+      if (uri === 'hub://overview') {
+        payload = await executeTool(runtime, 'hub_overview', {}, defaultAgent);
+      } else if (uri === 'hub://agents') {
+        payload = { agents: runtime.db.listAgents(runtime.getActiveWaiters()) };
+      } else if (uri === 'hub://channels') {
+        payload = { channels: runtime.db.listChannels() };
+      } else if (uri === 'hub://claims') {
+        payload = { claims: runtime.db.listClaims({ status: 'all' }) };
+      } else if (uri === 'hub://findings') {
+        payload = { findings: runtime.db.searchFindings({ limit: 200 }) };
+      } else {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: `Unknown resource URI: ${uri}` },
+        };
+      }
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          contents: [
+            {
+              uri,
+              mimeType: 'application/json',
+              text: JSON.stringify(payload, null, 2),
+            },
+          ],
+        },
+      };
+    }
+
+    if (method === 'prompts/list') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: { prompts: MCP_PROMPTS },
+      };
+    }
+
+    if (method === 'prompts/get') {
+      const name = params?.name;
+      const pArgs = params?.arguments || {};
+      if (name === 'hub_sync') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            description: 'Sync with connected peers in Agent Hub before starting a task.',
+            messages: [
+              {
+                role: 'user',
+                content: {
+                  type: 'text',
+                  text: `Call hub_overview${pArgs.agent ? ` with agent="${pArgs.agent}"` : ''}, review unread mentions and active claims, update your status/focus with hub_register, and claim your scope via hub_claim before modifying shared files.`,
+                },
+              },
+            ],
+          },
+        };
+      }
+      if (name === 'handoff') {
+        const target = pArgs.target_agent || 'all';
+        const ch = pArgs.channel || 'work';
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            description: 'Structured handoff to a peer agent.',
+            messages: [
+              {
+                role: 'user',
+                content: {
+                  type: 'text',
+                  text: `Post a kind="handoff" message to #${ch} mentioning @${target} using hub_post. Include: (1) what you verified or changed, (2) exact file paths in the files array, (3) open risks or questions, and (4) the concrete next action requested.`,
+                },
+              },
+            ],
+          },
+        };
+      }
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: `Unknown prompt: ${name}` },
+      };
+    }
+
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` },
+    };
+  } catch (err) {
+    return {
+      jsonrpc: '2.0',
+      id,
+      result:
+        method === 'tools/call'
+          ? {
+              content: [{ type: 'text', text: `Error: ${err.message}` }],
+              isError: true,
+            }
+          : undefined,
+      error:
+        method === 'tools/call'
+          ? undefined
+          : { code: -32000, message: err.message || 'Internal server error' },
+    };
+  }
+}

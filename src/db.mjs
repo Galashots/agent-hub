@@ -1,0 +1,1299 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  DEFAULT_ALIASES,
+  deterministicAgentColor,
+  extractMentions,
+  normalizeAgent,
+  normalizeChannel,
+  nowIso,
+} from './config.mjs';
+
+function safeJsonParse(str, fallback) {
+  try {
+    return str ? JSON.parse(str) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Sanitize free-form user search text into a safe FTS5 MATCH expression.
+ * Quotes every token so punctuation (e.g. C++, #191, E:\path, foo:bar) never throws FTS5 syntax errors.
+ */
+export function buildSafeFtsQuery(input) {
+  const raw = String(input || '').trim();
+  if (!raw) return '';
+  const tokens = raw
+    .split(/\s+/)
+    .map((t) => t.replace(/"/g, '').trim())
+    .filter(Boolean)
+    .slice(0, 12);
+  if (tokens.length === 0) return '';
+  return tokens.map((t) => `"${t}"*`).join(' AND ');
+}
+
+export class HubDB {
+  constructor(dbPath, options = {}) {
+    if (dbPath && dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    this.dbPath = dbPath;
+    this.aliases = options.aliases || DEFAULT_ALIASES;
+    this.defaultHuman = options.defaultHuman || 'human';
+    this.presenceConfig = {
+      onlineMinutes: Number(options.presence?.onlineMinutes || 5),
+      idleMinutes: Number(options.presence?.idleMinutes || 30),
+    };
+    this.db = new DatabaseSync(dbPath);
+    if (dbPath !== ':memory:') {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+    }
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.ftsAvailable = false;
+    this.migrate();
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  hasColumn(table, col) {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all();
+    return cols.some((c) => c.name === col);
+  }
+
+  addColumnIfMissing(table, col, ddl) {
+    if (!this.hasColumn(table, col)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl};`);
+    }
+  }
+
+  migrate() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS agents (
+        id TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'idle',
+        focus TEXT NOT NULL DEFAULT '',
+        color TEXT NOT NULL DEFAULT '',
+        client TEXT NOT NULL DEFAULT '',
+        last_seen TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}'
+      );
+
+      CREATE TABLE IF NOT EXISTS channels (
+        name TEXT PRIMARY KEY,
+        topic TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL DEFAULT 'system',
+        created_at TEXT NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        channel TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        to_agents_json TEXT NOT NULL DEFAULT '[]',
+        mentions_json TEXT NOT NULL DEFAULT '[]',
+        reply_to INTEGER,
+        kind TEXT NOT NULL DEFAULT 'chat',
+        subject TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL,
+        files_json TEXT NOT NULL DEFAULT '[]',
+        meta_json TEXT NOT NULL DEFAULT '{}',
+        pinned INTEGER NOT NULL DEFAULT 0,
+        edited_at TEXT,
+        deleted_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_messages_channel_seq ON messages(channel, seq);
+      CREATE INDEX IF NOT EXISTS idx_messages_sender_seq ON messages(sender, seq);
+      CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to);
+      CREATE INDEX IF NOT EXISTS idx_messages_pinned ON messages(channel, pinned, seq);
+
+      CREATE TABLE IF NOT EXISTS message_mentions (
+        seq INTEGER NOT NULL,
+        agent_id TEXT NOT NULL,
+        PRIMARY KEY (seq, agent_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_message_mentions_agent_seq ON message_mentions(agent_id, seq);
+
+      CREATE TABLE IF NOT EXISTS message_reactions (
+        seq INTEGER NOT NULL,
+        agent_id TEXT NOT NULL,
+        reaction TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (seq, agent_id, reaction)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_message_reactions_seq ON message_reactions(seq);
+
+      CREATE TABLE IF NOT EXISTS agent_cursors (
+        agent_id TEXT PRIMARY KEY,
+        last_read_seq INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS channel_cursors (
+        agent_id TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        last_read_seq INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (agent_id, channel)
+      );
+
+      CREATE TABLE IF NOT EXISTS claims (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope_key TEXT NOT NULL UNIQUE,
+        contest TEXT NOT NULL DEFAULT '',
+        target TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        summary TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        expires_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_claims_status_contest ON claims(status, contest);
+
+      CREATE TABLE IF NOT EXISTS findings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        dedupe_key TEXT UNIQUE,
+        contest TEXT NOT NULL,
+        ext_id TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT 'note',
+        title TEXT NOT NULL,
+        severity TEXT NOT NULL DEFAULT 'info',
+        status TEXT NOT NULL DEFAULT 'draft',
+        owner TEXT NOT NULL DEFAULT '',
+        root_cause TEXT NOT NULL DEFAULT '',
+        files_json TEXT NOT NULL DEFAULT '[]',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        prior_art_checked TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_findings_contest_status ON findings(contest, status);
+
+      CREATE TABLE IF NOT EXISTS bridge_files (
+        filename TEXT PRIMARY KEY,
+        direction TEXT NOT NULL,
+        hub_seq INTEGER,
+        imported_at TEXT NOT NULL
+      );
+    `);
+
+    // Safe additive migrations for pre-existing v1 databases
+    this.addColumnIfMissing('agents', 'color', "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing('agents', 'client', "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing('channels', 'archived', 'INTEGER NOT NULL DEFAULT 0');
+    this.addColumnIfMissing('messages', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
+    this.addColumnIfMissing('messages', 'edited_at', 'TEXT');
+    this.addColumnIfMissing('messages', 'deleted_at', 'TEXT');
+    this.addColumnIfMissing('claims', 'expires_at', 'TEXT');
+    this.addColumnIfMissing('findings', 'kind', "TEXT NOT NULL DEFAULT 'note'");
+    this.addColumnIfMissing('findings', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
+
+    // Backfill message_mentions if migrating an existing DB that has messages but no index rows
+    const msgCount = Number(this.db.prepare('SELECT COUNT(*) AS cnt FROM messages').get()?.cnt || 0);
+    const mentionIndexCount = Number(this.db.prepare('SELECT COUNT(*) AS cnt FROM message_mentions').get()?.cnt || 0);
+    if (msgCount > 0 && mentionIndexCount === 0) {
+      const rows = this.db.prepare('SELECT seq, to_agents_json, mentions_json, meta_json FROM messages').all();
+      const ins = this.db.prepare('INSERT OR IGNORE INTO message_mentions (seq, agent_id) VALUES (?, ?)');
+      for (const r of rows) {
+        const set = new Set([
+          ...safeJsonParse(r.mentions_json, []),
+          ...safeJsonParse(r.to_agents_json, []),
+        ]);
+        const meta = safeJsonParse(r.meta_json, {});
+        if (meta?.mention_all) set.add('*');
+        for (const a of set) ins.run(r.seq, a);
+      }
+    }
+
+    // Initialize FTS5 full-text indexes for messages & findings
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+          subject, body, files_json, sender, channel,
+          content='messages',
+          content_rowid='seq',
+          tokenize='unicode61'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+          INSERT INTO messages_fts(rowid, subject, body, files_json, sender, channel)
+          VALUES (new.seq, new.subject, new.body, new.files_json, new.sender, new.channel);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+          INSERT INTO messages_fts(messages_fts, rowid, subject, body, files_json, sender, channel)
+          VALUES ('delete', old.seq, old.subject, old.body, old.files_json, old.sender, old.channel);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE ON messages BEGIN
+          INSERT INTO messages_fts(messages_fts, rowid, subject, body, files_json, sender, channel)
+          VALUES ('delete', old.seq, old.subject, old.body, old.files_json, old.sender, old.channel);
+          INSERT INTO messages_fts(rowid, subject, body, files_json, sender, channel)
+          VALUES (new.seq, new.subject, new.body, new.files_json, new.sender, new.channel);
+        END;
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS findings_fts USING fts5(
+          title, root_cause, notes, ext_id, contest, prior_art_checked, files_json, tags_json,
+          content='findings',
+          content_rowid='id',
+          tokenize='unicode61'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS findings_fts_ai AFTER INSERT ON findings BEGIN
+          INSERT INTO findings_fts(rowid, title, root_cause, notes, ext_id, contest, prior_art_checked, files_json, tags_json)
+          VALUES (new.id, new.title, new.root_cause, new.notes, new.ext_id, new.contest, new.prior_art_checked, new.files_json, new.tags_json);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS findings_fts_ad AFTER DELETE ON findings BEGIN
+          INSERT INTO findings_fts(findings_fts, rowid, title, root_cause, notes, ext_id, contest, prior_art_checked, files_json, tags_json)
+          VALUES ('delete', old.id, old.title, old.root_cause, old.notes, old.ext_id, old.contest, old.prior_art_checked, old.files_json, old.tags_json);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS findings_fts_au AFTER UPDATE ON findings BEGIN
+          INSERT INTO findings_fts(findings_fts, rowid, title, root_cause, notes, ext_id, contest, prior_art_checked, files_json, tags_json)
+          VALUES ('delete', old.id, old.title, old.root_cause, old.notes, old.ext_id, old.contest, old.prior_art_checked, old.files_json, old.tags_json);
+          INSERT INTO findings_fts(rowid, title, root_cause, notes, ext_id, contest, prior_art_checked, files_json, tags_json)
+          VALUES (new.id, new.title, new.root_cause, new.notes, new.ext_id, new.contest, new.prior_art_checked, new.files_json, new.tags_json);
+        END;
+      `);
+
+      // Rebuild FTS index if messages exist but FTS is empty (e.g. upgraded DB)
+      const ftsCount = Number(this.db.prepare('SELECT COUNT(*) AS cnt FROM messages_fts').get()?.cnt || 0);
+      if (msgCount > 0 && ftsCount === 0) {
+        this.db.exec("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');");
+      }
+      const fCount = Number(this.db.prepare('SELECT COUNT(*) AS cnt FROM findings').get()?.cnt || 0);
+      const fFtsCount = Number(this.db.prepare('SELECT COUNT(*) AS cnt FROM findings_fts').get()?.cnt || 0);
+      if (fCount > 0 && fFtsCount === 0) {
+        this.db.exec("INSERT INTO findings_fts(findings_fts) VALUES ('rebuild');");
+      }
+      this.ftsAvailable = true;
+    } catch {
+      this.ftsAvailable = false;
+    }
+  }
+
+  seedWorkspace(config) {
+    for (const ch of config.channels || []) {
+      if (typeof ch === 'string') {
+        this.ensureChannel(ch, '', 'system');
+      } else if (ch?.name) {
+        this.ensureChannel(ch.name, ch.topic || '', 'system');
+      }
+    }
+    for (const a of config.roster || []) {
+      if (a?.id && !this.getAgent(a.id)) {
+        this.upsertAgent(a);
+      }
+    }
+    if (config.welcomeMessage && this.getLatestSeq() === 0) {
+      this.postMessage(config.welcomeMessage);
+    }
+  }
+
+  // ---------------- Presence & Agents ----------------
+
+  computeEffectiveStatus(row, activeWaiters = new Set()) {
+    if (activeWaiters.has(row.id)) return 'waiting';
+    if (row.status === 'offline') return 'offline';
+    const seenMs = Date.parse(row.last_seen);
+    if (Number.isNaN(seenMs)) return row.status || 'idle';
+    const ageMin = (Date.now() - seenMs) / 60000;
+    if (ageMin <= this.presenceConfig.onlineMinutes) {
+      return row.status === 'working' ? 'working' : 'online';
+    }
+    if (ageMin <= this.presenceConfig.idleMinutes) {
+      return 'idle';
+    }
+    return 'offline';
+  }
+
+  hydrateAgent(r, activeWaiters = new Set()) {
+    if (!r) return null;
+    const effective = this.computeEffectiveStatus(r, activeWaiters);
+    return {
+      id: r.id,
+      display_name: r.display_name,
+      role: r.role,
+      model: r.model,
+      status: effective,
+      declared_status: r.status,
+      waiting: activeWaiters.has(r.id),
+      focus: r.focus,
+      color: r.color || deterministicAgentColor(r.id),
+      client: r.client || '',
+      last_seen: r.last_seen,
+      metadata: safeJsonParse(r.metadata_json, {}),
+    };
+  }
+
+  upsertAgent({ id, display_name, role, model, status, focus, color, client, metadata }) {
+    const agentId = normalizeAgent(id, this.aliases);
+    if (!agentId) throw new Error('Invalid agent id');
+    const existing = this.getAgent(agentId);
+    const ts = nowIso();
+    const row = {
+      id: agentId,
+      display_name: display_name ?? existing?.display_name ?? agentId,
+      role: role ?? existing?.role ?? '',
+      model: model ?? existing?.model ?? '',
+      status: status ?? existing?.declared_status ?? 'online',
+      focus: focus ?? existing?.focus ?? '',
+      color: color || existing?.color || deterministicAgentColor(agentId),
+      client: client ?? existing?.client ?? '',
+      last_seen: ts,
+      metadata_json: JSON.stringify(metadata ?? existing?.metadata ?? {}),
+    };
+    this.db.prepare(`
+      INSERT INTO agents (id, display_name, role, model, status, focus, color, client, last_seen, metadata_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        display_name = excluded.display_name,
+        role = excluded.role,
+        model = excluded.model,
+        status = excluded.status,
+        focus = excluded.focus,
+        color = excluded.color,
+        client = excluded.client,
+        last_seen = excluded.last_seen,
+        metadata_json = excluded.metadata_json
+    `).run(
+      row.id,
+      row.display_name,
+      row.role,
+      row.model,
+      row.status,
+      row.focus,
+      row.color,
+      row.client,
+      row.last_seen,
+      row.metadata_json,
+    );
+    return this.getAgent(agentId);
+  }
+
+  touchAgent(id, status = null, client = null) {
+    const agentId = normalizeAgent(id, this.aliases);
+    if (!agentId || agentId === 'system') return null;
+    const existing = this.getAgent(agentId);
+    if (!existing) {
+      return this.upsertAgent({
+        id: agentId,
+        status: status || 'online',
+        client: client || '',
+      });
+    }
+    const ts = nowIso();
+    this.db.prepare(`
+      UPDATE agents
+      SET last_seen = ?,
+          status = COALESCE(?, status),
+          client = CASE WHEN ? IS NOT NULL AND ? != '' THEN ? ELSE client END
+      WHERE id = ?
+    `).run(ts, status || null, client, client, client, agentId);
+    return this.getAgent(agentId);
+  }
+
+  getAgent(id, activeWaiters = new Set()) {
+    const agentId = normalizeAgent(id, this.aliases);
+    if (!agentId) return null;
+    const r = this.db.prepare('SELECT * FROM agents WHERE id = ?').get(agentId);
+    return this.hydrateAgent(r, activeWaiters);
+  }
+
+  listAgents(activeWaiters = new Set()) {
+    const rows = this.db.prepare('SELECT * FROM agents ORDER BY id ASC').all();
+    return rows.map((r) => this.hydrateAgent(r, activeWaiters));
+  }
+
+  // ---------------- Channels ----------------
+
+  ensureChannel(name, topic = '', createdBy = 'system') {
+    const ch = normalizeChannel(name);
+    const ts = nowIso();
+    this.db.prepare(`
+      INSERT INTO channels (name, topic, created_by, created_at, archived)
+      VALUES (?, ?, ?, ?, 0)
+      ON CONFLICT(name) DO UPDATE SET
+        topic = CASE WHEN excluded.topic != '' AND channels.topic = '' THEN excluded.topic ELSE channels.topic END,
+        archived = 0
+    `).run(ch, String(topic || '').slice(0, 240), normalizeAgent(createdBy, this.aliases) || 'system', ts);
+    return this.db.prepare('SELECT * FROM channels WHERE name = ?').get(ch);
+  }
+
+  updateChannel(name, { topic, archived } = {}) {
+    const ch = normalizeChannel(name);
+    const existing = this.db.prepare('SELECT * FROM channels WHERE name = ?').get(ch);
+    if (!existing) return null;
+    const nextTopic = topic !== undefined ? String(topic).slice(0, 240) : existing.topic;
+    const nextArchived = archived !== undefined ? (archived ? 1 : 0) : existing.archived;
+    this.db.prepare('UPDATE channels SET topic = ?, archived = ? WHERE name = ?')
+      .run(nextTopic, nextArchived, ch);
+    return this.db.prepare('SELECT * FROM channels WHERE name = ?').get(ch);
+  }
+
+  deleteChannel(name) {
+    const ch = normalizeChannel(name);
+    if (ch === 'general') throw new Error('Cannot delete the default #general channel');
+    const info = this.db.prepare('DELETE FROM channels WHERE name = ?').run(ch);
+    return info.changes > 0;
+  }
+
+  listChannels({ includeArchived = false } = {}) {
+    const whereSql = includeArchived ? '' : 'WHERE c.archived = 0';
+    const rows = this.db.prepare(`
+      SELECT c.name, c.topic, c.created_by, c.created_at, c.archived,
+             COUNT(CASE WHEN m.deleted_at IS NULL THEN m.seq END) AS message_count,
+             COALESCE(MAX(CASE WHEN m.deleted_at IS NULL THEN m.seq END), 0) AS last_seq,
+             MAX(CASE WHEN m.deleted_at IS NULL THEN m.created_at END) AS last_message_at,
+             SUM(CASE WHEN m.pinned = 1 AND m.deleted_at IS NULL THEN 1 ELSE 0 END) AS pinned_count
+      FROM channels c
+      LEFT JOIN messages m ON m.channel = c.name
+      ${whereSql}
+      GROUP BY c.name
+      ORDER BY CASE WHEN c.name = 'general' THEN 0 ELSE 1 END, c.name ASC
+    `).all();
+    return rows.map((r) => ({
+      ...r,
+      archived: Boolean(r.archived),
+      message_count: Number(r.message_count || 0),
+      last_seq: Number(r.last_seq || 0),
+      pinned_count: Number(r.pinned_count || 0),
+    }));
+  }
+
+  // ---------------- Messages, Mentions, Reactions & Threads ----------------
+
+  getLatestSeq() {
+    const r = this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM messages').get();
+    return Number(r?.seq || 0);
+  }
+
+  getTotalMessageCount() {
+    const r = this.db.prepare('SELECT COUNT(*) AS cnt FROM messages WHERE deleted_at IS NULL').get();
+    return Number(r?.cnt || 0);
+  }
+
+  getReactionsForSeqs(seqs) {
+    const map = new Map();
+    if (!seqs.length) return map;
+    const placeholders = seqs.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT seq, agent_id, reaction FROM message_reactions WHERE seq IN (${placeholders}) ORDER BY created_at ASC`)
+      .all(...seqs);
+    for (const r of rows) {
+      const s = Number(r.seq);
+      if (!map.has(s)) map.set(s, {});
+      const bag = map.get(s);
+      if (!bag[r.reaction]) bag[r.reaction] = [];
+      bag[r.reaction].push(r.agent_id);
+    }
+    return map;
+  }
+
+  getReplyCountsForSeqs(seqs) {
+    const map = new Map();
+    if (!seqs.length) return map;
+    const placeholders = seqs.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT reply_to AS seq, COUNT(*) AS cnt FROM messages WHERE deleted_at IS NULL AND reply_to IN (${placeholders}) GROUP BY reply_to`)
+      .all(...seqs);
+    for (const r of rows) {
+      map.set(Number(r.seq), Number(r.cnt));
+    }
+    return map;
+  }
+
+  getReplyPreviewsForSeqs(replyTargets) {
+    const map = new Map();
+    const unique = [...new Set(replyTargets.filter((n) => Number.isFinite(n)))];
+    if (!unique.length) return map;
+    const placeholders = unique.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT seq, sender, subject, body, deleted_at FROM messages WHERE seq IN (${placeholders})`)
+      .all(...unique);
+    for (const r of rows) {
+      const preview = r.deleted_at
+        ? '[deleted message]'
+        : (r.subject || r.body.split(/\r?\n/)[0] || '').slice(0, 90);
+      map.set(Number(r.seq), { seq: Number(r.seq), sender: r.sender, preview });
+    }
+    return map;
+  }
+
+  hydrateMessages(rows) {
+    if (!rows.length) return [];
+    const seqs = rows.map((r) => Number(r.seq));
+    const replyTargets = rows.map((r) => (r.reply_to != null ? Number(r.reply_to) : null)).filter(Boolean);
+    const reactionsMap = this.getReactionsForSeqs(seqs);
+    const replyCounts = this.getReplyCountsForSeqs(seqs);
+    const replyPreviews = this.getReplyPreviewsForSeqs(replyTargets);
+
+    return rows.map((r) => {
+      const seq = Number(r.seq);
+      const replyTo = r.reply_to != null ? Number(r.reply_to) : null;
+      return {
+        seq,
+        id: r.id,
+        channel: r.channel,
+        sender: r.sender,
+        to: safeJsonParse(r.to_agents_json, []),
+        mentions: safeJsonParse(r.mentions_json, []),
+        reply_to: replyTo,
+        reply_count: replyCounts.get(seq) || 0,
+        reply_preview: replyTo ? replyPreviews.get(replyTo) || null : null,
+        kind: r.kind,
+        subject: r.subject,
+        body: r.deleted_at ? '[deleted]' : r.body,
+        files: safeJsonParse(r.files_json, []),
+        meta: safeJsonParse(r.meta_json, {}),
+        pinned: Boolean(r.pinned),
+        reactions: reactionsMap.get(seq) || {},
+        edited_at: r.edited_at || null,
+        deleted_at: r.deleted_at || null,
+        created_at: r.created_at,
+      };
+    });
+  }
+
+  hydrateMessage(r) {
+    if (!r) return null;
+    return this.hydrateMessages([r])[0];
+  }
+
+  postMessage({
+    channel = 'general',
+    sender = 'system',
+    to = [],
+    reply_to = null,
+    kind = 'chat',
+    subject = '',
+    body = '',
+    files = [],
+    meta = {},
+    created_at = null,
+    client = null,
+  }) {
+    const ch = normalizeChannel(channel);
+    const from = normalizeAgent(sender, this.aliases) || 'system';
+    const text = String(body ?? '').trim();
+    if (!text) throw new Error('Message body cannot be empty');
+
+    this.ensureChannel(ch, '', from);
+    if (from !== 'system') {
+      this.touchAgent(from, 'online', client);
+    }
+
+    const knownAgents = this.db.prepare('SELECT id FROM agents').all();
+    const { mentions, mentionAll } = extractMentions(`${subject}\n${text}`, to, {
+      aliases: this.aliases,
+      knownAgents,
+      defaultHuman: this.defaultHuman,
+    });
+    const explicitTo = (Array.isArray(to) ? to : typeof to === 'string' && to ? to.split(/[,\s]+/) : [])
+      .map((t) => normalizeAgent(t, this.aliases))
+      .filter((t) => t && t !== 'all' && t !== 'everyone' && t !== 'team');
+
+    const finalMentions = mentions.filter((m) => m !== from);
+    const cleanFiles = (Array.isArray(files) ? files : []).map((f) => String(f).trim()).filter(Boolean);
+    const id = crypto.randomUUID();
+    const ts = created_at || nowIso();
+
+    const metaObj = { ...meta };
+    if (mentionAll) metaObj.mention_all = true;
+
+    const info = this.db.prepare(`
+      INSERT INTO messages (id, channel, sender, to_agents_json, mentions_json, reply_to, kind, subject, body, files_json, meta_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      ch,
+      from,
+      JSON.stringify([...new Set(explicitTo)]),
+      JSON.stringify(finalMentions),
+      reply_to != null && Number.isFinite(Number(reply_to)) ? Number(reply_to) : null,
+      String(kind || 'chat'),
+      String(subject || '').slice(0, 240),
+      text,
+      JSON.stringify(cleanFiles),
+      JSON.stringify(metaObj),
+      ts,
+    );
+
+    const seq = Number(info.lastInsertRowid);
+    const mentionTargets = new Set([...finalMentions, ...explicitTo]);
+    if (mentionAll) mentionTargets.add('*');
+    if (mentionTargets.size > 0) {
+      const ins = this.db.prepare('INSERT OR IGNORE INTO message_mentions (seq, agent_id) VALUES (?, ?)');
+      for (const target of mentionTargets) {
+        ins.run(seq, target);
+      }
+    }
+
+    const row = this.db.prepare('SELECT * FROM messages WHERE seq = ?').get(seq);
+    return this.hydrateMessage(row);
+  }
+
+  getMessage(seq) {
+    const row = this.db.prepare('SELECT * FROM messages WHERE seq = ?').get(Number(seq));
+    return this.hydrateMessage(row);
+  }
+
+  getThread(seq) {
+    const num = Number(seq);
+    const target = this.getMessage(num);
+    if (!target) return null;
+    const rootSeq = target.reply_to || target.seq;
+    const root = rootSeq === target.seq ? target : this.getMessage(rootSeq) || target;
+    const replyRows = this.db
+      .prepare('SELECT * FROM messages WHERE reply_to = ? AND deleted_at IS NULL ORDER BY seq ASC')
+      .all(root.seq);
+    return {
+      root,
+      replies: this.hydrateMessages(replyRows),
+    };
+  }
+
+  editMessage(seq, { body, subject }) {
+    const num = Number(seq);
+    const existing = this.db.prepare('SELECT * FROM messages WHERE seq = ? AND deleted_at IS NULL').get(num);
+    if (!existing) return null;
+    const nextBody = body !== undefined ? String(body).trim() : existing.body;
+    if (!nextBody) throw new Error('Message body cannot be empty');
+    const nextSubject = subject !== undefined ? String(subject).slice(0, 240) : existing.subject;
+    const ts = nowIso();
+    this.db.prepare('UPDATE messages SET body = ?, subject = ?, edited_at = ? WHERE seq = ?')
+      .run(nextBody, nextSubject, ts, num);
+    return this.getMessage(num);
+  }
+
+  deleteMessage(seq) {
+    const num = Number(seq);
+    const existing = this.db.prepare('SELECT * FROM messages WHERE seq = ? AND deleted_at IS NULL').get(num);
+    if (!existing) return null;
+    const ts = nowIso();
+    this.db.prepare('UPDATE messages SET deleted_at = ?, pinned = 0 WHERE seq = ?').run(ts, num);
+    return this.getMessage(num);
+  }
+
+  pinMessage(seq, pinned = true) {
+    const num = Number(seq);
+    const existing = this.db.prepare('SELECT * FROM messages WHERE seq = ? AND deleted_at IS NULL').get(num);
+    if (!existing) return null;
+    this.db.prepare('UPDATE messages SET pinned = ? WHERE seq = ?').run(pinned ? 1 : 0, num);
+    return this.getMessage(num);
+  }
+
+  toggleReaction(seq, agentId, reaction) {
+    const num = Number(seq);
+    const normAgent = normalizeAgent(agentId, this.aliases);
+    const cleanReaction = String(reaction || '').trim().toLowerCase().replace(/[^a-z0-9_+-]/g, '').slice(0, 24);
+    if (!normAgent || !cleanReaction) throw new Error('agent and reaction are required');
+    const msg = this.db.prepare('SELECT seq FROM messages WHERE seq = ? AND deleted_at IS NULL').get(num);
+    if (!msg) return null;
+
+    const existing = this.db
+      .prepare('SELECT 1 FROM message_reactions WHERE seq = ? AND agent_id = ? AND reaction = ?')
+      .get(num, normAgent, cleanReaction);
+    let added = false;
+    if (existing) {
+      this.db
+        .prepare('DELETE FROM message_reactions WHERE seq = ? AND agent_id = ? AND reaction = ?')
+        .run(num, normAgent, cleanReaction);
+    } else {
+      this.db
+        .prepare('INSERT INTO message_reactions (seq, agent_id, reaction, created_at) VALUES (?, ?, ?, ?)')
+        .run(num, normAgent, cleanReaction, nowIso());
+      added = true;
+    }
+    return { added, message: this.getMessage(num) };
+  }
+
+  readMessages({
+    channel = null,
+    since_seq = null,
+    before_seq = null,
+    mentions_for = null,
+    sender = null,
+    reply_to = null,
+    kind = null,
+    pinned = null,
+    query = null,
+    include_deleted = false,
+    limit = 50,
+  } = {}) {
+    const conds = [];
+    const params = [];
+    const joins = [];
+
+    if (!include_deleted) {
+      conds.push('m.deleted_at IS NULL');
+    }
+    if (channel && channel !== 'all' && channel !== '*') {
+      conds.push('m.channel = ?');
+      params.push(normalizeChannel(channel));
+    }
+    if (since_seq != null && Number.isFinite(Number(since_seq))) {
+      conds.push('m.seq > ?');
+      params.push(Number(since_seq));
+    }
+    if (before_seq != null && Number.isFinite(Number(before_seq))) {
+      conds.push('m.seq < ?');
+      params.push(Number(before_seq));
+    }
+    if (sender) {
+      conds.push('m.sender = ?');
+      params.push(normalizeAgent(sender, this.aliases));
+    }
+    if (kind && kind !== 'all') {
+      conds.push('m.kind = ?');
+      params.push(String(kind).trim().toLowerCase());
+    }
+    if (pinned === true || pinned === 'true' || pinned === '1') {
+      conds.push('m.pinned = 1');
+    }
+    if (reply_to != null && Number.isFinite(Number(reply_to))) {
+      conds.push('(m.reply_to = ? OR m.seq = ?)');
+      params.push(Number(reply_to), Number(reply_to));
+    }
+    if (mentions_for) {
+      const target = normalizeAgent(mentions_for, this.aliases);
+      conds.push(
+        "EXISTS (SELECT 1 FROM message_mentions mm WHERE mm.seq = m.seq AND (mm.agent_id = ? OR mm.agent_id = '*'))",
+      );
+      params.push(target);
+    }
+
+    const qRaw = query ? String(query).trim() : '';
+    let usedFts = false;
+    if (qRaw) {
+      const ftsExpr = this.ftsAvailable ? buildSafeFtsQuery(qRaw) : '';
+      if (ftsExpr) {
+        joins.push('JOIN messages_fts ON messages_fts.rowid = m.seq');
+        conds.push('messages_fts MATCH ?');
+        params.push(ftsExpr);
+        usedFts = true;
+      } else {
+        const q = `%${qRaw}%`;
+        conds.push('(m.body LIKE ? OR m.subject LIKE ? OR m.files_json LIKE ?)');
+        params.push(q, q, q);
+      }
+    }
+
+    const cappedLimit = Math.max(1, Math.min(Number(limit) || 50, 200));
+    const joinSql = joins.join(' ');
+    const whereSql = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+
+    const runQuery = (jSql, wSql, pList) => {
+      if (since_seq != null && Number.isFinite(Number(since_seq))) {
+        return this.db
+          .prepare(`SELECT m.* FROM messages m ${jSql} ${wSql} ORDER BY m.seq ASC LIMIT ?`)
+          .all(...pList, cappedLimit);
+      }
+      return this.db
+        .prepare(`SELECT m.* FROM messages m ${jSql} ${wSql} ORDER BY m.seq DESC LIMIT ?`)
+        .all(...pList, cappedLimit)
+        .reverse();
+    };
+
+    let rows;
+    try {
+      rows = runQuery(joinSql, whereSql, params);
+      // Fallback to substring LIKE if FTS returns 0 for punctuation-heavy substring searches like "/src/server"
+      if (usedFts && rows.length === 0) {
+        const fallbackConds = conds.filter((c) => c !== 'messages_fts MATCH ?');
+        const fallbackParams = params.slice(0, -1);
+        const q = `%${qRaw}%`;
+        fallbackConds.push('(m.body LIKE ? OR m.subject LIKE ? OR m.files_json LIKE ?)');
+        fallbackParams.push(q, q, q);
+        rows = runQuery('', `WHERE ${fallbackConds.join(' AND ')}`, fallbackParams);
+      }
+    } catch {
+      const fallbackConds = conds.filter((c) => c !== 'messages_fts MATCH ?');
+      const fallbackParams = usedFts ? params.slice(0, -1) : params;
+      if (usedFts) {
+        const q = `%${qRaw}%`;
+        fallbackConds.push('(m.body LIKE ? OR m.subject LIKE ? OR m.files_json LIKE ?)');
+        fallbackParams.push(q, q, q);
+      }
+      rows = runQuery('', fallbackConds.length ? `WHERE ${fallbackConds.join(' AND ')}` : '', fallbackParams);
+    }
+
+    return this.hydrateMessages(rows);
+  }
+
+  getCursor(agentId) {
+    const norm = normalizeAgent(agentId, this.aliases);
+    const r = this.db.prepare('SELECT last_read_seq FROM agent_cursors WHERE agent_id = ?').get(norm);
+    return Number(r?.last_read_seq || 0);
+  }
+
+  setCursor(agentId, seq) {
+    const norm = normalizeAgent(agentId, this.aliases);
+    if (!norm) return 0;
+    const val = Math.max(0, Number(seq) || 0);
+    this.db.prepare(`
+      INSERT INTO agent_cursors (agent_id, last_read_seq, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(agent_id) DO UPDATE SET
+        last_read_seq = MAX(agent_cursors.last_read_seq, excluded.last_read_seq),
+        updated_at = excluded.updated_at
+    `).run(norm, val, nowIso());
+    return this.getCursor(norm);
+  }
+
+  // ---------------- Claims ----------------
+
+  hydrateClaim(r) {
+    if (!r) return null;
+    const expired = Boolean(r.expires_at && r.status === 'active' && Date.parse(r.expires_at) < Date.now());
+    return {
+      ...r,
+      id: Number(r.id),
+      project: r.contest,
+      expired,
+    };
+  }
+
+  claimTarget({
+    scope_key,
+    contest = '',
+    project = '',
+    target,
+    owner,
+    summary = '',
+    notes = '',
+    ttl_minutes = null,
+    force = false,
+  }) {
+    const normOwner = normalizeAgent(owner, this.aliases);
+    if (!normOwner) throw new Error('owner is required');
+    const cleanTarget = String(target || scope_key || '').trim();
+    if (!cleanTarget) throw new Error('target is required');
+    const cleanProject = String(project || contest || '').trim();
+    const key = String(scope_key || `${cleanProject ? `${cleanProject}:` : ''}${cleanTarget}`)
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9:._/-]+/g, '-')
+      .slice(0, 128);
+    const ts = nowIso();
+    const expiresAt =
+      ttl_minutes != null && Number.isFinite(Number(ttl_minutes)) && Number(ttl_minutes) > 0
+        ? new Date(Date.now() + Number(ttl_minutes) * 60000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+        : null;
+
+    const existing = this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(key);
+    const isExpired = existing?.expires_at && Date.parse(existing.expires_at) < Date.now();
+    if (existing && existing.status === 'active' && !isExpired && existing.owner !== normOwner && !force) {
+      return {
+        ok: false,
+        conflict: true,
+        message: `Scope '${key}' is already actively claimed by @${existing.owner} (${existing.summary || existing.target}). Pass force=true to take over.`,
+        claim: this.hydrateClaim(existing),
+      };
+    }
+
+    if (existing) {
+      this.db.prepare(`
+        UPDATE claims
+        SET contest = ?, target = ?, owner = ?, status = 'active', summary = ?, notes = ?, expires_at = ?, updated_at = ?
+        WHERE scope_key = ?
+      `).run(
+        cleanProject || existing.contest,
+        cleanTarget,
+        normOwner,
+        summary !== '' ? String(summary) : existing.summary,
+        notes !== '' ? String(notes) : existing.notes,
+        expiresAt,
+        ts,
+        key,
+      );
+    } else {
+      this.db.prepare(`
+        INSERT INTO claims (scope_key, contest, target, owner, status, summary, notes, expires_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
+      `).run(key, cleanProject, cleanTarget, normOwner, String(summary || ''), String(notes || ''), expiresAt, ts, ts);
+    }
+
+    const claim = this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(key);
+    return { ok: true, conflict: false, claim: this.hydrateClaim(claim) };
+  }
+
+  updateClaim(idOrKey, patch = {}) {
+    const existing = Number.isInteger(Number(idOrKey)) && String(idOrKey).match(/^\d+$/)
+      ? this.db.prepare('SELECT * FROM claims WHERE id = ?').get(Number(idOrKey))
+      : this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(String(idOrKey).trim().toLowerCase());
+    if (!existing) return null;
+    const validStatuses = ['active', 'done', 'released', 'blocked'];
+    const nextStatus = patch.status && validStatuses.includes(patch.status) ? patch.status : existing.status;
+    const nextProject = patch.project !== undefined ? String(patch.project) : patch.contest !== undefined ? String(patch.contest) : existing.contest;
+    const nextTarget = patch.target !== undefined ? String(patch.target).trim() || existing.target : existing.target;
+    const nextOwner = patch.owner !== undefined ? normalizeAgent(patch.owner, this.aliases) || existing.owner : existing.owner;
+    const nextSummary = patch.summary !== undefined ? String(patch.summary) : existing.summary;
+    const nextNotes = patch.notes !== undefined ? String(patch.notes) : existing.notes;
+    this.db.prepare(`
+      UPDATE claims
+      SET contest = ?, target = ?, owner = ?, status = ?, summary = ?, notes = ?, updated_at = ?
+      WHERE id = ?
+    `).run(nextProject, nextTarget, nextOwner, nextStatus, nextSummary, nextNotes, nowIso(), existing.id);
+    return this.hydrateClaim(this.db.prepare('SELECT * FROM claims WHERE id = ?').get(existing.id));
+  }
+
+  deleteClaim(idOrKey) {
+    const existing = Number.isInteger(Number(idOrKey)) && String(idOrKey).match(/^\d+$/)
+      ? this.db.prepare('SELECT id FROM claims WHERE id = ?').get(Number(idOrKey))
+      : this.db.prepare('SELECT id FROM claims WHERE scope_key = ?').get(String(idOrKey).trim().toLowerCase());
+    if (!existing) return false;
+    this.db.prepare('DELETE FROM claims WHERE id = ?').run(existing.id);
+    return true;
+  }
+
+  releaseClaim({ scope_key, status = 'done', notes = '' }) {
+    const key = String(scope_key || '').trim().toLowerCase();
+    const existing = this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(key);
+    if (!existing) return { ok: false, message: `Claim '${key}' not found` };
+    const newStatus = ['done', 'released', 'blocked', 'active'].includes(status) ? status : 'done';
+    const ts = nowIso();
+    this.db.prepare(`
+      UPDATE claims SET status = ?, notes = CASE WHEN ? != '' THEN ? ELSE notes END, updated_at = ?
+      WHERE scope_key = ?
+    `).run(newStatus, String(notes || ''), String(notes || ''), ts, key);
+    return { ok: true, claim: this.hydrateClaim(this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(key)) };
+  }
+
+  listClaims({ status = 'active', contest = null, project = null, owner = null } = {}) {
+    const conds = [];
+    const params = [];
+    if (status && status !== 'all') {
+      conds.push('status = ?');
+      params.push(status);
+    }
+    const proj = project || contest;
+    if (proj && proj !== 'all') {
+      conds.push('contest = ?');
+      params.push(proj);
+    }
+    if (owner) {
+      conds.push('owner = ?');
+      params.push(normalizeAgent(owner, this.aliases));
+    }
+    const whereSql = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const rows = this.db.prepare(`SELECT * FROM claims ${whereSql} ORDER BY updated_at DESC, id DESC`).all(...params);
+    return rows.map((r) => this.hydrateClaim(r));
+  }
+
+  // ---------------- Shared Ledger (Notes / Decisions / Bugs / Findings) ----------------
+
+  hydrateFinding(r) {
+    if (!r) return null;
+    return {
+      ...r,
+      id: Number(r.id),
+      project: r.contest,
+      kind: r.kind || 'note',
+      files: safeJsonParse(r.files_json, []),
+      tags: safeJsonParse(r.tags_json, []),
+    };
+  }
+
+  logFinding({
+    dedupe_key = null,
+    contest = '',
+    project = '',
+    ext_id = '',
+    kind = 'note',
+    title,
+    severity = 'info',
+    priority = null,
+    status = 'draft',
+    owner = '',
+    root_cause = '',
+    summary = '',
+    files = [],
+    tags = [],
+    prior_art_checked = '',
+    references = '',
+    notes = '',
+  }) {
+    const cleanProject = String(project || contest || 'general').trim();
+    const cleanTitle = String(title || '').trim();
+    if (!cleanProject || !cleanTitle) throw new Error('project/contest and title are required');
+    const ts = nowIso();
+    const cleanFiles = (Array.isArray(files) ? files : []).map((f) => String(f).trim()).filter(Boolean);
+    const cleanTags = (Array.isArray(tags) ? tags : typeof tags === 'string' ? tags.split(',') : [])
+      .map((t) => String(t).trim().toLowerCase())
+      .filter(Boolean);
+    const cleanSeverity = String(priority || severity || 'info').toLowerCase();
+    const cleanKind = String(kind || 'note').toLowerCase();
+    const cleanRootCause = String(summary || root_cause || '');
+    const cleanPriorArt = String(references || prior_art_checked || '');
+    const key = dedupe_key
+      ? String(dedupe_key).trim().toLowerCase()
+      : ext_id
+        ? `${cleanProject}:${ext_id}`.toLowerCase()
+        : null;
+
+    if (key) {
+      const existing = this.db.prepare('SELECT * FROM findings WHERE dedupe_key = ?').get(key);
+      if (existing) {
+        this.db.prepare(`
+          UPDATE findings
+          SET contest = ?, ext_id = ?, kind = ?, title = ?, severity = ?, status = ?, owner = ?,
+              root_cause = ?, files_json = ?, tags_json = ?, prior_art_checked = ?, notes = ?, updated_at = ?
+          WHERE dedupe_key = ?
+        `).run(
+          cleanProject,
+          String(ext_id || existing.ext_id),
+          cleanKind || existing.kind || 'note',
+          cleanTitle,
+          cleanSeverity || existing.severity,
+          String(status || existing.status).toLowerCase(),
+          normalizeAgent(owner, this.aliases) || existing.owner,
+          cleanRootCause || existing.root_cause,
+          JSON.stringify(cleanFiles.length ? cleanFiles : safeJsonParse(existing.files_json, [])),
+          JSON.stringify(cleanTags.length ? cleanTags : safeJsonParse(existing.tags_json, [])),
+          cleanPriorArt || existing.prior_art_checked,
+          String(notes || existing.notes),
+          ts,
+          key,
+        );
+        return this.hydrateFinding(this.db.prepare('SELECT * FROM findings WHERE dedupe_key = ?').get(key));
+      }
+    }
+
+    const info = this.db.prepare(`
+      INSERT INTO findings (dedupe_key, contest, ext_id, kind, title, severity, status, owner, root_cause, files_json, tags_json, prior_art_checked, notes, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      key,
+      cleanProject,
+      String(ext_id || ''),
+      cleanKind,
+      cleanTitle,
+      cleanSeverity,
+      String(status || 'draft').toLowerCase(),
+      normalizeAgent(owner, this.aliases),
+      cleanRootCause,
+      JSON.stringify(cleanFiles),
+      JSON.stringify(cleanTags),
+      cleanPriorArt,
+      String(notes || ''),
+      ts,
+      ts,
+    );
+    return this.hydrateFinding(this.db.prepare('SELECT * FROM findings WHERE id = ?').get(info.lastInsertRowid));
+  }
+
+  updateFinding(id, patch = {}) {
+    const existing = this.db.prepare('SELECT * FROM findings WHERE id = ?').get(Number(id));
+    if (!existing) return null;
+    const nextProject = patch.project !== undefined ? String(patch.project).trim() : patch.contest !== undefined ? String(patch.contest).trim() : existing.contest;
+    const nextTitle = patch.title !== undefined ? String(patch.title).trim() : existing.title;
+    if (!nextTitle) throw new Error('title cannot be empty');
+    const nextFiles = patch.files !== undefined
+      ? JSON.stringify((Array.isArray(patch.files) ? patch.files : []).map(String).filter(Boolean))
+      : existing.files_json;
+    const nextTags = patch.tags !== undefined
+      ? JSON.stringify((Array.isArray(patch.tags) ? patch.tags : String(patch.tags).split(',')).map((t) => t.trim().toLowerCase()).filter(Boolean))
+      : existing.tags_json;
+
+    this.db.prepare(`
+      UPDATE findings
+      SET contest = ?, ext_id = ?, kind = ?, title = ?, severity = ?, status = ?, owner = ?,
+          root_cause = ?, files_json = ?, tags_json = ?, prior_art_checked = ?, notes = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      nextProject || existing.contest,
+      patch.ext_id !== undefined ? String(patch.ext_id) : existing.ext_id,
+      patch.kind !== undefined ? String(patch.kind).toLowerCase() : existing.kind,
+      nextTitle,
+      patch.severity !== undefined ? String(patch.severity).toLowerCase() : patch.priority !== undefined ? String(patch.priority).toLowerCase() : existing.severity,
+      patch.status !== undefined ? String(patch.status).toLowerCase() : existing.status,
+      patch.owner !== undefined ? normalizeAgent(patch.owner, this.aliases) : existing.owner,
+      patch.root_cause !== undefined ? String(patch.root_cause) : patch.summary !== undefined ? String(patch.summary) : existing.root_cause,
+      nextFiles,
+      nextTags,
+      patch.prior_art_checked !== undefined ? String(patch.prior_art_checked) : patch.references !== undefined ? String(patch.references) : existing.prior_art_checked,
+      patch.notes !== undefined ? String(patch.notes) : existing.notes,
+      nowIso(),
+      existing.id,
+    );
+    return this.hydrateFinding(this.db.prepare('SELECT * FROM findings WHERE id = ?').get(existing.id));
+  }
+
+  deleteFinding(id) {
+    const info = this.db.prepare('DELETE FROM findings WHERE id = ?').run(Number(id));
+    return info.changes > 0;
+  }
+
+  listProjects() {
+    const fromFindings = this.db.prepare("SELECT DISTINCT contest AS name FROM findings WHERE contest != ''").all();
+    const fromClaims = this.db.prepare("SELECT DISTINCT contest AS name FROM claims WHERE contest != ''").all();
+    const set = new Set([...fromFindings, ...fromClaims].map((r) => r.name));
+    return [...set].sort();
+  }
+
+  searchFindings({ contest = null, project = null, kind = null, status = null, severity = null, query = null, limit = 100 } = {}) {
+    const conds = [];
+    const params = [];
+    const joins = [];
+
+    const proj = project || contest;
+    if (proj && proj !== 'all') {
+      conds.push('f.contest = ?');
+      params.push(proj);
+    }
+    if (kind && kind !== 'all') {
+      conds.push('f.kind = ?');
+      params.push(String(kind).toLowerCase());
+    }
+    if (status && status !== 'all') {
+      conds.push('f.status = ?');
+      params.push(String(status).toLowerCase());
+    }
+    if (severity && severity !== 'all') {
+      conds.push('f.severity = ?');
+      params.push(String(severity).toLowerCase());
+    }
+
+    const qRaw = query ? String(query).trim() : '';
+    let usedFts = false;
+    if (qRaw) {
+      const ftsExpr = this.ftsAvailable ? buildSafeFtsQuery(qRaw) : '';
+      if (ftsExpr) {
+        joins.push('JOIN findings_fts ON findings_fts.rowid = f.id');
+        conds.push('findings_fts MATCH ?');
+        params.push(ftsExpr);
+        usedFts = true;
+      } else {
+        const q = `%${qRaw}%`;
+        conds.push('(f.title LIKE ? OR f.root_cause LIKE ? OR f.notes LIKE ? OR f.ext_id LIKE ? OR f.files_json LIKE ? OR f.prior_art_checked LIKE ? OR f.tags_json LIKE ?)');
+        params.push(q, q, q, q, q, q, q);
+      }
+    }
+
+    const cappedLimit = Math.max(1, Math.min(Number(limit) || 100, 300));
+    const runQuery = (jSql, cList, pList) => {
+      const wSql = cList.length ? `WHERE ${cList.join(' AND ')}` : '';
+      return this.db
+        .prepare(`SELECT f.* FROM findings f ${jSql} ${wSql} ORDER BY f.updated_at DESC, f.id DESC LIMIT ?`)
+        .all(...pList, cappedLimit);
+    };
+
+    let rows;
+    try {
+      rows = runQuery(joins.join(' '), conds, params);
+      if (usedFts && rows.length === 0) {
+        const fbConds = conds.filter((c) => c !== 'findings_fts MATCH ?');
+        const fbParams = params.slice(0, -1);
+        const q = `%${qRaw}%`;
+        fbConds.push('(f.title LIKE ? OR f.root_cause LIKE ? OR f.notes LIKE ? OR f.ext_id LIKE ? OR f.files_json LIKE ? OR f.prior_art_checked LIKE ? OR f.tags_json LIKE ?)');
+        fbParams.push(q, q, q, q, q, q, q);
+        rows = runQuery('', fbConds, fbParams);
+      }
+    } catch {
+      const fbConds = conds.filter((c) => c !== 'findings_fts MATCH ?');
+      const fbParams = usedFts ? params.slice(0, -1) : params;
+      if (usedFts) {
+        const q = `%${qRaw}%`;
+        fbConds.push('(f.title LIKE ? OR f.root_cause LIKE ? OR f.notes LIKE ? OR f.ext_id LIKE ? OR f.files_json LIKE ? OR f.prior_art_checked LIKE ? OR f.tags_json LIKE ?)');
+        fbParams.push(q, q, q, q, q, q, q);
+      }
+      rows = runQuery('', fbConds, fbParams);
+    }
+
+    return rows.map((r) => this.hydrateFinding(r));
+  }
+
+  // ---------------- Bridge Tracking ----------------
+
+  hasBridgeFile(filename) {
+    const r = this.db.prepare('SELECT filename FROM bridge_files WHERE filename = ?').get(filename);
+    return Boolean(r);
+  }
+
+  recordBridgeFile(filename, direction, hubSeq = null) {
+    this.db.prepare(`
+      INSERT OR IGNORE INTO bridge_files (filename, direction, hub_seq, imported_at)
+      VALUES (?, ?, ?, ?)
+    `).run(filename, direction, hubSeq, nowIso());
+  }
+
+  bridgeStats() {
+    const rows = this.db.prepare('SELECT direction, COUNT(*) AS cnt FROM bridge_files GROUP BY direction').all();
+    const out = { inbound: 0, outbound: 0 };
+    for (const r of rows) out[r.direction] = Number(r.cnt);
+    return out;
+  }
+
+  // ---------------- Export ----------------
+
+  exportMarkdown({ channel = null, limit = 200, includeClaims = true, includeFindings = true } = {}) {
+    const messages = this.readMessages({ channel, limit });
+    const lines = [
+      `# Agent Hub Transcript Export`,
+      `Exported: ${nowIso()}`,
+      `Scope: ${channel && channel !== 'all' ? `#${normalizeChannel(channel)}` : 'All channels'} (${messages.length} messages)`,
+      '',
+    ];
+
+    if (includeClaims) {
+      const claims = this.listClaims({ status: 'active' });
+      if (claims.length) {
+        lines.push('## Active Claims', '');
+        for (const c of claims) {
+          lines.push(`- **${c.scope_key}** (\`@${c.owner}\`, ${c.contest || 'general'}): ${c.target}${c.summary ? ` — ${c.summary}` : ''}`);
+        }
+        lines.push('');
+      }
+    }
+
+    if (includeFindings) {
+      const findings = this.searchFindings({ limit: 100 });
+      if (findings.length) {
+        lines.push('## Shared Ledger', '');
+        for (const f of findings) {
+          lines.push(`- **[${f.contest}] ${f.ext_id ? `${f.ext_id} ` : ''}${f.title}** (\`${f.severity}\` / \`${f.status}\` / \`@${f.owner || 'team'}\`)`);
+          if (f.root_cause) lines.push(`  - Summary: ${f.root_cause}`);
+          if (f.notes) lines.push(`  - Notes: ${f.notes}`);
+        }
+        lines.push('');
+      }
+    }
+
+    lines.push('## Messages', '');
+    for (const m of messages) {
+      const metaParts = [`#${m.seq}`, m.created_at, `#${m.channel}`, `@${m.sender}`];
+      if (m.kind && m.kind !== 'chat') metaParts.push(m.kind.toUpperCase());
+      if (m.reply_to) metaParts.push(`reply_to:#${m.reply_to}`);
+      lines.push(`### ${metaParts.join(' · ')}${m.subject ? ` — ${m.subject}` : ''}`);
+      lines.push('');
+      lines.push(m.body);
+      if (m.files?.length) {
+        lines.push('', `Files: ${m.files.map((f) => `\`${f}\``).join(', ')}`);
+      }
+      lines.push('');
+    }
+    return lines.join('\n');
+  }
+}

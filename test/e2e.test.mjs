@@ -1,0 +1,307 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createHubServer } from '../src/server.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const STDIO_SCRIPT = path.resolve(__dirname, '..', 'mcp-stdio.mjs');
+
+test('Full E2E: auth, security headers, REST CRUD, SSE replay, abortable wait, bridge, and concurrent MCP', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-e2e-'));
+  const busDir = path.join(tmpDir, 'bus');
+  fs.mkdirSync(path.join(busDir, 'inbox', 'claude'), { recursive: true });
+  fs.mkdirSync(path.join(busDir, 'inbox', 'codex'), { recursive: true });
+  fs.mkdirSync(path.join(busDir, 'inbox', 'gemini'), { recursive: true });
+
+  const token = 'ahub_test_token_0123456789abcdef0123456789abcdef';
+  const hub = createHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: tmpDir,
+    token,
+    busDir,
+    bridgeEnabled: true,
+    bridgeRoutingRules: [{ pattern: 'database|sqlite', channel: 'decisions' }],
+    seed: true,
+  });
+
+  const { url } = await hub.listen();
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    // 1. Health, Auth, Origin, Strict CSP, and Static Asset Security
+    const health = await fetch(`${url}/health`);
+    assert.equal(health.status, 200);
+    const healthJson = await health.json();
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.fts, true);
+
+    assert.equal((await fetch(`${url}/api/overview`)).status, 401);
+    assert.equal(
+      (await fetch(`${url}/api/overview`, { headers: { ...headers, Origin: 'https://evil.example.com' } })).status,
+      403,
+    );
+
+    const htmlRes = await fetch(`${url}/`);
+    assert.equal(htmlRes.status, 200);
+    const csp = htmlRes.headers.get('content-security-policy') || '';
+    assert.ok(csp.includes("script-src 'self'"));
+    assert.ok(!csp.includes('unsafe-inline'), `CSP must not allow unsafe-inline: ${csp}`);
+    assert.equal(htmlRes.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(htmlRes.headers.get('x-frame-options'), 'DENY');
+
+    const cssRes = await fetch(`${url}/assets/app.css`);
+    assert.equal(cssRes.status, 200);
+    const jsRes = await fetch(`${url}/assets/app.js`);
+    assert.equal(jsRes.status, 200);
+    const favRes = await fetch(`${url}/favicon.svg`);
+    assert.equal(favRes.status, 200);
+
+    // Path traversal blocked (both normalized and encoded)
+    const travRes = await fetch(`${url}/assets/%2e%2e/server.mjs`, { headers });
+    assert.ok(travRes.status === 403 || travRes.status === 404, `Expected 403/404, got ${travRes.status}`);
+    const travRes2 = await fetch(`${url}/assets/..%2f..%2fserver.mjs`, { headers });
+    assert.equal(travRes2.status, 403, `Encoded traversal inside /assets must return 403, got ${travRes2.status}`);
+
+    // 2. One-click login cookie & logout
+    const loginRedirect = await fetch(`${url}/?token=${token}`, { redirect: 'manual' });
+    assert.equal(loginRedirect.status, 302);
+    const setCookie = loginRedirect.headers.get('set-cookie') || '';
+    assert.match(setCookie, /ahub_session=/);
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /SameSite=Strict/i);
+    const cookieHeader = setCookie.split(';')[0];
+    assert.equal((await fetch(`${url}/api/overview`, { headers: { Cookie: cookieHeader } })).status, 200);
+
+    // 3. Messages, Threads, Pagination, Reactions, Pins, Edit, Delete
+    const post1 = await (
+      await fetch(`${url}/api/messages`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          channel: 'work',
+          sender: 'gemini',
+          kind: 'handoff',
+          subject: 'API refactor ready',
+          body: 'Hey @claude and @codex, review src/server.mjs changes.',
+          files: ['src/server.mjs'],
+        }),
+      })
+    ).json();
+    assert.equal(post1.message.sender, 'gemini');
+    assert.ok(post1.message.mentions.includes('claude'));
+    assert.ok(post1.message.mentions.includes('codex'));
+    assert.equal(post1.bus_delivered.length, 2, 'Must drop wake files for claude and codex');
+
+    // Bridge zero-echo verification
+    const sync0 = await (await fetch(`${url}/api/bridge/sync`, { method: 'POST', headers })).json();
+    assert.equal(sync0.imported, 0, 'Outbound hub wake file must never re-import');
+
+    // Inbound bridge import with custom routing rule
+    fs.writeFileSync(
+      path.join(busDir, 'inbox', 'gemini', '20261126T040000Z-from-claude-sqlite-note.md'),
+      '---\nto: gemini\nfrom: claude\nsubject: SQLite WAL indexing note\nsent_utc: 2026-11-26T04:00:00Z\n---\n\nDatabase FTS5 looks solid.',
+      'utf8',
+    );
+    const sync1 = await (await fetch(`${url}/api/bridge/sync`, { method: 'POST', headers })).json();
+    assert.equal(sync1.imported, 1);
+    const decMsgs = await (await fetch(`${url}/api/messages?channel=decisions`, { headers })).json();
+    assert.ok(decMsgs.messages.some((m) => m.body.includes('Database FTS5 looks solid')));
+
+    // Reply + thread + reaction + pin + edit
+    const replyRes = await (
+      await fetch(`${url}/api/messages`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          channel: 'work',
+          sender: 'claude',
+          reply_to: post1.message.seq,
+          body: 'Reviewing now!',
+        }),
+      })
+    ).json();
+
+    const reactRes = await (
+      await fetch(`${url}/api/messages/${post1.message.seq}/reactions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ agent: 'codex', reaction: 'ack' }),
+      })
+    ).json();
+    assert.equal(reactRes.added, true);
+
+    await fetch(`${url}/api/messages/${post1.message.seq}/pin`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ pinned: true }),
+    });
+
+    const threadJson = await (await fetch(`${url}/api/messages/${replyRes.message.seq}/thread`, { headers })).json();
+    assert.equal(threadJson.root.seq, post1.message.seq);
+    assert.equal(threadJson.root.pinned, true);
+    assert.equal(threadJson.replies.length, 1);
+
+    const pinnedOnly = await (await fetch(`${url}/api/messages?channel=work&pinned=true`, { headers })).json();
+    assert.equal(pinnedOnly.messages.length, 1);
+
+    const beforeRes = await (await fetch(`${url}/api/messages?channel=work&before_seq=${replyRes.message.seq}`, { headers })).json();
+    assert.ok(beforeRes.messages.every((m) => m.seq < replyRes.message.seq));
+
+    // 4. SSE Last-Event-ID replay
+    const replayController = new AbortController();
+    const sseRes = await fetch(`${url}/events`, {
+      headers: { Authorization: `Bearer ${token}`, 'Last-Event-ID': String(post1.message.seq - 1) },
+      signal: replayController.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let sseBuf = '';
+    for (let i = 0; i < 6; i++) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseBuf += decoder.decode(value, { stream: true });
+      if (sseBuf.includes(`id: ${post1.message.seq}`)) break;
+    }
+    replayController.abort();
+    assert.ok(sseBuf.includes(`id: ${post1.message.seq}`), 'SSE must replay missed messages after Last-Event-ID');
+
+    // 5. Abortable wait cleanup + fast wakeup
+    const abortCtrl = new AbortController();
+    const abortedWait = fetch(`${url}/api/wait?agent=cursor&since_seq=999999&timeout=30`, {
+      headers,
+      signal: abortCtrl.signal,
+    }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 60));
+    abortCtrl.abort();
+    await abortedWait;
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(hub.runtime.getActiveWaiters().has('cursor'), false, 'Disconnected waiter must be removed immediately');
+
+    // 6. Claims conflict + PATCH + DELETE & Ledger CRUD
+    const c1 = await fetch(`${url}/api/claims`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ scope_key: 'web:ui-theme', project: 'web', target: 'Theme system', owner: 'gemini' }),
+    });
+    assert.equal(c1.status, 200);
+    const cConflict = await fetch(`${url}/api/claims`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ scope_key: 'web:ui-theme', project: 'web', target: 'Theme system', owner: 'codex' }),
+    });
+    assert.equal(cConflict.status, 409);
+
+    const fCreate = await (
+      await fetch(`${url}/api/findings`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ project: 'web', kind: 'decision', title: 'Use strict CSP', severity: 'high', status: 'valid', owner: 'gemini' }),
+      })
+    ).json();
+    assert.ok(fCreate.finding.id);
+
+    const fPatch = await (
+      await fetch(`${url}/api/findings/${fCreate.finding.id}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ status: 'resolved' }),
+      })
+    ).json();
+    assert.equal(fPatch.finding.status, 'resolved');
+
+    // 7. Streamable HTTP MCP round-trip (tools, resources, prompts)
+    const initRes = await fetch(`${url}/mcp?agent=claude`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }),
+    });
+    assert.equal(initRes.status, 200);
+    const sid = initRes.headers.get('mcp-session-id');
+    assert.ok(sid);
+
+    const toolsJson = await (
+      await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: { ...headers, 'Mcp-Session-Id': sid },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+      })
+    ).json();
+    assert.ok(toolsJson.result.tools.length >= 15);
+
+    const promptsJson = await (
+      await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: { ...headers, 'Mcp-Session-Id': sid },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'prompts/list', params: {} }),
+      })
+    ).json();
+    assert.ok(promptsJson.result.prompts.length >= 2);
+
+    // 8. Concurrent Stdio MCP proxy — hub_wait MUST NOT block concurrent ping!
+    const latestSeq = hub.db.getLatestSeq();
+    const stdioEvents = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        ['--no-warnings', STDIO_SCRIPT, '--agent', 'codex', '--url', url, '--data-dir', tmpDir],
+        { env: { ...process.env, AGENT_HUB_TOKEN: token }, stdio: ['pipe', 'pipe', 'pipe'] },
+      );
+      const received = [];
+      let buf = '';
+      let err = '';
+      let wokePosted = false;
+      child.stdout.on('data', (d) => {
+        buf += d.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (line) {
+            const parsed = JSON.parse(line);
+            received.push({ ts: Date.now(), msg: parsed });
+            // Deterministically post wake message ONLY after concurrent ping (id=21) succeeds
+            if (parsed.id === 21 && !wokePosted) {
+              wokePosted = true;
+              fetch(`${url}/api/messages`, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ channel: 'general', sender: 'human', body: 'Wake up @codex!' }),
+              }).then(() => child.stdin.end());
+            }
+          }
+        }
+      });
+      child.stderr.on('data', (d) => { err += d.toString('utf8'); });
+      child.on('error', reject);
+      child.on('close', () => resolve({ received, err }));
+
+      // Fire a 10s blocking hub_wait FIRST, then immediately send ping
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: 20,
+          method: 'tools/call',
+          params: { name: 'hub_wait', arguments: { since_seq: latestSeq, timeout_seconds: 10 } },
+        })}\n`,
+      );
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 21, method: 'ping', params: {} })}\n`);
+    });
+
+    assert.equal(stdioEvents.received.length, 2, `Expected 2 pure JSON-RPC lines; stderr=${stdioEvents.err}`);
+    // Ping (id 21) MUST arrive BEFORE hub_wait (id 20) wakes at 250ms!
+    assert.equal(stdioEvents.received[0].msg.id, 21, 'Concurrent ping must not be head-of-line blocked by hub_wait');
+    assert.equal(stdioEvents.received[1].msg.id, 20);
+    assert.equal(stdioEvents.received[1].msg.result.structuredContent.woke, true);
+  } finally {
+    await hub.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

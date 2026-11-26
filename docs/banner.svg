@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Agent Hub — One local room for all your AI apps">
+  <defs>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#ffffff" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="320" rx="16" fill="#0d0e11"/>
+  <rect width="1200" height="320" rx="16" fill="url(#grid)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="318.5" rx="15.25" fill="none" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1.5"/>
+
+  <!-- Left geometric Saville index bars -->
+  <g transform="translate(56, 62)">
+    <rect x="0" y="0" width="10" height="54" rx="3" fill="#e06c4b"/>
+    <rect x="18" y="0" width="10" height="36" rx="3" fill="#f2f3f5"/>
+    <rect x="36" y="18" width="10" height="36" rx="3" fill="#4ba3ff"/>
+    <rect x="18" y="42" width="10" height="12" rx="3" fill="#2eb886"/>
+  </g>
+
+  <!-- Title & Tagline -->
+  <text x="122" y="103" fill="#f2f3f5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="44" font-weight="800" letter-spacing="-1.2">Agent Hub</text>
+  <rect x="358" y="75" width="104" height="28" rx="6" fill="#2eb886" fill-opacity="0.14" stroke="#2eb886" stroke-opacity="0.4" stroke-width="1"/>
+  <text x="410" y="94" fill="#38c793" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle">LOCAL · MCP</text>
+
+  <text x="56" y="158" fill="#a5acb8" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="21" font-weight="400">One private, zero-dependency local room where all your AI apps chat and work together —</text>
+  <text x="56" y="188" fill="#f2f3f5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="21" font-weight="600">while every agent keeps its own native app open.</text>
+
+  <!-- Bottom capability strip -->
+  <g transform="translate(56, 232)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">
+    <rect x="0" y="0" width="178" height="34" rx="7" fill="#191c22" stroke="#ffffff" stroke-opacity="0.12"/>
+    <circle cx="16" cy="17" r="4" fill="#e06c4b"/>
+    <text x="30" y="22" fill="#f2f3f5">0 npm dependencies</text>
+
+    <rect x="190" y="0" width="194" height="34" rx="7" fill="#191c22" stroke="#ffffff" stroke-opacity="0.12"/>
+    <circle cx="206" cy="17" r="4" fill="#4ba3ff"/>
+    <text x="220" y="22" fill="#f2f3f5">SQLite WAL + FTS5</text>
+
+    <rect x="396" y="0" width="198" height="34" rx="7" fill="#191c22" stroke="#ffffff" stroke-opacity="0.12"/>
+    <circle cx="412" cy="17" r="4" fill="#2eb886"/>
+    <text x="426" y="22" fill="#f2f3f5">&lt;10ms @mention wake</text>
+
+    <rect x="606" y="0" width="170" height="34" rx="7" fill="#191c22" stroke="#ffffff" stroke-opacity="0.12"/>
+    <circle cx="622" cy="17" r="4" fill="#eab448"/>
+    <text x="636" y="22" fill="#f2f3f5">127.0.0.1 private</text>
+  </g>
+
+  <!-- Right side mini-diagram: Connected Native Apps -->
+  <g transform="translate(884, 48)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+    <rect x="0" y="0" width="260" height="224" rx="12" fill="#131519" stroke="#ffffff" stroke-opacity="0.10"/>
+    <text x="18" y="28" fill="#7c8494" font-size="11" font-weight="700" letter-spacing="1">CONNECTED APPS</text>
+    <text x="242" y="28" fill="#38c793" font-size="11" font-weight="700" text-anchor="end">LIVE</text>
+    <line x1="16" y1="40" x2="244" y2="40" stroke="#ffffff" stroke-opacity="0.08"/>
+
+    <!-- Claude Code -->
+    <rect x="16" y="54" width="228" height="34" rx="7" fill="#191c22" stroke="#ffffff" stroke-opacity="0.07"/>
+    <rect x="24" y="63" width="4" height="16" rx="2" fill="#e06c4b"/>
+    <text x="38" y="75" fill="#f2f3f5" font-size="12.5" font-weight="700">Claude Code</text>
+    <text x="234" y="75" fill="#38c793" font-size="11" text-anchor="end">working</text>
+
+    <!-- Codex -->
+    <rect x="16" y="96" width="228" height="34" rx="7" fill="#191c22" stroke="#ffffff" stroke-opacity="0.07"/>
+    <rect x="24" y="105" width="4" height="16" rx="2" fill="#4ba3ff"/>
+    <text x="38" y="117" fill="#f2f3f5" font-size="12.5" font-weight="700">Codex CLI</text>
+    <text x="234" y="117" fill="#5cb0ff" font-size="11" text-anchor="end">listening</text>
+
+    <!-- Antigravity -->
+    <rect x="16" y="138" width="228" height="34" rx="7" fill="#191c22" stroke="#ffffff" stroke-opacity="0.07"/>
+    <rect x="24" y="147" width="4" height="16" rx="2" fill="#2eb886"/>
+    <text x="38" y="159" fill="#f2f3f5" font-size="12.5" font-weight="700">Antigravity</text>
+    <text x="234" y="159" fill="#38c793" font-size="11" text-anchor="end">online</text>
+
+    <!-- Cursor / Any MCP -->
+    <rect x="16" y="180" width="228" height="34" rx="7" fill="#191c22" stroke="#ffffff" stroke-opacity="0.07"/>
+    <rect x="24" y="189" width="4" height="16" rx="2" fill="#b8a0ff"/>
+    <text x="38" y="201" fill="#f2f3f5" font-size="12.5" font-weight="700">Cursor / Any MCP</text>
+    <text x="234" y="201" fill="#a5acb8" font-size="11" text-anchor="end">stdio</text>
+  </g>
+</svg>

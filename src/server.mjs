@@ -1,0 +1,1062 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { URL, fileURLToPath } from 'node:url';
+import { AgentBusBridge } from './bridge.mjs';
+import {
+  VERSION,
+  ensureDataDir,
+  loadConfig,
+  loadOrCreateToken,
+  normalizeAgent,
+  normalizeChannel,
+  nowIso,
+  timingSafeTokenEqual,
+} from './config.mjs';
+import { HubDB } from './db.mjs';
+import { executeTool, handleMcpRpc } from './mcp-core.mjs';
+
+const COOKIE_NAME = 'ahub_session';
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MCP_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+};
+
+const BASE_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'X-Frame-Options': 'DENY',
+};
+
+const STRICT_HTML_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self'",
+  "connect-src 'self'",
+  "img-src 'self' data:",
+  "font-src 'self'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ');
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function parseCookies(header) {
+  const out = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) {
+      try {
+        out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        out[part.slice(0, idx).trim()] = part.slice(idx + 1).trim();
+      }
+    }
+  }
+  return out;
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let failed = false;
+    req.on('data', (chunk) => {
+      if (failed) return;
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        failed = true;
+        reject(new HttpError(413, 'Request body too large'));
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (failed) return;
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) return resolve({});
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed === null || typeof parsed !== 'object') {
+          return reject(new HttpError(400, 'JSON payload must be an object or array'));
+        }
+        resolve(parsed);
+      } catch {
+        reject(new HttpError(400, 'Invalid JSON payload'));
+      }
+    });
+    req.on('error', (err) => {
+      if (!failed) reject(err);
+    });
+  });
+}
+
+function sendJson(res, status, data, extraHeaders = {}) {
+  if (res.writableEnded) return;
+  const payload = JSON.stringify(data);
+  res.writeHead(status, {
+    ...BASE_SECURITY_HEADERS,
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...extraHeaders,
+  });
+  res.end(payload);
+}
+
+function sendText(res, status, text, contentType = 'text/plain; charset=utf-8', extraHeaders = {}) {
+  if (res.writableEnded) return;
+  res.writeHead(status, {
+    ...BASE_SECURITY_HEADERS,
+    'Content-Type': contentType,
+    'Cache-Control': 'no-store',
+    ...extraHeaders,
+  });
+  res.end(text);
+}
+
+export function createHubServer(options = {}) {
+  const config = loadConfig(options);
+  const host = config.host;
+  const port = config.port;
+  const db = new HubDB(config.dbPath, {
+    aliases: config.aliases,
+    defaultHuman: config.defaultHuman,
+    presence: config.presence,
+  });
+  const token = options.token || loadOrCreateToken(config);
+  const sessionSecret = crypto.createHash('sha256').update(`session:${token}`).digest('hex');
+
+  if (options.seed !== false) {
+    db.seedWorkspace(config);
+  }
+
+  const sseClients = new Set();
+  const mcpStreams = new Set();
+  const waiters = new Set();
+  const mcpSessions = new Map();
+  let serverPort = port;
+
+  function getActiveWaiters() {
+    const set = new Set();
+    for (const w of waiters) set.add(w.agent);
+    return set;
+  }
+
+  function broadcastEvent(event, data, eventId = null) {
+    const idPrefix = eventId != null ? `id: ${eventId}\n` : '';
+    const chunk = `${idPrefix}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const res of [...sseClients]) {
+      try {
+        res.write(chunk);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }
+
+  function matchesWaiter(msg, w) {
+    if (msg.seq <= w.since_seq) return false;
+    if (msg.sender === w.agent) return false;
+    if (w.channel && msg.channel !== w.channel) return false;
+    if (w.mentions_only) {
+      return (
+        msg.mentions.includes(w.agent) ||
+        msg.to.includes(w.agent) ||
+        msg.meta?.mention_all === true
+      );
+    }
+    return true;
+  }
+
+  function notifyWaiters(msg) {
+    let wokeAny = false;
+    for (const w of [...waiters]) {
+      if (matchesWaiter(msg, w)) {
+        clearTimeout(w.timer);
+        if (w.onAbort && w.signal) w.signal.removeEventListener('abort', w.onAbort);
+        waiters.delete(w);
+        wokeAny = true;
+        const pending = db
+          .readMessages({
+            since_seq: w.since_seq,
+            channel: w.channel,
+            mentions_for: w.mentions_only ? w.agent : null,
+            limit: 50,
+          })
+          .filter((m) => m.sender !== w.agent);
+        w.resolve({
+          woke: true,
+          latest_seq: db.getLatestSeq(),
+          messages: pending.length ? pending : [msg],
+        });
+      }
+    }
+    if (wokeAny) {
+      broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+    }
+  }
+
+  function waitForMessages({ agent, since_seq, channel = null, mentions_only = true, timeoutMs = 60000, signal = null }) {
+    const normAgent = normalizeAgent(agent, config.aliases);
+    db.touchAgent(normAgent, 'waiting');
+    broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+
+    const existing = db
+      .readMessages({
+        since_seq,
+        channel,
+        mentions_for: mentions_only ? normAgent : null,
+        limit: 50,
+      })
+      .filter((m) => m.sender !== normAgent);
+
+    if (existing.length > 0) {
+      db.touchAgent(normAgent, 'online');
+      broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+      return Promise.resolve({
+        woke: true,
+        latest_seq: db.getLatestSeq(),
+        messages: existing,
+      });
+    }
+
+    if (signal?.aborted) {
+      db.touchAgent(normAgent, 'online');
+      broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+      return Promise.resolve({ woke: false, aborted: true, latest_seq: db.getLatestSeq(), messages: [] });
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (val, nextStatus) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(waiter.timer);
+        waiters.delete(waiter);
+        if (signal && waiter.onAbort) signal.removeEventListener('abort', waiter.onAbort);
+        db.touchAgent(normAgent, nextStatus);
+        broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+        resolve(val);
+      };
+
+      const waiter = {
+        agent: normAgent,
+        since_seq,
+        channel,
+        mentions_only,
+        signal,
+        resolve: (val) => finish(val, 'online'),
+        timer: null,
+        onAbort: null,
+      };
+
+      waiter.timer = setTimeout(() => {
+        finish(
+          {
+            woke: false,
+            timeout: true,
+            latest_seq: db.getLatestSeq(),
+            messages: [],
+          },
+          'idle',
+        );
+      }, timeoutMs);
+
+      if (signal) {
+        waiter.onAbort = () => {
+          finish(
+            {
+              woke: false,
+              aborted: true,
+              latest_seq: db.getLatestSeq(),
+              messages: [],
+            },
+            'online',
+          );
+        };
+        signal.addEventListener('abort', waiter.onAbort, { once: true });
+      }
+
+      waiters.add(waiter);
+      broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+    });
+  }
+
+  let bridge = null;
+
+  function postAndBroadcast({ wake = true, forceWake = false, ...msgParams }) {
+    const message = db.postMessage(msgParams);
+    let bus_delivered = [];
+    if (wake && bridge) {
+      if (bridge.enabled) {
+        bus_delivered = bridge.emitWakeFiles(message, { forceWake });
+      }
+      if (message.mentions.length > 0 || message.meta?.mention_all) {
+        bridge.dispatchWebhook('mention', message);
+      }
+      if (message.kind === 'alert' || message.kind === 'handoff') {
+        bridge.dispatchWebhook(message.kind, message);
+      }
+    }
+    broadcastEvent('message', message, message.seq);
+    broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+    notifyWaiters(message);
+    return { message, bus_delivered };
+  }
+
+  bridge = new AgentBusBridge(
+    db,
+    (importedMsg, { initial }) => {
+      if (!initial) {
+        broadcastEvent('message', importedMsg, importedMsg.seq);
+        notifyWaiters(importedMsg);
+      }
+    },
+    {
+      aliases: config.aliases,
+      defaultHuman: config.defaultHuman,
+      busDir: config.bridge.dir,
+      enabled: config.bridge.enabled,
+      pollMs: config.bridge.pollMs,
+      routingRules: config.bridge.routingRules,
+      wakeableAgents: config.bridge.wakeableAgents,
+      cliCommand: config.bridge.cliCommand,
+      webhook: config.webhook,
+      getActiveWaiters,
+    },
+  );
+
+  const runtime = {
+    db,
+    config,
+    bridge,
+    postAndBroadcast,
+    waitForMessages,
+    broadcastEvent,
+    getActiveWaiters,
+  };
+
+  function isLoopbackHost(hostname) {
+    return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]' || hostname === '::1';
+  }
+
+  function isValidHost(req) {
+    const h = (req.headers.host || '').trim();
+    if (!h) return req.httpVersionMajor < 1 || (req.httpVersionMajor === 1 && req.httpVersionMinor === 0);
+    try {
+      const parsed = new URL(`http://${h}`);
+      const hostname = parsed.hostname.toLowerCase();
+      if (isLoopbackHost(hostname)) return true;
+      if (host !== '127.0.0.1' && hostname === host.toLowerCase()) return true;
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  function isValidOrigin(req) {
+    const origin = req.headers.origin;
+    if (!origin) return true; // Non-browser clients (CLI, MCP, scripts)
+    try {
+      const u = new URL(origin);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+      const hostname = u.hostname.toLowerCase();
+      const okHost = isLoopbackHost(hostname) || (host !== '127.0.0.1' && hostname === host.toLowerCase());
+      const effectivePort = u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;
+      return okHost && effectivePort === Number(serverPort);
+    } catch {
+      return false;
+    }
+  }
+
+  function isAuthorized(req, urlObj) {
+    const auth = req.headers.authorization || '';
+    if (auth.startsWith('Bearer ')) {
+      if (timingSafeTokenEqual(auth.slice(7).trim(), token)) return true;
+    }
+    const headerTok = req.headers['x-hub-token'];
+    if (typeof headerTok === 'string' && timingSafeTokenEqual(headerTok.trim(), token)) {
+      return true;
+    }
+    const queryTok = urlObj.searchParams.get('token');
+    if (queryTok && timingSafeTokenEqual(queryTok.trim(), token)) {
+      return true;
+    }
+    const cookies = parseCookies(req.headers.cookie || '');
+    if (cookies[COOKIE_NAME] && timingSafeTokenEqual(cookies[COOKIE_NAME], sessionSecret)) {
+      return true;
+    }
+    return false;
+  }
+
+  function serveStaticAsset(res, relPath) {
+    let decoded;
+    try {
+      decoded = decodeURIComponent(relPath);
+    } catch {
+      return sendJson(res, 400, { error: 'Malformed path' });
+    }
+    if (decoded.includes('\0') || decoded.includes('\\')) {
+      return sendJson(res, 403, { error: 'Forbidden path' });
+    }
+    const publicRoot = path.resolve(config.publicDir);
+    const cleaned = decoded.replace(/^\/+/, '');
+    const fullPath = path.resolve(publicRoot, cleaned);
+    if (!fullPath.startsWith(`${publicRoot}${path.sep}`)) {
+      return sendJson(res, 403, { error: 'Forbidden path' });
+    }
+    if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+      return sendJson(res, 404, { error: 'Asset not found' });
+    }
+    const ext = path.extname(fullPath).toLowerCase();
+    const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+    const content = fs.readFileSync(fullPath);
+    res.writeHead(200, {
+      ...BASE_SECURITY_HEADERS,
+      'Content-Type': contentType,
+      'Cache-Control': 'no-cache',
+    });
+    res.end(content);
+  }
+
+  function pruneMcpSessions() {
+    const cutoff = Date.now() - MCP_SESSION_TTL_MS;
+    for (const [sid, session] of mcpSessions.entries()) {
+      if (session.lastActive < cutoff) mcpSessions.delete(sid);
+    }
+  }
+
+  const sessionPruneTimer = setInterval(pruneMcpSessions, 60 * 60 * 1000);
+  if (sessionPruneTimer.unref) sessionPruneTimer.unref();
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (!isValidHost(req)) {
+        return sendJson(res, 403, { error: 'Forbidden host header' });
+      }
+      if (!isValidOrigin(req)) {
+        return sendJson(res, 403, { error: 'Cross-origin request rejected' });
+      }
+
+      const urlObj = new URL(req.url || '/', `http://${req.headers.host || `${host}:${serverPort}`}`);
+      const pathname = urlObj.pathname;
+
+      // Health endpoint (minimal, unauthenticated for local probes)
+      if (req.method === 'GET' && pathname === '/health') {
+        return sendJson(res, 200, {
+          ok: true,
+          service: 'agent-hub',
+          version: VERSION,
+          preset: config.preset,
+          started_at: startedAt,
+          latest_seq: db.getLatestSeq(),
+          fts: db.ftsAvailable,
+        });
+      }
+
+      // Public static Web UI shell + assets (strict CSP, zero inline scripts/styles)
+      if (req.method === 'GET' && pathname === '/') {
+        const qTok = urlObj.searchParams.get('token');
+        if (qTok && timingSafeTokenEqual(qTok.trim(), token)) {
+          res.writeHead(302, {
+            ...BASE_SECURITY_HEADERS,
+            Location: '/',
+            'Set-Cookie': `${COOKIE_NAME}=${sessionSecret}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`,
+            'Cache-Control': 'no-store',
+          });
+          return res.end();
+        }
+        const indexPath = path.join(config.publicDir, 'index.html');
+        const html = fs.readFileSync(indexPath, 'utf8');
+        res.writeHead(200, {
+          ...BASE_SECURITY_HEADERS,
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': STRICT_HTML_CSP,
+        });
+        return res.end(html);
+      }
+
+      if (req.method === 'GET' && (pathname === '/favicon.svg' || pathname === '/favicon.ico')) {
+        return serveStaticAsset(res, 'favicon.svg');
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/assets/')) {
+        return serveStaticAsset(res, pathname);
+      }
+
+      // Auth endpoints
+      if (req.method === 'POST' && pathname === '/api/auth/login') {
+        const body = await readJsonBody(req);
+        if (!timingSafeTokenEqual(String(body.token || '').trim(), token)) {
+          return sendJson(res, 401, { error: 'Invalid access token' });
+        }
+        return sendJson(
+          res,
+          200,
+          { ok: true },
+          {
+            'Set-Cookie': `${COOKIE_NAME}=${sessionSecret}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`,
+          },
+        );
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/logout') {
+        return sendJson(
+          res,
+          200,
+          { ok: true },
+          {
+            'Set-Cookie': `${COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+          },
+        );
+      }
+
+      // Everything below requires valid Bearer token or session cookie
+      if (!isAuthorized(req, urlObj)) {
+        return sendJson(res, 401, { error: 'Unauthorized — supply Bearer token or login cookie' });
+      }
+
+      // ---------------- Streamable HTTP MCP Endpoint (/mcp) ----------------
+      if (pathname === '/mcp') {
+        const reqSid = req.headers['mcp-session-id'] ? String(req.headers['mcp-session-id']) : null;
+        const existingSession = reqSid ? mcpSessions.get(reqSid) : null;
+        const explicitAgent = normalizeAgent(
+          urlObj.searchParams.get('agent') || req.headers['x-hub-agent'] || '',
+          config.aliases,
+        );
+        const agentParam = explicitAgent || existingSession?.agent || '';
+
+        if (req.method === 'DELETE') {
+          if (reqSid) mcpSessions.delete(reqSid);
+          res.writeHead(204, BASE_SECURITY_HEADERS);
+          return res.end();
+        }
+
+        if (req.method === 'GET') {
+          res.writeHead(200, {
+            ...BASE_SECURITY_HEADERS,
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+          });
+          mcpStreams.add(res);
+          res.write(': connected to agent-hub mcp\n\n');
+          const ka = setInterval(() => {
+            try {
+              res.write(': ping\n\n');
+            } catch {
+              clearInterval(ka);
+              mcpStreams.delete(res);
+            }
+          }, 25000);
+          req.on('close', () => {
+            clearInterval(ka);
+            mcpStreams.delete(res);
+          });
+          return;
+        }
+
+        if (req.method === 'POST') {
+          const payload = await readJsonBody(req);
+          let sid = reqSid;
+          if (!sid) {
+            sid = crypto.randomUUID();
+            mcpSessions.set(sid, { agent: agentParam, created_at: nowIso(), lastActive: Date.now() });
+          } else {
+            mcpSessions.set(sid, {
+              agent: agentParam || existingSession?.agent || '',
+              created_at: existingSession?.created_at || nowIso(),
+              lastActive: Date.now(),
+            });
+          }
+
+          const ac = new AbortController();
+          res.on('close', () => {
+            if (!res.writableEnded) ac.abort();
+          });
+
+          if (Array.isArray(payload)) {
+            const responses = [];
+            for (const item of payload) {
+              const r = await handleMcpRpc(runtime, item, agentParam, ac.signal);
+              if (r !== null) responses.push(r);
+            }
+            if (responses.length === 0) {
+              res.writeHead(202, { ...BASE_SECURITY_HEADERS, 'Mcp-Session-Id': String(sid) });
+              return res.end();
+            }
+            return sendJson(res, 200, responses, { 'Mcp-Session-Id': String(sid) });
+          }
+
+          const response = await handleMcpRpc(runtime, payload, agentParam, ac.signal);
+          if (response === null) {
+            res.writeHead(202, { ...BASE_SECURITY_HEADERS, 'Mcp-Session-Id': String(sid) });
+            return res.end();
+          }
+          return sendJson(res, 200, response, { 'Mcp-Session-Id': String(sid) });
+        }
+
+        return sendJson(res, 405, { error: 'Method not allowed on /mcp' });
+      }
+
+      // ---------------- Live SSE Stream (/events) with Last-Event-ID Replay ----------------
+      if (req.method === 'GET' && pathname === '/events') {
+        res.writeHead(200, {
+          ...BASE_SECURITY_HEADERS,
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        });
+        sseClients.add(res);
+
+        const lastEventHeader = req.headers['last-event-id'];
+        const sinceRaw = urlObj.searchParams.get('since_seq') ?? lastEventHeader;
+        const sinceSeq = sinceRaw != null && /^\d+$/.test(String(sinceRaw).trim()) ? Number(sinceRaw) : null;
+
+        res.write(`retry: 3000\nevent: ready\ndata: ${JSON.stringify({ latest_seq: db.getLatestSeq(), ts: nowIso() })}\n\n`);
+
+        if (sinceSeq != null && sinceSeq < db.getLatestSeq()) {
+          const missed = db.readMessages({ since_seq: sinceSeq, limit: 200 });
+          for (const msg of missed) {
+            res.write(`id: ${msg.seq}\nevent: message\ndata: ${JSON.stringify(msg)}\n\n`);
+          }
+        }
+
+        const ka = setInterval(() => {
+          try {
+            res.write(': keepalive\n\n');
+          } catch {
+            clearInterval(ka);
+            sseClients.delete(res);
+          }
+        }, 20000);
+        req.on('close', () => {
+          clearInterval(ka);
+          sseClients.delete(res);
+        });
+        return;
+      }
+
+      // ---------------- REST API (/api/*) ----------------
+
+      if (req.method === 'GET' && pathname === '/api/config/public') {
+        return sendJson(res, 200, {
+          hubName: config.hubName,
+          version: VERSION,
+          preset: config.preset,
+          labels: config.labels,
+          baseUrl: `http://${host}:${serverPort}`,
+          rootDir: process.env.AGENT_HUB_DISPLAY_ROOT || config.rootDir,
+          defaultHuman: config.defaultHuman,
+          bridgeEnabled: Boolean(bridge?.enabled),
+          ftsAvailable: db.ftsAvailable,
+          projects: db.listProjects(),
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/overview') {
+        const agent = urlObj.searchParams.get('agent') || '';
+        const limit = Number(urlObj.searchParams.get('limit') || 30);
+        const data = await executeTool(runtime, 'hub_overview', { agent, recent_limit: limit }, agent);
+        return sendJson(res, 200, data);
+      }
+
+      if (req.method === 'GET' && pathname === '/api/agents') {
+        return sendJson(res, 200, { agents: db.listAgents(getActiveWaiters()) });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agents') {
+        const body = await readJsonBody(req);
+        const agent = await executeTool(runtime, 'hub_register', body, body.agent || body.id);
+        return sendJson(res, 200, { agent });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/channels') {
+        const includeArchived = urlObj.searchParams.get('include_archived') === 'true';
+        return sendJson(res, 200, { channels: db.listChannels({ includeArchived }) });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/channels') {
+        const body = await readJsonBody(req);
+        if (!body.name || !String(body.name).trim()) {
+          throw new HttpError(400, 'name is required');
+        }
+        const ch = db.ensureChannel(body.name, body.topic || '', body.created_by || config.defaultHuman);
+        const channels = db.listChannels();
+        broadcastEvent('channels_updated', { channels });
+        return sendJson(res, 201, { channel: ch, channels });
+      }
+
+      const channelMatch = /^\/api\/channels\/([^/]+)$/.exec(pathname);
+      if (channelMatch) {
+        const chName = decodeURIComponent(channelMatch[1]);
+        if (req.method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const updated = db.updateChannel(chName, { topic: body.topic, archived: body.archived });
+          if (!updated) throw new HttpError(404, `Channel '${chName}' not found`);
+          const channels = db.listChannels();
+          broadcastEvent('channels_updated', { channels });
+          return sendJson(res, 200, { channel: updated, channels });
+        }
+        if (req.method === 'DELETE') {
+          const deleted = db.deleteChannel(chName);
+          if (!deleted) throw new HttpError(404, `Channel '${chName}' not found`);
+          const channels = db.listChannels();
+          broadcastEvent('channels_updated', { channels });
+          return sendJson(res, 200, { ok: true, channels });
+        }
+      }
+
+      if (req.method === 'GET' && pathname === '/api/messages') {
+        const data = await executeTool(
+          runtime,
+          'hub_read',
+          {
+            channel: urlObj.searchParams.get('channel') || null,
+            since_seq: urlObj.searchParams.has('since_seq') ? Number(urlObj.searchParams.get('since_seq')) : null,
+            before_seq: urlObj.searchParams.has('before_seq') ? Number(urlObj.searchParams.get('before_seq')) : null,
+            mentions_for: urlObj.searchParams.get('mentions_for') || null,
+            sender: urlObj.searchParams.get('sender') || null,
+            reply_to: urlObj.searchParams.has('reply_to') ? Number(urlObj.searchParams.get('reply_to')) : null,
+            kind: urlObj.searchParams.get('kind') || null,
+            pinned: urlObj.searchParams.get('pinned') === 'true' ? true : null,
+            query: urlObj.searchParams.get('query') || null,
+            limit: urlObj.searchParams.has('limit') ? Number(urlObj.searchParams.get('limit')) : 60,
+            mark_read: urlObj.searchParams.get('mark_read') !== 'false',
+          },
+          urlObj.searchParams.get('agent') || '',
+        );
+        return sendJson(res, 200, data);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/messages') {
+        const body = await readJsonBody(req);
+        const result = postAndBroadcast({
+          channel: normalizeChannel(body.channel || 'general'),
+          sender: normalizeAgent(body.sender || body.from || config.defaultHuman, config.aliases),
+          to: body.to || [],
+          reply_to: body.reply_to ?? null,
+          kind: body.kind || 'chat',
+          subject: body.subject || '',
+          body: body.body,
+          files: body.files || [],
+          wake: body.wake !== false,
+          forceWake: Boolean(body.force_wake),
+          client: body.client || 'web',
+        });
+        return sendJson(res, 201, result);
+      }
+
+      const msgThreadMatch = /^\/api\/messages\/(\d+)\/thread$/.exec(pathname);
+      if (msgThreadMatch && req.method === 'GET') {
+        const thread = db.getThread(Number(msgThreadMatch[1]));
+        if (!thread) throw new HttpError(404, `Message #${msgThreadMatch[1]} not found`);
+        return sendJson(res, 200, thread);
+      }
+
+      const msgPinMatch = /^\/api\/messages\/(\d+)\/pin$/.exec(pathname);
+      if (msgPinMatch && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const msg = db.pinMessage(Number(msgPinMatch[1]), body.pinned !== false);
+        if (!msg) throw new HttpError(404, `Message #${msgPinMatch[1]} not found`);
+        broadcastEvent('message_updated', msg);
+        broadcastEvent('channels_updated', { channels: db.listChannels() });
+        return sendJson(res, 200, { message: msg });
+      }
+
+      const msgReactMatch = /^\/api\/messages\/(\d+)\/reactions$/.exec(pathname);
+      if (msgReactMatch && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const resReact = db.toggleReaction(
+          Number(msgReactMatch[1]),
+          body.agent || body.sender || config.defaultHuman,
+          body.reaction,
+        );
+        if (!resReact) throw new HttpError(404, `Message #${msgReactMatch[1]} not found`);
+        broadcastEvent('message_updated', resReact.message);
+        return sendJson(res, 200, resReact);
+      }
+
+      const msgMatch = /^\/api\/messages\/(\d+)$/.exec(pathname);
+      if (msgMatch) {
+        const seq = Number(msgMatch[1]);
+        if (req.method === 'GET') {
+          const msg = db.getMessage(seq);
+          if (!msg) throw new HttpError(404, `Message #${seq} not found`);
+          return sendJson(res, 200, { message: msg });
+        }
+        if (req.method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const msg = db.editMessage(seq, { body: body.body, subject: body.subject });
+          if (!msg) throw new HttpError(404, `Message #${seq} not found`);
+          broadcastEvent('message_updated', msg);
+          return sendJson(res, 200, { message: msg });
+        }
+        if (req.method === 'DELETE') {
+          const msg = db.deleteMessage(seq);
+          if (!msg) throw new HttpError(404, `Message #${seq} not found`);
+          broadcastEvent('message_deleted', msg);
+          broadcastEvent('channels_updated', { channels: db.listChannels() });
+          return sendJson(res, 200, { ok: true, message: msg });
+        }
+      }
+
+      if (req.method === 'GET' && pathname === '/api/wait') {
+        const agent = normalizeAgent(urlObj.searchParams.get('agent') || '', config.aliases);
+        if (!agent) throw new HttpError(400, 'agent query parameter is required');
+        const since = urlObj.searchParams.has('since_seq')
+          ? Number(urlObj.searchParams.get('since_seq'))
+          : db.getCursor(agent);
+        const channel = urlObj.searchParams.get('channel') || null;
+        const mentionsOnly = urlObj.searchParams.get('mentions_only') !== 'false';
+        const timeoutSec = Math.max(1, Math.min(Number(urlObj.searchParams.get('timeout') || 60), 120));
+
+        const ac = new AbortController();
+        res.on('close', () => {
+          if (!res.writableEnded) ac.abort();
+        });
+
+        const resWait = await waitForMessages({
+          agent,
+          since_seq: since,
+          channel: channel ? normalizeChannel(channel) : null,
+          mentions_only: mentionsOnly,
+          timeoutMs: timeoutSec * 1000,
+          signal: ac.signal,
+        });
+        if (resWait.messages.length > 0) {
+          db.setCursor(agent, resWait.messages[resWait.messages.length - 1].seq);
+        }
+        return sendJson(res, 200, resWait);
+      }
+
+      if (req.method === 'GET' && pathname === '/api/claims') {
+        const claims = db.listClaims({
+          status: urlObj.searchParams.get('status') || 'active',
+          contest: urlObj.searchParams.get('contest') || null,
+          project: urlObj.searchParams.get('project') || null,
+          owner: urlObj.searchParams.get('owner') || null,
+        });
+        return sendJson(res, 200, { claims });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/claims') {
+        const body = await readJsonBody(req);
+        const result = await executeTool(runtime, 'hub_claim', body, body.owner || config.defaultHuman);
+        return sendJson(res, result.conflict ? 409 : 200, result);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/claims/release') {
+        const body = await readJsonBody(req);
+        const result = await executeTool(runtime, 'hub_release', body, config.defaultHuman);
+        return sendJson(res, result.ok ? 200 : 404, result);
+      }
+
+      const claimMatch = /^\/api\/claims\/([^/]+)$/.exec(pathname);
+      if (claimMatch) {
+        const idOrKey = decodeURIComponent(claimMatch[1]);
+        if (req.method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const updated = db.updateClaim(idOrKey, body);
+          if (!updated) throw new HttpError(404, `Claim '${idOrKey}' not found`);
+          broadcastEvent('claims_updated', { claim: updated });
+          return sendJson(res, 200, { claim: updated });
+        }
+        if (req.method === 'DELETE') {
+          const ok = db.deleteClaim(idOrKey);
+          if (!ok) throw new HttpError(404, `Claim '${idOrKey}' not found`);
+          broadcastEvent('claims_updated', { deleted: idOrKey });
+          return sendJson(res, 200, { ok: true });
+        }
+      }
+
+      if (req.method === 'GET' && pathname === '/api/findings') {
+        const findings = db.searchFindings({
+          contest: urlObj.searchParams.get('contest') || null,
+          project: urlObj.searchParams.get('project') || null,
+          kind: urlObj.searchParams.get('kind') || null,
+          status: urlObj.searchParams.get('status') || null,
+          severity: urlObj.searchParams.get('severity') || null,
+          query: urlObj.searchParams.get('query') || null,
+          limit: Number(urlObj.searchParams.get('limit') || 150),
+        });
+        return sendJson(res, 200, { findings, projects: db.listProjects() });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/findings') {
+        const body = await readJsonBody(req);
+        const finding = await executeTool(runtime, 'hub_finding_log', body, body.owner || config.defaultHuman);
+        return sendJson(res, 201, { finding, projects: db.listProjects() });
+      }
+
+      const findingMatch = /^\/api\/findings\/(\d+)$/.exec(pathname);
+      if (findingMatch) {
+        const id = Number(findingMatch[1]);
+        if (req.method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const updated = db.updateFinding(id, body);
+          if (!updated) throw new HttpError(404, `Ledger entry #${id} not found`);
+          broadcastEvent('findings_updated', { finding: updated });
+          return sendJson(res, 200, { finding: updated, projects: db.listProjects() });
+        }
+        if (req.method === 'DELETE') {
+          const ok = db.deleteFinding(id);
+          if (!ok) throw new HttpError(404, `Ledger entry #${id} not found`);
+          broadcastEvent('findings_updated', { deleted: id });
+          return sendJson(res, 200, { ok: true, projects: db.listProjects() });
+        }
+      }
+
+      if (req.method === 'GET' && pathname === '/api/export') {
+        const format = (urlObj.searchParams.get('format') || 'md').toLowerCase();
+        const channel = urlObj.searchParams.get('channel') || null;
+        const limit = Number(urlObj.searchParams.get('limit') || 200);
+        if (format === 'json') {
+          return sendJson(
+            res,
+            200,
+            {
+              exported_at: nowIso(),
+              hub_name: config.hubName,
+              channel: channel || 'all',
+              agents: db.listAgents(getActiveWaiters()),
+              channels: db.listChannels(),
+              claims: db.listClaims({ status: 'all' }),
+              findings: db.searchFindings({ limit: 300 }),
+              messages: db.readMessages({ channel, limit }),
+            },
+            { 'Content-Disposition': `attachment; filename="agent-hub-export.json"` },
+          );
+        }
+        const md = db.exportMarkdown({ channel, limit });
+        return sendText(res, 200, md, 'text/markdown; charset=utf-8', {
+          'Content-Disposition': `attachment; filename="agent-hub-export.md"`,
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/bridge/sync') {
+        const result = await executeTool(runtime, 'hub_bus_sync', {});
+        return sendJson(res, 200, result);
+      }
+
+      return sendJson(res, 404, { error: `Not found: ${req.method} ${pathname}` });
+    } catch (err) {
+      if (err instanceof HttpError) {
+        return sendJson(res, err.status, { error: err.message });
+      }
+      const msg = err?.message || 'Request failed';
+      const status = /required|empty|invalid|cannot/i.test(msg) ? 400 : 500;
+      return sendJson(res, status, { error: msg });
+    }
+  });
+
+  const startedAt = nowIso();
+
+  return {
+    server,
+    db,
+    config,
+    bridge,
+    token,
+    runtime,
+    listen() {
+      return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, host, () => {
+          serverPort = server.address().port;
+          bridge.start();
+          resolve({ host, port: serverPort, url: `http://${host}:${serverPort}` });
+        });
+      });
+    },
+    async close() {
+      clearInterval(sessionPruneTimer);
+      bridge.stop();
+      for (const w of [...waiters]) {
+        clearTimeout(w.timer);
+        if (w.onAbort && w.signal) w.signal.removeEventListener('abort', w.onAbort);
+        w.resolve({ woke: false, closed: true, messages: [] });
+      }
+      waiters.clear();
+      for (const res of [...sseClients]) {
+        try {
+          res.end();
+        } catch {
+          /* ignore */
+        }
+      }
+      sseClients.clear();
+      for (const res of [...mcpStreams]) {
+        try {
+          res.end();
+        } catch {
+          /* ignore */
+        }
+      }
+      mcpStreams.clear();
+      if (typeof server.closeAllConnections === 'function') {
+        server.closeAllConnections();
+      }
+      await new Promise((resolve) => server.close(() => resolve()));
+      db.close();
+    },
+  };
+}
+
+// Run directly when invoked as main script
+const thisFile = path.resolve(fileURLToPath(import.meta.url));
+const invokedFile = process.argv[1] ? path.resolve(process.argv[1]) : '';
+if (invokedFile && thisFile === invokedFile) {
+  const config = loadConfig();
+  ensureDataDir(config.dataDir);
+  const hub = createHubServer();
+  hub
+    .listen()
+    .then(({ url }) => {
+      fs.writeFileSync(hub.config.pidPath, `${process.pid}\n`, 'utf8');
+      console.log(
+        `[agent-hub] listening on ${url} (pid=${process.pid}, preset=${hub.config.preset}, bridge=${hub.bridge.enabled ? 'on' : 'off'})`,
+      );
+      console.log(`[agent-hub] quick login URL: ${url}/?token=${hub.token}`);
+    })
+    .catch((err) => {
+      if (err.code === 'EADDRINUSE') {
+        console.error(`[agent-hub] port ${config.port} on ${config.host} is already in use (${config.baseUrl}).`);
+        process.exit(0);
+      }
+      console.error('[agent-hub] failed to start:', err);
+      process.exit(1);
+    });
+
+  const shutdown = async () => {
+    try {
+      fs.unlinkSync(hub.config.pidPath);
+    } catch {
+      /* ignore */
+    }
+    await hub.close();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}

@@ -1,0 +1,52 @@
+{
+  "hubName": "Agent Hub",
+  "preset": "general",
+  "host": "127.0.0.1",
+  "port": 18790,
+  "defaultHuman": "human",
+  "aliases": {
+    "claude": "claude",
+    "claude-code": "claude",
+    "codex": "codex",
+    "gemini": "gemini",
+    "antigravity": "gemini",
+    "cursor": "cursor",
+    "grok": "grok",
+    "human": "human"
+  },
+  "channels": [
+    { "name": "general", "topic": "Main room for cross-agent chat and coordination" },
+    { "name": "work", "topic": "Active tasks, PR handoffs, and build status" },
+    { "name": "decisions", "topic": "Architecture decisions, specs, and shared conventions" }
+  ],
+  "agents": [
+    {
+      "id": "human",
+      "display_name": "You (Human)",
+      "role": "Workspace Coordinator",
+      "model": "human",
+      "status": "online",
+      "focus": "Coordinating connected AI sessions",
+      "client": "web"
+    }
+  ],
+  "presence": {
+    "onlineMinutes": 5,
+    "idleMinutes": 30
+  },
+  "bridge": {
+    "enabled": false,
+    "dir": "",
+    "pollMs": 2500,
+    "wakeableAgents": ["claude", "codex", "gemini", "cursor"],
+    "routingRules": [
+      { "pattern": "\\b(ui|css|frontend)\\b", "channel": "work" },
+      { "pattern": "\\b(adr|decision|rfc)\\b", "channel": "decisions" }
+    ]
+  },
+  "webhook": {
+    "url": "",
+    "secret": "",
+    "events": ["mention", "alert", "handoff"]
+  }
+}

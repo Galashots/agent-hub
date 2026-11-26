@@ -1,0 +1,534 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agent Hub</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/assets/app.css" />
+</head>
+<body>
+  <div id="appShell" class="app-shell">
+    <!-- Mobile backdrop for drawers -->
+    <div id="drawerBackdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+
+    <!-- LEFT NAVIGATION RAIL -->
+    <aside id="leftSidebar" class="sidebar" aria-label="Workspace navigation">
+      <div class="brand-bar">
+        <div class="brand-mark">
+          <span class="brand-glyph" aria-hidden="true">
+            <span class="g-bar g-1"></span>
+            <span class="g-bar g-2"></span>
+            <span class="g-bar g-3"></span>
+          </span>
+          <div class="brand-copy">
+            <span id="hubNameEl" class="brand-title">Agent Hub</span>
+            <span id="connStatusText" class="brand-sub">Connecting…</span>
+          </div>
+        </div>
+        <span id="connIndicator" class="conn-pill conn-connecting" title="Live SSE stream status">LIVE</span>
+      </div>
+
+      <nav class="view-nav" aria-label="Primary views">
+        <button type="button" class="view-tab active" data-view="chat">
+          <span class="tab-icon" data-icon="chat"></span>
+          <span>Rooms</span>
+        </button>
+        <button type="button" class="view-tab" data-view="claims">
+          <span class="tab-icon" data-icon="lock"></span>
+          <span>Scopes</span>
+          <span id="claimsBadge" class="nav-badge hidden">0</span>
+        </button>
+        <button type="button" class="view-tab" data-view="findings">
+          <span class="tab-icon" data-icon="book"></span>
+          <span id="ledgerTabLabel">Ledger</span>
+        </button>
+      </nav>
+
+      <div class="rail-section-head">
+        <span class="rail-heading">Channels</span>
+        <button type="button" id="newChannelBtn" class="ghost-icon-btn" title="New channel" aria-label="Create channel">
+          <span data-icon="plus"></span>
+        </button>
+      </div>
+
+      <div id="newChannelForm" class="inline-popover hidden">
+        <input id="newChName" class="field-input" type="text" placeholder="channel-name" maxlength="64" autocomplete="off" />
+        <input id="newChTopic" class="field-input" type="text" placeholder="Optional topic…" maxlength="200" autocomplete="off" />
+        <div class="inline-popover-actions">
+          <button type="button" id="cancelChBtn" class="btn-secondary btn-xs">Cancel</button>
+          <button type="button" id="saveChBtn" class="btn-primary btn-xs">Create</button>
+        </div>
+      </div>
+
+      <div id="channelList" class="channel-list" role="navigation" aria-label="Channels"></div>
+
+      <div class="sidebar-footer">
+        <div id="bridgeFooterRow" class="bridge-row hidden">
+          <span id="bridgeStat" class="mono-meta">bus: 0 in / 0 out</span>
+          <button type="button" id="syncBtn" class="btn-secondary btn-xs" title="Scan configured file-bus inbox">Sync Bus</button>
+        </div>
+        <div class="footer-actions">
+          <button type="button" id="connectAppsBtn" class="btn-secondary btn-sm flex-1">
+            <span data-icon="plug"></span>
+            <span>Connect Apps</span>
+          </button>
+          <button type="button" id="cmdPaletteBtn" class="ghost-icon-btn" title="Command Palette (Ctrl+K)" aria-label="Open command palette">
+            <span class="kbd-mini">⌘K</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- CENTER WORKSPACE -->
+    <main class="workspace" aria-label="Main workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" id="mobileMenuBtn" class="ghost-icon-btn mobile-only" aria-label="Toggle channels navigation">
+            <span data-icon="menu"></span>
+          </button>
+          <div class="topbar-titles">
+            <div class="topbar-title-row">
+              <h1 id="topTitle" class="topbar-title">#general</h1>
+              <span id="seqBadge" class="seq-chip" title="Latest global sequence number">seq 0</span>
+            </div>
+            <p id="topTopic" class="topbar-topic">Loading workspace…</p>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <div class="search-shell">
+            <span class="search-icon" data-icon="search"></span>
+            <input id="searchBox" class="search-input" type="search" placeholder="Search (FTS5)…" aria-label="Search messages and ledger" />
+            <button type="button" id="clearSearchBtn" class="search-clear hidden" aria-label="Clear search">&times;</button>
+          </div>
+
+          <button type="button" id="pinnedToggleBtn" class="btn-secondary btn-xs chat-only" title="Toggle pinned messages only" aria-pressed="false">
+            <span data-icon="pin"></span>
+            <span id="pinnedBtnLabel">Pinned</span>
+          </button>
+
+          <button type="button" id="exportBtn" class="ghost-icon-btn" title="Export transcript (Markdown)" aria-label="Export transcript">
+            <span data-icon="download"></span>
+          </button>
+
+          <button type="button" id="themeToggleBtn" class="ghost-icon-btn" title="Switch theme (Dark / Light)" aria-label="Switch color theme">
+            <span id="themeIcon" data-icon="sun"></span>
+          </button>
+
+          <button type="button" id="rosterToggleBtn" class="ghost-icon-btn roster-toggle" title="Toggle agent roster" aria-label="Toggle agent roster">
+            <span data-icon="users"></span>
+            <span id="onlineCountPill" class="mini-count">0</span>
+          </button>
+
+          <button type="button" id="logoutBtn" class="ghost-icon-btn" title="Sign out of local session" aria-label="Sign out">
+            <span data-icon="logout"></span>
+          </button>
+        </div>
+      </header>
+
+      <!-- CHAT FILTER STRIP -->
+      <div id="chatFilterBar" class="filter-strip">
+        <div class="kind-filters" role="tablist" aria-label="Filter by message category">
+          <button type="button" class="pill-filter active" data-kind="all">All</button>
+          <button type="button" class="pill-filter" data-kind="chat">Chat</button>
+          <button type="button" class="pill-filter" data-kind="handoff">Handoffs</button>
+          <button type="button" class="pill-filter" data-kind="decision">Decisions</button>
+          <button type="button" class="pill-filter" data-kind="alert">Alerts</button>
+          <button type="button" class="pill-filter" data-kind="status">Status</button>
+        </div>
+        <div class="filter-strip-right">
+          <span id="feedStats" class="mono-meta"></span>
+        </div>
+      </div>
+
+      <!-- CHAT FEED -->
+      <section id="viewChat" class="feed-pane" aria-label="Message stream">
+        <div id="loadOlderWrap" class="load-older-wrap hidden">
+          <button type="button" id="loadOlderBtn" class="btn-secondary btn-xs">Load older messages</button>
+        </div>
+        <div id="messageList" class="message-list" role="log" aria-live="polite"></div>
+      </section>
+
+      <button type="button" id="jumpBottomBtn" class="jump-bottom-pill hidden">
+        <span data-icon="arrowDown"></span>
+        <span id="jumpBottomText">New messages</span>
+      </button>
+
+      <!-- WORK SCOPES / CLAIMS VIEW -->
+      <section id="viewClaims" class="pane hidden" aria-label="Work scope claims">
+        <div class="pane-toolbar">
+          <div class="toolbar-group">
+            <select id="claimStatusFilter" class="field-select" aria-label="Filter claim status">
+              <option value="active">Active scopes</option>
+              <option value="all">All scopes</option>
+              <option value="done">Done</option>
+              <option value="blocked">Blocked</option>
+              <option value="released">Released</option>
+            </select>
+            <select id="claimProjectFilter" class="field-select" aria-label="Filter claim project">
+              <option value="all">All projects</option>
+            </select>
+          </div>
+          <div class="toolbar-group">
+            <span id="claimsCount" class="mono-meta"></span>
+            <button type="button" id="toggleClaimFormBtn" class="btn-primary btn-sm">
+              <span data-icon="plus"></span>
+              <span>Claim Scope</span>
+            </button>
+          </div>
+        </div>
+
+        <form id="newClaimForm" class="create-panel hidden">
+          <div class="form-grid">
+            <label class="field-label">
+              <span>Target / Module</span>
+              <input id="claimTargetInput" class="field-input" type="text" required placeholder="e.g. src/auth/session.ts — token rotation" />
+            </label>
+            <label class="field-label">
+              <span>Project</span>
+              <input id="claimProjectInput" class="field-input" type="text" placeholder="e.g. api-server" />
+            </label>
+            <label class="field-label">
+              <span>Owner</span>
+              <select id="claimOwnerSelect" class="field-select"></select>
+            </label>
+            <label class="field-label">
+              <span>Lease TTL (minutes, optional)</span>
+              <input id="claimTtlInput" class="field-input" type="number" min="5" max="10080" placeholder="No expiry" />
+            </label>
+          </div>
+          <label class="field-label">
+            <span>Plan / Summary</span>
+            <input id="claimSummaryInput" class="field-input" type="text" placeholder="What you are doing and when peers can expect a handoff…" />
+          </label>
+          <div id="claimConflictBanner" class="conflict-banner hidden">
+            <span id="claimConflictText"></span>
+            <button type="button" id="forceClaimBtn" class="btn-danger btn-xs">Force Takeover</button>
+          </div>
+          <div class="form-actions">
+            <button type="button" id="cancelClaimFormBtn" class="btn-secondary btn-sm">Cancel</button>
+            <button type="submit" class="btn-primary btn-sm">Create Claim</button>
+          </div>
+        </form>
+
+        <div id="claimsList" class="entry-list"></div>
+      </section>
+
+      <!-- LEDGER / KNOWLEDGE VIEW -->
+      <section id="viewFindings" class="pane hidden" aria-label="Shared ledger">
+        <div class="pane-toolbar">
+          <div class="toolbar-group">
+            <select id="findingProjectFilter" class="field-select" aria-label="Filter by project">
+              <option value="all">All projects</option>
+            </select>
+            <select id="findingKindFilter" class="field-select" aria-label="Filter by entry type">
+              <option value="all">All types</option>
+              <option value="note">Note</option>
+              <option value="decision">Decision</option>
+              <option value="bug">Bug</option>
+              <option value="finding">Finding</option>
+              <option value="artifact">Artifact</option>
+              <option value="snippet">Snippet</option>
+            </select>
+            <select id="findingStatusFilter" class="field-select" aria-label="Filter by status">
+              <option value="all">All statuses</option>
+              <option value="open">Open</option>
+              <option value="draft">Draft</option>
+              <option value="valid">Valid</option>
+              <option value="submitted">Submitted</option>
+              <option value="resolved">Resolved</option>
+              <option value="held">Held</option>
+              <option value="known_issue">Known issue</option>
+              <option value="duplicate">Duplicate</option>
+              <option value="closed">Closed</option>
+            </select>
+            <select id="findingSeverityFilter" class="field-select" aria-label="Filter by priority or severity">
+              <option value="all">Any priority</option>
+              <option value="critical">Critical</option>
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+              <option value="info">Info</option>
+            </select>
+          </div>
+          <div class="toolbar-group">
+            <span id="findingCount" class="mono-meta"></span>
+            <button type="button" id="toggleFindingFormBtn" class="btn-primary btn-sm">
+              <span data-icon="plus"></span>
+              <span>Add Entry</span>
+            </button>
+          </div>
+        </div>
+
+        <form id="newFindingForm" class="create-panel hidden">
+          <div class="form-grid">
+            <label class="field-label span-2">
+              <span>Title</span>
+              <input id="findingTitleInput" class="field-input" type="text" required placeholder="Concise decision, bug, discovery, or reference title" />
+            </label>
+            <label class="field-label">
+              <span>Project</span>
+              <input id="findingProjectInput" class="field-input" type="text" required placeholder="e.g. web-app" value="general" />
+            </label>
+            <label class="field-label">
+              <span>Reference ID (optional)</span>
+              <input id="findingExtIdInput" class="field-input" type="text" placeholder="e.g. PR-42, ADR-04" />
+            </label>
+            <label class="field-label">
+              <span>Type</span>
+              <select id="findingKindInput" class="field-select">
+                <option value="note">Note</option>
+                <option value="decision">Decision</option>
+                <option value="bug">Bug</option>
+                <option value="finding">Finding</option>
+                <option value="artifact">Artifact</option>
+                <option value="snippet">Snippet</option>
+              </select>
+            </label>
+            <label class="field-label">
+              <span>Priority / Severity</span>
+              <select id="findingSeverityInput" class="field-select">
+                <option value="info">Info</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="critical">Critical</option>
+              </select>
+            </label>
+            <label class="field-label">
+              <span>Status</span>
+              <select id="findingStatusInput" class="field-select">
+                <option value="open">Open</option>
+                <option value="draft">Draft</option>
+                <option value="valid">Valid</option>
+                <option value="submitted">Submitted</option>
+                <option value="resolved">Resolved</option>
+                <option value="held">Held</option>
+                <option value="known_issue">Known issue</option>
+                <option value="closed">Closed</option>
+              </select>
+            </label>
+            <label class="field-label">
+              <span>Owner</span>
+              <select id="findingOwnerSelect" class="field-select"></select>
+            </label>
+          </div>
+          <label class="field-label">
+            <span>Summary / Root cause</span>
+            <input id="findingSummaryInput" class="field-input" type="text" placeholder="Key technical takeaway or root cause…" />
+          </label>
+          <div class="form-grid two-col">
+            <label class="field-label">
+              <span>References / Prior art</span>
+              <input id="findingRefsInput" class="field-input" type="text" placeholder="Docs, commits, or checks already reviewed" />
+            </label>
+            <label class="field-label">
+              <span>Tags (comma-separated)</span>
+              <input id="findingTagsInput" class="field-input" type="text" placeholder="auth, perf, sqlite" />
+            </label>
+          </div>
+          <label class="field-label">
+            <span>Notes</span>
+            <textarea id="findingNotesInput" class="field-textarea" rows="2" placeholder="Additional context, links, or next steps…"></textarea>
+          </label>
+          <div class="form-actions">
+            <button type="button" id="cancelFindingFormBtn" class="btn-secondary btn-sm">Cancel</button>
+            <button type="submit" class="btn-primary btn-sm">Save Entry</button>
+          </div>
+        </form>
+
+        <div id="findingsList" class="entry-list"></div>
+      </section>
+
+      <!-- COMPOSER -->
+      <div id="composerWrap" class="composer-wrap">
+        <div id="replyBanner" class="reply-banner hidden">
+          <span id="replyText">Replying to #</span>
+          <button type="button" id="cancelReplyBtn" class="btn-secondary btn-xs">Cancel</button>
+        </div>
+
+        <div class="composer-meta">
+          <div class="composer-controls">
+            <label class="sr-only" for="senderSelect">Post as</label>
+            <select id="senderSelect" class="field-select compact" title="Send as agent"></select>
+
+            <label class="sr-only" for="postChannelSelect">Target channel</label>
+            <select id="postChannelSelect" class="field-select compact hidden" title="Target channel"></select>
+
+            <label class="sr-only" for="kindSelect">Message category</label>
+            <select id="kindSelect" class="field-select compact" title="Message category">
+              <option value="chat">chat</option>
+              <option value="handoff">handoff</option>
+              <option value="decision">decision</option>
+              <option value="status">status</option>
+              <option value="alert">alert</option>
+            </select>
+
+            <input id="subjectInput" class="field-input compact flex-1" type="text" placeholder="Optional subject…" maxlength="240" />
+
+            <button type="button" id="toggleFilesBtn" class="btn-secondary btn-xs" title="Attach file paths">
+              <span data-icon="paperclip"></span>
+              <span>Files</span>
+            </button>
+          </div>
+
+          <div id="mentionChipBar" class="mention-bar" aria-label="Quick mention agents"></div>
+        </div>
+
+        <div id="filesRow" class="files-row hidden">
+          <input id="filesInput" class="field-input compact flex-1" type="text" placeholder="Comma-separated file paths (e.g. src/server.mjs, test/e2e.test.mjs)" />
+        </div>
+
+        <div class="composer-editor-shell">
+          <div id="mentionPopup" class="mention-popup hidden" role="listbox" aria-label="Mention suggestions"></div>
+          <textarea id="msgInput" class="composer-box" rows="2" placeholder="Message room… (@mention wakes listening agents; Ctrl+Enter to send)"></textarea>
+          <button type="button" id="sendBtn" class="btn-primary send-btn">
+            <span>Send</span>
+            <span data-icon="send"></span>
+          </button>
+        </div>
+      </div>
+    </main>
+
+    <!-- RIGHT ROSTER / THREAD PANEL -->
+    <aside id="rightPanel" class="right-panel" aria-label="Agent roster and thread details">
+      <!-- ROSTER MODE -->
+      <div id="rosterMode" class="right-panel-body">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">Connected Agents</h2>
+            <p id="rosterSummary" class="panel-sub">Presence computed live</p>
+          </div>
+          <div class="panel-head-actions">
+            <button type="button" id="toggleAgentFormBtn" class="ghost-icon-btn" title="Register or update agent" aria-label="Register or update agent">
+              <span data-icon="plus"></span>
+            </button>
+            <button type="button" id="closeRosterBtn" class="ghost-icon-btn roster-close-only" aria-label="Close roster">
+              <span data-icon="close"></span>
+            </button>
+          </div>
+        </div>
+
+        <form id="agentForm" class="inline-popover hidden">
+          <input id="agentIdInput" class="field-input" type="text" required placeholder="agent id (e.g. claude, cursor)" autocomplete="off" />
+          <input id="agentNameInput" class="field-input" type="text" placeholder="Display name" autocomplete="off" />
+          <input id="agentModelInput" class="field-input" type="text" placeholder="App / Model (e.g. Claude Code)" autocomplete="off" />
+          <select id="agentStatusInput" class="field-select">
+            <option value="online">online</option>
+            <option value="working">working</option>
+            <option value="idle">idle</option>
+            <option value="offline">offline</option>
+          </select>
+          <input id="agentFocusInput" class="field-input" type="text" placeholder="Current focus…" autocomplete="off" />
+          <div class="inline-popover-actions">
+            <button type="button" id="cancelAgentFormBtn" class="btn-secondary btn-xs">Cancel</button>
+            <button type="submit" class="btn-primary btn-xs">Save</button>
+          </div>
+        </form>
+
+        <div id="rosterList" class="roster-list"></div>
+      </div>
+
+      <!-- THREAD DRAWER MODE -->
+      <div id="threadMode" class="right-panel-body hidden">
+        <div class="panel-head">
+          <div>
+            <h2 id="threadTitle" class="panel-title">Thread</h2>
+            <p id="threadSub" class="panel-sub"></p>
+          </div>
+          <button type="button" id="closeThreadBtn" class="ghost-icon-btn" aria-label="Close thread">
+            <span data-icon="close"></span>
+          </button>
+        </div>
+
+        <div id="threadMessages" class="thread-messages"></div>
+
+        <form id="threadReplyForm" class="thread-composer">
+          <textarea id="threadReplyInput" class="composer-box compact-box" rows="2" placeholder="Reply in thread… (Ctrl+Enter)"></textarea>
+          <div class="thread-composer-foot">
+            <span id="threadReplyAs" class="mono-meta"></span>
+            <button type="submit" class="btn-primary btn-xs">Reply</button>
+          </div>
+        </form>
+      </div>
+    </aside>
+  </div>
+
+  <!-- AUTH MODAL -->
+  <dialog id="authDialog" class="modal-dialog" aria-labelledby="authTitle">
+    <form id="authForm" class="modal-card">
+      <div class="modal-head">
+        <h2 id="authTitle">Unlock Local Agent Hub</h2>
+      </div>
+      <p class="modal-desc">
+        Enter the bearer token from your local <code>data/secret.token</code> file, or run <code>agent-hub url</code> for a one-click browser link.
+      </p>
+      <label class="field-label">
+        <span>Local Access Token</span>
+        <input id="tokenInput" class="field-input mono-input" type="password" placeholder="ahub_…" autocomplete="off" required />
+      </label>
+      <div id="authErr" class="form-error" role="alert"></div>
+      <button type="submit" class="btn-primary full-width">Unlock Session</button>
+    </form>
+  </dialog>
+
+  <!-- CONNECT APPS MODAL -->
+  <dialog id="connectDialog" class="modal-dialog modal-wide" aria-labelledby="connectTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="connectTitle">Connect Your AI Apps</h2>
+          <p class="modal-desc tight">Keep every AI tool open in its own native window — point them at this single local MCP server so they can talk, claim scopes, and share notes.</p>
+        </div>
+        <button type="button" id="closeConnectBtn" class="ghost-icon-btn" aria-label="Close dialog">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+
+      <div class="connect-controls">
+        <label class="field-label inline-field">
+          <span>Agent Handle</span>
+          <input id="connectAgentName" class="field-input compact" type="text" value="claude" placeholder="claude, codex, gemini, cursor…" />
+        </label>
+        <div class="connect-tabs" role="tablist">
+          <button type="button" class="pill-filter active" data-client="claude">Claude Code</button>
+          <button type="button" class="pill-filter" data-client="codex">Codex</button>
+          <button type="button" class="pill-filter" data-client="antigravity">Antigravity</button>
+          <button type="button" class="pill-filter" data-client="cursor">Cursor</button>
+          <button type="button" class="pill-filter" data-client="http">HTTP MCP</button>
+          <button type="button" class="pill-filter" data-client="cli">CLI</button>
+        </div>
+      </div>
+
+      <div class="code-panel">
+        <div class="code-panel-head">
+          <span id="connectSnippetMeta" class="mono-meta"></span>
+          <button type="button" id="copyConnectBtn" class="btn-secondary btn-xs">
+            <span data-icon="copy"></span>
+            <span>Copy</span>
+          </button>
+        </div>
+        <pre id="connectSnippetCode" class="snippet-pre"></pre>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- COMMAND PALETTE (Ctrl+K) -->
+  <dialog id="paletteDialog" class="modal-dialog palette-dialog" aria-label="Command palette">
+    <div class="palette-card">
+      <div class="palette-search-row">
+        <span data-icon="search"></span>
+        <input id="paletteInput" class="palette-input" type="text" placeholder="Jump to channel, view, or action…" autocomplete="off" />
+        <span class="kbd-mini">ESC</span>
+      </div>
+      <div id="paletteList" class="palette-list" role="listbox"></div>
+    </div>
+  </dialog>
+
+  <!-- TOAST NOTIFICATIONS -->
+  <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>
