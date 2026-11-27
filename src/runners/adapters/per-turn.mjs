@@ -64,9 +64,13 @@ export function buildCodexArgs(config, { resumeId = null, disableMcp = [], hubMc
   return args;
 }
 
-export function buildAgyArgs(config, prompt, { resumeId = null } = {}) {
+export function buildAgyArgs(config, prompt, { resumeId = null, allowHubMcp = false } = {}) {
   const args = ['-p', prompt.slice(-MAX_ARG_PROMPT), '--output-format', 'stream-json'];
   if (resumeId) args.push('--conversation', resumeId);
+  // Headless agy denies every MCP call it would have to ask about. Pre-approve this hub's own server only
+  // (written by Agent Hub into the agent's home as `agent-hub`), like Claude's --allowedTools mcp__agent-hub.
+  // Rule format and --settings key checked with agy 1.5.18: mcp(<server>/*) under permissions.allow.
+  if (allowHubMcp) args.push('--settings', JSON.stringify({ permissions: { allow: ['mcp(agent-hub/*)'] } }));
   // No yolo/auto for agy: headless mode cannot ask, so protected actions could not be stopped.
   args.push('--mode', AGY_MODE[config.approvalMode] || 'plan');
   if (config.model) args.push('--model', config.model);
@@ -139,8 +143,9 @@ function parseAgy(ev, emit, state) {
 }
 
 export class PerTurnSession extends EventEmitter {
-  constructor({ kind, config, command, cwd, env, resumeSessionId = null, codexMcp = {}, systemPrompt = '' }) {
+  constructor({ kind, config, command, cwd, env, resumeSessionId = null, codexMcp = {}, agyAllowHubMcp = false, systemPrompt = '' }) {
     super();
+    this.agyAllowHubMcp = agyAllowHubMcp; // pre-approve this hub's own MCP server (see buildAgyArgs)
     this.systemPrompt = systemPrompt;
     this.kind = kind; // 'codex' | 'antigravity'
     this.codexMcp = codexMcp; // { disableMcp: [], hubMcp: {command, args} | null }
@@ -171,7 +176,7 @@ export class PerTurnSession extends EventEmitter {
     const args =
       this.kind === 'codex'
         ? buildCodexArgs(this.config, { resumeId: this.sessionId, ...this.codexMcp })
-        : buildAgyArgs(this.config, text, { resumeId: this.sessionId });
+        : buildAgyArgs(this.config, text, { resumeId: this.sessionId, allowHubMcp: this.agyAllowHubMcp });
     const child = spawn(this.command.file, [...this.command.prefixArgs, ...args], {
       cwd: this.cwd,
       env: this.env,

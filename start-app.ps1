@@ -1,0 +1,124 @@
+<#
+.SYNOPSIS
+  Try the new Agent Hub app safely: it runs on a test port (18791) against a COPY of the live hub's data.
+
+.DESCRIPTION
+  The live hub (the old build on 127.0.0.1:18790, data in E:\bug-bounty-work\agent-hub\data) is not
+  stopped, restarted or written to. This script:
+    1. copies the live database with SQLite's online backup API (live file opened read-only), on the
+       first run or with -FreshCopy, plus hub.config.json with the bridge and webhook removed;
+    2. starts this build on the test port with that copy (bridge off, no webhook, its own token);
+    3. creates managed agents try-claude / try-codex / try-agy for the agent CLIs on PATH;
+    4. prints the sign-in link and opens it.
+  Nothing replaces the live hub or your agent apps until you do the cutover in docs/KURT-QUICKSTART.md.
+
+.EXAMPLE
+  .\start-app.ps1                 # start (or reuse) the test copy and open it
+  .\start-app.ps1 -FreshCopy      # stop it first, then re-copy the live data
+  .\start-app.ps1 -Stop           # stop the test copy and its managed agents
+  .\start-app.ps1 -Port 18795     # another test port
+#>
+param(
+  [int]$Port = 18791,
+  [switch]$FreshCopy,
+  [switch]$Stop,
+  [switch]$NoBrowser,
+  [switch]$NoAgents,
+  [string]$LiveDataDir = 'E:\bug-bounty-work\agent-hub\data',
+  [string]$DataDir = '',
+  [string]$WorkDir = ''
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $DataDir) { $DataDir = Join-Path $root 'data\live-copy' }
+if (-not $WorkDir) { $WorkDir = Join-Path $root 'data\try-work' }
+$DataDir = [System.IO.Path]::GetFullPath($DataDir)
+$LiveDataDir = [System.IO.Path]::GetFullPath($LiveDataDir)
+$baseUrl = "http://127.0.0.1:$Port"
+$server = Join-Path $root 'src\server.mjs'
+$cli = Join-Path $root 'cli.mjs'
+
+if ($Port -eq 18790) { throw 'Port 18790 is the live hub. Use a test port such as 18791.' }
+if ($DataDir.TrimEnd('\') -ieq $LiveDataDir.TrimEnd('\') -or $DataDir.StartsWith($LiveDataDir.TrimEnd('\') + '\', 'OrdinalIgnoreCase')) {
+  throw "The test data dir must be outside the live data dir ($LiveDataDir)."
+}
+$node = (Get-Command node -ErrorAction SilentlyContinue).Source
+if (-not $node) { throw 'Node.js 22.13 or newer is needed (node not found on PATH).' }
+$v = (& $node -p "process.versions.node").Trim().Split('.') | ForEach-Object { [int]$_ }
+if ($v[0] -lt 22 -or ($v[0] -eq 22 -and $v[1] -lt 13)) { throw "Node.js 22.13 or newer is needed (found $($v -join '.'))." }
+
+function Test-Health {
+  try { return [bool](Invoke-RestMethod -Uri "$baseUrl/health" -TimeoutSec 2).ok } catch { return $false }
+}
+
+# The test hub this script started: its PID file is in the test data dir, and its command line runs
+# THIS checkout's server.mjs. Anything else (the live hub included) is never touched.
+function Get-TestHubProcess {
+  $pidFile = Join-Path $DataDir 'hub.pid'
+  if (-not (Test-Path $pidFile)) { return $null }
+  $hubPid = [int]((Get-Content $pidFile -Raw).Trim())
+  $p = Get-CimInstance Win32_Process -Filter "ProcessId = $hubPid" -ErrorAction SilentlyContinue
+  if ($p -and $p.CommandLine -and $p.CommandLine.ToLower().Contains($server.ToLower())) { return $p }
+  return $null
+}
+
+function Stop-TestHub {
+  $p = Get-TestHubProcess
+  if (-not $p) { Write-Output "No test hub from $DataDir is running."; return }
+  # /T also ends the managed agents it started (Node's kill() would leave them running on Windows).
+  & taskkill.exe /PID $p.ProcessId /T /F | Out-Null
+  Remove-Item (Join-Path $DataDir 'hub.pid') -ErrorAction SilentlyContinue
+  Write-Output "Stopped the test hub (pid $($p.ProcessId)) and its managed agents. The live hub was not touched."
+}
+
+if ($Stop) { Stop-TestHub; return }
+
+$running = Test-Health
+if ($running -and -not (Get-TestHubProcess)) {
+  throw "Something else answers on $baseUrl. Pick another port with -Port."
+}
+if ($FreshCopy -and $running) { Stop-TestHub; $running = $false; Start-Sleep -Milliseconds 500 }
+
+if (-not $running) {
+  if ($FreshCopy -or -not (Test-Path (Join-Path $DataDir 'hub.sqlite'))) {
+    & $node --no-warnings (Join-Path $root 'scripts\try-app.mjs') snapshot --from $LiveDataDir --to $DataDir --port $Port
+    if ($LASTEXITCODE -ne 0) { throw 'Copying the live data failed (the live hub was not changed).' }
+  } else {
+    Write-Output "Using the existing test copy in $DataDir (add -FreshCopy for a new one)."
+  }
+  # Settings for the child only: this test port, the copy, its sanitized config, no bridge, no webhook.
+  # They are put back afterwards, so later commands in this terminal (start-hub.ps1 for the live hub
+  # reads AGENT_HUB_DATA_DIR and AGENT_HUB_PORT) do not pick up the test values.
+  $names = 'AGENT_HUB_HOST', 'AGENT_HUB_PORT', 'AGENT_HUB_DATA_DIR', 'AGENT_HUB_CONFIG', 'AGENT_HUB_BRIDGE', 'AGENT_HUB_WEBHOOK_URL', 'AGENT_HUB_WEBHOOK_SECRET', 'AGENT_HUB_TOKEN'
+  $saved = @{}
+  foreach ($n in $names) { $saved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process') }
+  try {
+    $env:AGENT_HUB_HOST = '127.0.0.1'
+    $env:AGENT_HUB_PORT = "$Port"
+    $env:AGENT_HUB_DATA_DIR = $DataDir
+    $env:AGENT_HUB_CONFIG = Join-Path $DataDir 'hub.config.json'
+    $env:AGENT_HUB_BRIDGE = '0'
+    foreach ($n in 'AGENT_HUB_WEBHOOK_URL', 'AGENT_HUB_WEBHOOK_SECRET', 'AGENT_HUB_TOKEN') { [Environment]::SetEnvironmentVariable($n, $null, 'Process') }
+    $log = Join-Path $DataDir 'hub.log'
+    Start-Process -FilePath $node -ArgumentList @('--no-warnings', "`"$server`"") -WorkingDirectory $root -WindowStyle Hidden `
+      -RedirectStandardOutput $log -RedirectStandardError (Join-Path $DataDir 'hub.err.log') | Out-Null
+  } finally {
+    foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $saved[$n], 'Process') }
+  }
+  $deadline = (Get-Date).AddSeconds(20)
+  while ((Get-Date) -lt $deadline -and -not (Test-Health)) { Start-Sleep -Milliseconds 200 }
+  if (-not (Test-Health)) { throw "The test hub did not start on $baseUrl. See $log and $(Join-Path $DataDir 'hub.err.log')." }
+}
+
+if (-not $NoAgents) {
+  & $node --no-warnings (Join-Path $root 'scripts\try-app.mjs') agents --url $baseUrl --data-dir $DataDir --work $WorkDir
+}
+$token = (Get-Content (Join-Path $DataDir 'secret.token') -Raw).Trim()
+$url = "$baseUrl/?token=$token"
+Write-Output ''
+Write-Output "TEST COPY running on $baseUrl (data: $DataDir)."
+Write-Output 'The live hub on 127.0.0.1:18790 and your agent apps are unchanged.'
+Write-Output "Open: $url"
+Write-Output "Stop: .\start-app.ps1 -Stop    Re-copy live data: .\start-app.ps1 -FreshCopy"
+Write-Output "MCP check: node scripts\harness-report.mjs --hub $baseUrl --data-dir `"$DataDir`""
+if (-not $NoBrowser) { Start-Process $url }

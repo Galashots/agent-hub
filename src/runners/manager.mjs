@@ -13,16 +13,20 @@ import { fileURLToPath } from 'node:url';
 import { nowIso } from '../config.mjs';
 import { ClaudeSession } from './adapters/claude.mjs';
 import { OpenAICompatSession } from './adapters/openai-compat.mjs';
-import { PerTurnSession, codexUnisolatableServers, codexUserMcpServers } from './adapters/per-turn.mjs';
+import { PerTurnSession } from './adapters/per-turn.mjs';
 import { buildChildEnv, resolveAgentCommand, resolveCommand } from './env.mjs';
 import { handleStatus, newInstanceUid, parseRoleMentions, suggestHandle } from './identity.mjs';
 import { protectedReason } from './protected.mjs';
 import { eligibleRecentFolders } from './recent-folders.mjs';
 import { PROVIDERS, describeProviders, normalizeAgentConfig, redactSecrets } from './schema.mjs';
 import { RunnerStore } from './store.mjs';
+import { homeOf, planUserMcp } from './user-mcp.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MCP_STDIO_PATH = path.resolve(__dirname, '..', '..', 'mcp-stdio.mjs');
+const MCP_NULL_PATH = path.resolve(__dirname, 'mcp-null.mjs');
+// Copied into a managed agy agent's own home folder so it behaves like the user's agy (no secrets in these).
+const AGY_HOME_FILES = ['.gitconfig', '.gemini/GEMINI.md', '.gemini/settings.json', '.gemini/antigravity-cli/settings.json'];
 const MAX_QUEUE = 10;
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_RUNS = 8;
@@ -82,7 +86,7 @@ export class RunnerManager {
   }
 
   #newState(config) {
-    return { config, session: null, sessionKey: '', queue: [], current: null, recentRuns: [], logs: [] };
+    return { config, session: null, sessionKey: '', queue: [], current: null, recentRuns: [], logs: [], inventory: null };
   }
 
   #broadcast(event, data) {
@@ -152,6 +156,13 @@ export class RunnerManager {
         process_alive: Boolean(st.session && st.session.alive && st.config.provider === 'claude'),
         session_id: session?.session_id || null,
         recent_logs: st.logs.slice(-8),
+        // Harness inventory from the provider's own startup report (Claude: init event), null until first run.
+        harness: st.inventory,
+        // Which of the user's own MCP servers this agent loads and which are switched off (set at session start).
+        // Names only: the raw entries (agyKeep) can hold the user's own tokens in env or args.
+        mcp: st.mcpPlan
+          ? (({ provider, inherit, loads, off, warnings, notes, home }) => ({ provider, inherit, loads, off, warnings, notes, home: home || null }))(st.mcpPlan)
+          : null,
       },
     };
   }
@@ -439,10 +450,11 @@ export class RunnerManager {
     const saved = this.store.getSession(c.uid);
     // The appended system prompt is frozen into a Claude session at its first request.
     const resumeId = saved && saved.provider === c.provider && saved.prompt_hash === promptHash ? saved.session_id : null;
-    const session = this.#createSession(c, { resumeId, systemPrompt });
+    const session = this.#createSession(c, { resumeId, systemPrompt, st });
     st.session = session;
     st.sessionKey = key;
-    session.on('session', ({ sessionId }) => {
+    session.on('session', ({ sessionId, inventory }) => {
+      if (inventory) st.inventory = inventory; // what the agent really loaded: tools, MCP servers, skills, plugins
       if (sessionId) this.store.setSession(c.uid, c.id, c.provider, sessionId, promptHash);
       if (st.current) st.current.session_id = sessionId;
     });
@@ -458,16 +470,11 @@ export class RunnerManager {
     session.on('exit', () => {
       if (st.session === session) st.session = null;
     });
-    if (c.provider === 'codex' && !c.inheritUserMcp) {
-      const leaky = codexUnisolatableServers(readCodexMcpNames(this.baseEnv));
-      if (leaky.length) {
-        st.logs.push({ at: nowIso(), stream: 'warning', text: `These Codex MCP servers cannot be switched off for this agent (name is not a bare TOML key) and will load: ${leaky.join(', ')}` });
-      }
-    }
+    for (const text of st.mcpPlan?.warnings || []) st.logs.push({ at: nowIso(), stream: 'warning', text });
     return session;
   }
 
-  #createSession(c, { resumeId, systemPrompt }) {
+  #createSession(c, { resumeId, systemPrompt, st = null }) {
     const dataDir = this.config.dataDir;
     const extraEnv = { ...(c.env || {}) };
     if (c.provider === 'claude') {
@@ -482,23 +489,58 @@ export class RunnerManager {
     // This hub's MCP server, bound to the managed agent's own id. No secrets: mcp-stdio reads the hub
     // token from the data dir (or, when there is no token file, from the child env set below).
     const hubMcp = { command: process.execPath, args: ['--no-warnings', MCP_STDIO_PATH, '--agent', c.id, '--url', this.getBaseUrl(), '--data-dir', dataDir] };
-    const wantsHubMcp = c.hubTools && (c.provider === 'claude' || c.provider === 'codex');
+    const wantsHubMcp = c.hubTools && ['claude', 'codex', 'antigravity'].includes(c.provider);
     if (wantsHubMcp && this.token && !fs.existsSync(this.config.tokenPath)) extraEnv.AGENT_HUB_TOKEN = this.token;
-    if (c.provider === 'claude' && c.hubTools) {
-      const dir = path.join(dataDir, 'runners', c.id);
-      fs.mkdirSync(dir, { recursive: true });
-      mcpConfigFile = path.join(dir, 'mcp.json');
-      const mcp = { mcpServers: { 'agent-hub': { type: 'stdio', ...hubMcp } } };
-      fs.writeFileSync(mcpConfigFile, `${JSON.stringify(mcp, null, 2)}\n`, 'utf8');
+    const cwd = c.cwd || this.config.rootDir;
+    // The user's own MCP servers. Off by default (inheritUserMcp: false). Turned on, every server loads
+    // except other Agent Hub entries: a managed agent connected to another hub would show up there under
+    // that entry's handle (the live hub's entry for Claude is `--agent claude`, for agy `--agent neon`).
+    // The decision is planUserMcp (shared with scripts/harness-report.mjs); this only writes the files.
+    const agyOwnHome = c.provider === 'antigravity' && !(c.env?.USERPROFILE || c.env?.HOME);
+    const plan = planUserMcp(c.provider, { inherit: c.inheritUserMcp, hubTools: c.hubTools, env: { ...this.baseEnv, ...(c.env || {}) }, cwd });
+    if (st) st.mcpPlan = plan;
+    if (plan.error) throw new Error(plan.error);
+    if (c.provider === 'claude') {
+      // A --mcp-config entry wins over a same-named user or local entry (checked with Claude Code 2.1.331,
+      // a decoy CLAUDE_CONFIG_DIR and a decoy hub), so each hub entry is replaced by a do-nothing server.
+      const servers = {};
+      if (c.hubTools) servers['agent-hub'] = { type: 'stdio', ...hubMcp };
+      for (const name of plan.claudeShadow) servers[name] = { type: 'stdio', command: process.execPath, args: ['--no-warnings', MCP_NULL_PATH, '--shadow', name] };
+      if (Object.keys(servers).length) {
+        const dir = path.join(dataDir, 'runners', c.id);
+        fs.mkdirSync(dir, { recursive: true });
+        mcpConfigFile = path.join(dir, 'mcp.json');
+        fs.writeFileSync(mcpConfigFile, `${JSON.stringify({ mcpServers: servers }, null, 2)}\n`, 'utf8');
+      }
     }
-    // Codex: switch the user's own MCP servers off unless asked (they may include another Agent Hub,
-    // which would then see this agent as one of its own), and add this hub's server instead.
-    let codexMcp = {};
-    if (c.provider === 'codex') {
-      codexMcp = { disableMcp: c.inheritUserMcp ? [] : readCodexMcpNames(this.baseEnv), hubMcp: c.hubTools ? hubMcp : null };
+    // Codex: `-c mcp_servers.<name>.enabled=false` for every user server (default) or for Agent Hub entries
+    // only (inherit), and this hub's server added as agent_hub_runner.
+    const codexMcp = c.provider === 'codex' ? { disableMcp: plan.codexDisable, hubMcp: c.hubTools ? hubMcp : null } : {};
+    // agy: always loads <home>/.gemini/antigravity/mcp_config.json and has no flag or setting to drop a
+    // server, so each agy agent runs with its own home folder holding a filtered copy. Sign-in is not
+    // affected (agy keeps it in the OS keyring); checked with agy 1.5.18 and a decoy home.
+    if (agyOwnHome) {
+      const home = path.join(dataDir, 'runners', c.id, 'home');
+      const realHome = homeOf(this.baseEnv);
+      for (const sub of ['antigravity', 'config']) {
+        fs.mkdirSync(path.join(home, '.gemini', sub), { recursive: true });
+        // This hub's own server, as this agent, next to the user's kept servers (never another hub).
+        const servers = { ...plan.agyKeep, ...(c.hubTools ? { 'agent-hub': { command: hubMcp.command, args: hubMcp.args } } : {}) };
+        fs.writeFileSync(path.join(home, '.gemini', sub, 'mcp_config.json'), `${JSON.stringify({ mcpServers: servers }, null, 2)}\n`, 'utf8');
+      }
+      for (const rel of AGY_HOME_FILES) {
+        const from = path.join(realHome, rel);
+        if (path.resolve(from) === path.resolve(home, rel) || !fs.existsSync(from)) continue;
+        fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true });
+        fs.copyFileSync(from, path.join(home, rel));
+      }
+      extraEnv.USERPROFILE = home;
+      extraEnv.HOME = home;
+      plan.home = home;
+    } else if (c.provider === 'antigravity') {
+      plan.warnings.push('env sets USERPROFILE/HOME, so agy loads the MCP servers listed in that folder as they are');
     }
     const env = buildChildEnv(extraEnv, this.baseEnv);
-    const cwd = c.cwd || this.config.rootDir;
     if (this.sessionFactory) {
       const s = this.sessionFactory(c.provider, { config: c, cwd, env, resumeSessionId: resumeId, systemPrompt, mcpConfigFile });
       if (s) return s;
@@ -516,7 +558,9 @@ export class RunnerManager {
     if (c.provider === 'claude') {
       return new ClaudeSession({ config: c, command, cwd, env, resumeSessionId: resumeId, systemPrompt, mcpConfigFile });
     }
-    return new PerTurnSession({ kind: c.provider, config: c, command, cwd, env, resumeSessionId: resumeId, codexMcp, systemPrompt });
+    // Only when Agent Hub wrote the agent's home itself: then `agent-hub` there is this hub, never another one.
+    const agyAllowHubMcp = agyOwnHome && Boolean(c.hubTools);
+    return new PerTurnSession({ kind: c.provider, config: c, command, cwd, env, resumeSessionId: resumeId, codexMcp, agyAllowHubMcp, systemPrompt });
   }
 
   #systemPrompt(c) {
@@ -526,7 +570,7 @@ export class RunnerManager {
       'Your final reply to each turn is posted to the room as one message from you, so write it for the room: lead with the answer or result.',
       'To hand work to another agent, @mention it in your reply (for example "@codex please review"). Do not @mention agents without a reason.',
     ];
-    if (c.hubTools && (c.provider === 'claude' || c.provider === 'codex')) {
+    if (c.hubTools && ['claude', 'codex', 'antigravity'].includes(c.provider)) {
       lines.push(
         'You have Agent Hub MCP tools: use hub_finding_search before repeating an investigation, hub_finding_log for durable decisions and findings, hub_claim/hub_release before editing shared files, and hub_read for older room history.',
       );
@@ -945,15 +989,6 @@ export class RunnerManager {
 function pickLeastBusy(pool) {
   // Idle first, then shortest queue; ties go to the earliest-created instance (stable order).
   return pool.slice().sort((a, b) => (a.current ? 1 : 0) - (b.current ? 1 : 0) || a.queue.length - b.queue.length)[0];
-}
-
-function readCodexMcpNames(env) {
-  const home = env.CODEX_HOME || path.join(env.USERPROFILE || env.HOME || '', '.codex');
-  try {
-    return codexUserMcpServers(fs.readFileSync(path.join(home, 'config.toml'), 'utf8'));
-  } catch {
-    return [];
-  }
 }
 
 function fmt(m, max) {

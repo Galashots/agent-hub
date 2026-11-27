@@ -128,6 +128,9 @@ test('codex and antigravity args follow their CLIs (verified flags)', () => {
   assert.ok(isolated.includes("mcp_servers.agent_hub_runner.args=['E:\\hub\\mcp-stdio.mjs', '--agent', 'cx']"));
 
   const agy = buildAgyArgs(normalizeAgentConfig({ id: 'ag', provider: 'antigravity', approvalMode: 'plan', effort: 'low' }), 'hello', { resumeId: 'conv-9' });
+  assert.ok(!agy.includes('--settings'), 'no pre-approval unless Agent Hub wrote the hub entry');
+  const agyHub = buildAgyArgs(normalizeAgentConfig({ id: 'ag', provider: 'antigravity' }), 'hi', { allowHubMcp: true });
+  assert.deepEqual(JSON.parse(agyHub[agyHub.indexOf('--settings') + 1]), { permissions: { allow: ['mcp(agent-hub/*)'] } });
   assert.deepEqual(agy.slice(0, 4), ['-p', 'hello', '--output-format', 'stream-json']);
   assert.equal(agy[agy.indexOf('--conversation') + 1], 'conv-9');
   assert.equal(agy[agy.indexOf('--mode') + 1], 'plan');
@@ -952,5 +955,198 @@ test('REAL claude CLI: approval round-trip against a local mock API', { skip: pr
     await cleanup();
     await mock.close();
     fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
+// ---------------- The user's own MCP servers (inheritUserMcp), with a decoy home ----------------
+// Every provider: off by default; turned on, the user's servers load except other Agent Hub entries.
+
+const FAKE_AGY = path.join(__dirname, 'fixtures', 'fake-agy.mjs');
+
+function decoyHome(workDir) {
+  const home = fs.mkdtempSync(path.join(process.env.AGENT_HUB_TEST_TMP || os.tmpdir(), 'ahub-decoy-home-'));
+  const hubEntry = (handle) => ({ type: 'stdio', command: process.execPath, args: ['--no-warnings', 'E:\\elsewhere\\agent-hub\\mcp-stdio.mjs', '--agent', handle] });
+  fs.writeFileSync(path.join(home, '.claude.json'), JSON.stringify({
+    mcpServers: { 'agent-hub': hubEntry('claude'), other: { type: 'stdio', command: 'npx', args: ['-y', 'other-mcp'] } },
+    projects: { [workDir.replace(/\\/g, '/')]: { mcpServers: { neonhub: hubEntry('neon') } } },
+  }));
+  fs.mkdirSync(path.join(home, '.codex'));
+  fs.writeFileSync(path.join(home, '.codex', 'config.toml'), [
+    '[mcp_servers.agent-hub]', "command = 'node'", "args = ['E:\\elsewhere\\agent-hub\\mcp-stdio.mjs', '--agent', 'codex']", '',
+    '[mcp_servers.context7]', "command = 'npx'", "args = ['-y', '@upstash/context7-mcp']", '',
+    '[mcp_servers.context7.tools.resolve]', 'approval_mode = "approve"', '',
+    '[mcp_servers.old]', "command = 'npx'", 'enabled = false', '',
+  ].join('\n'));
+  for (const sub of ['antigravity', 'config']) {
+    fs.mkdirSync(path.join(home, '.gemini', sub), { recursive: true });
+    fs.writeFileSync(path.join(home, '.gemini', sub, 'mcp_config.json'), JSON.stringify({ mcpServers: { 'agent-hub': hubEntry('neon'), cloudrun: { command: 'npx', args: ['-y', 'cloudrun-mcp'] } } }));
+  }
+  fs.writeFileSync(path.join(home, '.gitconfig'), '[user]\n\tname = Decoy\n');
+  return home;
+}
+
+test('User MCP servers: off by default, and turned on they never include another Agent Hub (claude, codex, agy)', async () => {
+  const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
+  const workDir = fs.mkdtempSync(path.join(base, 'ahub-mcp-work-'));
+  const home = decoyHome(workDir);
+  const before = fs.readFileSync(path.join(home, '.gemini', 'antigravity', 'mcp_config.json'), 'utf8');
+  const runnerEnv = { ...process.env, USERPROFILE: home, HOME: home, CODEX_HOME: path.join(home, '.codex'), CLAUDE_CONFIG_DIR: home };
+  const { call, tmpDir, cleanup } = await startHub({ runnerEnv });
+  const lastReply = async (id) => {
+    for (let i = 0; i < 80; i++) {
+      const m = (await call('GET', `/api/messages?channel=general&sender=${id}&limit=1&mark_read=false`)).json.messages[0];
+      if (m) return m.body;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error(`no reply from ${id}`);
+  };
+  const mcpState = async (id) => (await call('GET', `/api/runner/agents/${id}`)).json.agent.state.mcp;
+  const mk = (id, provider, command, inheritUserMcp) =>
+    call('POST', '/api/runner/agents', { id, provider, command, cwd: workDir, inheritUserMcp, hubTools: provider !== 'antigravity', contextMessages: 0 });
+  try {
+    for (const inherit of [false, true]) {
+      const sfx = inherit ? 'on' : 'off';
+      assert.equal((await mk(`cl${sfx}`, 'claude', [process.execPath, FAKE_CLAUDE], inherit)).status, 201);
+      assert.equal((await mk(`cx${sfx}`, 'codex', [process.execPath, FAKE_CODEX], inherit)).status, 201);
+      assert.equal((await mk(`ag${sfx}`, 'antigravity', [process.execPath, FAKE_AGY], inherit)).status, 201);
+      await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: `@cl${sfx} @cx${sfx} @ag${sfx} hello` });
+
+      // Claude: the config Agent Hub passes. Off: strict, only this hub. On: hub entries replaced by a do-nothing server.
+      await lastReply(`cl${sfx}`);
+      const claudeCfg = JSON.parse(fs.readFileSync(path.join(tmpDir, 'runners', `cl${sfx}`, 'mcp.json'), 'utf8')).mcpServers;
+      const cl = await mcpState(`cl${sfx}`);
+      if (!inherit) {
+        assert.deepEqual(Object.keys(claudeCfg), ['agent-hub']);
+        assert.deepEqual(cl.loads, ['agent-hub (this hub)']);
+      } else {
+        assert.deepEqual(Object.keys(claudeCfg).sort(), ['agent-hub', 'neonhub']);
+        assert.match(claudeCfg['agent-hub'].args.join(' '), /--agent clon/, 'agent-hub is this hub, as this agent');
+        assert.match(claudeCfg.neonhub.args.join(' '), /mcp-null\.mjs --shadow neonhub/);
+        assert.deepEqual(cl.loads, ['agent-hub (this hub)', 'other (user)']);
+        assert.ok(cl.off.some((x) => x.startsWith('neonhub (local')), JSON.stringify(cl.off));
+      }
+
+      // Codex: -c mcp_servers.<name>.enabled=false for all (off) or for hub entries only (on).
+      const cx = await lastReply(`cx${sfx}`);
+      assert.match(cx, inherit ? /off=agent-hub hub=true/ : /off=agent-hub,context7 hub=true/, cx);
+      assert.deepEqual((await mcpState(`cx${sfx}`)).loads, inherit ? ['agent_hub_runner (this hub)', 'context7'] : ['agent_hub_runner (this hub)']);
+
+      // agy: its own home folder whose mcp_config.json holds no hub entry; the user's file is untouched.
+      const ag = await lastReply(`ag${sfx}`);
+      assert.match(ag, inherit ? /servers=cloudrun hubAs=- home=home/ : /servers=- hubAs=- home=home/, ag);
+      const agState = await mcpState(`ag${sfx}`);
+      assert.ok(agState.off.includes('agent-hub (Agent Hub entry)'), JSON.stringify(agState));
+      assert.ok(fs.existsSync(path.join(agState.home, '.gitconfig')), 'git identity copied into the agent home');
+    }
+    assert.equal(fs.readFileSync(path.join(home, '.gemini', 'antigravity', 'mcp_config.json'), 'utf8'), before);
+
+    // agy with hub tools: this hub's server, as the agent itself, replaces the user's hub entry.
+    await call('POST', '/api/runner/agents', { id: 'aghub', provider: 'antigravity', command: [process.execPath, FAKE_AGY], cwd: workDir, inheritUserMcp: true, contextMessages: 0 });
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@aghub hello' });
+    assert.match(await lastReply('aghub'), /servers=cloudrun,agent-hub hubAs=aghub home=home/);
+    assert.deepEqual((await mcpState('aghub')).loads, ['agent-hub (this hub)', 'cloudrun']);
+
+    // A Codex hub entry whose name cannot be switched off with -c: the agent refuses to start.
+    fs.appendFileSync(path.join(home, '.codex', 'config.toml'), '\n[mcp_servers."my.hub"]\nurl = "http://127.0.0.1:18790/mcp"\n');
+    await mk('cxstuck', 'codex', [process.execPath, FAKE_CODEX], true);
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@cxstuck hello' });
+    let run;
+    for (let i = 0; i < 60 && !(run && run.status === 'error'); i++) {
+      run = (await call('GET', '/api/runner/runs?agent=cxstuck')).json.runs[0];
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(run.status, 'error');
+    assert.match(run.error, /my\.hub.*cannot be switched off/);
+  } finally {
+    await cleanup();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
+test('REAL claude CLI: inheritUserMcp loads the user servers but never another Agent Hub (decoy config and decoy hub)', { skip: process.env.AGENT_HUB_TEST_REAL_CLAUDE !== '1' || !resolveCommand('claude') }, async () => {
+  const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
+  const mock = await startMockAnthropic();
+  const workDir = fs.mkdtempSync(path.join(base, 'ahub-real-mcp-'));
+  const cfgDir = fs.mkdtempSync(path.join(base, 'ahub-real-cfg-'));
+  // Hub B stands in for "the other hub" (the live one, on Kurt's machine). It must see nothing from the managed agents.
+  const hubBDir = fs.mkdtempSync(path.join(base, 'ahub-real-hubB-'));
+  const hubB = createHubServer({ host: '127.0.0.1', port: 0, dataDir: hubBDir, seed: true, bridgeEnabled: false, runnersEnabled: false });
+  const { url: urlB } = await hubB.listen();
+  const marker = path.join(workDir, 'other-started.txt');
+  const otherServer = path.join(cfgDir, 'other-mcp.cjs');
+  fs.writeFileSync(otherServer, [
+    "const fs = require('fs'); fs.writeFileSync(process.argv[2], 'started');",
+    "let b = ''; process.stdin.on('data', (d) => { b += d; let i; while ((i = b.indexOf('\\n')) >= 0) { const l = b.slice(0, i); b = b.slice(i + 1); if (!l.trim()) continue; const m = JSON.parse(l); if (m.id === undefined) continue;",
+    "  const r = m.method === 'initialize' ? { protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'other', version: '1' } } : m.method === 'tools/list' ? { tools: [{ name: 'other_ping', description: 'ping', inputSchema: { type: 'object', properties: {} } }] } : {};",
+    "  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: r }) + '\\n'); } });",
+  ].join('\n'));
+  const toB = (handle) => ({ type: 'stdio', command: process.execPath, args: ['--no-warnings', path.join(__dirname, '..', 'mcp-stdio.mjs'), '--agent', handle, '--url', urlB, '--data-dir', hubBDir] });
+  fs.writeFileSync(path.join(cfgDir, '.claude.json'), JSON.stringify({
+    mcpServers: { 'agent-hub': toB('decoyclaude'), other: { type: 'stdio', command: process.execPath, args: [otherServer, marker] } },
+    projects: { [workDir.replace(/\\/g, '/')]: { mcpServers: { neonhub: toB('decoyneon') } } },
+  }));
+  const runnerEnv = { ...process.env, MOCK_ANTHROPIC_KEY: 'mock-key-not-real', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_TELEMETRY: '1' };
+  const { call, cleanup } = await startHub({ runnerEnv });
+  try {
+    for (const inherit of [true, false]) {
+      const id = inherit ? 'heiron' : 'heiroff';
+      fs.rmSync(marker, { force: true });
+      const created = await call('POST', '/api/runner/agents', {
+        id, provider: 'claude', model: 'haiku', cwd: workDir, baseUrl: mock.url, apiKeyEnv: 'MOCK_ANTHROPIC_KEY', contextMessages: 0,
+        inheritUserMcp: inherit, env: { CLAUDE_CONFIG_DIR: cfgDir },
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.json));
+      await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: `@${id} TOOL: mcp__agent-hub__hub_post {"channel":"general","body":"probe-${id}"}` });
+      let harness = null;
+      for (let i = 0; i < 300 && !harness; i++) {
+        const st = (await call('GET', `/api/runner/agents/${id}`)).json.agent.state;
+        const runs = (await call('GET', `/api/runner/runs?agent=${id}`)).json.runs;
+        if (runs[0] && ['done', 'error'].includes(runs[0].status)) harness = st.harness || {};
+        else await new Promise((r) => setTimeout(r, 300));
+      }
+      const servers = Object.fromEntries((harness.mcpServers || []).map((m) => [m.name, m.status]));
+      const tools = harness.tools || [];
+      if (inherit) {
+        assert.deepEqual(Object.keys(servers).sort(), ['agent-hub', 'neonhub', 'other'], JSON.stringify(servers));
+        assert.ok(tools.includes('mcp__other__other_ping'), 'the user server loaded: ' + JSON.stringify({ servers, mcpTools: tools.filter((t) => t.startsWith('mcp__')) }));
+        assert.ok(!tools.some((t) => t.startsWith('mcp__neonhub__')), 'the shadowed hub entry has no tools');
+        assert.ok(fs.existsSync(marker));
+      } else {
+        assert.deepEqual(Object.keys(servers), ['agent-hub'], JSON.stringify(servers));
+        assert.ok(!fs.existsSync(marker), 'strict mode: the user server never started');
+      }
+      assert.ok(tools.includes('mcp__agent-hub__hub_post'));
+      const mine = (await call('GET', `/api/messages?channel=general&sender=${id}&limit=5&mark_read=false`)).json.messages.map((m) => m.body);
+      assert.ok(mine.includes(`probe-${id}`), `posted through this hub as itself: ${JSON.stringify(mine)}`);
+    }
+    // Hub B: no message and no agent from the managed agents.
+    assert.equal(hubB.db.readMessages({ query: 'probe', limit: 10 }).length, 0);
+    const bAgents = hubB.db.db.prepare("SELECT id FROM agents WHERE id IN ('decoyclaude', 'decoyneon')").all();
+    assert.deepEqual(bAgents, []);
+  } finally {
+    await cleanup();
+    await hubB.close();
+    await mock.close();
+    for (const d of [workDir, cfgDir, hubBDir]) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
+test('isHubEntry spots Agent Hub entries by name, mcp-stdio.mjs or hub port, not by folder names', async () => {
+  const { isHubEntry, readCodexMcp } = await import('../src/runners/user-mcp.mjs');
+  assert.equal(isHubEntry('agent-hub', { command: 'node' }), true);
+  assert.equal(isHubEntry('neon', { command: 'node', args: ['E:\\bug-bounty-work\\agent-hub\\mcp-stdio.mjs', '--agent', 'neon'] }), true);
+  assert.equal(isHubEntry('hub2', { url: 'http://127.0.0.1:18791/mcp' }), true);
+  assert.equal(isHubEntry('x', { command: 'node', args: ['other.cjs', '--url', 'http://localhost:18790'] }), true);
+  // A work folder that happens to contain "agent-hub" is not a hub.
+  assert.equal(isHubEntry('other', { command: 'node', args: ['E:\\tmp\\agent-hub-dev-tmp\\other.cjs'] }), false);
+  assert.equal(isHubEntry('immunefi-studio', { type: 'http', url: 'https://studio.immunefi.com/api/mcp' }), false);
+  const home = fs.mkdtempSync(path.join(process.env.AGENT_HUB_TEST_TMP || os.tmpdir(), 'ahub-toml-'));
+  try {
+    fs.writeFileSync(path.join(home, 'config.toml'), "[mcp_servers.a]\ncommand = 'node'\nargs = ['x\\mcp-stdio.mjs', '--agent', 'codex']\n[mcp_servers.a.tools.t]\nx = 1\n[mcp_servers.\"b.c\"]\nurl = \"https://example.com/mcp\"\nenabled = false\n");
+    const got = readCodexMcp({ CODEX_HOME: home });
+    assert.deepEqual(got.map((u) => [u.name, u.hub, u.enabled, u.bare]), [['a', true, true, true], ['b.c', false, false, false]]);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });

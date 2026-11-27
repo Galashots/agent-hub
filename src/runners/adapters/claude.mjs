@@ -238,7 +238,24 @@ export class ClaudeSession extends EventEmitter {
       case 'system':
         if (ev.subtype === 'init') {
           this.sessionId = ev.session_id || this.sessionId;
-          this.emit('session', { sessionId: this.sessionId, model: ev.model || '', tools: ev.tools || [] });
+          this.emit('session', {
+            sessionId: this.sessionId,
+            model: ev.model || '',
+            tools: ev.tools || [],
+            inventory: {
+              version: ev.claude_code_version || '',
+              model: ev.model || '',
+              cwd: ev.cwd || '',
+              permissionMode: ev.permissionMode || '',
+              tools: ev.tools || [],
+              mcpServers: (ev.mcp_servers || []).map((m) => ({ name: m.name, status: m.status })),
+              skills: ev.skills || [],
+              plugins: (ev.plugins || []).map((p) => p.name || p),
+              agents: ev.agents || [],
+              memory: ev.memory_paths || null,
+              at: new Date().toISOString(),
+            },
+          });
         }
         return;
       case 'stream_event': {

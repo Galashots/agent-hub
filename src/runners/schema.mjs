@@ -45,7 +45,7 @@ export const PROVIDERS = {
     interactiveApprovals: false,
     defaultRole: 'agy',
     notes:
-      'One `agy -p --output-format stream-json` process per turn, resumed with --conversation. Run `agy models` for model ids. Headless mode cannot ask for approvals. Caution: agy always starts the MCP servers in your Antigravity config (there is no per-run override yet); if one of them is another Agent Hub, that hub sees this agent connect.',
+      'One `agy -p --output-format stream-json` process per turn, resumed with --conversation. Run `agy models` for model ids. Headless mode cannot ask for approvals. agy always starts the MCP servers listed in its home folder, so each agy agent gets its own home (in the hub data folder) with a filtered list: this hub only by default, or your own servers minus any Agent Hub entry. History and knowledge stay with that agent; sign-in is shared (OS keyring).',
   },
   'openai-compat': {
     id: 'openai-compat',

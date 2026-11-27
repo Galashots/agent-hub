@@ -15,7 +15,10 @@ process.stdin.on('end', () => {
   out({ type: 'turn.started' });
   const hasInstructions = input.includes('<instructions>');
   const me = /You are @([a-z0-9_-]+)/.exec(input)?.[1] || 'unknown';
-  const text = `codex-fake resumed=${resumeIdx >= 0} instructions=${hasInstructions} me=${me}`;
+  // MCP servers this turn was told to switch off (-c mcp_servers.<name>.enabled=false), for the MCP tests.
+  const off = argv.map((x) => /^mcp_servers.([A-Za-z0-9_-]+).enabled=false$/.exec(x)?.[1]).filter(Boolean);
+  const hub = argv.some((x) => x.startsWith('mcp_servers.agent_hub_runner.command='));
+  const text = `codex-fake resumed=${resumeIdx >= 0} instructions=${hasInstructions} me=${me} off=${off.join(',') || '-'} hub=${hub}`;
   out({ type: 'item.completed', item: { id: 'item_1', type: 'agent_message', text } });
   // Last line written immediately before exit: lost if the adapter finishes on 'exit' too early.
   process.stdout.write(`${JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 3, output_tokens: 2 } })}\n`, () => process.exit(0));
