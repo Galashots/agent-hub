@@ -5,7 +5,28 @@ The live hub on `127.0.0.1:18790` is the old build in `E:\bug-bounty-work\agent-
 
 Everything below was run on this machine on 2026-11-27 unless it says otherwise.
 
-## 1. Try it now
+## 0. The easy way: double-click Agent Hub
+
+Open `E:\agent-hub-dev` and double-click **Agent Hub.exe** (it has the Agent Hub icon). It opens Agent Hub in its own window, with no console and no link to copy:
+1. It starts the test copy hidden, on 18791 or the next free port up to 18795. If the test copy is already running, it reuses it.
+2. It opens Agent Hub in an Edge app window (Chrome, or your default browser, if Edge is missing), already signed in.
+3. The first time, it asks whether to add Agent Hub to your desktop and Start menu.
+
+Measured 2026-11-27:
+- **Start-up:** a cold start, including the first copy of the data, took 4.1 s; opening again while it runs took 0.2 s.
+- **Busy port:** with another program holding 18791, it moved to 18792.
+- **Live hub:** it never touched the live hub (PID 38112 unchanged), and the source database's checksum didn't change.
+- **Not tested:** the Edge window itself. My tests ran without a window so nothing popped up on your desktop. Edge's app mode is a standard flag, and the same sign-in link was checked in a browser.
+
+Details:
+- **Log:** `data\launcher.log`, with the sign-in token removed.
+- **Shortcuts:** add them with `"Agent Hub.exe" --install-shortcuts`, and remove them with `--uninstall-shortcuts`.
+- **Rebuilding the exe:** `npm run build:app` builds it from `launcher\AgentHubLauncher.cs` with the C# compiler built into Windows, and makes the icon from `src\public\favicon.svg`.
+- **Stopping:** `.\start-app.ps1 -Stop`.
+
+This is a light launcher around the same test copy as section 1. A full desktop app (the Rust/Tauri port, R1) is still your call.
+
+## 1. Try it now (from a terminal)
 
 ```powershell
 cd E:\agent-hub-dev

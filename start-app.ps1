@@ -72,7 +72,19 @@ function Stop-TestHub {
   Write-Output "Stopped the test hub (pid $($p.ProcessId)) and its managed agents. The live hub was not touched."
 }
 
-if ($Stop) { Stop-TestHub; return }
+if ($Stop) { Stop-TestHub; Remove-Item (Join-Path $DataDir 'app.port') -ErrorAction SilentlyContinue; return }
+
+# One server per data folder: if this copy already runs (on any port), reuse that port. The launcher
+# (Agent Hub.exe) may have moved it off 18791 when another program held that port.
+$portFile = Join-Path $DataDir 'app.port'
+if ((Get-TestHubProcess) -and (Test-Path $portFile)) {
+  $runningPort = [int]((Get-Content $portFile -Raw).Trim())
+  if ($runningPort -and $runningPort -ne $Port) {
+    if ($PSBoundParameters.ContainsKey('Port')) { throw "This test copy already runs on port $runningPort. Stop it first (-Stop) to use port $Port." }
+    $Port = $runningPort
+    $baseUrl = "http://127.0.0.1:$Port"
+  }
+}
 
 $running = Test-Health
 if ($running -and -not (Get-TestHubProcess)) {
@@ -113,6 +125,7 @@ if (-not $running) {
   $deadline = (Get-Date).AddSeconds(20)
   while ((Get-Date) -lt $deadline -and -not (Test-Health)) { Start-Sleep -Milliseconds 200 }
   if (-not (Test-Health)) { throw "The test hub did not start on $baseUrl. See $log and $errLog." }
+  Set-Content -Path $portFile -Value $Port -NoNewline
 }
 
 if (-not $NoAgents) {

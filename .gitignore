@@ -22,3 +22,6 @@ Thumbs.db
 node_modules/
 coverage/
 *.log
+
+# Built locally by `npm run build:app` (Windows launcher)
+Agent Hub.exe

@@ -369,6 +369,13 @@ Phase 2:
 
 ## 7. Packaging and one-command setup
 
+**Double-click app for Windows (Kurt #645) [MVP].** `Agent Hub.exe` is a 120 KB launcher with the Agent Hub icon and no console window. It is built by `npm run build:app` with the C# compiler that ships with Windows (.NET Framework `csc.exe`), with no new dependencies, and its icon is drawn from `src/public/favicon.svg` by `scripts/build-icons.mjs`. What it does:
+- runs `start-app.ps1` hidden (on 18791, or the next free port up to 18795), or reuses the copy that's already running;
+- opens Agent Hub in an Edge `--app=` window (Chrome, or the default browser, as fallbacks), already signed in;
+- offers Desktop and Start menu shortcuts once.
+
+`start-app.ps1` records the port in `app.port` and refuses a second server on the same data folder. Until the cutover, the exe runs only the test copy. This is not the R1 Tauri port, which stays Kurt's decision; on macOS and Linux, use the CLI.
+
 Today [MVP]:
 
 ```
