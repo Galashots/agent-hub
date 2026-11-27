@@ -227,7 +227,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
       <div class="msg-content">
         ${replyQuote}
         ${
-          grouped && !m.subject && !kindBadge && !chBadge && !pinnedBadge
+          grouped && !m.subject && !kindBadge && !chBadge && !pinnedBadge && !m.edited_at // edited rows keep their indicator
             ? ''
             : `<div class="msg-head">
                  ${senderIdentity(m.sender, state)}

@@ -788,6 +788,43 @@ test('Server matches the preview: disabled or elsewhere-listening agents get an 
   }
 });
 
+test('A reclaimed handle never inherits its predecessor notifications (direct or broadcast), across a restart', async () => {
+  const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
+  const dataDir = fs.mkdtempSync(path.join(base, 'ahub-heir-'));
+  const make = () => createHubServer({ host: '127.0.0.1', port: 0, dataDir, token: TOKEN, seed: true, bridgeEnabled: false, runnerApiAdmin: true });
+  const client = (url) => async (method, p, body) => {
+    const res = await fetch(`${url}${p}`, { method, headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    return { status: res.status, json: await res.json().catch(() => ({})) };
+  };
+  const cfg = { id: 'heir', provider: 'claude', command: [process.execPath, FAKE_CLAUDE], hubTools: false, enabled: false };
+  let hub = make();
+  let call = client((await hub.listen()).url);
+  const backlog = async () => (await call('GET', '/api/wait?agent=heir&since_seq=0&timeout=1')).json.messages.map((m) => m.body);
+  try {
+    assert.equal((await call('POST', '/api/runner/agents', cfg)).status, 201);
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: 'direct for @heir' });
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: 'broadcast to @all' });
+    assert.deepEqual((await backlog()).sort(), ['broadcast to @all', 'direct for @heir'], 'precondition: the first heir has both');
+
+    assert.equal((await call('DELETE', '/api/runner/agents/heir')).status, 200);
+    assert.equal((await call('POST', '/api/runner/agents', { ...cfg, reclaim: true })).status, 201);
+    assert.deepEqual(await backlog(), [], 'replacement inherits neither the direct mention nor the broadcast');
+    assert.equal((await call('GET', '/api/overview?agent=heir')).json.unread_mentions_count, 0, 'unread count starts at zero');
+
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: 'new for @heir' });
+    assert.equal((await call('GET', '/api/overview?agent=heir')).json.unread_mentions_count, 1, 'only its own new mention is unread');
+    assert.deepEqual(await backlog(), ['new for @heir'], 'its own new mention arrives');
+
+    await hub.close();
+    hub = make();
+    call = client((await hub.listen()).url);
+    assert.deepEqual(await backlog(), ['new for @heir'], 'still true after a restart');
+  } finally {
+    await hub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
 test('Restart: a never-started request can be retried once; an interrupted one needs confirmation', async () => {
   const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
   const dataDir = fs.mkdtempSync(path.join(base, 'ahub-restart-'));

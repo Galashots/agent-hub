@@ -132,3 +132,18 @@ test('recent folders: a failed check keeps the history untouched', async () => {
   await refreshRecentFolders();
   assert.equal(serverError.store.get('ahub_recent_working_folders'), saved, 'an HTTP error is a failed check too');
 });
+
+test('grouped room messages keep the edited indicator', async () => {
+  const { renderMessageHtml } = await import('../src/public/assets/views.js');
+  const state = { agents: [{ id: 'human', metadata: {} }], channel: 'general', publicConfig: { defaultHuman: 'human' }, threadData: null, currentSender: 'human' };
+  const msg = {
+    seq: 7, channel: 'general', sender: 'human', to: [], mentions: [], reply_to: null, reply_count: 0, kind: 'chat', subject: '',
+    body: 'second line in a group', files: [], meta: {}, pinned: false, reactions: {}, created_at: '2026-11-27T10:00:00Z',
+    edited_at: '2026-11-27T10:05:00Z', delivered_to: [{ agent: 'codex', at: '2026-11-27T10:00:00Z', origin: 'send' }],
+  };
+  const grouped = renderMessageHtml(msg, state, { grouped: true });
+  assert.match(grouped, /msg-edited-detail/, 'the disclosure survives grouping');
+  assert.match(grouped, /notified @codex \(mention removed in edit\)/);
+  const plainGrouped = renderMessageHtml({ ...msg, edited_at: null }, state, { grouped: true });
+  assert.doesNotMatch(plainGrouped, /msg-head/, 'unedited grouped rows stay compact');
+});

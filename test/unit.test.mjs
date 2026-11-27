@@ -223,3 +223,38 @@ test('HubDB: original delivery is immutable across edits; old databases are upgr
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
+
+test('HubDB upgrade: old rows get text-only mentions after their original delivery is preserved (idempotent)', () => {
+  const dir = fs.mkdtempSync(path.join(process.env.AGENT_HUB_TEST_TMP || os.tmpdir(), 'ahub-mentions-text-'));
+  const dbPath = path.join(dir, 'hub.sqlite');
+  try {
+    let db = new HubDB(dbPath);
+    db.upsertAgent({ id: 'bob' });
+    db.upsertAgent({ id: 'carol' });
+    const toOnly = db.postMessage({ sender: 'human', body: 'no mention in this text', to: ['bob'] });
+    const mixed = db.postMessage({ sender: 'human', body: 'hey @carol', to: ['bob'] });
+    // Simulate rows written by the old code: To recipients folded into `mentions`, and no upgrade marker.
+    db.db.prepare("UPDATE messages SET mentions_json = '[\"bob\"]' WHERE seq = ?").run(toOnly.seq);
+    db.db.prepare("UPDATE messages SET mentions_json = '[\"carol\",\"bob\"]' WHERE seq = ?").run(mixed.seq);
+    db.db.exec("DELETE FROM hub_meta WHERE key = 'mentions_text_v1'");
+    const deliveriesBefore = JSON.stringify(db.db.prepare('SELECT * FROM message_deliveries ORDER BY seq, agent_id').all());
+    db.close();
+
+    db = new HubDB(dbPath);
+    const a = db.getMessage(toOnly.seq);
+    assert.deepEqual(a.mentions, [], 'a To-only message mentions nobody in its text');
+    assert.deepEqual(a.to, ['bob']);
+    assert.deepEqual(db.getMessage(mixed.seq).mentions, ['carol']);
+    assert.ok(db.readMessages({ mentions_for: 'bob' }).some((m) => m.seq === toOnly.seq), 'To recipient still finds it');
+    assert.ok(db.readMessages({ delivered_for: 'bob' }).some((m) => m.seq === toOnly.seq), 'original delivery intact');
+    assert.equal(JSON.stringify(db.db.prepare('SELECT * FROM message_deliveries ORDER BY seq, agent_id').all()), deliveriesBefore, 'deliveries untouched');
+    const after = JSON.stringify(db.db.prepare('SELECT seq, mentions_json, meta_json FROM messages ORDER BY seq').all());
+    db.close();
+
+    db = new HubDB(dbPath);
+    assert.equal(JSON.stringify(db.db.prepare('SELECT seq, mentions_json, meta_json FROM messages ORDER BY seq').all()), after, 'second open changes nothing');
+    db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});

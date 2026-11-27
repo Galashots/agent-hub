@@ -310,6 +310,28 @@ export class HubDB {
       );
     `);
     this.migrateDeliveries();
+    this.migrateMentionsText();
+  }
+
+  /**
+   * One-time step after migrateDeliveries (which has already preserved each message's original audience):
+   * before this version `mentions` also listed explicit To recipients, so old rows could show a mention the
+   * text does not contain. Re-derive `mentions` and the search index from the text for every old row. The
+   * To list and the delivery rows are untouched; nothing is sent anywhere. Idempotent via its own marker.
+   */
+  migrateMentionsText() {
+    if (this.db.prepare("SELECT 1 FROM hub_meta WHERE key = 'mentions_text_v1'").get()) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const ctx = this.mentionParseContext();
+      const rows = this.db.prepare('SELECT * FROM messages WHERE deleted_at IS NULL').all();
+      for (const row of rows) this.reindexCurrentMentions(row, ctx);
+      this.db.prepare("INSERT INTO hub_meta (key, value) VALUES ('mentions_text_v1', ?)").run(nowIso());
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   /**
@@ -339,6 +361,13 @@ export class HubDB {
     }
   }
 
+  /** The instance uid currently bound to a handle ('' for external participants or unknown handles). */
+  currentInstanceUid(handle) {
+    const row = this.db.prepare('SELECT metadata_json FROM agents WHERE id = ?').get(handle);
+    const uid = safeJsonParse(row?.metadata_json, {})?.instance_uid;
+    return uid ? String(uid) : '';
+  }
+
   mentionParseContext() {
     return {
       aliases: this.aliases,
@@ -352,9 +381,9 @@ export class HubDB {
    * sender exclusion, code spans ignored) and rewrite its current-mention metadata and search index.
    * The explicit To list stays as sent and stays in the index. Original deliveries are not touched.
    */
-  reindexCurrentMentions(row) {
+  reindexCurrentMentions(row, ctx = null) {
     const to = safeJsonParse(row.to_agents_json, []);
-    const { mentions, mentionAll, unresolved } = extractMentions(`${row.subject || ''}\n${row.body || ''}`, [], this.mentionParseContext());
+    const { mentions, mentionAll, unresolved } = extractMentions(`${row.subject || ''}\n${row.body || ''}`, [], ctx || this.mentionParseContext());
     const current = mentions.filter((m) => m !== row.sender);
     const meta = safeJsonParse(row.meta_json, {});
     if (mentionAll) meta.mention_all = true;
@@ -903,12 +932,22 @@ export class HubDB {
       params.push(Number(reply_to), Number(reply_to));
     }
     if (delivered_for) {
-      // Original delivery (notifications, waits, unread counts). '*' only exists on reconstructed old rows.
+      // Original delivery (notifications, waits, unread counts), matched on identity = (handle, instance uid):
+      // - a managed instance sees only rows stamped with its own uid, so a new participant under a reused or
+      //   reclaimed handle never inherits its predecessor's notifications (direct or broadcast);
+      // - a participant without a uid (external) sees rows recorded without one, plus reconstructed
+      //   pre-upgrade '*' broadcasts. Rows stamped for a managed instance never leak to a later external.
       const target = normalizeAgent(delivered_for, this.aliases);
-      conds.push(
-        "EXISTS (SELECT 1 FROM message_deliveries md WHERE md.seq = m.seq AND (md.agent_id = ? OR md.agent_id = '*'))",
-      );
-      params.push(target);
+      const uid = this.currentInstanceUid(target);
+      if (uid) {
+        conds.push('EXISTS (SELECT 1 FROM message_deliveries md WHERE md.seq = m.seq AND md.agent_id = ? AND md.instance_uid = ?)');
+        params.push(target, uid);
+      } else {
+        conds.push(
+          "EXISTS (SELECT 1 FROM message_deliveries md WHERE md.seq = m.seq AND ((md.agent_id = ? AND md.instance_uid = '') OR md.agent_id = '*'))",
+        );
+        params.push(target);
+      }
     }
     if (mentions_for) {
       const target = normalizeAgent(mentions_for, this.aliases);
