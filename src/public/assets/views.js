@@ -262,6 +262,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
           .join('')}
         <button type="button" class="msg-act-btn" data-reply-seq="${m.seq}" data-reply-sender="${escHtml(m.sender)}" title="Reply">${iconSvg('reply')}</button>
         <button type="button" class="msg-act-btn" data-open-thread="${m.seq}" title="Open thread">Thread</button>
+        <button type="button" class="msg-act-btn" data-remember-seq="${m.seq}" title="Remember: save as a memory note">Remember</button>
         <button type="button" class="msg-act-btn" data-pin-seq="${m.seq}" data-pinned="${m.pinned ? 'true' : 'false'}" title="${m.pinned ? 'Unpin' : 'Pin'}">${iconSvg('pin')}</button>
         <button type="button" class="msg-act-btn" data-start-edit="${m.seq}" title="Edit">${iconSvg('edit')}</button>
         <button type="button" class="msg-act-btn danger" data-delete-seq="${m.seq}" title="Delete">${iconSvg('trash')}</button>
@@ -277,6 +278,7 @@ function renderRunMeta(meta) {
   if (meta.approvals) parts.push(`${meta.approvals} ${meta.approvals === 1 ? 'approval' : 'approvals'}`);
   if (meta.duration_ms) parts.push(`${(meta.duration_ms / 1000).toFixed(1)}s`);
   if (meta.cost_usd >= 0.0001) parts.push(`$${Number(meta.cost_usd).toFixed(meta.cost_usd < 0.01 ? 4 : 2)}`);
+  if (meta.memory_used) parts.push(`${meta.memory_used} memory ${meta.memory_used === 1 ? 'note' : 'notes'}`);
   const title = tools.map((t) => `${t.status === 'error' ? 'x' : 'ok'} ${t.name} ${t.summary || ''}`).join('\n');
   return `<div class="run-meta mono-meta" title="${escHtml(title)}">${escHtml(parts.filter(Boolean).join(' · '))}</div>`;
 }

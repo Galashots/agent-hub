@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { looksLikeSecret } from './runners/schema.mjs';
 import {
   DEFAULT_ALIASES,
   deterministicAgentColor,
@@ -33,6 +34,14 @@ export function buildSafeFtsQuery(input) {
     .slice(0, 12);
   if (tokens.length === 0) return '';
   return tokens.map((t) => `"${t}"*`).join(' AND ');
+}
+
+function safeJson(s, dflt) {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return dflt;
+  }
 }
 
 /** An error the HTTP layer answers with this status (409 archived, 400 bad name…). */
@@ -316,6 +325,7 @@ export class HubDB {
         value TEXT NOT NULL
       );
     `);
+    this.ensureMemory();
     this.migrateDeliveries();
     this.migrateMentionsText();
   }
@@ -552,6 +562,97 @@ export class HubDB {
     `).run(ch, String(topic || '').slice(0, 240), normalizeAgent(createdBy, this.aliases) || 'system', ts);
     // An archived channel stays archived here: posting or "creating" it again never un-archives it.
     return this.db.prepare('SELECT * FROM channels WHERE name = ?').get(ch);
+  }
+
+  /**
+   * Memory notes (APP-PLAN §5, §12.5). Scopes: 'private' (one agent identity: a managed instance uid, or
+   * 'ext:<handle>' for an agent connected over MCP), 'room' (everyone working in one channel), 'shared'
+   * (every agent). Same table the runner already used; created here so MCP tools work without runners.
+   */
+  ensureMemory() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS agent_memory (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id TEXT NOT NULL,
+        content TEXT NOT NULL,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_memory_agent ON agent_memory(agent_id, id);
+    `);
+    this.addColumnIfMissing('agent_memory', 'owner_uid', "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing('agent_memory', 'scope', "TEXT NOT NULL DEFAULT 'private'");
+    this.addColumnIfMissing('agent_memory', 'channel', "TEXT NOT NULL DEFAULT ''");
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_agent_memory_owner ON agent_memory(owner_uid, id);');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_agent_memory_room ON agent_memory(scope, channel, id);');
+    this.memoryFts = false;
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS agent_memory_fts USING fts5(content, tags_json, content='agent_memory', content_rowid='id', tokenize='unicode61');
+        CREATE TRIGGER IF NOT EXISTS agent_memory_ai AFTER INSERT ON agent_memory BEGIN
+          INSERT INTO agent_memory_fts(rowid, content, tags_json) VALUES (new.id, new.content, new.tags_json);
+        END;
+        CREATE TRIGGER IF NOT EXISTS agent_memory_ad AFTER DELETE ON agent_memory BEGIN
+          INSERT INTO agent_memory_fts(agent_memory_fts, rowid, content, tags_json) VALUES ('delete', old.id, old.content, old.tags_json);
+        END;
+      `);
+      this.memoryFts = true;
+    } catch {
+      this.memoryFts = false;
+    }
+  }
+
+  saveMemory({ agent_id = '', owner_uid = '', scope = 'private', channel = '', content, tags = [], source = '' }) {
+    const text = String(content || '').trim();
+    if (!text) throw statusError(400, 'memory content cannot be empty');
+    if (!['private', 'room', 'shared'].includes(scope)) throw statusError(400, "scope must be 'private', 'room' or 'shared'");
+    if (looksLikeSecret(text)) throw statusError(400, 'that note looks like it contains a key or token; memory never stores secrets');
+    const ch = scope === 'room' ? normalizeChannel(channel) : '';
+    if (scope === 'room' && !this.getChannel(ch)) throw statusError(400, `#${ch} does not exist`);
+    if (scope === 'private' && !owner_uid) throw statusError(400, 'a private note needs an owner');
+    const info = this.db
+      .prepare('INSERT INTO agent_memory (agent_id, owner_uid, scope, channel, content, tags_json, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(String(agent_id).slice(0, 64), scope === 'private' ? owner_uid : '', scope, ch, text.slice(0, 4000), JSON.stringify((tags || []).map(String).slice(0, 12)), String(source).slice(0, 120), nowIso());
+    return this.getMemoryNote(Number(info.lastInsertRowid));
+  }
+
+  getMemoryNote(id) {
+    const r = this.db.prepare('SELECT * FROM agent_memory WHERE id = ?').get(Number(id));
+    return r ? { ...r, tags: safeJson(r.tags_json, []) } : null;
+  }
+
+  deleteMemoryNote(id) {
+    return this.db.prepare('DELETE FROM agent_memory WHERE id = ?').run(Number(id)).changes > 0;
+  }
+
+  /**
+   * Notes one identity may read: its own private notes, room notes of `channel`, and shared notes.
+   * With `all: true` (the owner's memory drawer) every note, optionally limited to a channel's room notes.
+   */
+  recallMemory({ owner_uid = '', channel = '', query = '', limit = 20, all = false } = {}) {
+    const lim = Math.max(1, Math.min(Number(limit) || 20, 200));
+    const ch = channel ? normalizeChannel(channel) : '';
+    const where = all
+      ? '1 = 1'
+      : "((m.scope = 'private' AND m.owner_uid = ? AND m.owner_uid != '') OR m.scope = 'shared' OR (m.scope = 'room' AND m.channel = ? AND m.channel != ''))";
+    const args = all ? [] : [owner_uid, ch];
+    const q = String(query || '').trim();
+    let rows = null;
+    if (q && this.memoryFts) {
+      const terms = q.split(/\s+/).map((t) => t.replace(/["'*^:(){}[\]]/g, '')).filter((t) => t.length > 1).slice(0, 6);
+      if (terms.length) {
+        try {
+          rows = this.db
+            .prepare(`SELECT m.* FROM agent_memory m JOIN agent_memory_fts f ON f.rowid = m.id WHERE ${where} AND agent_memory_fts MATCH ? ORDER BY m.id DESC LIMIT ?`)
+            .all(...args, terms.map((t) => `"${t}"`).join(' OR '), lim);
+        } catch {
+          rows = null;
+        }
+      }
+    }
+    if (!rows) rows = this.db.prepare(`SELECT m.* FROM agent_memory m WHERE ${where} ORDER BY m.id DESC LIMIT ?`).all(...args, lim);
+    return rows.map((r) => ({ ...r, tags: safeJson(r.tags_json, []) }));
   }
 
   getChannel(name) {

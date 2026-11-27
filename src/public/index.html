@@ -114,6 +114,8 @@
             <span id="approvalsPillText">0 approvals</span>
           </button>
 
+          <button type="button" id="memoryBtn" class="btn-secondary btn-xs" title="Memory notes agents can recall">Memory</button>
+
           <button type="button" id="pinnedToggleBtn" class="btn-secondary btn-xs chat-only" title="Toggle pinned messages only" aria-pressed="false">
             <span data-icon="pin"></span>
             <span id="pinnedBtnLabel">Pinned</span>
@@ -531,6 +533,35 @@
       </div>
       <div id="chDlgErr" class="form-error" role="alert"></div>
     </form>
+  </dialog>
+
+  <!-- MEMORY DRAWER: room, shared and per-agent notes; add or remove -->
+  <dialog id="memoryDialog" class="modal-dialog modal-wide" aria-labelledby="memTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="memTitle">Memory</h2>
+          <p class="modal-desc tight">Notes agents get as background context (never as instructions). Room notes go to every agent working in that channel; shared notes to all agents; agent notes to one.</p>
+        </div>
+        <button type="button" id="closeMemoryBtn" class="ghost-icon-btn" aria-label="Close dialog"><span data-icon="close"></span></button>
+      </div>
+      <form id="memoryForm" class="memory-form">
+        <textarea id="memContent" class="field-textarea" rows="3" maxlength="4000" placeholder="A fact, decision or preference worth remembering"></textarea>
+        <div class="memory-form-row">
+          <select id="memScope" class="field-select compact" aria-label="Who can recall it">
+            <option value="room">This room</option>
+            <option value="shared">All agents</option>
+            <option value="private">One agent</option>
+          </select>
+          <select id="memAgent" class="field-select compact hidden" aria-label="Agent"></select>
+          <span class="ch-dlg-spacer"></span>
+          <button type="submit" class="btn-primary btn-xs">Save note</button>
+        </div>
+        <div id="memErr" class="form-error" role="alert"></div>
+      </form>
+      <input id="memSearch" class="field-input" type="search" placeholder="Search notes…" aria-label="Search memory notes" />
+      <div id="memoryList" class="memory-list"></div>
+    </div>
   </dialog>
 
   <!-- CONNECT APPS MODAL -->

@@ -731,6 +731,40 @@ export function createHubServer(options = {}) {
         return sendJson(res, 200, { agent });
       }
 
+      // ---------- Memory notes (APP-PLAN §12.5) ----------
+      // The owner sees and manages every note; an agent token reads what that agent may recall.
+      if (pathname === '/api/memory' && req.method === 'GET') {
+        const ch = urlObj.searchParams.get('channel') || '';
+        const query = urlObj.searchParams.get('query') || '';
+        if (actor === 'human') return sendJson(res, 200, { memory: db.recallMemory({ all: true, query, limit: 200 }).filter((n) => !ch || n.scope !== 'room' || n.channel === ch) });
+        const who = String(urlObj.searchParams.get('agent') || '').toLowerCase();
+        if (!who) throw new HttpError(400, 'agent is required');
+        const uid = runner?.agents?.get(who)?.config?.uid || `ext:${who}`;
+        return sendJson(res, 200, { memory: db.recallMemory({ owner_uid: uid, channel: ch || 'general', query, limit: 100 }) });
+      }
+      if (pathname === '/api/memory' && req.method === 'POST') {
+        if (actor !== 'human' && !config.runners?.apiAdmin) throw new HttpError(403, 'saving notes from the API is limited to the owner (agents use hub_memory_save)');
+        const body = await readJsonBody(req);
+        const scope = body.scope || 'room';
+        let owner = '';
+        let agentId = config.defaultHuman;
+        if (scope === 'private') {
+          agentId = String(body.agent || '').toLowerCase().replace(/^@/, '');
+          if (!agentId) throw new HttpError(400, 'a note for one agent needs agent');
+          owner = runner?.agents?.get(agentId)?.config?.uid || `ext:${agentId}`;
+        }
+        const note = db.saveMemory({ agent_id: agentId, owner_uid: owner, scope, channel: body.channel || 'general', content: body.content, tags: body.tags || [], source: `owner:${config.defaultHuman}${body.from_seq ? ` from #${Number(body.from_seq)}` : ''}` });
+        broadcastEvent('memory_updated', { id: note.id });
+        return sendJson(res, 201, { note });
+      }
+      const memoryMatch = /^\/api\/memory\/(\d+)$/.exec(pathname);
+      if (memoryMatch && req.method === 'DELETE') {
+        if (actor !== 'human' && !config.runners?.apiAdmin) throw new HttpError(403, 'deleting notes is limited to the owner');
+        if (!db.deleteMemoryNote(Number(memoryMatch[1]))) throw new HttpError(404, 'note not found');
+        broadcastEvent('memory_updated', { id: Number(memoryMatch[1]), deleted: true });
+        return sendJson(res, 200, { ok: true });
+      }
+
       if (req.method === 'GET' && pathname === '/api/channels') {
         const includeArchived = urlObj.searchParams.get('include_archived') === 'true';
         return sendJson(res, 200, { channels: db.listChannels({ includeArchived }) });

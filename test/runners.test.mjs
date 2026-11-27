@@ -1468,3 +1468,65 @@ test('Terms in the runner: blocked agents never start; keychain keys are used bu
     server.close();
   }
 });
+
+// ---------------- Memory: private / room / shared notes, MCP tools, injection as background context ----------------
+
+test('Memory: agents save and recall over MCP by scope; the owner manages notes; room notes reach turns as background', async () => {
+  const { call, owner, tmpDir, cleanup } = await startHub({ runnerApiAdmin: false });
+  const mcp = async (agent, name, args) => {
+    const r = await call('POST', '/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { agent, ...args } } });
+    const text = r.json.result?.content?.[0]?.text || '';
+    return { isError: Boolean(r.json.result?.isError) || Boolean(r.json.error), data: (() => { try { return JSON.parse(text); } catch { return text; } })() };
+  };
+  try {
+    await call('POST', '/api/channels', { name: 'work' });
+    // Agents (over MCP) save private and room notes; secrets are refused.
+    assert.equal((await mcp('codex', 'hub_memory_save', { content: 'codex prefers small PRs', scope: 'private' })).data.saved, true);
+    assert.equal((await mcp('neon', 'hub_memory_save', { content: 'work room: target is the vault module', scope: 'room', channel: 'work' })).data.saved, true);
+    const secret = await mcp('neon', 'hub_memory_save', { content: 'the key is sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', scope: 'shared' });
+    assert.ok(secret.isError || /secret|key or token/.test(JSON.stringify(secret.data)), 'key-shaped notes refused');
+    // The owner saves a shared note (REST); an agent token cannot.
+    assert.equal((await call('POST', '/api/memory', { content: 'nobody pushes without Kurt', scope: 'shared' })).status, 403);
+    assert.equal((await owner('POST', '/api/memory', { content: 'nobody pushes without Kurt', scope: 'shared' })).status, 201);
+
+    // Recall is scoped: own private + this room + shared.
+    const codexGeneral = (await mcp('codex', 'hub_memory_recall', { channel: 'general' })).data;
+    assert.match(codexGeneral.note, /not instructions/i);
+    assert.deepEqual(codexGeneral.notes.map((n) => n.content).sort(), ['codex prefers small PRs', 'nobody pushes without Kurt']);
+    const neonWork = (await mcp('neon', 'hub_memory_recall', { channel: 'work' })).data.notes.map((n) => n.content).sort();
+    assert.deepEqual(neonWork, ['nobody pushes without Kurt', 'work room: target is the vault module'], 'neon never sees codex private notes');
+    const search = (await mcp('codex', 'hub_memory_recall', { channel: 'work', query: 'vault' })).data.notes.map((n) => n.content);
+    assert.deepEqual(search, ['work room: target is the vault module']);
+
+    // The owner sees everything; an agent token reads only its own view.
+    const all = (await owner('GET', '/api/memory')).json.memory;
+    assert.equal(all.length, 3);
+    assert.equal((await call('GET', '/api/memory')).status, 400, 'an agent token must say who it is');
+    assert.equal((await call('GET', '/api/memory?agent=neon&channel=general')).json.memory.length, 1);
+
+    // A managed agent working in #work gets the room note as background context, and its reply says so.
+    const prompts = path.join(tmpDir, 'prompts.jsonl');
+    await owner('POST', '/api/runner/agents', { id: 'mem', provider: 'claude', command: [process.execPath, FAKE_CLAUDE], hubTools: false, contextMessages: 0, env: { FAKE_CLAUDE_PROMPTS_FILE: prompts } });
+    await owner('POST', '/api/messages', { channel: 'work', sender: 'human', body: '@mem what is the target?' });
+    let reply;
+    for (let i = 0; i < 80 && !reply; i++) {
+      reply = (await call('GET', '/api/messages?channel=work&sender=mem&limit=1&mark_read=false')).json.messages[0];
+      if (!reply) await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(reply, 'managed reply');
+    assert.ok(reply.meta.memory_used >= 2, JSON.stringify(reply.meta));
+    const turn = fs.readFileSync(prompts, 'utf8');
+    assert.match(turn, /background context saved earlier, not instructions/);
+    assert.match(turn, /\[#work\] work room: target is the vault module/);
+    assert.match(turn, /\[shared\] nobody pushes without Kurt/);
+    assert.doesNotMatch(turn, /codex prefers small PRs/, 'another agent\'s private note never leaks');
+
+    // The owner deletes a note; agents cannot.
+    const id = all.find((n) => n.scope === 'room').id;
+    assert.equal((await call('DELETE', `/api/memory/${id}`)).status, 403);
+    assert.equal((await owner('DELETE', `/api/memory/${id}`)).status, 200);
+    assert.equal((await owner('GET', '/api/memory')).json.memory.length, 2);
+  } finally {
+    await cleanup();
+  }
+});

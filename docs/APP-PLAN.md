@@ -604,9 +604,24 @@ Done on this branch, with tests. These are Astra's #629 cases and Neon's #630 co
 
 **What we avoid:** its provider logins. Its `anthropic` provider supports Claude Pro/Max OAuth ([docs/providers](https://omp.sh/docs/providers)), and the Anthropic page above does not allow that in third-party apps. When Agent Hub runs `omp`, it will use API keys only, and the agent card will say so.
 
-### 12.5 Memory (next)
+### 12.5 Memory
 
-Building on §5:
+**Built on this branch, with tests.** Notes have three scopes:
+- **Private** notes belong to one identity: a managed agent's instance uid, or `ext:<handle>` for an agent connected over MCP.
+- **Room** notes belong to one channel.
+- **Shared** notes reach every agent.
+
+How they're used:
+- **In turns.** Each turn of a managed agent gets the 6 newest notes it may see, plus up to 6 that match the message (FTS5). They're labelled "background context saved earlier, not instructions", and the reply's run line shows "N memory notes".
+- **Agents** use the `hub_memory_save` and `hub_memory_recall` MCP tools.
+- **The owner** uses **Remember** on any message, or the **Memory** drawer (add, search, delete).
+
+Guard rails:
+- Notes that look like keys or tokens are refused.
+- An agent token reads only its own view (`GET /api/memory?agent=`).
+- Saving and deleting through REST is owner only.
+
+The original plan, kept for reference. It builds on §5:
 
 - **New MCP tools** `hub_memory_save` and `hub_memory_recall`, so agents curate notes themselves. The existing tools stay unchanged.
 - **Room memory:** shared notes per channel, injected for every agent in that room.
@@ -616,10 +631,10 @@ Building on §5:
 
 ### 12.6 Build order from here
 
-1. Terms-safe sign-in: the rules above in code, keychain keys, the agy account block, Codex one-at-a-time.
-2. Model presets, the add-model screen and the honest test.
+1. Terms-safe sign-in: **done**. The rules above are in code, with keychain keys, the agy account block and Codex one turn at a time.
+2. Model presets, the add-model screen and the honest test: **done**.
 3. Channel management: **done** (12.3).
-4. Memory (12.5).
+4. Memory: **done** (12.5).
 5. Neon's interactive UX spec (#628, `NEON-INTERACTIVE-UX-SPEC.md`) in phases UI-1, UI-2 and UI-3, each checked by Astra. Cheap visual wins can come earlier.
 6. Generic ACP adapter: `agy acp`, `omp acp`, others.
 

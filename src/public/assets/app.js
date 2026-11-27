@@ -3,6 +3,7 @@ import { hydrateIcons, iconSvg } from './icons.js';
 import { escHtml } from './markdown.js';
 import {
   buildConnectSnippet,
+  formatRelativeTime,
   renderChannelList,
   renderClaimsList,
   renderFindingsList,
@@ -349,6 +350,95 @@ function bindChannelDialog() {
       showToast(body.name ? `#${ch.name} renamed to #${res.channel.name}` : 'Topic saved', 'success');
     } catch (err) {
       $('chDlgErr').textContent = err.message;
+    }
+  });
+}
+
+// ---------- Memory drawer and "Remember" ----------
+async function openMemoryDialog(prefill = null) {
+  const agents = [...new Set([...Object.keys(managedAgentStates()), ...state.agents.map((a) => a.id)])]
+    .filter((id) => id && id !== 'system' && id !== state.publicConfig.defaultHuman)
+    .sort();
+  $('memAgent').innerHTML = agents.map((id) => `<option value="${escHtml(id)}">@${escHtml(id)}</option>`).join('');
+  $('memScope').options[0].textContent = state.channel !== 'all' ? `This room (#${state.channel})` : 'This room (#general)';
+  $('memContent').value = prefill?.content || '';
+  rememberSeq = prefill?.seq || null;
+  $('memErr').textContent = '';
+  $('memSearch').value = '';
+  if (!$('memoryDialog').open) $('memoryDialog').showModal();
+  await loadMemoryList();
+  $('memContent').focus();
+}
+
+let rememberSeq = null;
+
+async function loadMemoryList() {
+  try {
+    const q = $('memSearch').value.trim();
+    const { memory } = await api(`/api/memory${q ? `?query=${encodeURIComponent(q)}` : ''}`);
+    const groups = new Map();
+    for (const n of memory) {
+      const key = n.scope === 'room' ? `Room #${n.channel}` : n.scope === 'shared' ? 'Shared with all agents' : `Only @${n.agent_id}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(n);
+    }
+    $('memoryList').innerHTML = memory.length
+      ? [...groups.entries()]
+          .map(
+            ([title, notes]) => `<section class="memory-group"><h3>${escHtml(title)}</h3><ul>${notes
+              .map(
+                (n) => `<li class="memory-note"><span class="memory-text">${escHtml(n.content)}</span>
+                  <span class="mono-meta">${escHtml(formatRelativeTime(n.created_at))}${n.source ? ` · ${escHtml(n.source)}` : ''}</span>
+                  <button type="button" class="ghost-icon-btn" data-del-note="${n.id}" aria-label="Delete note">${iconSvg('trash')}</button></li>`,
+              )
+              .join('')}</ul></section>`,
+          )
+          .join('')
+      : '<p class="mono-meta">No notes yet. Use Remember on any message, or let agents save their own with hub_memory_save.</p>';
+  } catch (err) {
+    $('memoryList').innerHTML = `<p class="form-error">${escHtml(err.message)}</p>`;
+  }
+}
+
+function bindMemoryDialog() {
+  $('memoryBtn').addEventListener('click', () => openMemoryDialog());
+  $('closeMemoryBtn').addEventListener('click', () => $('memoryDialog').close());
+  $('memScope').addEventListener('change', () => $('memAgent').classList.toggle('hidden', $('memScope').value !== 'private'));
+  let searchTimer = null;
+  $('memSearch').addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(loadMemoryList, 200);
+  });
+  $('memoryList').addEventListener('click', async (e) => {
+    const del = e.target.closest('[data-del-note]');
+    if (!del) return;
+    try {
+      await api(`/api/memory/${del.dataset.delNote}`, { method: 'DELETE' });
+      loadMemoryList();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+  $('memoryForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const scope = $('memScope').value;
+    try {
+      await api('/api/memory', {
+        method: 'POST',
+        body: JSON.stringify({
+          content: $('memContent').value,
+          scope,
+          channel: state.channel !== 'all' ? state.channel : 'general',
+          agent: scope === 'private' ? $('memAgent').value : undefined,
+          from_seq: rememberSeq || undefined,
+        }),
+      });
+      $('memContent').value = '';
+      rememberSeq = null;
+      showToast('Note saved', 'success');
+      loadMemoryList();
+    } catch (err) {
+      $('memErr').textContent = err.message;
     }
   });
 }
@@ -913,6 +1003,7 @@ function buildPaletteItems(query) {
     })),
     { label: 'Action: Connect AI Apps (MCP / CLI snippets)', hint: 'setup', run: () => openConnectDialog() },
     { label: 'Action: Create New Channel', hint: 'channel', run: () => openNewChannelForm() },
+    { label: 'Action: Add Memory Note', hint: 'memory', run: () => openMemoryDialog() },
     ...(state.channel !== 'all' ? [{ label: `Action: Rename / Archive / Delete #${state.channel}`, hint: 'channel', run: () => openChannelDialog(state.channel) }] : []),
     { label: 'Action: Switch Color Theme (Dark / Light)', hint: 'theme', run: () => applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark') },
     { label: 'Action: Export Current View as Markdown', hint: 'export', run: () => triggerExport('md') },
@@ -995,6 +1086,7 @@ function bindEvents() {
     else $('newChannelForm').classList.add('hidden');
   });
   bindChannelDialog();
+  bindMemoryDialog();
   $('cancelChBtn').addEventListener('click', () => $('newChannelForm').classList.add('hidden'));
   $('saveChBtn').addEventListener('click', async () => {
     const name = $('newChName').value.trim();
@@ -1150,6 +1242,12 @@ function bindEvents() {
       return;
     }
 
+    const rememberBtn = e.target.closest('[data-remember-seq]');
+    if (rememberBtn) {
+      const m = state.messages.find((x) => x.seq === Number(rememberBtn.dataset.rememberSeq));
+      openMemoryDialog({ content: m ? `${m.body}`.slice(0, 1500) : '', seq: Number(rememberBtn.dataset.rememberSeq) });
+      return;
+    }
     const pinBtn = e.target.closest('[data-pin-seq]');
     if (pinBtn) {
       const nextPin = pinBtn.dataset.pinned !== 'true';

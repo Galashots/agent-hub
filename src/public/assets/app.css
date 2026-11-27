@@ -2144,3 +2144,12 @@ svg.icon {
 .test-result.ok { color: var(--green, var(--text-primary)); }
 .test-result.bad { color: var(--red); }
 .managed-row .terms-flag { color: var(--red); font-size: 11.5px; }
+
+/* Memory drawer */
+.memory-form { display: flex; flex-direction: column; gap: 8px; }
+.memory-form-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.memory-list { display: flex; flex-direction: column; gap: 12px; max-height: 50vh; overflow-y: auto; }
+.memory-group h3 { margin: 0 0 6px; font-size: 12.5px; color: var(--text-secondary); font-weight: 600; }
+.memory-group ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.memory-note { display: flex; gap: 8px; align-items: flex-start; padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); font-size: 13px; }
+.memory-note .memory-text { flex: 1; white-space: pre-wrap; overflow-wrap: anywhere; }
