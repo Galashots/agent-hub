@@ -26,16 +26,39 @@ export async function refreshRecentFolders() {
   select.replaceChildren(new Option('Recent folders…', ''));
   if (!stored.length) return;
 
-  let folders = [];
+  let folders = null;
   try {
     folders = await checkFolders(stored);
   } catch {
-    // The owner can still type a folder or clear local history while the hub is unavailable.
+    folders = null;
   }
   if (version !== renderVersion) return;
-  for (const folder of folders) select.add(new Option(folder, folder));
+  const next = nextFolderHistory(stored, folders);
+  if (next.changed) {
+    try {
+      if (next.history.length) localStorage.setItem(storageKey, JSON.stringify(next.history));
+      else localStorage.removeItem(storageKey);
+    } catch {
+      /* storage unavailable: the picker still reflects the check */
+    }
+  }
+  if (!next.show.length) return; // nothing valid to offer (or the hub could not check): stay hidden
+  for (const folder of next.show) select.add(new Option(folder, folder));
   select.add(new Option('Clear recent folders', 'clear'));
   select.classList.remove('hidden');
+}
+
+/**
+ * What to keep and show after a folder check.
+ * - The check failed (`checked` is null): keep the stored history as it is, show nothing.
+ * - The check succeeded: keep and show only the folders that are still valid; none left means
+ *   the history is forgotten and the picker stays hidden.
+ */
+export function nextFolderHistory(stored, checked) {
+  if (!Array.isArray(checked)) return { history: stored, show: [], changed: false };
+  const history = checked.filter((f) => typeof f === 'string').slice(0, 8);
+  const changed = history.length !== stored.length || history.some((f, i) => f !== stored[i]);
+  return { history, show: history, changed };
 }
 
 export async function rememberWorkingFolder(folder) {

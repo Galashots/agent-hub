@@ -766,6 +766,28 @@ test('Edits never notify: no runner, bridge file, waiter wake or new message fro
   }
 });
 
+test('Server matches the preview: disabled or elsewhere-listening agents get an inbox mention, never a run', async () => {
+  const { url, call, cleanup } = await startHub();
+  const sse = sseCollector(url);
+  await sse.ready;
+  const fake = [process.execPath, FAKE_CLAUDE];
+  const runsFor = (id) => sse.events.filter((e) => e.event === 'run_started' && e.data.run.agent === id).length;
+  try {
+    await call('POST', '/api/runner/agents', { id: 'sleepy', provider: 'claude', command: fake, hubTools: false, enabled: false });
+    await call('POST', '/api/runner/agents', { id: 'ops-bot', provider: 'claude', command: fake, hubTools: false, channels: ['ops'], contextMessages: 0 });
+    const msg = (await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: 'ping @sleepy and @ops-bot' })).json.message;
+    assert.deepEqual(msg.delivered_to.map((d) => d.agent), ['ops-bot', 'sleepy'], 'both reach their inbox');
+    await new Promise((r) => setTimeout(r, 800));
+    assert.equal(runsFor('sleepy'), 0, 'disabled: no run');
+    assert.equal(runsFor('ops-bot'), 0, 'listens only in #ops: no run from #general');
+    await call('POST', '/api/messages', { channel: 'ops', sender: 'human', body: 'ping @ops-bot' });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'ops-bot', 15000, 'ops-bot runs in #ops');
+  } finally {
+    sse.close();
+    await cleanup();
+  }
+});
+
 test('Restart: a never-started request can be retried once; an interrupted one needs confirmation', async () => {
   const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
   const dataDir = fs.mkdtempSync(path.join(base, 'ahub-restart-'));

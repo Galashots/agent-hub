@@ -2097,3 +2097,6 @@ svg.icon {
   .recovery-banner { margin: 8px 8px 0; }
   .notify-chip .notify-kind, .notify-chip .notify-via { display: none; }
 }
+
+.notify-chip.notify-inbox { border-style: dashed; border-color: var(--amber-border); }
+.notify-note { color: var(--amber); font-size: 11px; }
