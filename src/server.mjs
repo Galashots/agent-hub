@@ -16,6 +16,7 @@ import {
 } from './config.mjs';
 import { HubDB } from './db.mjs';
 import { executeTool, handleMcpRpc } from './mcp-core.mjs';
+import { RunnerManager } from './runners/manager.mjs';
 
 const COOKIE_NAME = 'ahub_session';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -301,6 +302,16 @@ export function createHubServer(options = {}) {
   }
 
   let bridge = null;
+  let runner = null;
+
+  function routeToRunners(message) {
+    if (!runner) return;
+    try {
+      runner.onMessage(message);
+    } catch (err) {
+      console.error('[agent-hub] runner routing failed:', err?.message || err);
+    }
+  }
 
   function postAndBroadcast({ wake = true, forceWake = false, ...msgParams }) {
     const message = db.postMessage(msgParams);
@@ -319,6 +330,7 @@ export function createHubServer(options = {}) {
     broadcastEvent('message', message, message.seq);
     broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
     notifyWaiters(message);
+    routeToRunners(message);
     return { message, bus_delivered };
   }
 
@@ -328,6 +340,7 @@ export function createHubServer(options = {}) {
       if (!initial) {
         broadcastEvent('message', importedMsg, importedMsg.seq);
         notifyWaiters(importedMsg);
+        routeToRunners(importedMsg);
       }
     },
     {
@@ -352,7 +365,19 @@ export function createHubServer(options = {}) {
     waitForMessages,
     broadcastEvent,
     getActiveWaiters,
+    runner: null,
   };
+
+  if (config.runners.enabled) {
+    runner = new RunnerManager(runtime, {
+      token,
+      getBaseUrl: () => `http://${host}:${serverPort}`,
+      maxHops: config.runners.maxHops,
+      sessionFactory: options.runnerSessionFactory || null,
+      env: options.runnerEnv || process.env,
+    });
+    runtime.runner = runner;
+  }
 
   function isLoopbackHost(hostname) {
     return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]' || hostname === '::1';
@@ -669,9 +694,17 @@ export function createHubServer(options = {}) {
           rootDir: process.env.AGENT_HUB_DISPLAY_ROOT || config.rootDir,
           defaultHuman: config.defaultHuman,
           bridgeEnabled: Boolean(bridge?.enabled),
+          runnersEnabled: Boolean(runner),
           ftsAvailable: db.ftsAvailable,
           projects: db.listProjects(),
         });
+      }
+
+      // ---------------- Managed agents (/api/runner/*) ----------------
+      if (pathname.startsWith('/api/runner/')) {
+        if (!runner) return sendJson(res, 404, { error: 'Managed agents are disabled (AGENT_HUB_RUNNERS=0)' });
+        const handled = await runner.handleHttp(req, res, urlObj, { readJsonBody, sendJson, defaultHuman: config.defaultHuman });
+        if (handled) return;
       }
 
       if (req.method === 'GET' && pathname === '/api/overview') {
@@ -992,6 +1025,7 @@ export function createHubServer(options = {}) {
     async close() {
       clearInterval(sessionPruneTimer);
       bridge.stop();
+      await runner?.close();
       for (const w of [...waiters]) {
         clearTimeout(w.timer);
         if (w.onAbort && w.signal) w.signal.removeEventListener('abort', w.onAbort);

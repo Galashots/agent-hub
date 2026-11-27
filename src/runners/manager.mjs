@@ -1,0 +1,776 @@
+// RunnerManager: spawns and drives managed agents inside Agent Hub.
+//
+// Flow: a hub message @mentions a managed agent -> a run is queued for that agent -> the agent's adapter
+// gets one user turn (room context + the message) -> text/tool/approval events stream to the Web UI as
+// SSE `run_*` events (a live card) -> when the turn ends, the reply is posted as ONE ordinary hub message
+// through postAndBroadcast. Posting only the final message keeps every existing contract intact:
+// seq ordering, mention indexing, hub_wait wake-ups, the file-bus bridge and webhooks.
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { normalizeAgent, nowIso } from '../config.mjs';
+import { ClaudeSession } from './adapters/claude.mjs';
+import { OpenAICompatSession } from './adapters/openai-compat.mjs';
+import { PerTurnSession, codexUserMcpServers } from './adapters/per-turn.mjs';
+import { buildChildEnv, resolveAgentCommand, resolveCommand } from './env.mjs';
+import { PROVIDERS, describeProviders, normalizeAgentConfig } from './schema.mjs';
+import { RunnerStore } from './store.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const MCP_STDIO_PATH = path.resolve(__dirname, '..', '..', 'mcp-stdio.mjs');
+const MAX_QUEUE = 10;
+const RATE_WINDOW_MS = 60_000;
+const RATE_MAX_RUNS = 8;
+const MAX_ACTIVITY = 60;
+
+function hash(obj) {
+  return crypto.createHash('sha256').update(JSON.stringify(obj)).digest('hex').slice(0, 16);
+}
+
+class RunnerHttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export class RunnerManager {
+  /**
+   * @param runtime  { db, config, postAndBroadcast, broadcastEvent, getActiveWaiters }
+   * @param options  { token, getBaseUrl(), maxHops, sessionFactory(kind, opts) for tests, env }
+   */
+  constructor(runtime, options = {}) {
+    this.runtime = runtime;
+    this.db = runtime.db;
+    this.config = runtime.config;
+    this.token = options.token || '';
+    this.getBaseUrl = options.getBaseUrl || (() => this.config.baseUrl);
+    this.maxHops = Math.max(1, Number(options.maxHops || this.config.runners?.maxHops || 4));
+    this.sessionFactory = options.sessionFactory || null;
+    this.baseEnv = options.env || process.env;
+    this.store = new RunnerStore(this.db);
+    this.agents = new Map(); // id -> { config, session, sessionKey, queue, current, recentRuns, logs }
+    this.live = new Map(); // run_id -> live view
+    this.pendingApprovals = new Map(); // approval id -> { agentId, requestId, timer }
+    this.detectCache = null;
+    this.closed = false;
+    for (const cfg of this.store.listAgentConfigs()) {
+      try {
+        const normalized = normalizeAgentConfig(cfg, cfg);
+        this.agents.set(normalized.id, this.#newState(normalized));
+        this.#syncAgentRow(normalized, 'online');
+      } catch {
+        /* skip a stored config that no longer validates */
+      }
+    }
+    // Managed agents are spawned on demand, so they are genuinely reachable while enabled: keep presence honest.
+    this.heartbeat = setInterval(() => {
+      for (const st of this.agents.values()) {
+        if (st.config.enabled) this.db.touchAgent(st.config.id, st.current ? 'working' : 'online');
+      }
+    }, 60_000);
+    this.heartbeat.unref?.();
+  }
+
+  #newState(config) {
+    return { config, session: null, sessionKey: '', queue: [], current: null, recentRuns: [], logs: [] };
+  }
+
+  #broadcast(event, data) {
+    this.runtime.broadcastEvent(event, data);
+  }
+
+  #broadcastAgents() {
+    this.#broadcast('agents_updated', { agents: this.db.listAgents(this.runtime.getActiveWaiters()) });
+    this.#broadcast('runners_updated', { agents: this.listAgents() });
+  }
+
+  #syncAgentRow(config, status) {
+    const p = PROVIDERS[config.provider];
+    const existing = this.db.getAgent(config.id);
+    this.db.upsertAgent({
+      id: config.id,
+      display_name: config.display_name,
+      role: existing?.role && !existing.metadata?.managed ? existing.role : `Managed · ${p.label}`,
+      model: config.model || `${config.provider} default`,
+      client: 'agent-hub',
+      status: config.enabled ? status : 'offline',
+      focus: existing?.focus || '',
+      metadata: { ...(existing?.metadata || {}), managed: true, provider: config.provider, approvalMode: config.approvalMode },
+    });
+  }
+
+  // ---------------- Public API ----------------
+
+  async describeProviders({ refresh = false } = {}) {
+    if (!refresh && this.detectCache && Date.now() - this.detectCache.at < 60_000) return this.detectCache.value;
+    const base = describeProviders();
+    const providers = await Promise.all(
+      base.providers.map(async (p) => {
+        if (!p.command) return { ...p, detected: { found: true, path: null, version: null } };
+        const cmd = resolveCommand(p.command, { env: this.baseEnv });
+        if (!cmd) return { ...p, detected: { found: false, path: null, version: null } };
+        const version = await readVersion(cmd, this.baseEnv);
+        return { ...p, detected: { found: true, path: cmd.prefixArgs[0] || cmd.file, version } };
+      }),
+    );
+    const value = { ...base, providers, maxHops: this.maxHops };
+    this.detectCache = { at: Date.now(), value };
+    return value;
+  }
+
+  listAgents() {
+    return [...this.agents.values()].map((st) => this.#agentView(st));
+  }
+
+  #agentView(st) {
+    const session = this.store.getSession(st.config.id);
+    return {
+      config: st.config,
+      state: {
+        status: !st.config.enabled ? 'disabled' : st.current ? st.current.status : 'idle',
+        queue: st.queue.length,
+        run_id: st.current?.run_id || null,
+        process_alive: Boolean(st.session && st.session.alive && st.config.provider === 'claude'),
+        session_id: session?.session_id || null,
+        recent_logs: st.logs.slice(-8),
+      },
+    };
+  }
+
+  createAgent(input) {
+    const config = normalizeAgentConfig(input, null);
+    const aliasTarget = normalizeAgent(config.id, this.config.aliases);
+    if (aliasTarget !== config.id) {
+      throw new RunnerHttpError(400, `'${config.id}' is an alias of @${aliasTarget}; pick another id or use '${aliasTarget}'`);
+    }
+    if (this.agents.has(config.id)) throw new RunnerHttpError(409, `managed agent '${config.id}' already exists`);
+    this.store.saveAgentConfig(config);
+    this.agents.set(config.id, this.#newState(config));
+    this.#syncAgentRow(config, 'online');
+    this.#broadcastAgents();
+    return this.#agentView(this.agents.get(config.id));
+  }
+
+  updateAgent(id, patch) {
+    const st = this.agents.get(id);
+    if (!st) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
+    const config = normalizeAgentConfig({ ...patch, id }, st.config);
+    this.store.saveAgentConfig(config);
+    st.config = config;
+    if (!st.current && st.session) {
+      // Apply new flags on the next turn (the provider session id is kept and resumed).
+      st.session.stop();
+      st.session = null;
+    }
+    this.#syncAgentRow(config, st.current ? 'working' : 'online');
+    this.#broadcastAgents();
+    return this.#agentView(st);
+  }
+
+  deleteAgent(id) {
+    const st = this.agents.get(id);
+    if (!st) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
+    if (st.current) this.interrupt(id);
+    st.queue = [];
+    st.session?.stop();
+    this.agents.delete(id);
+    this.store.deleteAgentConfig(id);
+    const row = this.db.getAgent(id);
+    if (row) this.db.upsertAgent({ id, status: 'offline', metadata: { ...row.metadata, managed: false } });
+    this.#broadcastAgents();
+    return { ok: true };
+  }
+
+  interrupt(id) {
+    const st = this.agents.get(id);
+    if (!st) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
+    const dropped = st.queue.length;
+    for (const item of st.queue) this.store.updateRun(item.run.id, { status: 'cancelled', ended_at: nowIso() });
+    st.queue = [];
+    if (!st.current) return { ok: true, interrupted: false, dropped };
+    st.current.interrupted = true;
+    const sent = st.session?.interrupt() || false;
+    const ctx = st.current;
+    // If the provider does not unwind promptly, kill it; the adapter then ends the turn.
+    setTimeout(() => {
+      if (st.current === ctx && st.session) {
+        st.session.stop();
+      }
+    }, 6000).unref?.();
+    return { ok: true, interrupted: sent, dropped };
+  }
+
+  resetSession(id) {
+    const st = this.agents.get(id);
+    if (!st) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
+    if (st.current) throw new RunnerHttpError(409, 'agent is running; interrupt it first');
+    st.session?.stop();
+    st.session = null;
+    this.store.clearSession(id);
+    this.#broadcastAgents();
+    return { ok: true };
+  }
+
+  liveRuns() {
+    return [...this.live.values()];
+  }
+
+  decideApproval(approvalId, { decision, message = '', by = '' } = {}) {
+    const pending = this.pendingApprovals.get(approvalId);
+    const record = this.store.getApproval(approvalId);
+    if (!record) throw new RunnerHttpError(404, `approval '${approvalId}' not found`);
+    if (!pending || record.status !== 'pending') throw new RunnerHttpError(409, `approval '${approvalId}' is already ${record.status}`);
+    const allowed = ['allow', 'allow_always', 'deny'];
+    if (!allowed.includes(decision)) throw new RunnerHttpError(400, `decision must be one of ${allowed.join(', ')}`);
+    const st = this.agents.get(pending.agentId);
+    clearTimeout(pending.timer);
+    this.pendingApprovals.delete(approvalId);
+    const status = decision === 'deny' ? 'denied' : 'allowed';
+    const resolved = this.store.resolveApproval(approvalId, { status, decided_by: by, note: message });
+    const ok = st?.session?.respondPermission(pending.requestId, {
+      behavior: decision === 'deny' ? 'deny' : 'allow',
+      always: decision === 'allow_always',
+      message: message ? `The human declined and said: ${message}` : undefined,
+    });
+    this.#afterApproval(st, resolved);
+    return { ok: Boolean(ok), approval: resolved };
+  }
+
+  #afterApproval(st, approval) {
+    if (!approval) return;
+    const view = this.live.get(approval.run_id);
+    if (view) {
+      view.approvals = view.approvals.map((a) => (a.id === approval.id ? approval : a));
+      if (!view.approvals.some((a) => a.status === 'pending')) view.status = 'running';
+      this.#broadcast('run_status', { run_id: view.run_id, status: view.status });
+    }
+    if (st?.current && st.current.run_id === approval.run_id && !view?.approvals.some((a) => a.status === 'pending')) {
+      st.current.status = 'running';
+      this.store.updateRun(approval.run_id, { status: 'running' });
+    }
+    this.#broadcast('approval_resolved', { approval });
+    this.#broadcast('runners_updated', { agents: this.listAgents() });
+  }
+
+  // ---------------- Routing ----------------
+
+  /** Called for every message posted through postAndBroadcast. */
+  onMessage(msg) {
+    if (this.closed || !msg || msg.deleted_at) return;
+    // System messages (including our own notices) never start agents: that would loop.
+    if (msg.sender === 'system' || msg.meta?.managed_notice) return;
+    const msgHop = Number(msg.meta?.hop || 0);
+    const senderState = this.agents.get(msg.sender);
+    // A managed agent that posts via its hub MCP tools mid-run inherits its run's hop count.
+    const hop = senderState?.current ? Math.max(msgHop, senderState.current.hop + 1) : msgHop;
+    const fromManaged = Boolean(senderState) || msg.meta?.managed === true;
+    for (const st of this.agents.values()) {
+      const c = st.config;
+      if (!c.enabled || msg.sender === c.id) continue;
+      if (c.channels.length && !c.channels.includes(msg.channel)) continue;
+      const mentioned =
+        (msg.mentions || []).includes(c.id) ||
+        (msg.to || []).includes(c.id) ||
+        (msg.meta?.mention_all === true && !fromManaged);
+      const channelTrigger = c.trigger === 'channel' && !fromManaged && msg.sender !== 'system';
+      if (!mentioned && !channelTrigger) continue;
+      if (hop >= this.maxHops) {
+        this.#notice(msg, `\`${c.id}\` was not started: this conversation already passed ${this.maxHops} agent-to-agent hops. Mention it yourself to continue.`, c.id);
+        continue;
+      }
+      this.#enqueue(st, msg, hop);
+    }
+  }
+
+  #notice(msg, body, agentId = '') {
+    // At most one notice per (triggering message, agent).
+    this.noticed ??= new Set();
+    const key = `${msg.seq}:${agentId}`;
+    if (this.noticed.has(key)) return;
+    this.noticed.add(key);
+    if (this.noticed.size > 500) this.noticed = new Set([...this.noticed].slice(-250));
+    try {
+      this.runtime.postAndBroadcast({
+        channel: msg.channel,
+        sender: 'system',
+        reply_to: msg.reply_to ?? msg.seq,
+        kind: 'status',
+        body,
+        meta: { managed_notice: true, hop: this.maxHops },
+        wake: false,
+      });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  #enqueue(st, msg, hop) {
+    const now = Date.now();
+    st.recentRuns = st.recentRuns.filter((t) => now - t < RATE_WINDOW_MS);
+    if (st.recentRuns.length >= RATE_MAX_RUNS) {
+      this.#notice(msg, `\`${st.config.id}\` is rate-limited (${RATE_MAX_RUNS} runs per minute). Try again shortly.`, st.config.id);
+      return;
+    }
+    if (st.queue.length >= MAX_QUEUE) {
+      this.#notice(msg, `\`${st.config.id}\` already has ${MAX_QUEUE} queued requests; this one was dropped.`, st.config.id);
+      return;
+    }
+    st.recentRuns.push(now);
+    const run = this.store.createRun({ agent_id: st.config.id, channel: msg.channel, trigger_seq: msg.seq, hop });
+    st.queue.push({ msg, hop, run });
+    this.#broadcast('runners_updated', { agents: this.listAgents() });
+    setImmediate(() => this.#runNext(st));
+  }
+
+  // ---------------- Running a turn ----------------
+
+  #ensureSession(st) {
+    const c = st.config;
+    const systemPrompt = this.#systemPrompt(c);
+    const promptHash = hash(systemPrompt);
+    const key = hash({ ...c, enabled: undefined, display_name: undefined, channels: undefined, trigger: undefined, promptHash });
+    if (st.session && st.sessionKey === key && st.session.alive) return st.session;
+    if (st.session) st.session.stop();
+    const saved = this.store.getSession(c.id);
+    // The appended system prompt is frozen into a Claude session at its first request.
+    const resumeId = saved && saved.provider === c.provider && saved.prompt_hash === promptHash ? saved.session_id : null;
+    const session = this.#createSession(c, { resumeId, systemPrompt });
+    st.session = session;
+    st.sessionKey = key;
+    session.on('session', ({ sessionId }) => {
+      if (sessionId) this.store.setSession(c.id, c.provider, sessionId, promptHash);
+      if (st.current) st.current.session_id = sessionId;
+    });
+    session.on('text', ({ delta }) => this.#onText(st, delta));
+    session.on('tool', (t) => this.#onTool(st, t));
+    session.on('tool_result', (r) => this.#onToolResult(st, r));
+    session.on('permission', (p) => this.#onPermission(st, p));
+    session.on('turn_end', (r) => this.#onTurnEnd(st, r));
+    session.on('log', ({ stream, text }) => {
+      st.logs.push({ at: nowIso(), stream, text: String(text).slice(0, 500) });
+      if (st.logs.length > 40) st.logs.splice(0, st.logs.length - 40);
+    });
+    session.on('exit', () => {
+      if (st.session === session) st.session = null;
+    });
+    return session;
+  }
+
+  #createSession(c, { resumeId, systemPrompt }) {
+    const dataDir = this.config.dataDir;
+    const extraEnv = { ...(c.env || {}) };
+    if (c.provider === 'claude') {
+      // BYO Anthropic-compatible endpoint (e.g. a gateway or proxy). The key comes from the named env var.
+      if (c.baseUrl) extraEnv.ANTHROPIC_BASE_URL = c.baseUrl;
+      if (c.apiKeyEnv) {
+        if (!this.baseEnv[c.apiKeyEnv]) throw new Error(`environment variable ${c.apiKeyEnv} is not set`);
+        extraEnv.ANTHROPIC_API_KEY = this.baseEnv[c.apiKeyEnv];
+      }
+    }
+    let mcpConfigFile = null;
+    // This hub's MCP server, bound to the managed agent's own id. No secrets: mcp-stdio reads the hub
+    // token from the data dir (or, when there is no token file, from the child env set below).
+    const hubMcp = { command: process.execPath, args: ['--no-warnings', MCP_STDIO_PATH, '--agent', c.id, '--url', this.getBaseUrl(), '--data-dir', dataDir] };
+    const wantsHubMcp = c.hubTools && (c.provider === 'claude' || c.provider === 'codex');
+    if (wantsHubMcp && this.token && !fs.existsSync(this.config.tokenPath)) extraEnv.AGENT_HUB_TOKEN = this.token;
+    if (c.provider === 'claude' && c.hubTools) {
+      const dir = path.join(dataDir, 'runners', c.id);
+      fs.mkdirSync(dir, { recursive: true });
+      mcpConfigFile = path.join(dir, 'mcp.json');
+      const mcp = { mcpServers: { 'agent-hub': { type: 'stdio', ...hubMcp } } };
+      fs.writeFileSync(mcpConfigFile, `${JSON.stringify(mcp, null, 2)}\n`, 'utf8');
+    }
+    // Codex: switch the user's own MCP servers off unless asked (they may include another Agent Hub,
+    // which would then see this agent as one of its own), and add this hub's server instead.
+    let codexMcp = {};
+    if (c.provider === 'codex') {
+      codexMcp = { disableMcp: c.inheritUserMcp ? [] : readCodexMcpNames(this.baseEnv), hubMcp: c.hubTools ? hubMcp : null };
+    }
+    const env = buildChildEnv(extraEnv, this.baseEnv);
+    const cwd = c.cwd || this.config.rootDir;
+    if (this.sessionFactory) {
+      const s = this.sessionFactory(c.provider, { config: c, cwd, env, resumeSessionId: resumeId, systemPrompt, mcpConfigFile });
+      if (s) return s;
+    }
+    if (c.provider === 'openai-compat') {
+      return new OpenAICompatSession({ config: c, env, systemPrompt });
+    }
+    const command = resolveAgentCommand(c, PROVIDERS[c.provider].command, { env });
+    if (!command) {
+      throw new Error(
+        `${PROVIDERS[c.provider].label} not found on PATH (looked for '${(c.command && c.command[0]) || PROVIDERS[c.provider].command}'). Install it or set the agent's command.`,
+      );
+    }
+    if (cwd && !fs.existsSync(cwd)) throw new Error(`working folder does not exist: ${cwd}`);
+    if (c.provider === 'claude') {
+      return new ClaudeSession({ config: c, command, cwd, env, resumeSessionId: resumeId, systemPrompt, mcpConfigFile });
+    }
+    return new PerTurnSession({ kind: c.provider, config: c, command, cwd, env, resumeSessionId: resumeId, codexMcp });
+  }
+
+  #systemPrompt(c) {
+    const lines = [
+      `You are @${c.id}, an AI agent running inside Agent Hub, a local chat room shared by humans and other AI agents.`,
+      'Each user turn carries room messages addressed to you, formatted as "[#channel] @sender (#seq): text".',
+      'Your final reply to each turn is posted to the room as one message from you, so write it for the room: lead with the answer or result.',
+      'To hand work to another agent, @mention it in your reply (for example "@codex please review"). Do not @mention agents without a reason.',
+    ];
+    if (c.hubTools && (c.provider === 'claude' || c.provider === 'codex')) {
+      lines.push(
+        'You have Agent Hub MCP tools: use hub_finding_search before repeating an investigation, hub_finding_log for durable decisions and findings, hub_claim/hub_release before editing shared files, and hub_read for older room history.',
+      );
+    }
+    if (c.systemPrompt.trim()) lines.push('', c.systemPrompt.trim());
+    return lines.join('\n');
+  }
+
+  #composeTurn(st, msg) {
+    const c = st.config;
+    const parts = [];
+    const roster = this.db
+      .listAgents(this.runtime.getActiveWaiters())
+      .filter((a) => a.id !== c.id && a.id !== 'system' && a.status !== 'offline')
+      .slice(0, 20)
+      .map((a) => `@${a.id}${a.role ? ` (${a.role})` : ''}`);
+    if (roster.length) parts.push(`Others in the room: ${roster.join(', ')}.`);
+
+    const pinned = this.db.readMessages({ channel: msg.channel, pinned: true, limit: 5 });
+    if (pinned.length) {
+      parts.push(`Pinned in #${msg.channel}:\n${pinned.map((m) => fmt(m, 400)).join('\n')}`);
+    }
+
+    // Memory: the newest notes always, plus older notes that match this message (FTS5).
+    const byId = new Map();
+    for (const m of this.store.listMemory(c.id, { limit: 6 })) byId.set(m.id, m);
+    for (const m of this.store.listMemory(c.id, { query: msg.body, limit: 6 })) byId.set(m.id, m);
+    const memory = [...byId.values()].sort((a, b) => a.id - b.id).slice(-12);
+    if (memory.length) {
+      parts.push(`Your memory notes (saved earlier; may be stale):\n${memory.map((m) => `- ${m.content}`).join('\n')}`);
+    }
+
+    if (c.contextMessages > 0) {
+      const since = this.store.lastFinishedRunSeq(c.id, msg.channel);
+      const rows = this.db
+        .readMessages({ channel: msg.channel, before_seq: msg.seq, limit: Math.min(200, c.contextMessages * 3) })
+        .filter((m) => m.seq > since && m.sender !== c.id && !m.meta?.managed_notice);
+      const recent = rows.slice(-c.contextMessages);
+      if (recent.length) parts.push(`Recent messages in #${msg.channel} since your last reply:\n${recent.map((m) => fmt(m, 1200)).join('\n')}`);
+    }
+
+    if (msg.reply_to) {
+      const root = this.db.getMessage(msg.reply_to);
+      if (root && root.sender !== c.id) parts.push(`This is a reply in the thread started by:\n${fmt(root, 1200)}`);
+    }
+
+    parts.push(`New message for you:\n${fmt(msg, 20000)}`);
+    if ((msg.files || []).length) parts.push(`Files referenced: ${msg.files.join(', ')}`);
+    return parts.join('\n\n');
+  }
+
+  #runNext(st) {
+    if (this.closed || st.current || !st.queue.length) return;
+    const { msg, hop, run } = st.queue.shift();
+    const c = st.config;
+    const ctx = {
+      run_id: run.id,
+      hop,
+      msg,
+      text: '',
+      activity: [],
+      approvals: [],
+      status: 'running',
+      started: Date.now(),
+      session_id: null,
+      interrupted: false,
+    };
+    st.current = ctx;
+    const view = {
+      run_id: run.id,
+      agent: c.id,
+      provider: c.provider,
+      model: c.model,
+      approvalMode: c.approvalMode,
+      channel: msg.channel,
+      reply_to: msg.reply_to ?? msg.seq,
+      trigger_seq: msg.seq,
+      text: '',
+      activity: ctx.activity,
+      approvals: ctx.approvals,
+      status: 'running',
+      started_at: nowIso(),
+    };
+    this.live.set(run.id, view);
+    this.store.updateRun(run.id, { status: 'running' });
+    this.db.touchAgent(c.id, 'working');
+    this.#broadcast('run_started', { run: view });
+    this.#broadcastAgents();
+    let session;
+    try {
+      session = this.#ensureSession(st);
+      session.sendTurn(this.#composeTurn(st, msg));
+    } catch (err) {
+      this.#onTurnEnd(st, { ok: false, resultText: '', costUsd: 0, usage: null, sessionId: null, error: err.message, denials: [] });
+    }
+  }
+
+  #onText(st, delta) {
+    const ctx = st.current;
+    if (!ctx || !delta) return;
+    ctx.text += delta;
+    const view = this.live.get(ctx.run_id);
+    if (view) view.text = ctx.text;
+    this.#broadcast('run_delta', { run_id: ctx.run_id, delta });
+  }
+
+  #onTool(st, t) {
+    const ctx = st.current;
+    if (!ctx) return;
+    if (ctx.activity.length >= MAX_ACTIVITY) ctx.activity.shift();
+    ctx.activity.push({ id: t.id || crypto.randomUUID().slice(0, 8), name: t.name, summary: t.summary || '', status: 'running' });
+    this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
+  }
+
+  #onToolResult(st, r) {
+    const ctx = st.current;
+    if (!ctx) return;
+    const item = ctx.activity.find((a) => a.id === r.id);
+    if (item) item.status = r.ok ? 'ok' : 'error';
+    this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
+  }
+
+  #onPermission(st, p) {
+    const ctx = st.current;
+    const c = st.config;
+    if (!ctx) {
+      st.session?.respondPermission(p.requestId, { behavior: 'deny', message: 'No active run.' });
+      return;
+    }
+    if (p.toolName === 'ExitPlanMode' && c.autoAcceptPlan) {
+      st.session.respondPermission(p.requestId, { behavior: 'allow' });
+      ctx.activity.push({ id: p.toolUseId || p.requestId, name: 'plan', summary: 'Plan auto-accepted', status: 'ok' });
+      this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
+      return;
+    }
+    const id = `apr_${crypto.randomUUID().slice(0, 12)}`;
+    const approval = this.store.createApproval({
+      id,
+      run_id: ctx.run_id,
+      agent_id: c.id,
+      reply_seq: ctx.msg.seq,
+      tool_name: p.toolName,
+      summary: p.summary,
+      input: p.input,
+      reason: p.reason,
+      can_always: Array.isArray(p.suggestions) && p.suggestions.length > 0,
+    });
+    const timer = setTimeout(() => {
+      if (!this.pendingApprovals.has(id)) return;
+      this.pendingApprovals.delete(id);
+      const resolved = this.store.resolveApproval(id, { status: 'expired', decided_by: 'timeout', note: 'no decision in time' });
+      st.session?.respondPermission(p.requestId, { behavior: 'deny', message: 'Nobody approved this in time; it was denied automatically.' });
+      this.#afterApproval(st, resolved);
+    }, c.approvalTimeoutSec * 1000);
+    timer.unref?.();
+    this.pendingApprovals.set(id, { agentId: c.id, requestId: p.requestId, timer });
+    ctx.approvals.push(approval);
+    ctx.status = 'awaiting_approval';
+    this.store.updateRun(ctx.run_id, { status: 'awaiting_approval' });
+    const view = this.live.get(ctx.run_id);
+    if (view) view.status = 'awaiting_approval';
+    this.#broadcast('approval_requested', { approval });
+    this.#broadcast('run_status', { run_id: ctx.run_id, status: 'awaiting_approval' });
+    this.#broadcast('runners_updated', { agents: this.listAgents() });
+  }
+
+  #onTurnEnd(st, r) {
+    const ctx = st.current;
+    if (!ctx) return;
+    const c = st.config;
+    st.current = null;
+    // Any approval still open for this run can no longer be answered.
+    for (const a of ctx.approvals) {
+      const pending = this.pendingApprovals.get(a.id);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.pendingApprovals.delete(a.id);
+        const resolved = this.store.resolveApproval(a.id, { status: 'expired', decided_by: 'system', note: 'run ended' });
+        if (resolved) this.#broadcast('approval_resolved', { approval: resolved });
+      }
+    }
+    const status = ctx.interrupted ? 'interrupted' : r.ok ? 'done' : 'error';
+    let body = ctx.text.trim() || (r.resultText || '').trim();
+    if (status === 'interrupted') body = `${body ? `${body}\n\n` : ''}_Interrupted._`;
+    else if (!r.ok) body = `${body ? `${body}\n\n` : ''}**Run failed:** ${String(r.error || 'unknown error').slice(0, 800)}`;
+    if (!body) body = '_(no reply)_';
+    const meta = {
+      managed: true,
+      run_id: ctx.run_id,
+      hop: ctx.hop + 1,
+      provider: c.provider,
+      model: c.model || '',
+      status,
+      duration_ms: Date.now() - ctx.started,
+      cost_usd: r.costUsd || 0,
+      usage: r.usage || null,
+      tools: ctx.activity.slice(-20).map((a) => ({ name: a.name, summary: a.summary.slice(0, 120), status: a.status })),
+      approvals: ctx.approvals.length,
+    };
+    let posted = null;
+    try {
+      const result = this.runtime.postAndBroadcast({
+        channel: ctx.msg.channel,
+        sender: c.id,
+        reply_to: ctx.msg.reply_to ?? ctx.msg.seq,
+        kind: status === 'error' ? 'alert' : 'chat',
+        body,
+        meta,
+        client: 'agent-hub',
+      });
+      posted = result.message;
+    } catch (err) {
+      st.logs.push({ at: nowIso(), stream: 'post', text: err.message });
+    }
+    this.store.updateRun(ctx.run_id, {
+      status,
+      reply_seq: posted?.seq ?? null,
+      session_id: r.sessionId || ctx.session_id || '',
+      cost_usd: r.costUsd || 0,
+      error: r.ok ? '' : String(r.error || '').slice(0, 2000),
+      ended_at: nowIso(),
+    });
+    this.live.delete(ctx.run_id);
+    this.db.touchAgent(c.id, 'online');
+    this.#broadcast('run_finished', { run_id: ctx.run_id, agent: c.id, status, message_seq: posted?.seq ?? null });
+    this.#broadcastAgents();
+    setImmediate(() => this.#runNext(st));
+  }
+
+  // ---------------- HTTP (/api/runner/*) ----------------
+
+  /** Returns true when the request was handled. `readJsonBody` and `sendJson` come from server.mjs. */
+  async handleHttp(req, res, urlObj, { readJsonBody, sendJson, defaultHuman }) {
+    const p = urlObj.pathname;
+    const m = req.method;
+    try {
+      if (m === 'GET' && p === '/api/runner/providers') {
+        return sendJson(res, 200, await this.describeProviders({ refresh: urlObj.searchParams.get('refresh') === 'true' })), true;
+      }
+      if (m === 'GET' && p === '/api/runner/agents') return sendJson(res, 200, { agents: this.listAgents() }), true;
+      if (m === 'POST' && p === '/api/runner/agents') return sendJson(res, 201, { agent: this.createAgent(await readJsonBody(req)) }), true;
+      if (m === 'GET' && p === '/api/runner/live') return sendJson(res, 200, { runs: this.liveRuns() }), true;
+      if (m === 'GET' && p === '/api/runner/runs') {
+        return sendJson(res, 200, { runs: this.store.listRuns({ agent: urlObj.searchParams.get('agent'), limit: urlObj.searchParams.get('limit') }) }), true;
+      }
+      if (m === 'GET' && p === '/api/runner/approvals') {
+        const approvals = this.store.listApprovals({ status: urlObj.searchParams.get('status') || 'pending', agent: urlObj.searchParams.get('agent') });
+        return sendJson(res, 200, { approvals }), true;
+      }
+      const apr = /^\/api\/runner\/approvals\/([A-Za-z0-9_-]+)$/.exec(p);
+      if (apr && m === 'POST') {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, this.decideApproval(apr[1], { decision: body.decision, message: body.message, by: body.by || defaultHuman })), true;
+      }
+      const mem = /^\/api\/runner\/memory\/(\d+)$/.exec(p);
+      if (mem && m === 'DELETE') {
+        if (!this.store.deleteMemory(Number(mem[1]))) throw new RunnerHttpError(404, 'memory note not found');
+        return sendJson(res, 200, { ok: true }), true;
+      }
+      const ag = /^\/api\/runner\/agents\/([a-z][a-z0-9_-]{0,31})(?:\/([a-z]+))?$/.exec(p);
+      if (ag) {
+        const [, id, action] = ag;
+        if (!action && m === 'PATCH') return sendJson(res, 200, { agent: this.updateAgent(id, await readJsonBody(req)) }), true;
+        if (!action && m === 'DELETE') return sendJson(res, 200, this.deleteAgent(id)), true;
+        if (!action && m === 'GET') {
+          const st = this.agents.get(id);
+          if (!st) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
+          return sendJson(res, 200, { agent: this.#agentView(st) }), true;
+        }
+        if (action === 'interrupt' && m === 'POST') return sendJson(res, 200, this.interrupt(id)), true;
+        if (action === 'reset' && m === 'POST') return sendJson(res, 200, this.resetSession(id)), true;
+        if (action === 'memory' && m === 'GET') {
+          if (!this.agents.has(id)) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
+          return sendJson(res, 200, { memory: this.store.listMemory(id, { query: urlObj.searchParams.get('query') || '', limit: 100 }) }), true;
+        }
+        if (action === 'memory' && m === 'POST') {
+          if (!this.agents.has(id)) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
+          const body = await readJsonBody(req);
+          return sendJson(res, 201, { note: this.store.addMemory({ agent_id: id, content: body.content, tags: body.tags, source: body.source || 'web' }) }), true;
+        }
+      }
+      return false;
+    } catch (err) {
+      const status = err instanceof RunnerHttpError ? err.status : err.status || 400;
+      sendJson(res, status, { error: err.message });
+      return true;
+    }
+  }
+
+  /** Stop every agent process and wait (bounded) for them to exit. */
+  async close() {
+    this.closed = true;
+    clearInterval(this.heartbeat);
+    for (const p of this.pendingApprovals.values()) clearTimeout(p.timer);
+    this.pendingApprovals.clear();
+    const stops = [];
+    for (const st of this.agents.values()) {
+      st.queue = [];
+      try {
+        if (st.session) stops.push(Promise.resolve(st.session.stop()).catch(() => {}));
+      } catch {
+        /* ignore */
+      }
+    }
+    await Promise.all(stops);
+  }
+}
+
+function readCodexMcpNames(env) {
+  const home = env.CODEX_HOME || path.join(env.USERPROFILE || env.HOME || '', '.codex');
+  try {
+    return codexUserMcpServers(fs.readFileSync(path.join(home, 'config.toml'), 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
+function fmt(m, max) {
+  const body = String(m.body || '').replace(/\s+$/g, '');
+  const clipped = body.length > max ? `${body.slice(0, max)}…` : body;
+  return `[#${m.channel}] @${m.sender} (#${m.seq})${m.kind && m.kind !== 'chat' ? ` [${m.kind}]` : ''}: ${clipped}`;
+}
+
+function readVersion(cmd, env) {
+  return new Promise((resolve) => {
+    let out = '';
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      resolve(v);
+    };
+    try {
+      const child = spawn(cmd.file, [...cmd.prefixArgs, '--version'], { env: buildChildEnv({}, env), windowsHide: true });
+      const t = setTimeout(() => {
+        try {
+          child.kill();
+        } catch {
+          /* ignore */
+        }
+        finish(null);
+      }, 8000);
+      t.unref?.();
+      child.stdout.on('data', (d) => (out += d));
+      child.on('error', () => finish(null));
+      child.on('exit', () => {
+        clearTimeout(t);
+        const line = out.split(/\r?\n/).find((l) => /\d+\.\d+/.test(l)) || '';
+        finish(line.trim().slice(0, 80) || null);
+      });
+    } catch {
+      finish(null);
+    }
+  });
+}

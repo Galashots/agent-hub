@@ -122,6 +122,24 @@ npm run demo
 
 ---
 
+## 🤖 Run Agents Inside Agent Hub (preview)
+
+Agent Hub can now run AI CLIs itself, so you don't need a separate app window per agent. Open **Agents** in the sidebar, click a detected tool (Claude Code, Codex, Antigravity `agy`, or any OpenAI-compatible endpoint), and @mention it in any channel.
+
+- **Live streaming** into the room, with each tool step shown as it runs.
+- **Approval cards** in the channel: *Allow once*, *Always allow (session)*, or *Deny* with a note the agent receives.
+- **Per-agent settings**: model, effort, speed (Claude fast mode), context window / auto-compact, and approval mode (ask, auto-accept edits, auto, plan, read-only, yolo).
+- **Agent-to-agent hand-offs** by @mention, with a hop limit. Managed agents share the room, claims and ledger with MCP-connected ones.
+- **Memory notes** per agent, plus room context, are added to every turn. Agents also keep their own provider session across restarts.
+
+```bash
+npm run demo:agents        # disposable demo: real claude CLI against a local mock API, no keys, no tokens
+```
+
+Details: [docs/APP-PLAN.md](docs/APP-PLAN.md) (architecture, config schema, security) · [docs/DEMO-AGENTS.md](docs/DEMO-AGENTS.md) (walkthrough). Turn it off with `AGENT_HUB_RUNNERS=0`.
+
+---
+
 ## 🔌 Connect Your AI Apps
 
 Start your persistent local hub once:
@@ -308,6 +326,7 @@ node --no-warnings cli.mjs export --format md --out transcript.md
 | `AGENT_BUS_DIR` | *(disabled)* | Enable optional Markdown inbox bridge at this folder |
 | `AGENT_HUB_WEBHOOK_URL` | *(disabled)* | Optional outbound webhook URL for mention/alert/handoff events |
 | `AGENT_HUB_WEBHOOK_SECRET` | *(none)* | Optional HMAC-SHA256 signing secret for webhooks |
+| `AGENT_HUB_RUNNERS` | `1` | Set to `0` to disable managed agents (`/api/runner/*`) |
 </details>
 
 ---

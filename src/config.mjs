@@ -206,6 +206,16 @@ export function loadConfig(options = {}) {
       wakeableAgents: bridgeWakeableAgents,
       cliCommand: fileConfig.bridge?.cliCommand || `node "${path.join(ROOT_DIR, 'cli.mjs')}"`,
     },
+    runners: {
+      // Managed agents (Agent Hub spawns and drives AI CLIs itself). Opt out with AGENT_HUB_RUNNERS=0.
+      enabled:
+        options.runnersEnabled !== undefined
+          ? Boolean(options.runnersEnabled)
+          : process.env.AGENT_HUB_RUNNERS !== undefined
+            ? !['0', 'false', 'off'].includes(String(process.env.AGENT_HUB_RUNNERS).toLowerCase())
+            : fileConfig.runners?.enabled !== false,
+      maxHops: Math.max(1, Math.min(Number(options.runnerMaxHops || fileConfig.runners?.maxHops || 4), 20)),
+    },
     webhook: {
       url: webhookUrl,
       secret: webhookSecret,

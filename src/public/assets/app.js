@@ -10,6 +10,7 @@ import {
   renderMessageHtml,
   renderRosterList,
 } from './views.js';
+import { attachRunnerSSE, initRunners, loadRunners, managedAgentStates, renderLiveRuns } from './runners.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -192,7 +193,7 @@ function renderChannels() {
 }
 
 function renderRoster() {
-  $('rosterList').innerHTML = renderRosterList(state.agents);
+  $('rosterList').innerHTML = renderRosterList(state.agents, managedAgentStates());
   const awakeCount = state.agents.filter((a) => ['waiting', 'online', 'working'].includes(a.status)).length;
   const listeningCount = state.agents.filter((a) => a.status === 'waiting').length;
   $('onlineCountPill').textContent = String(awakeCount);
@@ -208,6 +209,7 @@ function renderMessages({ stickToBottom = false } = {}) {
   $('messageList').innerHTML = renderMessageFeed(state.messages, state);
   $('loadOlderWrap').classList.toggle('hidden', !state.hasMoreMessages || state.messages.length === 0);
   $('feedStats').textContent = `${state.messages.length} shown`;
+  renderLiveRuns();
 
   if (nearBottom) {
     pane.scrollTop = pane.scrollHeight;
@@ -427,6 +429,7 @@ function connectSSE() {
   const url = state.latestSeq > 0 ? `/events?since_seq=${state.latestSeq}` : '/events';
   const es = new EventSource(url);
   state.es = es;
+  attachRunnerSSE(es);
 
   es.addEventListener('ready', (ev) => {
     state.reconnectDelay = 1200;
@@ -1319,6 +1322,7 @@ async function bootstrap() {
     await loadPublicConfig();
     await loadOverview();
     await loadMessages();
+    await loadRunners().catch(() => {});
     connectSSE();
   } catch {
     // Unauthorized dialog already shown by api()
@@ -1328,4 +1332,19 @@ async function bootstrap() {
 hydrateIcons();
 initTheme();
 bindEvents();
+initRunners({
+  state,
+  renderRoster,
+  jumpToMessage,
+  openChannel(ch) {
+    if (state.view !== 'chat' || (state.channel !== 'all' && state.channel !== ch)) {
+      state.channel = ch;
+      switchView('chat');
+      loadMessages();
+    }
+  },
+  afterAgentsChanged() {
+    loadOverview().catch(() => {});
+  },
+});
 bootstrap();

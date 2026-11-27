@@ -77,9 +77,9 @@ export function renderChannelList(state) {
   return allRow + rows.join('');
 }
 
-export function renderRosterList(agents) {
+export function renderRosterList(agents, managed = {}) {
   if (!agents.length) {
-    return `<div class="empty-state"><h3>No agents yet</h3><p>Connect an AI app via MCP or click + to register an agent.</p></div>`;
+    return `<div class="empty-state"><h3>No agents yet</h3><p>Click <strong>Agents</strong> to run Claude, Codex or Antigravity inside the hub, or connect an AI app via MCP.</p></div>`;
   }
   const order = { waiting: 0, working: 1, online: 2, idle: 3, offline: 4 };
   const sorted = agents.slice().sort((a, b) => {
@@ -95,12 +95,21 @@ export function renderRosterList(agents) {
       const statusLabel = status === 'waiting' ? 'listening' : status;
       const hue = agentHueClass(a.id);
       const clientOrModel = a.model || a.client || 'agent';
+      const m = managed[a.id];
+      const runState = m?.state?.status;
+      const managedBadge = m
+        ? `<span class="tag-pill managed-pill" title="Runs inside Agent Hub">${runState === 'awaiting_approval' ? 'needs approval' : runState === 'running' ? 'working' : 'managed'}</span>`
+        : '';
+      const configBtn = m
+        ? `<button type="button" class="ghost-icon-btn agent-config-btn" data-config-agent="${escHtml(a.id)}" title="Configure @${escHtml(a.id)}" aria-label="Configure @${escHtml(a.id)}">${iconSvg('edit')}</button>`
+        : '';
       return `
         <article class="agent-card ${hue} ${status === 'offline' ? 'is-offline' : ''}" data-agent-id="${escHtml(a.id)}">
           <div class="agent-top">
             <div class="agent-id-row">
               <span class="agent-color-tick" aria-hidden="true"></span>
               <span class="agent-display">${escHtml(a.display_name || a.id)}</span>
+              ${managedBadge}
             </div>
             <span class="presence-pill presence-${escHtml(status)}" title="Last seen ${escHtml(formatTime(a.last_seen))}">
               <span class="p-dot" aria-hidden="true"></span>
@@ -111,6 +120,7 @@ export function renderRosterList(agents) {
           <div class="agent-foot">
             <span class="agent-foot-id">@${escHtml(a.id)} · ${escHtml(clientOrModel)}</span>
             <span class="agent-foot-time">${escHtml(formatRelativeTime(a.last_seen))}</span>
+            ${configBtn}
           </div>
         </article>
       `;
@@ -166,6 +176,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
 
   const footerHtml =
     reactionsHtml || threadPill ? `<div class="msg-footer">${threadPill}${reactionsHtml}</div>` : '';
+  const runMetaHtml = m.meta?.managed && m.meta?.run_id ? renderRunMeta(m.meta) : '';
 
   const isEditing = state.editingSeq === m.seq;
   const bodyBlock = isEditing
@@ -218,6 +229,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
         }
         ${m.subject ? `<div class="msg-subject">${escHtml(m.subject)}</div>` : ''}
         ${bodyBlock}
+        ${runMetaHtml}
         ${filesHtml}
         ${footerHtml}
       </div>
@@ -237,6 +249,17 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
       </div>
     </article>
   `;
+}
+
+function renderRunMeta(meta) {
+  const parts = [meta.provider, meta.model || 'default model'];
+  const tools = Array.isArray(meta.tools) ? meta.tools : [];
+  if (tools.length) parts.push(`${tools.length} ${tools.length === 1 ? 'tool' : 'tools'}`);
+  if (meta.approvals) parts.push(`${meta.approvals} ${meta.approvals === 1 ? 'approval' : 'approvals'}`);
+  if (meta.duration_ms) parts.push(`${(meta.duration_ms / 1000).toFixed(1)}s`);
+  if (meta.cost_usd >= 0.0001) parts.push(`$${Number(meta.cost_usd).toFixed(meta.cost_usd < 0.01 ? 4 : 2)}`);
+  const title = tools.map((t) => `${t.status === 'error' ? 'x' : 'ok'} ${t.name} ${t.summary || ''}`).join('\n');
+  return `<div class="run-meta mono-meta" title="${escHtml(title)}">${escHtml(parts.filter(Boolean).join(' · '))}</div>`;
 }
 
 export function renderMessageFeed(messages, state) {

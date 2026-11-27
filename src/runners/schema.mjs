@@ -1,0 +1,254 @@
+// Managed-agent configuration schema, validation, and provider capability metadata.
+// A managed agent is an AI CLI (or BYO endpoint) that Agent Hub itself spawns and drives.
+// Configs live in SQLite (runner_agents.config_json). They must never contain secrets:
+// API keys are referenced by environment-variable NAME only (apiKeyEnv).
+
+export const PROVIDERS = {
+  claude: {
+    id: 'claude',
+    label: 'Claude Code',
+    command: 'claude',
+    status: 'stable',
+    models: ['', 'fable', 'opus', 'sonnet', 'haiku'],
+    efforts: ['', 'low', 'medium', 'high', 'xhigh', 'max'],
+    speeds: ['standard', 'fast'],
+    contexts: ['default', '1m'],
+    approvalModes: ['ask', 'auto-edits', 'auto', 'plan', 'read-only', 'yolo'],
+    interactiveApprovals: true,
+    notes: 'Long-lived `claude -p` process speaking stream-json on stdin/stdout; tool approvals arrive as control_request/can_use_tool.',
+  },
+  codex: {
+    id: 'codex',
+    label: 'Codex CLI',
+    command: 'codex',
+    status: 'experimental',
+    models: [''],
+    efforts: ['', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+    speeds: ['standard'],
+    contexts: ['default'],
+    approvalModes: ['read-only', 'auto-edits', 'yolo'],
+    interactiveApprovals: false,
+    notes: 'One `codex exec --json` process per turn, resumed by thread id (`codex exec resume <id> -`). Interactive approvals need `codex app-server` (roadmap phase 2).',
+  },
+  antigravity: {
+    id: 'antigravity',
+    label: 'Antigravity CLI (agy) — Gemini models',
+    command: 'agy',
+    status: 'experimental',
+    models: [''],
+    efforts: ['', 'low', 'medium', 'high', 'xhigh', 'max'],
+    speeds: ['standard'],
+    contexts: ['default'],
+    approvalModes: ['plan', 'auto-edits', 'auto', 'yolo'],
+    interactiveApprovals: false,
+    notes:
+      'One `agy -p --output-format stream-json` process per turn, resumed with --conversation. Run `agy models` for model ids. Headless mode cannot ask for approvals. Caution: agy always starts the MCP servers in your Antigravity config (there is no per-run override yet); if one of them is another Agent Hub, that hub sees this agent connect.',
+  },
+  'openai-compat': {
+    id: 'openai-compat',
+    label: 'OpenAI-compatible endpoint (BYO)',
+    command: null,
+    status: 'stable',
+    models: [],
+    efforts: ['', 'low', 'medium', 'high'],
+    speeds: ['standard'],
+    contexts: ['default'],
+    approvalModes: ['read-only'],
+    interactiveApprovals: false,
+    notes: 'Streams /chat/completions from any OpenAI-compatible server (OpenRouter, LM Studio, Ollama, vLLM, xAI…). Chat only: no tools.',
+  },
+};
+
+export const APPROVAL_MODES = {
+  ask: 'Each tool that needs permission shows an approval card in the room.',
+  'auto-edits': 'File edits go through; commands and other tools still ask.',
+  auto: "The provider's own safety classifier decides; anything it escalates asks you.",
+  plan: 'Read-only until the plan is approved (or auto-accepted).',
+  'read-only': 'Never asks: anything that would need approval is denied.',
+  yolo: 'Every command and edit runs without asking. Needs explicit confirmation.',
+};
+
+const ID_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const MODEL_RE = /^[A-Za-z0-9._:/@\-[\]]{0,120}$/;
+const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]{0,63}$/;
+const TOOL_RE = /^[A-Za-z0-9_*:()\-./ "'=,]{1,200}$/;
+const RESERVED_IDS = new Set(['human', 'system', 'all', 'everyone', 'team', 'user', 'me']);
+
+// Values that look like credentials. Configs are stored in SQLite and shown in the UI, so we refuse them.
+const SECRET_PATTERNS = [
+  /\bsk-[A-Za-z0-9_-]{16,}/, // OpenAI / Anthropic style
+  /\bsk-ant-[A-Za-z0-9_-]{8,}/,
+  /\bahub_[a-f0-9]{24,}/, // Agent Hub tokens
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/, // GitHub tokens
+  /\bAIza[0-9A-Za-z_-]{30,}/, // Google API keys
+  /\bxai-[A-Za-z0-9]{20,}/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+];
+
+export function looksLikeSecret(value) {
+  const s = String(value ?? '');
+  return SECRET_PATTERNS.some((re) => re.test(s));
+}
+
+function scanForSecrets(obj, pathPrefix = '') {
+  if (obj == null) return null;
+  if (typeof obj === 'string') return looksLikeSecret(obj) ? pathPrefix || 'value' : null;
+  if (Array.isArray(obj)) {
+    for (let i = 0; i < obj.length; i++) {
+      const hit = scanForSecrets(obj[i], `${pathPrefix}[${i}]`);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (typeof obj === 'object') {
+    for (const [k, v] of Object.entries(obj)) {
+      const hit = scanForSecrets(v, pathPrefix ? `${pathPrefix}.${k}` : k);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+function pickEnum(value, allowed, fallback, field) {
+  if (value === undefined || value === null) return fallback;
+  const v = String(value).trim();
+  if (!allowed.includes(v)) {
+    throw new Error(`invalid ${field} '${v}' (allowed: ${allowed.filter(Boolean).join(', ') || 'none'})`);
+  }
+  return v;
+}
+
+function cleanList(value, re, field, max = 50) {
+  if (value === undefined || value === null || value === '') return [];
+  const list = Array.isArray(value) ? value : String(value).split(',');
+  const out = [];
+  for (const item of list) {
+    const s = String(item).trim();
+    if (!s) continue;
+    if (!re.test(s)) throw new Error(`invalid ${field} entry '${s.slice(0, 40)}'`);
+    out.push(s);
+  }
+  return out.slice(0, max);
+}
+
+function cleanText(value, max) {
+  if (value === undefined || value === null) return '';
+  return String(value).replace(/\r\n/g, '\n').slice(0, max);
+}
+
+/**
+ * Validate and normalize a managed-agent config. `existing` is the stored config when patching.
+ * Throws Error with a human-readable message on invalid input.
+ */
+export function normalizeAgentConfig(input = {}, existing = null) {
+  const defined = Object.fromEntries(Object.entries(input || {}).filter(([, v]) => v !== undefined));
+  const merged = { ...(existing || {}), ...defined };
+  const secretPath = scanForSecrets(input);
+  if (secretPath) {
+    throw new Error(
+      `field '${secretPath}' looks like a secret. Store keys in an environment variable and reference it by name with apiKeyEnv.`,
+    );
+  }
+
+  const id = String(merged.id || '').trim().toLowerCase().replace(/^@/, '');
+  if (!ID_RE.test(id)) throw new Error('id must be 1-32 chars: lowercase letters, digits, - or _, starting with a letter');
+  if (RESERVED_IDS.has(id)) throw new Error(`id '${id}' is reserved`);
+  if (existing && existing.id && existing.id !== id) throw new Error('id cannot be changed; create a new agent instead');
+
+  const providerId = pickEnum(merged.provider, Object.keys(PROVIDERS), 'claude', 'provider');
+  const p = PROVIDERS[providerId];
+
+  const model = String(merged.model ?? '').trim();
+  if (!MODEL_RE.test(model)) throw new Error('invalid model name');
+
+  const approvalMode = pickEnum(merged.approvalMode, p.approvalModes, p.approvalModes[0], 'approvalMode');
+  const prevMode = existing?.approvalMode;
+  if (approvalMode === 'yolo' && prevMode !== 'yolo' && input.confirmYolo !== true) {
+    throw new Error("approvalMode 'yolo' bypasses every permission check; resend with confirmYolo: true to enable it");
+  }
+
+  const cwd = cleanText(merged.cwd, 500).trim();
+  const baseUrl = cleanText(merged.baseUrl, 300).trim();
+  if (providerId === 'openai-compat') {
+    if (!/^https?:\/\/[^\s]+$/i.test(baseUrl)) throw new Error('baseUrl (http/https) is required for openai-compat agents');
+    if (!model) throw new Error('model is required for openai-compat agents');
+  } else if (baseUrl && !/^https?:\/\/[^\s]+$/i.test(baseUrl)) {
+    throw new Error('baseUrl must be an http(s) URL');
+  }
+
+  const apiKeyEnv = String(merged.apiKeyEnv ?? '').trim();
+  if (apiKeyEnv && !ENV_NAME_RE.test(apiKeyEnv)) throw new Error('apiKeyEnv must be an environment variable NAME (e.g. OPENROUTER_API_KEY), not the key itself');
+
+  let command = merged.command ?? null;
+  if (command !== null && command !== '') {
+    const parts = Array.isArray(command) ? command : [command];
+    command = parts.map((c) => String(c)).filter(Boolean).slice(0, 8);
+    if (!command.length) command = null;
+  } else {
+    command = null;
+  }
+
+  const budget = merged.maxBudgetUsd;
+  const maxBudgetUsd = budget === undefined || budget === null || budget === '' ? null : Number(budget);
+  if (maxBudgetUsd !== null && (!Number.isFinite(maxBudgetUsd) || maxBudgetUsd <= 0 || maxBudgetUsd > 1000)) {
+    throw new Error('maxBudgetUsd must be a positive number up to 1000');
+  }
+
+  const ac = merged.autocompact;
+  const autocompact = ac === undefined || ac === null || ac === '' || ac === 'auto' ? null : Number(ac);
+  if (autocompact !== null && (!Number.isInteger(autocompact) || autocompact < 100000 || autocompact > 2000000)) {
+    throw new Error('autocompact must be a token count between 100000 and 2000000 (or empty for the CLI default)');
+  }
+
+  const envIn = merged.env && typeof merged.env === 'object' && !Array.isArray(merged.env) ? merged.env : {};
+  const env = {};
+  for (const [k, v] of Object.entries(envIn).slice(0, 20)) {
+    if (!ENV_NAME_RE.test(k)) throw new Error(`invalid env name '${String(k).slice(0, 40)}'`);
+    if (/^(AGENT_HUB_|PATH$|PATHEXT$|SYSTEMROOT$)/i.test(k)) throw new Error(`env '${k}' cannot be overridden per agent`);
+    if (/(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/i.test(k)) {
+      throw new Error(`env '${k}' looks like a credential; set it in your shell and reference it with apiKeyEnv instead`);
+    }
+    env[k] = String(v ?? '').slice(0, 1000);
+  }
+
+  const channels = cleanList(merged.channels, /^[a-z0-9_-]{1,64}$/, 'channels', 30);
+  const trigger = pickEnum(merged.trigger, ['mention', 'channel'], 'mention', 'trigger');
+
+  return {
+    id,
+    display_name: cleanText(merged.display_name || merged.displayName || '', 80).trim() || id,
+    provider: providerId,
+    command,
+    cwd,
+    addDirs: cleanList(merged.addDirs, /^.{1,500}$/, 'addDirs', 10),
+    model,
+    effort: pickEnum(merged.effort, p.efforts, '', 'effort'),
+    speed: pickEnum(merged.speed, p.speeds, 'standard', 'speed'),
+    context: pickEnum(merged.context, p.contexts, 'default', 'context'),
+    autocompact: providerId === 'claude' ? autocompact : null,
+    approvalMode,
+    autoAcceptPlan: Boolean(merged.autoAcceptPlan),
+    allowedTools: cleanList(merged.allowedTools, TOOL_RE, 'allowedTools'),
+    disallowedTools: cleanList(merged.disallowedTools, TOOL_RE, 'disallowedTools'),
+    systemPrompt: cleanText(merged.systemPrompt, 8000),
+    channels,
+    trigger,
+    hubTools: merged.hubTools !== false,
+    inheritUserMcp: Boolean(merged.inheritUserMcp),
+    contextMessages: Math.max(0, Math.min(Number(merged.contextMessages ?? 20) || 0, 100)),
+    maxBudgetUsd,
+    approvalTimeoutSec: Math.max(30, Math.min(Number(merged.approvalTimeoutSec ?? 900) || 900, 86400)),
+    baseUrl,
+    apiKeyEnv,
+    env,
+    enabled: merged.enabled !== false,
+  };
+}
+
+/** Public, UI-safe view of providers + modes. */
+export function describeProviders() {
+  return {
+    providers: Object.values(PROVIDERS),
+    approvalModes: APPROVAL_MODES,
+  };
+}

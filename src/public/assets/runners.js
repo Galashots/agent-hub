@@ -1,0 +1,645 @@
+// Managed agents UI: live run cards (streaming text, tool activity, inline approvals), the Agents
+// setup dialog (per-agent model / effort / speed / context / approval mode), and memory notes.
+import { api, showToast } from './api.js';
+import { iconSvg } from './icons.js';
+import { escHtml, renderMarkdown } from './markdown.js';
+import { agentHueClass, formatRelativeTime } from './views.js';
+
+const $ = (id) => document.getElementById(id);
+
+const MODE_LABELS = {
+  ask: 'Ask every time',
+  'auto-edits': 'Auto-accept edits',
+  auto: 'Auto (classifier)',
+  plan: 'Plan first',
+  'read-only': 'Read-only',
+  yolo: 'Yolo (bypass)',
+};
+const OPTION_LABELS = { '': 'CLI default', standard: 'Standard', fast: 'Fast', default: 'Default', '1m': '1M tokens' };
+
+const rs = {
+  enabled: false,
+  info: null, // providers + approval modes
+  agents: [], // [{config, state}]
+  live: new Map(), // run_id -> run view
+  approvals: new Map(), // id -> approval (pending only)
+  editingId: null,
+  dirty: new Set(),
+  frame: 0,
+  ctx: null,
+};
+
+export function managedAgentStates() {
+  const map = {};
+  for (const a of rs.agents) map[a.config.id] = a;
+  return map;
+}
+
+export function initRunners(ctx) {
+  rs.ctx = ctx;
+  bindDialog();
+  $('liveRuns').addEventListener('click', onLiveClick);
+  $('liveRuns').addEventListener('keydown', (e) => {
+    const note = e.target.closest?.('[data-deny-note]');
+    if (note && e.key === 'Enter') {
+      e.preventDefault();
+      decide(note.dataset.denyNote, 'deny', note.value.trim());
+    }
+  });
+  $('approvalsPill').addEventListener('click', jumpToFirstApproval);
+  $('agentsBtn').addEventListener('click', () => openAgentsDialog());
+  $('rosterList').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-config-agent]');
+    if (btn) openAgentsDialog(btn.dataset.configAgent);
+  });
+}
+
+export async function loadRunners() {
+  rs.enabled = Boolean(rs.ctx.state.publicConfig.runnersEnabled);
+  $('agentsBtn').classList.toggle('hidden', !rs.enabled);
+  if (!rs.enabled) return;
+  const [agents, live, approvals] = await Promise.all([
+    api('/api/runner/agents'),
+    api('/api/runner/live'),
+    api('/api/runner/approvals?status=pending'),
+  ]);
+  rs.agents = agents.agents || [];
+  rs.live = new Map((live.runs || []).map((r) => [r.run_id, r]));
+  rs.approvals = new Map((approvals.approvals || []).map((a) => [a.id, a]));
+  for (const run of rs.live.values()) {
+    run.approvals = (run.approvals || []).map((a) => rs.approvals.get(a.id) || a);
+  }
+  updateAgentsBadge();
+  renderLiveRuns();
+  updateApprovalsPill();
+}
+
+export function attachRunnerSSE(es) {
+  const on = (name, fn) =>
+    es.addEventListener(name, (ev) => {
+      try {
+        fn(JSON.parse(ev.data));
+      } catch {
+        /* ignore malformed */
+      }
+    });
+  on('run_started', ({ run }) => {
+    rs.live.set(run.run_id, { ...run, approvals: run.approvals || [], activity: run.activity || [] });
+    renderLiveRuns({ scroll: true });
+  });
+  on('run_delta', ({ run_id, delta }) => {
+    const run = rs.live.get(run_id);
+    if (!run) return;
+    run.text = (run.text || '') + delta;
+    scheduleText(run_id);
+  });
+  on('run_activity', ({ run_id, activity }) => {
+    const run = rs.live.get(run_id);
+    if (!run) return;
+    run.activity = activity;
+    patchCard(run_id);
+  });
+  on('run_status', ({ run_id, status }) => {
+    const run = rs.live.get(run_id);
+    if (!run) return;
+    run.status = status;
+    patchCard(run_id);
+  });
+  on('approval_requested', ({ approval }) => {
+    rs.approvals.set(approval.id, approval);
+    const run = rs.live.get(approval.run_id);
+    if (run) {
+      const pane = $('viewChat');
+      const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 200;
+      run.approvals = [...(run.approvals || []).filter((a) => a.id !== approval.id), approval];
+      run.status = 'awaiting_approval';
+      patchCard(approval.run_id);
+      if (nearBottom) pane.scrollTop = pane.scrollHeight;
+    }
+    updateApprovalsPill();
+    notifyApproval(approval);
+  });
+  on('approval_resolved', ({ approval }) => {
+    rs.approvals.delete(approval.id);
+    const run = rs.live.get(approval.run_id);
+    if (run) {
+      run.approvals = (run.approvals || []).map((a) => (a.id === approval.id ? approval : a));
+      patchCard(approval.run_id);
+    }
+    updateApprovalsPill();
+  });
+  on('run_finished', ({ run_id }) => {
+    rs.live.delete(run_id);
+    for (const [id, a] of rs.approvals) if (a.run_id === run_id) rs.approvals.delete(id);
+    renderLiveRuns();
+    updateApprovalsPill();
+  });
+  on('runners_updated', ({ agents }) => {
+    rs.agents = agents || [];
+    updateAgentsBadge();
+    rs.ctx.renderRoster();
+    if ($('agentsDialog').open) renderManagedList();
+  });
+}
+
+// ---------------- Live run cards ----------------
+
+function visibleRuns() {
+  const { state } = rs.ctx;
+  if (state.view !== 'chat') return [];
+  return [...rs.live.values()]
+    .filter((r) => state.channel === 'all' || r.channel === state.channel)
+    .sort((a, b) => String(a.started_at).localeCompare(String(b.started_at)));
+}
+
+export function renderLiveRuns({ scroll = false } = {}) {
+  const el = $('liveRuns');
+  if (!el) return;
+  const runs = visibleRuns();
+  const pane = $('viewChat');
+  const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 160;
+  el.innerHTML = runs.map(cardHtml).join('');
+  if (scroll && nearBottom) pane.scrollTop = pane.scrollHeight;
+}
+
+function knownAgents() {
+  return rs.ctx.state.agents.map((a) => a.id);
+}
+
+function statusPill(status) {
+  const label = { running: 'working', awaiting_approval: 'needs approval', queued: 'queued' }[status] || status;
+  const cls = status === 'awaiting_approval' ? 'presence-idle' : 'presence-working';
+  return `<span class="presence-pill ${cls}"><span class="p-dot" aria-hidden="true"></span><span>${escHtml(label)}</span></span>`;
+}
+
+function activityHtml(activity = []) {
+  if (!activity.length) return '';
+  const items = activity
+    .slice(-8)
+    .map(
+      (a) => `<li class="run-act run-act-${escHtml(a.status)}">
+        <span class="run-act-dot" aria-hidden="true"></span>
+        <span class="run-act-name">${escHtml(a.name)}</span>
+        <span class="run-act-sum">${escHtml(a.summary || '')}</span>
+      </li>`,
+    )
+    .join('');
+  const more = activity.length > 8 ? `<li class="run-act run-act-more">+${activity.length - 8} earlier steps</li>` : '';
+  return `<ul class="run-activity" aria-label="Tool activity">${more}${items}</ul>`;
+}
+
+function approvalHtml(a) {
+  if (a.status !== 'pending') {
+    const verdict = a.status === 'allowed' ? 'Allowed' : a.status === 'denied' ? 'Denied' : 'Expired';
+    return `<div class="approval-card resolved approval-${escHtml(a.status)}">
+      <span class="approval-tool">${escHtml(a.tool_name)}</span>
+      <span class="approval-sum">${escHtml(a.summary || '')}</span>
+      <span class="tag-pill">${verdict}${a.decided_by ? ` · @${escHtml(a.decided_by)}` : ''}</span>
+    </div>`;
+  }
+  const isPlan = a.tool_name === 'ExitPlanMode';
+  const isQuestion = a.tool_name === 'AskUserQuestion';
+  let detail = '';
+  if (isPlan && a.input?.plan) {
+    detail = `<div class="approval-plan msg-body">${renderMarkdown(String(a.input.plan).slice(0, 12000), knownAgents())}</div>`;
+  } else if (isQuestion) {
+    const qs = (a.input?.questions || []).map((q) => `<li>${escHtml(q.question || '')}</li>`).join('');
+    detail = `<ul class="approval-questions">${qs}</ul><p class="approval-hint">Type your answer below and press Enter; it is sent back as your reply.</p>`;
+  } else {
+    const input = JSON.stringify(a.input || {}, null, 2);
+    detail = `<details class="approval-input"><summary>Full input</summary><pre>${escHtml(input.slice(0, 6000))}</pre></details>`;
+  }
+  const title = isPlan ? 'Approve this plan?' : isQuestion ? 'The agent has a question' : `Allow ${escHtml(a.tool_name)}?`;
+  return `<div class="approval-card" data-approval-id="${escHtml(a.id)}">
+    <div class="approval-head">
+      ${iconSvg('shield')}
+      <strong>${title}</strong>
+      ${isPlan || isQuestion ? '' : `<code class="approval-sum">${escHtml(a.summary || '')}</code>`}
+    </div>
+    ${a.reason && !isPlan && !isQuestion ? `<p class="approval-reason">${escHtml(a.reason)}</p>` : ''}
+    ${detail}
+    <div class="approval-actions">
+      ${isQuestion ? '' : `<button type="button" class="btn-primary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow">${isPlan ? 'Approve plan' : 'Allow once'}</button>`}
+      ${a.can_always && !isPlan && !isQuestion ? `<button type="button" class="btn-secondary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow_always" title="Allow this exact rule for the rest of this agent session">Always allow (session)</button>` : ''}
+      <input type="text" class="field-input compact flex-1" data-deny-note="${escHtml(a.id)}" placeholder="${isQuestion ? 'Your answer…' : 'Optional: tell the agent what to do instead…'}" maxlength="2000" />
+      <button type="button" class="btn-danger btn-xs" data-approve="${escHtml(a.id)}" data-decision="deny">${isQuestion ? 'Send answer' : 'Deny'}</button>
+    </div>
+  </div>`;
+}
+
+function cardHtml(run) {
+  const hue = agentHueClass(run.agent);
+  const meta = [run.provider, run.model || 'default model', MODE_LABELS[run.approvalMode] || run.approvalMode].filter(Boolean).join(' · ');
+  const waiting = run.status === 'awaiting_approval' ? 'Waiting for your approval' : 'Thinking';
+  const text = run.text ? renderMarkdown(run.text, knownAgents()) : `<span class="run-thinking">${waiting}…</span>`;
+  return `<article class="run-card ${hue} ${run.status === 'awaiting_approval' ? 'needs-approval' : ''}" data-run-id="${escHtml(run.run_id)}">
+    <div class="msg-avatar-col"><div class="agent-badge" aria-hidden="true">${escHtml(String(run.agent).slice(0, 2))}</div></div>
+    <div class="run-main">
+      <div class="msg-head">
+        <span class="msg-sender">@${escHtml(run.agent)}</span>
+        ${statusPill(run.status)}
+        <span class="mono-meta">${escHtml(meta)}</span>
+        ${run.reply_to ? `<button type="button" class="tag-pill clickable" data-jump-seq="${run.reply_to}">↳ #${run.reply_to}</button>` : ''}
+        <span class="flex-1"></span>
+        <button type="button" class="btn-secondary btn-xs" data-stop-agent="${escHtml(run.agent)}" title="Interrupt this agent">${iconSvg('stop')}<span>Stop</span></button>
+      </div>
+      ${activityHtml(run.activity)}
+      <div class="msg-body run-text">${text}</div>
+      <div class="run-approvals">${(run.approvals || []).map(approvalHtml).join('')}</div>
+    </div>
+  </article>`;
+}
+
+function patchCard(runId) {
+  const run = rs.live.get(runId);
+  const el = document.querySelector(`.run-card[data-run-id="${CSS.escape(runId)}"]`);
+  if (!run || !el) return renderLiveRuns();
+  // Keep a half-typed deny note across re-renders.
+  const notes = {};
+  el.querySelectorAll('[data-deny-note]').forEach((n) => (notes[n.dataset.denyNote] = n.value));
+  const focused = document.activeElement?.dataset?.denyNote || null;
+  el.outerHTML = cardHtml(run);
+  const fresh = document.querySelector(`.run-card[data-run-id="${CSS.escape(runId)}"]`);
+  fresh?.querySelectorAll('[data-deny-note]').forEach((n) => {
+    if (notes[n.dataset.denyNote]) n.value = notes[n.dataset.denyNote];
+    if (focused === n.dataset.denyNote) n.focus();
+  });
+}
+
+function scheduleText(runId) {
+  rs.dirty.add(runId);
+  if (rs.frame) return;
+  rs.frame = requestAnimationFrame(() => {
+    rs.frame = 0;
+    const pane = $('viewChat');
+    const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 160;
+    for (const id of rs.dirty) {
+      const run = rs.live.get(id);
+      const el = document.querySelector(`.run-card[data-run-id="${CSS.escape(id)}"] .run-text`);
+      if (run && el) el.innerHTML = renderMarkdown(run.text || '', knownAgents());
+    }
+    rs.dirty.clear();
+    if (nearBottom) pane.scrollTop = pane.scrollHeight;
+  });
+}
+
+async function decide(id, decision, message = '') {
+  try {
+    await api(`/api/runner/approvals/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, message, by: rs.ctx.state.currentSender || rs.ctx.state.publicConfig.defaultHuman }),
+    });
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function onLiveClick(e) {
+  const approve = e.target.closest('[data-approve]');
+  if (approve) {
+    const id = approve.dataset.approve;
+    const note = document.querySelector(`[data-deny-note="${CSS.escape(id)}"]`)?.value.trim() || '';
+    approve.disabled = true;
+    await decide(id, approve.dataset.decision, approve.dataset.decision === 'deny' ? note : '');
+    return;
+  }
+  const stop = e.target.closest('[data-stop-agent]');
+  if (stop) {
+    stop.disabled = true;
+    try {
+      await api(`/api/runner/agents/${encodeURIComponent(stop.dataset.stopAgent)}/interrupt`, { method: 'POST' });
+      showToast(`Interrupting @${stop.dataset.stopAgent}…`, 'info', 1800);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+    return;
+  }
+  const jump = e.target.closest('[data-jump-seq]');
+  if (jump) rs.ctx.jumpToMessage(Number(jump.dataset.jumpSeq));
+}
+
+function updateApprovalsPill() {
+  const n = rs.approvals.size;
+  $('approvalsPill').classList.toggle('hidden', n === 0);
+  $('approvalsPillText').textContent = `${n} ${n === 1 ? 'approval' : 'approvals'}`;
+  document.title = n ? `(${n}) ${rs.ctx.state.publicConfig.hubName || 'Agent Hub'}` : rs.ctx.state.publicConfig.hubName || 'Agent Hub';
+}
+
+function jumpToFirstApproval() {
+  const first = [...rs.approvals.values()].sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))[0];
+  if (!first) return;
+  const run = rs.live.get(first.run_id);
+  if (run) rs.ctx.openChannel(run.channel);
+  requestAnimationFrame(() => {
+    const el = document.querySelector(`[data-approval-id="${CSS.escape(first.id)}"]`);
+    el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    el?.querySelector('button')?.focus();
+  });
+}
+
+function notifyApproval(a) {
+  if (document.visibilityState === 'visible') {
+    showToast(`@${a.agent_id} needs approval: ${a.tool_name}`, 'info', 3200);
+  }
+}
+
+function updateAgentsBadge() {
+  const busy = rs.agents.filter((a) => a.state.status === 'running' || a.state.status === 'awaiting_approval').length;
+  $('agentsBtnCount').textContent = String(busy);
+  $('agentsBtnCount').classList.toggle('hidden', busy === 0);
+}
+
+// ---------------- Agents dialog ----------------
+
+async function loadProviders(refresh = false) {
+  rs.info = await api(`/api/runner/providers${refresh ? '?refresh=true' : ''}`);
+  return rs.info;
+}
+
+function provider(id) {
+  return rs.info?.providers.find((p) => p.id === id) || null;
+}
+
+async function openAgentsDialog(agentId = null) {
+  if (!rs.enabled) return;
+  $('agentsDialog').showModal();
+  try {
+    if (!rs.info) {
+      $('providerStrip').innerHTML = '<span class="mono-meta">Detecting installed AI tools…</span>';
+      await loadProviders();
+    }
+    renderProviderStrip();
+    renderManagedList();
+    const existing = agentId ? rs.agents.find((a) => a.config.id === agentId) : rs.agents[0];
+    fillForm(existing ? existing.config : null);
+  } catch (err) {
+    $('providerStrip').innerHTML = `<span class="form-error">${escHtml(err.message)}</span>`;
+  }
+}
+
+function renderProviderStrip() {
+  const chips = rs.info.providers
+    .map((p) => {
+      const d = p.detected || {};
+      const state = !p.command ? 'byo' : d.found ? 'found' : 'missing';
+      const ver = d.version ? ` ${d.version.replace(/\(.*\)/, '').trim()}` : '';
+      const label = state === 'byo' ? 'any endpoint' : state === 'found' ? `found${ver}` : 'not installed';
+      return `<button type="button" class="provider-chip provider-${state}" data-quick-provider="${escHtml(p.id)}" ${state === 'missing' ? 'disabled' : ''} title="${escHtml(p.notes)}">
+        <span class="provider-name">${escHtml(p.label)}</span>
+        <span class="mono-meta">${escHtml(label)}${p.status === 'experimental' ? ' · experimental' : ''}</span>
+        ${state !== 'missing' ? `<span class="provider-add">${iconSvg('plus')} Add</span>` : ''}
+      </button>`;
+    })
+    .join('');
+  $('providerStrip').innerHTML = `${chips}<button type="button" class="ghost-icon-btn" data-refresh-providers="1" title="Detect again" aria-label="Detect installed tools again">${iconSvg('refresh')}</button>`;
+}
+
+function renderManagedList() {
+  const list = $('managedAgentList');
+  if (!rs.agents.length) {
+    list.innerHTML = `<div class="empty-state compact"><p>No agents yet. Pick a detected tool above to add one in one click.</p></div>`;
+    return;
+  }
+  list.innerHTML = rs.agents
+    .map(({ config: c, state: s }) => {
+      const active = c.id === rs.editingId;
+      return `<button type="button" class="managed-row ${agentHueClass(c.id)} ${active ? 'active' : ''}" data-edit-agent="${escHtml(c.id)}">
+        <span class="agent-color-tick" aria-hidden="true"></span>
+        <span class="managed-row-main">
+          <span class="managed-row-title">@${escHtml(c.id)} <span class="mono-meta">${escHtml(provider(c.provider)?.label || c.provider)}</span></span>
+          <span class="mono-meta">${escHtml(c.model || 'default')} · ${escHtml(MODE_LABELS[c.approvalMode] || c.approvalMode)}${s.queue ? ` · ${s.queue} queued` : ''}</span>
+        </span>
+        <span class="tag-pill">${escHtml(s.status === 'awaiting_approval' ? 'approval' : s.status)}</span>
+      </button>`;
+    })
+    .join('');
+}
+
+function setOptions(select, values, current) {
+  select.innerHTML = values.map((v) => `<option value="${escHtml(v)}">${escHtml(OPTION_LABELS[v] ?? v)}</option>`).join('');
+  select.value = values.includes(current) ? current : values[0];
+}
+
+function applyProviderToForm(pid, cfg = {}) {
+  const p = provider(pid);
+  if (!p) return;
+  setOptions($('acEffort'), p.efforts, cfg.effort ?? '');
+  setOptions($('acSpeed'), p.speeds, cfg.speed ?? 'standard');
+  setOptions($('acContext'), p.contexts, cfg.context ?? 'default');
+  $('acModelList').innerHTML = (p.models || []).filter(Boolean).map((m) => `<option value="${escHtml(m)}"></option>`).join('');
+  const mode = p.approvalModes.includes(cfg.approvalMode) ? cfg.approvalMode : p.approvalModes[0];
+  $('acApprovalModes').innerHTML = p.approvalModes
+    .map(
+      (m) => `<label class="mode-option ${m === 'yolo' ? 'mode-danger' : ''}">
+        <input type="radio" name="acMode" value="${escHtml(m)}" ${m === mode ? 'checked' : ''} />
+        <span class="mode-title">${escHtml(MODE_LABELS[m] || m)}</span>
+        <span class="mode-desc">${escHtml(rs.info.approvalModes[m] || '')}</span>
+      </label>`,
+    )
+    .join('');
+  const isClaude = pid === 'claude';
+  const isByo = pid === 'openai-compat';
+  $('acAutocompactWrap').classList.toggle('hidden', !isClaude);
+  $('acAutoPlanWrap').classList.toggle('hidden', !p.approvalModes.includes('plan') || !isClaude);
+  const mcpCapable = isClaude || pid === 'codex';
+  $('acHubToolsWrap').classList.toggle('hidden', !mcpCapable);
+  $('acUserMcpWrap').classList.toggle('hidden', !mcpCapable);
+  $('acBaseUrlWrap').classList.toggle('hidden', !(isByo || isClaude));
+  $('acKeyEnvWrap').classList.toggle('hidden', !(isByo || isClaude));
+  $('acBaseUrl').placeholder = isByo ? 'https://openrouter.ai/api/v1' : 'Optional: Anthropic-compatible gateway';
+  $('acKeyEnv').placeholder = isByo ? 'OPENROUTER_API_KEY' : 'Optional: env var holding the key';
+  updateYoloVisibility(cfg.approvalMode);
+}
+
+function updateYoloVisibility(prevMode) {
+  const selected = document.querySelector('input[name="acMode"]:checked')?.value;
+  const needConfirm = selected === 'yolo' && prevMode !== 'yolo';
+  $('acYoloWrap').classList.toggle('hidden', !needConfirm);
+  if (!needConfirm) $('acYoloConfirm').checked = false;
+}
+
+function fillForm(cfg, quickProvider = null) {
+  rs.editingId = cfg?.id || null;
+  const pid = cfg?.provider || quickProvider || 'claude';
+  const defaults = { claude: 'claude', codex: 'codex', antigravity: 'gemini', 'openai-compat': 'byo' };
+  const takenIds = new Set(rs.agents.map((a) => a.config.id));
+  let suggested = defaults[pid] || pid;
+  if (!cfg && takenIds.has(suggested)) suggested = `${suggested}2`;
+  $('acId').value = cfg?.id || suggested;
+  $('acId').disabled = Boolean(cfg);
+  $('acName').value = cfg?.display_name && cfg.display_name !== cfg.id ? cfg.display_name : '';
+  $('acProvider').innerHTML = rs.info.providers.map((p) => `<option value="${escHtml(p.id)}">${escHtml(p.label)}</option>`).join('');
+  $('acProvider').value = pid;
+  $('acProvider').disabled = Boolean(cfg);
+  $('acModel').value = cfg?.model || '';
+  $('acAutocompact').value = cfg?.autocompact || '';
+  $('acCwd').value = cfg?.cwd || '';
+  $('acChannels').value = (cfg?.channels || []).join(', ');
+  $('acTrigger').value = cfg?.trigger || 'mention';
+  $('acBaseUrl').value = cfg?.baseUrl || '';
+  $('acKeyEnv').value = cfg?.apiKeyEnv || '';
+  $('acSystem').value = cfg?.systemPrompt || '';
+  $('acHubTools').checked = cfg ? cfg.hubTools !== false : true;
+  $('acUserMcp').checked = Boolean(cfg?.inheritUserMcp);
+  $('acEnabled').checked = cfg ? cfg.enabled !== false : true;
+  $('acAutoPlan').checked = Boolean(cfg?.autoAcceptPlan);
+  applyProviderToForm(pid, cfg || {});
+  $('acSaveBtn').textContent = cfg ? 'Save changes' : 'Create agent';
+  $('acDeleteBtn').classList.toggle('hidden', !cfg);
+  $('acResetBtn').classList.toggle('hidden', !cfg);
+  $('acMemorySection').classList.toggle('hidden', !cfg);
+  $('acError').textContent = '';
+  renderManagedList();
+  if (cfg) loadMemory(cfg.id);
+}
+
+function readForm() {
+  const pid = $('acProvider').value;
+  const body = {
+    id: $('acId').value.trim().toLowerCase().replace(/^@/, ''),
+    display_name: $('acName').value.trim(),
+    provider: pid,
+    model: $('acModel').value.trim(),
+    effort: $('acEffort').value,
+    speed: $('acSpeed').value,
+    context: $('acContext').value,
+    approvalMode: document.querySelector('input[name="acMode"]:checked')?.value,
+    autoAcceptPlan: $('acAutoPlan').checked,
+    cwd: $('acCwd').value.trim(),
+    channels: $('acChannels').value.split(',').map((s) => s.trim().replace(/^#/, '')).filter(Boolean),
+    trigger: $('acTrigger').value,
+    systemPrompt: $('acSystem').value,
+    hubTools: $('acHubTools').checked,
+    inheritUserMcp: $('acUserMcp').checked,
+    enabled: $('acEnabled').checked,
+    baseUrl: $('acBaseUrl').value.trim(),
+    apiKeyEnv: $('acKeyEnv').value.trim(),
+  };
+  if (pid === 'claude') body.autocompact = $('acAutocompact').value ? Number($('acAutocompact').value) : null;
+  if ($('acYoloConfirm').checked) body.confirmYolo = true;
+  return body;
+}
+
+async function saveForm(e) {
+  e.preventDefault();
+  $('acError').textContent = '';
+  const body = readForm();
+  const editing = rs.editingId;
+  if (body.approvalMode === 'yolo' && !$('acYoloWrap').classList.contains('hidden') && !body.confirmYolo) {
+    $('acError').textContent = 'Tick the yolo confirmation to save this mode.';
+    return;
+  }
+  try {
+    const res = editing
+      ? await api(`/api/runner/agents/${encodeURIComponent(editing)}`, { method: 'PATCH', body: JSON.stringify(body) })
+      : await api('/api/runner/agents', { method: 'POST', body: JSON.stringify(body) });
+    const saved = res.agent;
+    const idx = rs.agents.findIndex((a) => a.config.id === saved.config.id);
+    if (idx >= 0) rs.agents[idx] = saved;
+    else rs.agents.push(saved);
+    showToast(editing ? `Saved @${saved.config.id}` : `@${saved.config.id} is ready. Mention it in any channel.`, 'success');
+    fillForm(saved.config);
+    rs.ctx.afterAgentsChanged();
+  } catch (err) {
+    $('acError').textContent = err.message;
+  }
+}
+
+async function loadMemory(id) {
+  try {
+    const { memory } = await api(`/api/runner/agents/${encodeURIComponent(id)}/memory`);
+    $('acMemoryList').innerHTML = memory.length
+      ? memory
+          .map(
+            (m) => `<li class="memory-item">
+              <span class="memory-text">${escHtml(m.content)}</span>
+              <span class="mono-meta">${escHtml(formatRelativeTime(m.created_at))}${m.source ? ` · ${escHtml(m.source)}` : ''}</span>
+              <button type="button" class="ghost-icon-btn" data-del-memory="${m.id}" aria-label="Delete note">${iconSvg('trash')}</button>
+            </li>`,
+          )
+          .join('')
+      : '<li class="mono-meta">No notes yet. Agents with hub tools can also save their own.</li>';
+  } catch (err) {
+    $('acMemoryList').innerHTML = `<li class="form-error">${escHtml(err.message)}</li>`;
+  }
+}
+
+function bindDialog() {
+  $('closeAgentsBtn').addEventListener('click', () => $('agentsDialog').close());
+  $('agentConfigForm').addEventListener('submit', saveForm);
+  $('acProvider').addEventListener('change', () => applyProviderToForm($('acProvider').value, {}));
+  $('acApprovalModes').addEventListener('change', () => {
+    const cfg = rs.agents.find((a) => a.config.id === rs.editingId)?.config;
+    updateYoloVisibility(cfg?.approvalMode);
+  });
+  $('newAgentBtn').addEventListener('click', () => fillForm(null));
+  $('managedAgentList').addEventListener('click', (e) => {
+    const row = e.target.closest('[data-edit-agent]');
+    if (!row) return;
+    const found = rs.agents.find((a) => a.config.id === row.dataset.editAgent);
+    if (found) fillForm(found.config);
+  });
+  $('providerStrip').addEventListener('click', async (e) => {
+    if (e.target.closest('[data-refresh-providers]')) {
+      $('providerStrip').innerHTML = '<span class="mono-meta">Detecting…</span>';
+      await loadProviders(true);
+      renderProviderStrip();
+      return;
+    }
+    const chip = e.target.closest('[data-quick-provider]');
+    if (chip) {
+      fillForm(null, chip.dataset.quickProvider);
+      $('acModel').focus();
+    }
+  });
+  $('acDeleteBtn').addEventListener('click', async () => {
+    const id = rs.editingId;
+    if (!id || !window.confirm(`Delete managed agent @${id}? Its messages stay in the room.`)) return;
+    try {
+      await api(`/api/runner/agents/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      rs.agents = rs.agents.filter((a) => a.config.id !== id);
+      fillForm(rs.agents[0]?.config || null);
+      rs.ctx.afterAgentsChanged();
+    } catch (err) {
+      $('acError').textContent = err.message;
+    }
+  });
+  $('acResetBtn').addEventListener('click', async () => {
+    const id = rs.editingId;
+    if (!id) return;
+    try {
+      await api(`/api/runner/agents/${encodeURIComponent(id)}/reset`, { method: 'POST' });
+      showToast(`@${id} will start a fresh conversation next time`, 'success');
+    } catch (err) {
+      $('acError').textContent = err.message;
+    }
+  });
+  $('acMemoryAddBtn').addEventListener('click', async () => {
+    const id = rs.editingId;
+    const content = $('acMemoryInput').value.trim();
+    if (!id || !content) return;
+    try {
+      await api(`/api/runner/agents/${encodeURIComponent(id)}/memory`, { method: 'POST', body: JSON.stringify({ content }) });
+      $('acMemoryInput').value = '';
+      loadMemory(id);
+    } catch (err) {
+      $('acError').textContent = err.message;
+    }
+  });
+  $('acMemoryInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      $('acMemoryAddBtn').click();
+    }
+  });
+  $('acMemoryList').addEventListener('click', async (e) => {
+    const del = e.target.closest('[data-del-memory]');
+    if (!del || !rs.editingId) return;
+    try {
+      await api(`/api/runner/memory/${del.dataset.delMemory}`, { method: 'DELETE' });
+      loadMemory(rs.editingId);
+    } catch (err) {
+      $('acError').textContent = err.message;
+    }
+  });
+}

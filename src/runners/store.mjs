@@ -1,0 +1,292 @@
+// SQLite persistence for managed agents. Additive tables only: existing hub tables are untouched,
+// so an older Agent Hub can still open a database that a newer one has used.
+import crypto from 'node:crypto';
+import { nowIso } from '../config.mjs';
+import { buildSafeFtsQuery } from '../db.mjs';
+
+function parse(s, fallback) {
+  try {
+    return s ? JSON.parse(s) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export class RunnerStore {
+  constructor(hubDb) {
+    this.hub = hubDb;
+    this.db = hubDb.db;
+    this.migrate();
+  }
+
+  migrate() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS runner_agents (
+        id TEXT PRIMARY KEY,
+        config_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS runner_sessions (
+        agent_id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        prompt_hash TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS runner_runs (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        trigger_seq INTEGER,
+        reply_seq INTEGER,
+        status TEXT NOT NULL,
+        hop INTEGER NOT NULL DEFAULT 0,
+        session_id TEXT NOT NULL DEFAULT '',
+        cost_usd REAL NOT NULL DEFAULT 0,
+        error TEXT NOT NULL DEFAULT '',
+        started_at TEXT NOT NULL,
+        ended_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_runner_runs_agent ON runner_runs(agent_id, started_at);
+      CREATE TABLE IF NOT EXISTS runner_approvals (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        reply_seq INTEGER,
+        tool_name TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        input_json TEXT NOT NULL DEFAULT '{}',
+        reason TEXT NOT NULL DEFAULT '',
+        can_always INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending',
+        decided_by TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_runner_approvals_status ON runner_approvals(status, created_at);
+      CREATE TABLE IF NOT EXISTS agent_memory (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id TEXT NOT NULL,
+        content TEXT NOT NULL,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_memory_agent ON agent_memory(agent_id, id);
+    `);
+    this.memoryFts = false;
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS agent_memory_fts USING fts5(content, tags_json, content='agent_memory', content_rowid='id', tokenize='unicode61');
+        CREATE TRIGGER IF NOT EXISTS agent_memory_ai AFTER INSERT ON agent_memory BEGIN
+          INSERT INTO agent_memory_fts(rowid, content, tags_json) VALUES (new.id, new.content, new.tags_json);
+        END;
+        CREATE TRIGGER IF NOT EXISTS agent_memory_ad AFTER DELETE ON agent_memory BEGIN
+          INSERT INTO agent_memory_fts(agent_memory_fts, rowid, content, tags_json) VALUES ('delete', old.id, old.content, old.tags_json);
+        END;
+      `);
+      this.memoryFts = true;
+    } catch {
+      this.memoryFts = false;
+    }
+    // Approvals left pending by a previous process can never be answered (the CLI that asked is gone).
+    this.db.prepare("UPDATE runner_approvals SET status = 'expired', decided_at = ? WHERE status = 'pending'").run(nowIso());
+    this.db.prepare("UPDATE runner_runs SET status = 'aborted', ended_at = ?, error = 'hub restarted' WHERE status IN ('running','awaiting_approval','queued')").run(nowIso());
+  }
+
+  // ---------------- Agent configs ----------------
+
+  listAgentConfigs() {
+    return this.db.prepare('SELECT * FROM runner_agents ORDER BY id ASC').all().map((r) => parse(r.config_json, null)).filter(Boolean);
+  }
+
+  getAgentConfig(id) {
+    const r = this.db.prepare('SELECT config_json FROM runner_agents WHERE id = ?').get(id);
+    return r ? parse(r.config_json, null) : null;
+  }
+
+  saveAgentConfig(config) {
+    const ts = nowIso();
+    this.db
+      .prepare(`
+        INSERT INTO runner_agents (id, config_json, created_at, updated_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at
+      `)
+      .run(config.id, JSON.stringify(config), ts, ts);
+    return this.getAgentConfig(config.id);
+  }
+
+  deleteAgentConfig(id) {
+    this.db.prepare('DELETE FROM runner_sessions WHERE agent_id = ?').run(id);
+    return this.db.prepare('DELETE FROM runner_agents WHERE id = ?').run(id).changes > 0;
+  }
+
+  // ---------------- Provider sessions (resume ids) ----------------
+
+  getSession(agentId) {
+    return this.db.prepare('SELECT * FROM runner_sessions WHERE agent_id = ?').get(agentId) || null;
+  }
+
+  setSession(agentId, provider, sessionId, promptHash = '') {
+    this.db
+      .prepare(`
+        INSERT INTO runner_sessions (agent_id, provider, session_id, prompt_hash, updated_at) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(agent_id) DO UPDATE SET provider = excluded.provider, session_id = excluded.session_id,
+          prompt_hash = excluded.prompt_hash, updated_at = excluded.updated_at
+      `)
+      .run(agentId, provider, sessionId, promptHash, nowIso());
+  }
+
+  clearSession(agentId) {
+    this.db.prepare('DELETE FROM runner_sessions WHERE agent_id = ?').run(agentId);
+  }
+
+  // ---------------- Runs ----------------
+
+  createRun({ agent_id, channel, trigger_seq, hop }) {
+    const id = `run_${crypto.randomUUID().slice(0, 12)}`;
+    this.db
+      .prepare('INSERT INTO runner_runs (id, agent_id, channel, trigger_seq, status, hop, started_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(id, agent_id, channel, trigger_seq ?? null, 'queued', hop || 0, nowIso());
+    return this.getRun(id);
+  }
+
+  updateRun(id, patch) {
+    const allowed = ['reply_seq', 'status', 'session_id', 'cost_usd', 'error', 'ended_at'];
+    const sets = [];
+    const vals = [];
+    for (const k of allowed) {
+      if (patch[k] !== undefined) {
+        sets.push(`${k} = ?`);
+        vals.push(patch[k]);
+      }
+    }
+    if (sets.length) this.db.prepare(`UPDATE runner_runs SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
+    return this.getRun(id);
+  }
+
+  getRun(id) {
+    return this.db.prepare('SELECT * FROM runner_runs WHERE id = ?').get(id) || null;
+  }
+
+  listRuns({ agent = null, limit = 50 } = {}) {
+    const lim = Math.max(1, Math.min(Number(limit) || 50, 200));
+    if (agent) return this.db.prepare('SELECT * FROM runner_runs WHERE agent_id = ? ORDER BY started_at DESC LIMIT ?').all(agent, lim);
+    return this.db.prepare('SELECT * FROM runner_runs ORDER BY started_at DESC LIMIT ?').all(lim);
+  }
+
+  lastFinishedRunSeq(agentId, channel) {
+    const r = this.db
+      .prepare("SELECT MAX(reply_seq) AS s FROM runner_runs WHERE agent_id = ? AND channel = ? AND status IN ('done','error','interrupted')")
+      .get(agentId, channel);
+    return Number(r?.s || 0);
+  }
+
+  // ---------------- Approvals ----------------
+
+  createApproval({ id, run_id, agent_id, reply_seq, tool_name, summary, input, reason, can_always }) {
+    this.db
+      .prepare(`
+        INSERT INTO runner_approvals (id, run_id, agent_id, reply_seq, tool_name, summary, input_json, reason, can_always, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+      `)
+      .run(id, run_id, agent_id, reply_seq ?? null, tool_name, summary || '', JSON.stringify(input || {}).slice(0, 20000), reason || '', can_always ? 1 : 0, nowIso());
+    return this.getApproval(id);
+  }
+
+  getApproval(id) {
+    const r = this.db.prepare('SELECT * FROM runner_approvals WHERE id = ?').get(id);
+    return r ? hydrateApproval(r) : null;
+  }
+
+  listApprovals({ status = 'pending', agent = null, limit = 100 } = {}) {
+    const conds = [];
+    const vals = [];
+    if (status && status !== 'all') {
+      conds.push('status = ?');
+      vals.push(status);
+    }
+    if (agent) {
+      conds.push('agent_id = ?');
+      vals.push(agent);
+    }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    return this.db
+      .prepare(`SELECT * FROM runner_approvals ${where} ORDER BY created_at DESC LIMIT ?`)
+      .all(...vals, Math.max(1, Math.min(Number(limit) || 100, 500)))
+      .map(hydrateApproval);
+  }
+
+  resolveApproval(id, { status, decided_by = '', note = '' }) {
+    const info = this.db
+      .prepare("UPDATE runner_approvals SET status = ?, decided_by = ?, note = ?, decided_at = ? WHERE id = ? AND status = 'pending'")
+      .run(status, decided_by, String(note || '').slice(0, 2000), nowIso(), id);
+    return info.changes > 0 ? this.getApproval(id) : null;
+  }
+
+  // ---------------- Agent memory ----------------
+
+  addMemory({ agent_id, content, tags = [], source = '' }) {
+    const text = String(content || '').trim();
+    if (!text) throw new Error('memory content cannot be empty');
+    const info = this.db
+      .prepare('INSERT INTO agent_memory (agent_id, content, tags_json, source, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(agent_id, text.slice(0, 4000), JSON.stringify((tags || []).map(String).slice(0, 12)), String(source).slice(0, 120), nowIso());
+    return this.getMemory(Number(info.lastInsertRowid));
+  }
+
+  getMemory(id) {
+    const r = this.db.prepare('SELECT * FROM agent_memory WHERE id = ?').get(id);
+    return r ? { ...r, tags: parse(r.tags_json, []) } : null;
+  }
+
+  deleteMemory(id) {
+    return this.db.prepare('DELETE FROM agent_memory WHERE id = ?').run(Number(id)).changes > 0;
+  }
+
+  listMemory(agentId, { query = '', limit = 50 } = {}) {
+    const lim = Math.max(1, Math.min(Number(limit) || 50, 200));
+    const q = String(query || '').trim();
+    let rows;
+    if (q && this.memoryFts) {
+      const expr = buildSafeFtsQuery(q.split(/\s+/).slice(0, 6).join(' '));
+      try {
+        rows = this.db
+          .prepare(`
+            SELECT m.* FROM agent_memory m JOIN agent_memory_fts f ON f.rowid = m.id
+            WHERE (m.agent_id = ? OR m.agent_id = '*') AND agent_memory_fts MATCH ? ORDER BY m.id DESC LIMIT ?
+          `)
+          .all(agentId, expr.replace(/ AND /g, ' OR '), lim);
+      } catch {
+        rows = null;
+      }
+    }
+    if (!rows) {
+      rows = this.db
+        .prepare("SELECT * FROM agent_memory WHERE agent_id = ? OR agent_id = '*' ORDER BY id DESC LIMIT ?")
+        .all(agentId, lim);
+    }
+    return rows.map((r) => ({ ...r, tags: parse(r.tags_json, []) }));
+  }
+}
+
+function hydrateApproval(r) {
+  return {
+    id: r.id,
+    run_id: r.run_id,
+    agent_id: r.agent_id,
+    reply_seq: r.reply_seq,
+    tool_name: r.tool_name,
+    summary: r.summary,
+    input: parse(r.input_json, {}),
+    reason: r.reason,
+    can_always: Boolean(r.can_always),
+    status: r.status,
+    decided_by: r.decided_by,
+    note: r.note,
+    created_at: r.created_at,
+    decided_at: r.decided_at,
+  };
+}

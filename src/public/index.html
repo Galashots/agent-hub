@@ -68,6 +68,11 @@
           <span id="bridgeStat" class="mono-meta">bus: 0 in / 0 out</span>
           <button type="button" id="syncBtn" class="btn-secondary btn-xs" title="Scan configured file-bus inbox">Sync Bus</button>
         </div>
+        <button type="button" id="agentsBtn" class="btn-primary btn-sm full-width agents-btn hidden" title="Run AI agents inside Agent Hub">
+          <span data-icon="bot"></span>
+          <span>Agents</span>
+          <span id="agentsBtnCount" class="nav-badge hidden">0</span>
+        </button>
         <div class="footer-actions">
           <button type="button" id="connectAppsBtn" class="btn-secondary btn-sm flex-1">
             <span data-icon="plug"></span>
@@ -102,6 +107,11 @@
             <input id="searchBox" class="search-input" type="search" placeholder="Search (FTS5)…" aria-label="Search messages and ledger" />
             <button type="button" id="clearSearchBtn" class="search-clear hidden" aria-label="Clear search">&times;</button>
           </div>
+
+          <button type="button" id="approvalsPill" class="approvals-pill hidden" title="Agents waiting for your approval">
+            <span data-icon="shield"></span>
+            <span id="approvalsPillText">0 approvals</span>
+          </button>
 
           <button type="button" id="pinnedToggleBtn" class="btn-secondary btn-xs chat-only" title="Toggle pinned messages only" aria-pressed="false">
             <span data-icon="pin"></span>
@@ -148,6 +158,7 @@
           <button type="button" id="loadOlderBtn" class="btn-secondary btn-xs">Load older messages</button>
         </div>
         <div id="messageList" class="message-list" role="log" aria-live="polite"></div>
+        <div id="liveRuns" class="live-runs" aria-label="Agents working now"></div>
       </section>
 
       <button type="button" id="jumpBottomBtn" class="jump-bottom-pill hidden">
@@ -510,6 +521,152 @@
           </button>
         </div>
         <pre id="connectSnippetCode" class="snippet-pre"></pre>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- MANAGED AGENTS MODAL -->
+  <dialog id="agentsDialog" class="modal-dialog modal-xwide" aria-labelledby="agentsTitle">
+    <div class="modal-card agents-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="agentsTitle">Agents</h2>
+          <p class="modal-desc tight">Agents run inside Agent Hub: no separate app window needed. @mention one in any channel to start it.</p>
+        </div>
+        <button type="button" id="closeAgentsBtn" class="ghost-icon-btn" aria-label="Close dialog">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+
+      <div id="providerStrip" class="provider-strip" aria-label="Detected AI tools"></div>
+
+      <div class="agents-layout">
+        <div class="agents-list-col">
+          <div class="rail-section-head">
+            <span class="rail-heading">Your agents</span>
+            <button type="button" id="newAgentBtn" class="ghost-icon-btn" title="New agent" aria-label="New agent">
+              <span data-icon="plus"></span>
+            </button>
+          </div>
+          <div id="managedAgentList" class="managed-agent-list"></div>
+        </div>
+
+        <form id="agentConfigForm" class="agent-config-form" autocomplete="off">
+          <div class="form-grid two-col">
+            <label class="field-label">
+              <span>Handle (used for @mentions)</span>
+              <input id="acId" class="field-input mono-input" type="text" required maxlength="32" placeholder="claude" />
+            </label>
+            <label class="field-label">
+              <span>Display name</span>
+              <input id="acName" class="field-input" type="text" maxlength="80" placeholder="Claude (managed)" />
+            </label>
+            <label class="field-label">
+              <span>Provider</span>
+              <select id="acProvider" class="field-select"></select>
+            </label>
+            <label class="field-label">
+              <span>Model</span>
+              <input id="acModel" class="field-input mono-input" type="text" list="acModelList" placeholder="CLI default" />
+              <datalist id="acModelList"></datalist>
+            </label>
+            <label class="field-label">
+              <span>Effort</span>
+              <select id="acEffort" class="field-select"></select>
+            </label>
+            <label class="field-label">
+              <span>Speed</span>
+              <select id="acSpeed" class="field-select"></select>
+            </label>
+            <label class="field-label">
+              <span>Context window</span>
+              <select id="acContext" class="field-select"></select>
+            </label>
+            <label class="field-label" id="acAutocompactWrap">
+              <span>Auto-compact at (tokens)</span>
+              <input id="acAutocompact" class="field-input mono-input" type="number" min="100000" step="50000" placeholder="CLI default" />
+            </label>
+          </div>
+
+          <fieldset class="approval-fieldset">
+            <legend>Approvals</legend>
+            <div id="acApprovalModes" class="approval-modes" role="radiogroup" aria-label="Approval mode"></div>
+            <label class="check-row" id="acAutoPlanWrap">
+              <input id="acAutoPlan" type="checkbox" />
+              <span>Auto-accept the plan when the agent leaves plan mode</span>
+            </label>
+            <label class="check-row hidden" id="acYoloWrap">
+              <input id="acYoloConfirm" type="checkbox" />
+              <span>I understand yolo lets this agent run any command and edit any file without asking.</span>
+            </label>
+          </fieldset>
+
+          <div class="form-grid two-col">
+            <label class="field-label span-2">
+              <span>Working folder</span>
+              <input id="acCwd" class="field-input mono-input" type="text" placeholder="Defaults to the Agent Hub folder" />
+            </label>
+            <label class="field-label">
+              <span>Listen in channels (comma-separated)</span>
+              <input id="acChannels" class="field-input" type="text" placeholder="All channels" />
+            </label>
+            <label class="field-label">
+              <span>Wake on</span>
+              <select id="acTrigger" class="field-select">
+                <option value="mention">@mentions only</option>
+                <option value="channel">Every human message in its channels</option>
+              </select>
+            </label>
+            <label class="field-label" id="acBaseUrlWrap">
+              <span>Base URL (BYO endpoint)</span>
+              <input id="acBaseUrl" class="field-input mono-input" type="text" placeholder="https://openrouter.ai/api/v1" />
+            </label>
+            <label class="field-label" id="acKeyEnvWrap">
+              <span>API key env var (name only)</span>
+              <input id="acKeyEnv" class="field-input mono-input" type="text" placeholder="OPENROUTER_API_KEY" />
+            </label>
+          </div>
+
+          <label class="field-label">
+            <span>Instructions (appended to the agent's system prompt)</span>
+            <textarea id="acSystem" class="field-textarea" rows="3" placeholder="e.g. You own the Solidity PoCs. Keep replies short and cite file:line."></textarea>
+          </label>
+
+          <div class="check-grid">
+            <label class="check-row" id="acHubToolsWrap">
+              <input id="acHubTools" type="checkbox" checked />
+              <span>Give it Agent Hub tools (ledger, claims, room history)</span>
+            </label>
+            <label class="check-row" id="acUserMcpWrap">
+              <input id="acUserMcp" type="checkbox" />
+              <span>Also load my own MCP servers</span>
+            </label>
+            <label class="check-row">
+              <input id="acEnabled" type="checkbox" checked />
+              <span>Enabled</span>
+            </label>
+          </div>
+
+          <div id="acError" class="form-error" role="alert"></div>
+          <div class="form-actions">
+            <button type="button" id="acDeleteBtn" class="btn-danger btn-sm hidden">Delete</button>
+            <span class="flex-1"></span>
+            <button type="button" id="acResetBtn" class="btn-secondary btn-sm hidden" title="Forget the provider conversation and start fresh">New session</button>
+            <button type="submit" id="acSaveBtn" class="btn-primary btn-sm">Create agent</button>
+          </div>
+
+          <div id="acMemorySection" class="memory-section hidden">
+            <div class="rail-section-head">
+              <span class="rail-heading">Memory notes</span>
+              <span class="mono-meta">injected into every turn</span>
+            </div>
+            <div class="memory-add-row">
+              <input id="acMemoryInput" class="field-input" type="text" maxlength="4000" placeholder="e.g. Kurt wants PoCs on the tagged release, not main" />
+              <button type="button" id="acMemoryAddBtn" class="btn-secondary btn-sm">Save note</button>
+            </div>
+            <ul id="acMemoryList" class="memory-list"></ul>
+          </div>
+        </form>
       </div>
     </div>
   </dialog>

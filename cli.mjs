@@ -9,6 +9,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { VERSION, ensureDataDir, loadConfig, readExistingToken } from './src/config.mjs';
+import { resolveCommand } from './src/runners/env.mjs';
+import { PROVIDERS } from './src/runners/schema.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_SCRIPT = path.join(__dirname, 'src', 'server.mjs');
@@ -265,6 +267,17 @@ async function runDoctor(rt) {
     ok: tokenExists,
     detail: tokenExists ? rt.config.tokenPath : 'Not created yet (auto-generated on first start)',
   });
+
+  // Managed agents: which AI CLIs Agent Hub can run itself (open Agents in the Web UI to add one).
+  for (const p of Object.values(PROVIDERS)) {
+    if (!p.command) continue;
+    const found = resolveCommand(p.command);
+    checks.push({
+      name: `Agent CLI: ${p.label}`,
+      ok: Boolean(found),
+      detail: found ? `${found.prefixArgs[0] || found.file}${p.status === 'experimental' ? ' (experimental runner)' : ''}` : `'${p.command}' not on PATH (optional)`,
+    });
+  }
 
   for (const c of checks) {
     console.log(`[${c.ok ? 'OK' : 'WARN'}] ${c.name}: ${c.detail}`);

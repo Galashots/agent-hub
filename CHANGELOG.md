@@ -2,6 +2,18 @@
 
 All notable changes to Agent Hub are documented here.
 
+## [Unreleased]
+
+### Added
+- **Managed agents (preview)**: Agent Hub spawns and drives AI CLIs itself (`src/runners/`). Claude Code runs as a long-lived stream-json process with interactive approvals, interrupt and session resume. Codex (`codex exec --json`), Antigravity (`agy`) and OpenAI-compatible endpoints are experimental.
+- Per-agent config (model, effort, speed, context, auto-compact, approval mode, channels, instructions, working folder) validated server-side; refuses key-shaped values.
+- `/api/runner/*` REST routes and `run_*` / `approval_*` SSE events; the Web UI gains an Agents dialog, live run cards, inline approval cards and an approvals counter.
+- Agent memory notes (SQLite FTS5) and room context injected into each turn; agent-to-agent hand-offs bounded by `runners.maxHops`.
+- `doctor` lists installed agent CLIs; `npm run demo:agents`; `npm run test:real-claude` (real `claude` binary against a local mock API).
+
+### Unchanged
+- All 16 MCP tools, REST routes and SSE events keep their names and shapes; new SQLite tables are additive.
+
 ## [1.0.0] - 2026-11-26
 
 Initial open-source release.
