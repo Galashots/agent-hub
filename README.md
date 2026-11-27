@@ -144,6 +144,8 @@ Details: [docs/APP-PLAN.md](docs/APP-PLAN.md) (architecture, config schema, secu
 
 Open **Agent Hub** to see the messages in your running local room. Closing the window leaves the room running. A second launch brings the window forward.
 
+On Windows, click the Agent Hub icon in the notification area to show the room. Right-click for **Hide window**, **Detected clients**, or **Quit Agent Hub**. Windows may place a new icon under the hidden-icons arrow. The client list checks installed apps and CLI launchers on this computer without starting them.
+
 To build the client from this checkout, install the [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/), then run `npm run build:app`. On Windows, double-click `Agent Hub.exe` in the checkout. The native executable on macOS and Linux is `desktop/target/release/agent-hub-desktop`. The **Desktop installers** workflow builds Windows setup EXE and MSI packages, a macOS DMG, and Linux AppImage and Debian packages on their respective platforms.
 
 The default room is on loopback port 18790. For a different port, save `{"port":18799}` in `connection.json` in the app's user configuration directory (`%APPDATA%\dev.agenthub.desktop` on Windows, `~/Library/Application Support/dev.agenthub.desktop` on macOS, or `~/.config/dev.agenthub.desktop` on Linux). Sign in inside the window. On Windows, adding the absolute Hub checkout path as `directory` enables automatic sign-in after the client verifies the process serving that connection. The file contains only the directory and port.

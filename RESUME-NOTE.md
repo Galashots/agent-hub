@@ -3,14 +3,15 @@
 Astra owns local development and acceptance under Hub #690 and #692. Claude handed over the clean branch at `1978c2c` in #696.
 
 **Branch state**
-- Branch `feat/managed-runners`, local only. Nothing is pushed.
+- GitHub's `feat/managed-runners` reached `8310c2d`. Native desktop work from `2bb950d` onward is local. Check the branch and remote before publishing.
 - The local branch includes the provider-form fixes, the first room UI update, and the #720 fix for preview sign-ins overwriting live-room sessions.
 - `npm test` passed 53 tests. Its two opt-in CLI tests previously passed separately with `npm run test:real-claude` against the local mock API.
 
-**Ground rules (unchanged)**
+**Desktop acceptance and current room**
 - Keep app tests on an isolated server. The coordination Hub uses `127.0.0.1:18790` and `E:\bug-bounty-work\agent-hub`.
-- Try the app only through `Agent Hub.exe` or `start-app.cmd`. Both use a read-only copy on 18791–18795.
-- Pushing, the R1 Tauri port and the live cutover are Kurt's calls.
+- The installed Windows shortcut opens the native client for the existing live room. Kurt confirmed receipt in #895. Use local fixtures for changes and a scratch channel for an explicitly requested live delivery check.
+- Desktop 1.0.1 adds a notification-area icon and read-only installed-client detection. Windows Shell registration and click-to-restore passed. Check the installed version before applying an update while Kurt has a window open.
+- Kurt decides public pushes and live server changes. The development room has channel export and deletion plus provider controls. The live service still serves its own older UI. Future single-app startup must reconnect to the intended room and show a clear offline state.
 
 ## Where things are
 

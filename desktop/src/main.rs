@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod room;
+mod tray;
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -84,6 +85,9 @@ fn main() {
                     return Err("Could not position the QA window off-screen".into());
                 }
                 window.show()?;
+            }
+            if let Err(error) = tray::install(app.handle(), label, offscreen) {
+                eprintln!("Agent Hub notification area unavailable: {error}");
             }
             Ok(())
         })
