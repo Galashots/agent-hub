@@ -17,6 +17,7 @@ import { PerTurnSession, codexUnisolatableServers, codexUserMcpServers } from '.
 import { buildChildEnv, resolveAgentCommand, resolveCommand } from './env.mjs';
 import { handleStatus, newInstanceUid, parseRoleMentions, suggestHandle } from './identity.mjs';
 import { protectedReason } from './protected.mjs';
+import { eligibleRecentFolders } from './recent-folders.mjs';
 import { PROVIDERS, describeProviders, normalizeAgentConfig, redactSecrets } from './schema.mjs';
 import { RunnerStore } from './store.mjs';
 
@@ -825,6 +826,12 @@ export class RunnerManager {
               : 'changing managed agents is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)',
           );
         }
+      }
+      if (m === 'POST' && p === '/api/runner/recent-folders/check') {
+        if (actor !== 'human') throw new RunnerHttpError(403, 'folder suggestions are available in the owner browser only');
+        const { folders } = await readJsonBody(req);
+        if (!Array.isArray(folders) || folders.length > 8) throw new RunnerHttpError(400, 'expected up to eight folder paths');
+        return sendJson(res, 200, { folders: await eligibleRecentFolders(folders, this.config.runners.protectedFolders) }), true;
       }
       if (m === 'GET' && p === '/api/runner/providers') {
         return sendJson(res, 200, await this.describeProviders({ refresh: urlObj.searchParams.get('refresh') === 'true' })), true;

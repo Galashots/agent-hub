@@ -587,10 +587,14 @@
               <span>Depth (reasoning effort)</span>
               <select id="acEffort" class="field-select"></select>
             </label>
-            <label class="field-label">
-              <span>Working folder</span>
+            <div class="field-label">
+              <label for="acCwd">Working folder</label>
               <input id="acCwd" class="field-input mono-input" type="text" placeholder="The Agent Hub folder" />
-            </label>
+              <div class="folder-shortcuts">
+                <select id="acRecentFolders" class="field-select hidden" aria-label="Recent working folders"></select>
+                <button id="acHubFolder" type="button" class="btn-secondary btn-xs">Use Hub folder</button>
+              </div>
+            </div>
           </div>
 
           <fieldset class="approval-fieldset">

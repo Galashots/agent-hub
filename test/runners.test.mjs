@@ -290,6 +290,40 @@ async function startHub(extra = {}) {
   return { hub, url, call, owner, tmpDir, cleanup: async () => { await hub.close(); fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } };
 }
 
+test('Recent working folders are checked on demand and exclude protected subtrees and their aliases', async () => {
+  const root = fs.mkdtempSync(path.join(process.env.AGENT_HUB_TEST_TMP || os.tmpdir(), 'ahub-picker-'));
+  let cleanup;
+  try {
+    const allowed = path.join(root, 'project-other');
+    const restricted = path.join(root, 'project');
+    const child = path.join(restricted, 'child');
+    const alias = path.join(root, 'shortcut');
+    const file = path.join(root, 'sample.txt');
+    fs.mkdirSync(allowed);
+    fs.mkdirSync(child, { recursive: true });
+    fs.symlinkSync(restricted, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    fs.writeFileSync(file, 'sample');
+    const configPath = path.join(root, 'hub.config.json');
+    fs.writeFileSync(configPath, JSON.stringify({ runners: { protectedFolders: ['project'] } }));
+    const fixture = await startHub({ configPath });
+    cleanup = fixture.cleanup;
+    const endpoint = '/api/runner/recent-folders/check';
+    const folders = [child, allowed, file, restricted, path.join(root, 'missing'), path.join(alias, 'child'), allowed];
+    assert.equal((await fixture.call('POST', endpoint, { folders })).status, 403);
+    const result = await fixture.owner('POST', endpoint, { folders });
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.json.folders, [fs.realpathSync.native(allowed)]);
+    assert.equal((await fixture.owner('POST', endpoint, { folders: Array(9).fill(allowed) })).status, 400);
+    if (process.platform === 'win32') {
+      const mixedCase = await fixture.owner('POST', endpoint, { folders: [child.toUpperCase()] });
+      assert.deepEqual(mixedCase.json.folders, []);
+    }
+  } finally {
+    try { await cleanup?.(); }
+    finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
+  }
+});
+
 test('E2E: managed Claude agent streams, asks for approval, can be interrupted, and hands off with a hop limit', async () => {
   const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
   const scratch = fs.mkdtempSync(path.join(base, 'ahub-fake-'));

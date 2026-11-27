@@ -4,6 +4,7 @@ import { api, showToast } from './api.js';
 import { iconSvg } from './icons.js';
 import { escHtml, renderMarkdown } from './markdown.js';
 import { agentHueClass, formatRelativeTime } from './views.js';
+import { bindRecentFolders, refreshRecentFolders, rememberWorkingFolder } from './recent-folders.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -643,6 +644,7 @@ function fillForm(cfg, quickProvider = null) {
   $('acModel').value = cfg?.model || '';
   $('acAutocompact').value = cfg?.autocompact || '';
   $('acCwd').value = cfg?.cwd || '';
+  refreshRecentFolders();
   $('acChannels').value = (cfg?.channels || []).join(', ');
   $('acTrigger').value = cfg?.trigger || 'mention';
   $('acBaseUrl').value = cfg?.baseUrl || '';
@@ -727,6 +729,7 @@ async function saveForm(e) {
     showToast(editing ? `Saved @${saved.config.id}` : `@${saved.config.id} is ready. Mention it in any channel.`, 'success');
     if (res.agent.warning) showToast(res.agent.warning, 'info', 6000);
     fillForm(saved.config);
+    rememberWorkingFolder(saved.config.cwd);
     rs.ctx.afterAgentsChanged();
   } catch (err) {
     $('acError').textContent = err.message;
@@ -757,6 +760,7 @@ async function loadMemory(id) {
 }
 
 function bindDialog() {
+  bindRecentFolders();
   $('closeAgentsBtn').addEventListener('click', () => $('agentsDialog').close());
   $('agentConfigForm').addEventListener('submit', saveForm);
   $('acProvider').addEventListener('change', () => applyProviderToForm($('acProvider').value, {}));

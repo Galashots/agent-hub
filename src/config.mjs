@@ -215,6 +215,11 @@ export function loadConfig(options = {}) {
             ? !['0', 'false', 'off'].includes(String(process.env.AGENT_HUB_RUNNERS).toLowerCase())
             : fileConfig.runners?.enabled !== false,
       maxHops: Math.max(1, Math.min(Number(options.runnerMaxHops || fileConfig.runners?.maxHops || 4), 20)),
+      protectedFolders: Array.isArray(fileConfig.runners?.protectedFolders)
+        ? fileConfig.runners.protectedFolders
+            .filter((folder) => typeof folder === 'string' && folder.trim())
+            .map((folder) => path.resolve(loadedFilePath ? path.dirname(loadedFilePath) : ROOT_DIR, folder.trim()))
+        : [],
       // Approvals normally come only from the owner's browser session. Tests and automation can opt out.
       apiApprovals:
         options.runnerApiApprovals !== undefined

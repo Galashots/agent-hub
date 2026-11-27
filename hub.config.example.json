@@ -46,7 +46,8 @@
   },
   "runners": {
     "enabled": true,
-    "maxHops": 4
+    "maxHops": 4,
+    "protectedFolders": []
   },
   "webhook": {
     "url": "",
