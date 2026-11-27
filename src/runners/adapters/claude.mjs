@@ -15,6 +15,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
+import { claudeProtectedDenyRules } from '../protected.mjs';
 import { summarizeToolInput } from './summaries.mjs';
 
 const PERMISSION_MODE = {
@@ -66,7 +67,10 @@ export function buildClaudeArgs(config, { resumeSessionId = null, systemPrompt =
   const allowed = [...(config.allowedTools || [])];
   if (mcpConfigFile && config.hubTools) allowed.push('mcp__agent-hub');
   if (allowed.length) args.push('--allowedTools', allowed.join(','));
-  if ((config.disallowedTools || []).length) args.push('--disallowedTools', config.disallowedTools.join(','));
+  // In modes where the CLI decides on its own, protected actions are denied outright (deny rules win).
+  const denied = [...(config.disallowedTools || [])];
+  if (config.approvalMode === 'yolo' || config.approvalMode === 'auto') denied.push(...claudeProtectedDenyRules());
+  if (denied.length) args.push('--disallowedTools', denied.join(','));
   for (const d of config.addDirs || []) args.push('--add-dir', d);
   if (config.maxBudgetUsd) args.push('--max-budget-usd', String(config.maxBudgetUsd));
   if (resumeSessionId) args.push('--resume', resumeSessionId);

@@ -46,8 +46,10 @@ export function buildCodexArgs(config, { resumeId = null, disableMcp = [], hubMc
     args.push('-c', `mcp_servers.agent_hub_runner.command=${tomlString(hubMcp.command)}`);
     args.push('-c', `mcp_servers.agent_hub_runner.args=[${hubMcp.args.map(tomlString).join(', ')}]`);
   }
-  if (config.approvalMode === 'yolo') args.push('--dangerously-bypass-approvals-and-sandbox');
-  else args.push('-c', `sandbox_mode="${CODEX_SANDBOX[config.approvalMode] || 'read-only'}"`);
+  // No yolo for Codex: `exec` cannot ask, so the hub could not stop a push or a transaction.
+  args.push('-c', `sandbox_mode="${CODEX_SANDBOX[config.approvalMode] || 'read-only'}"`);
+  // Network stays off inside the sandbox, so pushes, publishes and transactions cannot leave the machine.
+  args.push('-c', 'sandbox_workspace_write.network_access=false');
   if (resumeId) args.push(resumeId);
   args.push('-'); // prompt on stdin
   return args;
@@ -56,8 +58,8 @@ export function buildCodexArgs(config, { resumeId = null, disableMcp = [], hubMc
 export function buildAgyArgs(config, prompt, { resumeId = null } = {}) {
   const args = ['-p', prompt.slice(-MAX_ARG_PROMPT), '--output-format', 'stream-json'];
   if (resumeId) args.push('--conversation', resumeId);
-  if (config.approvalMode === 'yolo') args.push('--dangerously-skip-permissions');
-  else args.push('--mode', AGY_MODE[config.approvalMode] || 'plan');
+  // No yolo/auto for agy: headless mode cannot ask, so protected actions could not be stopped.
+  args.push('--mode', AGY_MODE[config.approvalMode] || 'plan');
   if (config.model) args.push('--model', config.model);
   if (config.effort) args.push('--effort', config.effort);
   for (const d of config.addDirs || []) args.push('--add-dir', d);

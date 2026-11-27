@@ -412,24 +412,25 @@ export function createHubServer(options = {}) {
     }
   }
 
+  /** Returns how the caller authenticated ('bearer' | 'header' | 'query' | 'cookie'), or '' when not. */
   function isAuthorized(req, urlObj) {
     const auth = req.headers.authorization || '';
     if (auth.startsWith('Bearer ')) {
-      if (timingSafeTokenEqual(auth.slice(7).trim(), token)) return true;
+      if (timingSafeTokenEqual(auth.slice(7).trim(), token)) return 'bearer';
     }
     const headerTok = req.headers['x-hub-token'];
     if (typeof headerTok === 'string' && timingSafeTokenEqual(headerTok.trim(), token)) {
-      return true;
+      return 'header';
     }
     const queryTok = urlObj.searchParams.get('token');
     if (queryTok && timingSafeTokenEqual(queryTok.trim(), token)) {
-      return true;
+      return 'query';
     }
     const cookies = parseCookies(req.headers.cookie || '');
     if (cookies[COOKIE_NAME] && timingSafeTokenEqual(cookies[COOKIE_NAME], sessionSecret)) {
-      return true;
+      return 'cookie';
     }
-    return false;
+    return '';
   }
 
   function serveStaticAsset(res, relPath) {
@@ -556,9 +557,13 @@ export function createHubServer(options = {}) {
       }
 
       // Everything below requires valid Bearer token or session cookie
-      if (!isAuthorized(req, urlObj)) {
+      const authMethod = isAuthorized(req, urlObj);
+      if (!authMethod) {
         return sendJson(res, 401, { error: 'Unauthorized — supply Bearer token or login cookie' });
       }
+      // Server-established actor type: only the owner's browser session (cookie) counts as the human.
+      // Token holders (CLI, scripts, MCP clients, agents) are 'api'. Used for approvals and human-only triggers.
+      const actor = authMethod === 'cookie' ? 'human' : 'api';
 
       // ---------------- Streamable HTTP MCP Endpoint (/mcp) ----------------
       if (pathname === '/mcp') {
@@ -703,7 +708,7 @@ export function createHubServer(options = {}) {
       // ---------------- Managed agents (/api/runner/*) ----------------
       if (pathname.startsWith('/api/runner/')) {
         if (!runner) return sendJson(res, 404, { error: 'Managed agents are disabled (AGENT_HUB_RUNNERS=0)' });
-        const handled = await runner.handleHttp(req, res, urlObj, { readJsonBody, sendJson, defaultHuman: config.defaultHuman });
+        const handled = await runner.handleHttp(req, res, urlObj, { readJsonBody, sendJson, defaultHuman: config.defaultHuman, actor });
         if (handled) return;
       }
 
@@ -784,9 +789,12 @@ export function createHubServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/messages') {
         const body = await readJsonBody(req);
+        const sender = normalizeAgent(body.sender || body.from || config.defaultHuman, config.aliases);
         const result = postAndBroadcast({
           channel: normalizeChannel(body.channel || 'general'),
-          sender: normalizeAgent(body.sender || body.from || config.defaultHuman, config.aliases),
+          sender,
+          // Additive meta: who really posted (set by the server, never taken from the request body).
+          meta: { actor: actor === 'human' && sender === config.defaultHuman ? 'human' : actor === 'human' ? 'web' : 'api' },
           to: body.to || [],
           reply_to: body.reply_to ?? null,
           kind: body.kind || 'chat',

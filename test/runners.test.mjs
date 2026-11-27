@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { buildClaudeArgs, claudePermissionMode } from '../src/runners/adapters/claude.mjs';
 import { buildAgyArgs, buildCodexArgs, codexUserMcpServers } from '../src/runners/adapters/per-turn.mjs';
 import { buildChildEnv, resolveCommand } from '../src/runners/env.mjs';
-import { looksLikeSecret, normalizeAgentConfig } from '../src/runners/schema.mjs';
+import { looksLikeSecret, normalizeAgentConfig, redactSecrets } from '../src/runners/schema.mjs';
 import { createHubServer } from '../src/server.mjs';
 import { startMockAnthropic } from './fixtures/mock-anthropic.mjs';
 
@@ -31,6 +31,11 @@ test('normalizeAgentConfig applies defaults and validates per-provider options',
   assert.throws(() => normalizeAgentConfig({ id: 'human' }), /reserved/);
   assert.throws(() => normalizeAgentConfig({ id: '9lives' }), /id must be/);
   assert.throws(() => normalizeAgentConfig({ id: 'cx', provider: 'codex', approvalMode: 'ask' }), /invalid approvalMode/);
+  assert.throws(() => normalizeAgentConfig({ id: 'cx', provider: 'codex', approvalMode: 'yolo', confirmYolo: true }), /invalid approvalMode/);
+  assert.throws(() => normalizeAgentConfig({ id: 'ag', provider: 'antigravity', approvalMode: 'auto' }), /invalid approvalMode/);
+  assert.equal(normalizeAgentConfig({ id: 'cx', provider: 'codex' }).role, 'codex');
+  assert.equal(normalizeAgentConfig({ id: 'byo', provider: 'openai-compat', model: 'm', baseUrl: 'http://127.0.0.1:1/v1' }).role, 'byo');
+  assert.equal(normalizeAgentConfig({ id: 'cx', uid: 'ins_attackerchosen1' }).uid, null, 'uid never comes from input');
   assert.throws(() => normalizeAgentConfig({ id: 'byo', provider: 'openai-compat', model: 'm' }), /baseUrl/);
   assert.equal(normalizeAgentConfig({ id: 'byo', provider: 'openai-compat', model: 'm', baseUrl: 'http://127.0.0.1:1234/v1' }).approvalMode, 'read-only');
   assert.throws(() => normalizeAgentConfig({ id: 'a', autocompact: 5000 }), /autocompact/);
@@ -40,13 +45,19 @@ test('normalizeAgentConfig applies defaults and validates per-provider options',
 test('normalizeAgentConfig refuses secrets and gates yolo behind explicit confirmation', () => {
   assert.equal(looksLikeSecret('sk-ant-api03-abcdefghijklmnopqrstuvwxyz'), true);
   assert.equal(looksLikeSecret('claude-opus-5-5'), false);
+  const red = redactSecrets('key sk-ant-api03-abcdefghijklmnopqrstuvwxyz and ghp_abcdefghijklmnopqrstuvwxyz123456 done');
+  assert.ok(!red.includes('abcdefghijklmnopqrstuvwxyz'), red);
+  assert.match(red, /\[redacted sk-a…\].*\[redacted ghp_…\] done/);
   assert.throws(() => normalizeAgentConfig({ id: 'a', systemPrompt: 'use key sk-ant-api03-abcdefghijklmnopqrstuvwx' }), /looks like a secret/);
   assert.throws(() => normalizeAgentConfig({ id: 'a', apiKeyEnv: 'sk-live-123' }), /apiKeyEnv must be an environment variable NAME/);
   assert.throws(() => normalizeAgentConfig({ id: 'a', env: { MY_API_KEY: 'whatever' } }), /looks like a credential/);
   assert.throws(() => normalizeAgentConfig({ id: 'a', env: { AGENT_HUB_TOKEN: 'x' } }), /cannot be overridden/);
   assert.throws(() => normalizeAgentConfig({ id: 'a', approvalMode: 'yolo' }), /confirmYolo/);
-  const yolo = normalizeAgentConfig({ id: 'a', approvalMode: 'yolo', confirmYolo: true });
+  const yolo = normalizeAgentConfig({ id: 'a', approvalMode: 'yolo', confirmYolo: true, yoloMinutes: 30 });
   assert.equal(yolo.approvalMode, 'yolo');
+  const left = Date.parse(yolo.yoloExpiresAt) - Date.now();
+  assert.ok(left > 29 * 60_000 && left <= 30 * 60_000, 'yolo is time-limited');
+  assert.equal(normalizeAgentConfig({ yoloExpiresAt: '2999-01-01T00:00:00Z' }, yolo).yoloExpiresAt, yolo.yoloExpiresAt, 'expiry cannot be extended from input');
   // Re-saving an agent that is already yolo does not need the confirmation again.
   assert.equal(normalizeAgentConfig({ model: 'opus' }, yolo).approvalMode, 'yolo');
   assert.throws(() => normalizeAgentConfig({ id: 'b' }, yolo), /id cannot be changed/);
@@ -81,6 +92,10 @@ test('buildClaudeArgs maps approval mode, model, effort, speed, context and hub 
 
   const yolo = buildClaudeArgs(normalizeAgentConfig({ id: 'y', approvalMode: 'yolo', confirmYolo: true, inheritUserMcp: true }));
   assert.ok(yolo.includes('--allow-dangerously-skip-permissions'));
+  const deny = yolo[yolo.indexOf('--disallowedTools') + 1];
+  assert.match(deny, /Bash\(git push:\*\)/);
+  assert.match(deny, /Bash\(cast send:\*\)/);
+  assert.ok(!args.includes('--disallowedTools'), 'ask mode asks instead of denying');
   assert.equal(yolo[yolo.indexOf('--permission-mode') + 1], 'bypassPermissions');
   assert.ok(!yolo.includes('--strict-mcp-config'));
   assert.ok(!yolo.includes('--model'));
@@ -91,6 +106,8 @@ test('codex and antigravity args follow their CLIs (verified flags)', () => {
   assert.deepEqual(cx.slice(0, 3), ['exec', '--json', '--skip-git-repo-check']);
   assert.ok(cx.includes('model_reasoning_effort="high"'));
   assert.ok(cx.includes('sandbox_mode="workspace-write"'));
+  assert.ok(cx.includes('sandbox_workspace_write.network_access=false'));
+  assert.ok(!cx.includes('--dangerously-bypass-approvals-and-sandbox'));
   assert.equal(cx[cx.length - 1], '-');
   const cxResume = buildCodexArgs(normalizeAgentConfig({ id: 'cx', provider: 'codex' }), { resumeId: 'thread-1' });
   assert.deepEqual(cxResume.slice(0, 2), ['exec', 'resume']);
@@ -220,7 +237,15 @@ async function startHub(extra = {}) {
     const json = await res.json().catch(() => ({}));
     return { status: res.status, json };
   };
-  return { hub, url, call, tmpDir, cleanup: async () => { await hub.close(); fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } };
+  // The owner's browser session (cookie), which is what approvals and human-only triggers require.
+  const login = await fetch(`${url}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: TOKEN }) });
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+  const owner = async (method, p, body) => {
+    const res = await fetch(`${url}${p}`, { method, headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    const json = await res.json().catch(() => ({}));
+    return { status: res.status, json };
+  };
+  return { hub, url, call, owner, tmpDir, cleanup: async () => { await hub.close(); fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } };
 }
 
 test('E2E: managed Claude agent streams, asks for approval, can be interrupted, and hands off with a hop limit', async () => {
@@ -229,7 +254,7 @@ test('E2E: managed Claude agent streams, asks for approval, can be interrupted, 
   const argsFile = path.join(scratch, 'args.jsonl');
   const promptsFile = path.join(scratch, 'prompts.jsonl');
   const runnerEnv = { ...process.env, CLAUDECODE: '1', FAKE_CLAUDE_ARGS_FILE: argsFile, FAKE_CLAUDE_PROMPTS_FILE: promptsFile };
-  const { url, call, cleanup } = await startHub({ runnerEnv, runnerMaxHops: 3 });
+  const { url, call, owner, cleanup } = await startHub({ runnerEnv, runnerMaxHops: 3 });
   const sse = sseCollector(url);
   await sse.ready;
   const fakeCmd = [process.execPath, FAKE_CLAUDE];
@@ -307,11 +332,13 @@ test('E2E: managed Claude agent streams, asks for approval, can be interrupted, 
     assert.equal(live.json.runs[0].status, 'awaiting_approval');
     const pending = await call('GET', '/api/runner/approvals');
     assert.equal(pending.json.approvals.length, 1);
-    assert.equal((await call('POST', `/api/runner/approvals/${req1.data.approval.id}`, { decision: 'maybe' })).status, 400);
-    const dec = await call('POST', `/api/runner/approvals/${req1.data.approval.id}`, { decision: 'allow_always' });
+    assert.equal((await call('POST', `/api/runner/approvals/${req1.data.approval.id}`, { decision: 'allow' })).status, 403, 'token holders cannot approve');
+    assert.equal((await owner('POST', `/api/runner/approvals/${req1.data.approval.id}`, { decision: 'maybe' })).status, 400);
+    const dec = await owner('POST', `/api/runner/approvals/${req1.data.approval.id}`, { decision: 'allow_always' });
     assert.equal(dec.status, 200);
     assert.equal(dec.json.approval.status, 'allowed');
-    assert.equal((await call('POST', `/api/runner/approvals/${req1.data.approval.id}`, { decision: 'deny' })).status, 409, 'decided once');
+    assert.equal(dec.json.approval.decided_by, 'human');
+    assert.equal((await owner('POST', `/api/runner/approvals/${req1.data.approval.id}`, { decision: 'deny' })).status, 409, 'decided once');
     await sse.waitFor((e) => e.event === 'run_finished' && e.data.run_id === req1.data.approval.run_id, 15000, 'run_finished after allow');
     reply = await lastMessageFrom('cc');
     assert.match(reply.body, /Approved \(always\) and ran `npm run build`/);
@@ -320,7 +347,7 @@ test('E2E: managed Claude agent streams, asks for approval, can be interrupted, 
     // 3. Approval: deny with feedback.
     await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@cc NEED_APPROVAL: rm -rf dist' });
     const req2 = await sse.waitFor((e) => e.event === 'approval_requested' && e.data.approval.summary === 'rm -rf dist', 15000, 'second approval');
-    await call('POST', `/api/runner/approvals/${req2.data.approval.id}`, { decision: 'deny', message: 'not now' });
+    await owner('POST', `/api/runner/approvals/${req2.data.approval.id}`, { decision: 'deny', message: 'not now' });
     await sse.waitFor((e) => e.event === 'run_finished' && e.data.run_id === req2.data.approval.run_id, 15000, 'run_finished after deny');
     reply = await lastMessageFrom('cc');
     assert.match(reply.body, /Permission denied: The human declined and said: not now/);
@@ -398,6 +425,162 @@ test('runners can be disabled entirely', async () => {
   }
 });
 
+// ---------------- Identity, triggers, protected actions, yolo expiry ----------------
+
+test('Identity: one handle namespace across external and managed agents, roles, never-reused instances, human-only triggers, protected actions, yolo expiry', async () => {
+  const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
+  const scratch = fs.mkdtempSync(path.join(base, 'ahub-ident-'));
+  const argsFile = path.join(scratch, 'args.jsonl');
+  const { hub, url, call, owner, cleanup } = await startHub({ runnerEnv: { ...process.env, FAKE_CLAUDE_ARGS_FILE: argsFile } });
+  const sse = sseCollector(url);
+  await sse.ready;
+  const fakeCmd = [process.execPath, FAKE_CLAUDE];
+  const runsFor = (id) => sse.events.filter((e) => e.event === 'run_started' && e.data.run.agent === id).length;
+  const settle = (ms = 800) => new Promise((r) => setTimeout(r, ms));
+  const agentCfg = (id, extra = {}) => ({ id, provider: 'claude', command: fakeCmd, hubTools: false, contextMessages: 0, ...extra });
+  try {
+    // An external Codex (MCP-connected and established: it has posted) owns @codex.
+    await call('POST', '/api/agents', { agent: 'codex', display_name: 'Daybreak', client: 'codex' });
+    await call('POST', '/api/messages', { channel: 'general', sender: 'codex', body: 'daybreak here' });
+    const taken = await call('GET', '/api/runner/handles/codex');
+    assert.equal(taken.json.free, false);
+    assert.equal(taken.json.kind, 'external');
+    assert.equal(taken.json.suggestion, 'codex-2');
+    const clash = await call('POST', '/api/runner/agents', agentCfg('codex'));
+    assert.equal(clash.status, 409, 'a managed agent cannot take a connected agent\'s handle');
+    assert.equal(clash.json.suggestion, 'codex-2');
+
+    // A managed instance in role "codex": the external participant keeps exact @codex delivery.
+    const a = await call('POST', '/api/runner/agents', agentCfg('codex-2', { role: 'codex' }));
+    assert.equal(a.status, 201, JSON.stringify(a.json));
+    assert.match(a.json.agent.warning, /reaches it, not this role/);
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@codex ping' });
+    await settle();
+    assert.equal(runsFor('codex-2'), 0, '@codex reached only the external Codex, once');
+
+    // Roles without an external owner: @cx -> one instance, @cx* -> all, @cx-b -> exactly cx-b.
+    for (const id of ['cx-a', 'cx-b']) assert.equal((await call('POST', '/api/runner/agents', agentCfg(id, { role: 'cx' }))).status, 201);
+    assert.equal((await call('POST', '/api/runner/agents', agentCfg('cx'))).status, 409, 'a handle cannot shadow a role');
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@cx hello one' });
+    await sse.waitFor((e) => e.event === 'run_finished' && ['cx-a', 'cx-b'].includes(e.data.agent), 15000, 'role run');
+    await settle();
+    assert.equal(runsFor('cx-a') + runsFor('cx-b'), 1, '@role reaches exactly one instance');
+    const before = runsFor('cx-a') + runsFor('cx-b');
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@cx* hello all' });
+    await settle(1500);
+    assert.equal(runsFor('cx-a') + runsFor('cx-b') - before, 2, '@role* reaches every instance');
+    const [aBefore, bBefore] = [runsFor('cx-a'), runsFor('cx-b')];
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@cx-b exact please' });
+    await settle();
+    assert.equal(runsFor('cx-b') - bBefore, 1);
+    assert.equal(runsFor('cx-a') - aBefore, 0);
+    const rows = (await call('GET', '/api/agents')).json.agents;
+    const [rowA, rowB] = ['cx-a', 'cx-b'].map((id) => rows.find((r) => r.id === id));
+    assert.ok(rowA.metadata.instance_uid && rowB.metadata.instance_uid);
+    assert.notEqual(rowA.metadata.instance_uid, rowB.metadata.instance_uid, 'each instance is its own participant');
+    assert.equal(rowA.metadata.role, 'cx');
+
+    // A reused handle never inherits the previous participant's notes or provider session.
+    assert.equal((await call('POST', '/api/runner/agents', agentCfg('mem1'))).status, 201);
+    await call('POST', '/api/runner/agents/mem1/memory', { content: 'private note of the first mem1' });
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@mem1 hi' });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'mem1', 15000, 'mem1 run');
+    const oldView = (await call('GET', '/api/runner/agents/mem1')).json.agent;
+    assert.ok(oldView.state.session_id);
+    assert.equal((await call('DELETE', '/api/runner/agents/mem1')).status, 200);
+    const again = await call('POST', '/api/runner/agents', agentCfg('mem1'));
+    assert.equal(again.status, 409);
+    assert.match(again.json.error, /reclaim/);
+    const reclaimed = await call('POST', '/api/runner/agents', agentCfg('mem1', { reclaim: true }));
+    assert.equal(reclaimed.status, 201);
+    assert.notEqual(reclaimed.json.agent.config.uid, oldView.config.uid, 'fresh instance id');
+    assert.equal(reclaimed.json.agent.state.session_id, null, 'fresh provider session');
+    assert.equal((await call('GET', '/api/runner/agents/mem1/memory')).json.memory.length, 0, 'fresh private notes');
+    await call('POST', '/api/runner/agents/cx-a/memory', { content: 'team rule: cite file:line', scope: 'shared' });
+    assert.ok((await call('GET', '/api/runner/agents/cx-b/memory')).json.memory.some((m) => m.scope === 'shared'), 'shared notes reach every agent');
+
+    // Human-only channel listener: token holders and external agents do not trigger it; the owner does.
+    assert.equal((await call('POST', '/api/runner/agents', agentCfg('listener', { trigger: 'channel', channels: ['work'] }))).status, 201);
+    await call('POST', '/api/messages', { channel: 'work', sender: 'human', body: 'posted with the api token' });
+    await call('POST', '/api/messages', { channel: 'work', sender: 'codex', body: 'external agent chatter' });
+    await settle();
+    assert.equal(runsFor('listener'), 0);
+    await owner('POST', '/api/messages', { channel: 'work', sender: 'human', body: 'from the owner in the browser' });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'listener', 15000, 'owner-triggered listener');
+    assert.equal(runsFor('listener'), 1);
+
+    // Protected actions are always asked and can only be allowed once.
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@cx-a NEED_APPROVAL: git push origin main' });
+    const pr = await sse.waitFor((e) => e.event === 'approval_requested' && e.data.approval.agent_id === 'cx-a', 15000, 'protected approval');
+    assert.equal(pr.data.approval.protected, true);
+    assert.equal(pr.data.approval.can_always, false);
+    assert.equal((await owner('POST', `/api/runner/approvals/${pr.data.approval.id}`, { decision: 'allow_always' })).status, 400);
+    assert.equal((await owner('POST', `/api/runner/approvals/${pr.data.approval.id}`, { decision: 'deny', message: 'I will push it myself' })).status, 200);
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.run_id === pr.data.approval.run_id, 15000, 'protected run done');
+
+    // Yolo is time-limited: once it lapses, the next run is back in ask mode.
+    const y = await call('POST', '/api/runner/agents', agentCfg('yolo1', { approvalMode: 'yolo', confirmYolo: true, yoloMinutes: 5 }));
+    assert.equal(y.status, 201);
+    assert.ok(y.json.agent.config.yoloExpiresAt);
+    hub.runtime.runner.listAgents().find((x) => x.config.id === 'yolo1').config.yoloExpiresAt = new Date(Date.now() - 1000).toISOString();
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@yolo1 hello' });
+    await sse.waitFor((e) => e.event === 'message' && e.data.sender === 'system' && /Yolo mode for `yolo1` expired/.test(e.data.body), 15000, 'yolo expiry notice');
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'yolo1', 15000, 'yolo1 run');
+    assert.equal((await call('GET', '/api/runner/agents/yolo1')).json.agent.config.approvalMode, 'ask');
+    const spawned = fs.readFileSync(argsFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l).argv);
+    const yoloSpawn = spawned.filter((argv) => (argv[argv.indexOf('--append-system-prompt') + 1] || '').includes('You are @yolo1')).pop();
+    assert.equal(yoloSpawn[yoloSpawn.indexOf('--permission-mode') + 1], 'default', 'expired yolo spawns in ask mode');
+  } finally {
+    sse.close();
+    await cleanup();
+    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
+test('Restart: a never-started request can be retried once; an interrupted one needs confirmation', async () => {
+  const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
+  const dataDir = fs.mkdtempSync(path.join(base, 'ahub-restart-'));
+  const make = () => createHubServer({ host: '127.0.0.1', port: 0, dataDir, token: TOKEN, seed: true, bridgeEnabled: false });
+  const client = (url) => async (method, p, body) => {
+    const res = await fetch(`${url}${p}`, { method, headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    return { status: res.status, json: await res.json().catch(() => ({})) };
+  };
+  let hub = make();
+  let call = client((await hub.listen()).url);
+  try {
+    await call('POST', '/api/runner/agents', { id: 'slow', provider: 'claude', command: [process.execPath, FAKE_CLAUDE], hubTools: false, contextMessages: 0 });
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@slow SLOW first' });
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@slow SLOW second' });
+    for (let i = 0; i < 50; i++) {
+      const st = (await call('GET', '/api/runner/runs?agent=slow')).json.runs.map((r) => r.status).sort().join(',');
+      if (st === 'queued,running') break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    await hub.close();
+
+    hub = make();
+    call = client((await hub.listen()).url);
+    const runs = (await call('GET', '/api/runner/runs?agent=slow')).json.runs;
+    const interrupted = runs.find((r) => r.status === 'interrupted');
+    const notStarted = runs.find((r) => r.status === 'not_started');
+    assert.ok(interrupted, `expected an interrupted run, got ${runs.map((r) => r.status)}`);
+    assert.ok(notStarted, `expected a not_started run, got ${runs.map((r) => r.status)}`);
+    assert.equal((await call('POST', `/api/runner/runs/${interrupted.id}/retry`, {})).status, 409, 'interrupted runs need confirmation');
+    assert.equal((await call('POST', `/api/runner/runs/${notStarted.id}/retry`, {})).status, 200);
+    assert.equal((await call('POST', `/api/runner/runs/${notStarted.id}/retry`, {})).status, 409, 'retried at most once');
+    assert.equal((await call('POST', `/api/runner/runs/${interrupted.id}/retry`, { confirm: true })).status, 200);
+    for (let i = 0; i < 80; i++) {
+      const done = (await call('GET', '/api/runner/runs?agent=slow')).json.runs.filter((r) => r.status === 'done').length;
+      if (done >= 2) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.equal((await call('GET', '/api/runner/runs?agent=slow')).json.runs.filter((r) => r.status === 'done').length, 2);
+  } finally {
+    await hub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
 // ---------------- Opt-in: the REAL claude binary against a local mock Anthropic API ----------------
 // AGENT_HUB_TEST_REAL_CLAUDE=1 npm run test:runners
 // No credentials, no token spend: ANTHROPIC_BASE_URL points at test/fixtures/mock-anthropic.mjs.
@@ -407,7 +590,7 @@ test('REAL claude CLI: approval round-trip against a local mock API', { skip: pr
   const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
   const workDir = fs.mkdtempSync(path.join(base, 'ahub-real-cwd-'));
   const runnerEnv = { ...process.env, MOCK_ANTHROPIC_KEY: 'mock-key-not-real', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_TELEMETRY: '1' };
-  const { url, call, cleanup } = await startHub({ runnerEnv });
+  const { url, call, owner, cleanup } = await startHub({ runnerEnv });
   const sse = sseCollector(url);
   await sse.ready;
   try {
@@ -430,7 +613,7 @@ test('REAL claude CLI: approval round-trip against a local mock API', { skip: pr
     });
     const req = await sse.waitFor((e) => e.event === 'approval_requested', 90000, 'real approval_requested');
     assert.equal(req.data.approval.tool_name, 'Bash');
-    await call('POST', `/api/runner/approvals/${req.data.approval.id}`, { decision: 'allow' });
+    await owner('POST', `/api/runner/approvals/${req.data.approval.id}`, { decision: 'allow' });
     const fin = await sse.waitFor((e) => e.event === 'run_finished', 90000, 'real run_finished');
     assert.equal(fin.data.status, 'done');
     assert.ok(fs.existsSync(path.join(workDir, 'made-by-agent.txt')), 'the approved command really ran');
@@ -458,6 +641,12 @@ test('REAL claude CLI: approval round-trip against a local mock API', { skip: pr
     assert.equal(yFin.data.status, 'done');
     assert.equal(sse.events.filter((e) => e.event === 'approval_requested').length, 1, 'yolo never asks');
     assert.ok(fs.existsSync(path.join(yoloDir, 'yolo.txt')), 'yolo ran the command');
+    // ...but protected actions stay blocked in yolo (deny rules beat bypassPermissions). Not a git repo, so harmless either way.
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@realyolo RUN: git push origin main' });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'realyolo' && sse.events.filter((x) => x.event === 'run_finished' && x.data.agent === 'realyolo').length >= 2, 90000, 'yolo push run');
+    const pushReply = (await call('GET', '/api/messages?channel=general&sender=realyolo&limit=1&mark_read=false')).json.messages[0].body;
+    assert.doesNotMatch(pushReply, /not a git repository|fatal:/i, `git push must not run in yolo: ${pushReply}`);
+    assert.match(pushReply, /denied|not allowed|permission/i, `expected a denial: ${pushReply}`);
 
     // Hub MCP tools: the agent posts to #work through this hub's own MCP server, pre-approved, as itself.
     const mcpDir = path.join(workDir, 'mcp');

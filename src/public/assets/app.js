@@ -587,6 +587,11 @@ async function sendCurrentMessage() {
   }
 }
 
+/** Enter sends; Shift+Enter inserts a newline; keys pressed during IME composition never send. */
+function isSendKey(e) {
+  return e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229;
+}
+
 function hideMentionPopup() {
   $('mentionPopup').classList.add('hidden');
   state.mentionMatches = [];
@@ -603,8 +608,15 @@ function updateMentionAutocomplete() {
     return;
   }
   const query = match[1].toLowerCase();
+  const roleNames = [...new Set(Object.values(managedAgentStates()).map((m) => m.config.role))].filter(
+    (r) => r && !state.agents.some((a) => a.id === r),
+  );
   const candidates = [
     ...state.agents.map((a) => ({ id: a.id, label: a.display_name || a.id, status: a.status })),
+    ...roleNames.flatMap((r) => [
+      { id: r, label: 'role', status: 'role · least busy' },
+      { id: `${r}*`, label: 'role', status: 'role · all instances' },
+    ]),
     { id: 'all', label: 'Notify all connected agents', status: 'broadcast' },
   ].filter((c) => c.id !== 'system' && c.id.toLowerCase().startsWith(query));
 
@@ -963,7 +975,7 @@ function bindEvents() {
     }
   });
   $('threadReplyInput').addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    if (isSendKey(e)) {
       e.preventDefault();
       $('threadReplyForm').requestSubmit();
     }
@@ -999,6 +1011,7 @@ function bindEvents() {
   $('sendBtn').addEventListener('click', sendCurrentMessage);
   $('msgInput').addEventListener('input', updateMentionAutocomplete);
   $('msgInput').addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return; // IME composition owns these keys
     if (!$('mentionPopup').classList.contains('hidden') && state.mentionMatches.length) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -1022,7 +1035,7 @@ function bindEvents() {
         return;
       }
     }
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    if (isSendKey(e)) {
       e.preventDefault();
       sendCurrentMessage();
     }

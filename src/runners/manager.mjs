@@ -10,12 +10,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { normalizeAgent, nowIso } from '../config.mjs';
+import { nowIso } from '../config.mjs';
 import { ClaudeSession } from './adapters/claude.mjs';
 import { OpenAICompatSession } from './adapters/openai-compat.mjs';
 import { PerTurnSession, codexUserMcpServers } from './adapters/per-turn.mjs';
 import { buildChildEnv, resolveAgentCommand, resolveCommand } from './env.mjs';
-import { PROVIDERS, describeProviders, normalizeAgentConfig } from './schema.mjs';
+import { handleStatus, newInstanceUid, parseRoleMentions, suggestHandle } from './identity.mjs';
+import { protectedReason } from './protected.mjs';
+import { PROVIDERS, describeProviders, normalizeAgentConfig, redactSecrets } from './schema.mjs';
 import { RunnerStore } from './store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -59,6 +61,10 @@ export class RunnerManager {
     for (const cfg of this.store.listAgentConfigs()) {
       try {
         const normalized = normalizeAgentConfig(cfg, cfg);
+        if (!normalized.uid) {
+          normalized.uid = newInstanceUid();
+          this.store.saveAgentConfig(normalized);
+        }
         this.agents.set(normalized.id, this.#newState(normalized));
         this.#syncAgentRow(normalized, 'online');
       } catch {
@@ -93,12 +99,21 @@ export class RunnerManager {
     this.db.upsertAgent({
       id: config.id,
       display_name: config.display_name,
-      role: existing?.role && !existing.metadata?.managed ? existing.role : `Managed · ${p.label}`,
-      model: config.model || `${config.provider} default`,
+      role: `Managed · ${p.label} · role @${config.role}`,
+      model: [config.model || `${config.provider} default`, config.effort].filter(Boolean).join(' · '),
       client: 'agent-hub',
       status: config.enabled ? status : 'offline',
       focus: existing?.focus || '',
-      metadata: { ...(existing?.metadata || {}), managed: true, provider: config.provider, approvalMode: config.approvalMode },
+      metadata: {
+        ...(existing?.metadata || {}),
+        placeholder: false,
+        managed: true,
+        instance_uid: config.uid,
+        role: config.role,
+        provider: config.provider,
+        approvalMode: config.approvalMode,
+        yoloExpiresAt: config.yoloExpiresAt || null,
+      },
     });
   }
 
@@ -126,7 +141,7 @@ export class RunnerManager {
   }
 
   #agentView(st) {
-    const session = this.store.getSession(st.config.id);
+    const session = this.store.getSession(st.config.uid);
     return {
       config: st.config,
       state: {
@@ -140,24 +155,62 @@ export class RunnerManager {
     };
   }
 
+  #identityCtx() {
+    const managed = new Map([...this.agents.values()].map((st) => [st.config.id, st.config]));
+    return {
+      db: this.db,
+      aliases: this.config.aliases,
+      defaultHuman: this.config.defaultHuman,
+      managed,
+      activeWaiters: this.runtime.getActiveWaiters(),
+    };
+  }
+
+  /** Who holds a handle (external agent, managed instance, role, retired, reserved…), and a free suggestion. */
+  checkHandle(handle, base = null) {
+    const ctx = this.#identityCtx();
+    const status = handleStatus(handle, ctx);
+    const suggestion = suggestHandle(base || handle, (h) => handleStatus(h, ctx).free);
+    return { handle: String(handle || '').toLowerCase(), ...status, suggestion };
+  }
+
+  /** Role names must not collide with a managed handle; a role shadowed by an external agent is allowed but reported. */
+  #checkRole(config) {
+    if (this.agents.has(config.role) && config.role !== config.id) {
+      throw new RunnerHttpError(409, `role '${config.role}' is already the handle of managed agent @${config.role}`);
+    }
+    const row = this.db.getAgent(config.role);
+    if (row && !row.metadata?.managed && !row.metadata?.placeholder) {
+      return `@${config.role} belongs to the connected agent @${row.id}, so @${config.role} reaches it, not this role. Use @${config.id} or @${config.role}* for managed instances.`;
+    }
+    return null;
+  }
+
   createAgent(input) {
     const config = normalizeAgentConfig(input, null);
-    const aliasTarget = normalizeAgent(config.id, this.config.aliases);
-    if (aliasTarget !== config.id) {
-      throw new RunnerHttpError(400, `'${config.id}' is an alias of @${aliasTarget}; pick another id or use '${aliasTarget}'`);
+    const status = handleStatus(config.id, this.#identityCtx());
+    const reclaiming = status.kind === 'retired' && input?.reclaim === true;
+    if (!status.free && !reclaiming) {
+      const { suggestion } = this.checkHandle(config.id);
+      const err = new RunnerHttpError(status.kind === 'reserved' || status.kind === 'alias' ? 400 : 409, `${status.detail}. Try @${suggestion}.`);
+      err.suggestion = suggestion;
+      throw err;
     }
-    if (this.agents.has(config.id)) throw new RunnerHttpError(409, `managed agent '${config.id}' already exists`);
+    const warning = this.#checkRole(config);
+    // A new participant always gets a fresh, never-reused identity, even when it reuses a retired name.
+    config.uid = newInstanceUid();
     this.store.saveAgentConfig(config);
     this.agents.set(config.id, this.#newState(config));
     this.#syncAgentRow(config, 'online');
     this.#broadcastAgents();
-    return this.#agentView(this.agents.get(config.id));
+    return { ...this.#agentView(this.agents.get(config.id)), warning };
   }
 
   updateAgent(id, patch) {
     const st = this.agents.get(id);
     if (!st) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
     const config = normalizeAgentConfig({ ...patch, id }, st.config);
+    const warning = config.role !== st.config.role ? this.#checkRole(config) : null;
     this.store.saveAgentConfig(config);
     st.config = config;
     if (!st.current && st.session) {
@@ -167,7 +220,7 @@ export class RunnerManager {
     }
     this.#syncAgentRow(config, st.current ? 'working' : 'online');
     this.#broadcastAgents();
-    return this.#agentView(st);
+    return { ...this.#agentView(st), warning };
   }
 
   deleteAgent(id) {
@@ -177,9 +230,11 @@ export class RunnerManager {
     st.queue = [];
     st.session?.stop();
     this.agents.delete(id);
-    this.store.deleteAgentConfig(id);
+    // Provider session goes; private notes and runs stay attached to the retired uid (history/provenance)
+    // and are never visible to a later agent that reclaims this name.
+    this.store.deleteAgentConfig(id, st.config.uid);
     const row = this.db.getAgent(id);
-    if (row) this.db.upsertAgent({ id, status: 'offline', metadata: { ...row.metadata, managed: false } });
+    if (row) this.db.upsertAgent({ id, status: 'offline', metadata: { ...row.metadata, managed: false, retired_at: nowIso() } });
     this.#broadcastAgents();
     return { ok: true };
   }
@@ -209,7 +264,7 @@ export class RunnerManager {
     if (st.current) throw new RunnerHttpError(409, 'agent is running; interrupt it first');
     st.session?.stop();
     st.session = null;
-    this.store.clearSession(id);
+    this.store.clearSession(st.config.uid);
     this.#broadcastAgents();
     return { ok: true };
   }
@@ -225,6 +280,9 @@ export class RunnerManager {
     if (!pending || record.status !== 'pending') throw new RunnerHttpError(409, `approval '${approvalId}' is already ${record.status}`);
     const allowed = ['allow', 'allow_always', 'deny'];
     if (!allowed.includes(decision)) throw new RunnerHttpError(400, `decision must be one of ${allowed.join(', ')}`);
+    if (decision === 'allow_always' && record.protected) {
+      throw new RunnerHttpError(400, 'protected actions can only be allowed once');
+    }
     const st = this.agents.get(pending.agentId);
     clearTimeout(pending.timer);
     this.pendingApprovals.delete(approvalId);
@@ -267,18 +325,46 @@ export class RunnerManager {
     // A managed agent that posts via its hub MCP tools mid-run inherits its run's hop count.
     const hop = senderState?.current ? Math.max(msgHop, senderState.current.hop + 1) : msgHop;
     const fromManaged = Boolean(senderState) || msg.meta?.managed === true;
+    // Only the owner, posting from the web UI session, counts as a human (actor set by the server).
+    const fromHuman = msg.meta?.actor === 'human' && msg.sender === this.config.defaultHuman;
+    const eligible = (st) => st.config.enabled && msg.sender !== st.config.id && (!st.config.channels.length || st.config.channels.includes(msg.channel));
+    const targets = new Set();
+
+    // 1. Exact handles (@instance, to: [instance]) and @all from a non-agent sender.
     for (const st of this.agents.values()) {
+      if (!eligible(st)) continue;
       const c = st.config;
-      if (!c.enabled || msg.sender === c.id) continue;
-      if (c.channels.length && !c.channels.includes(msg.channel)) continue;
-      const mentioned =
-        (msg.mentions || []).includes(c.id) ||
-        (msg.to || []).includes(c.id) ||
-        (msg.meta?.mention_all === true && !fromManaged);
-      const channelTrigger = c.trigger === 'channel' && !fromManaged && msg.sender !== 'system';
-      if (!mentioned && !channelTrigger) continue;
+      if ((msg.mentions || []).includes(c.id) || (msg.to || []).includes(c.id)) targets.add(st);
+      else if (msg.meta?.mention_all === true && !fromManaged) targets.add(st);
+      else if (c.trigger === 'channel' && fromHuman) targets.add(st);
+    }
+
+    // 2. Roles: @role -> one instance (least busy), @role* -> every instance. An external participant that
+    //    owns the role's name wins @role, so one mention never reaches two listeners.
+    const roles = new Map();
+    for (const st of this.agents.values()) {
+      if (!roles.has(st.config.role)) roles.set(st.config.role, []);
+      roles.get(st.config.role).push(st);
+    }
+    const { one, all } = parseRoleMentions(`${msg.subject || ''}\n${msg.body || ''}`, new Set(roles.keys()));
+    for (const t of msg.to || []) {
+      const name = String(t).toLowerCase();
+      if (name.endsWith('*') && roles.has(name.slice(0, -1))) all.add(name.slice(0, -1));
+      else if (roles.has(name)) one.add(name);
+    }
+    for (const role of all) for (const st of roles.get(role)) if (eligible(st)) targets.add(st);
+    for (const role of one) {
+      if (all.has(role)) continue;
+      const owner = this.db.getAgent(role);
+      if (owner && !owner.metadata?.placeholder) continue; // exact identity wins (external or managed)
+      const pool = roles.get(role).filter(eligible);
+      if (!pool.length || pool.some((st) => targets.has(st))) continue;
+      targets.add(pickLeastBusy(pool));
+    }
+
+    for (const st of targets) {
       if (hop >= this.maxHops) {
-        this.#notice(msg, `\`${c.id}\` was not started: this conversation already passed ${this.maxHops} agent-to-agent hops. Mention it yourself to continue.`, c.id);
+        this.#notice(msg, `\`${st.config.id}\` was not started: this conversation already passed ${this.maxHops} agent-to-agent hops. Mention it yourself to continue.`, st.config.id);
         continue;
       }
       this.#enqueue(st, msg, hop);
@@ -319,7 +405,7 @@ export class RunnerManager {
       return;
     }
     st.recentRuns.push(now);
-    const run = this.store.createRun({ agent_id: st.config.id, channel: msg.channel, trigger_seq: msg.seq, hop });
+    const run = this.store.createRun({ agent_id: st.config.id, instance_uid: st.config.uid, channel: msg.channel, trigger_seq: msg.seq, hop });
     st.queue.push({ msg, hop, run });
     this.#broadcast('runners_updated', { agents: this.listAgents() });
     setImmediate(() => this.#runNext(st));
@@ -334,14 +420,14 @@ export class RunnerManager {
     const key = hash({ ...c, enabled: undefined, display_name: undefined, channels: undefined, trigger: undefined, promptHash });
     if (st.session && st.sessionKey === key && st.session.alive) return st.session;
     if (st.session) st.session.stop();
-    const saved = this.store.getSession(c.id);
+    const saved = this.store.getSession(c.uid);
     // The appended system prompt is frozen into a Claude session at its first request.
     const resumeId = saved && saved.provider === c.provider && saved.prompt_hash === promptHash ? saved.session_id : null;
     const session = this.#createSession(c, { resumeId, systemPrompt });
     st.session = session;
     st.sessionKey = key;
     session.on('session', ({ sessionId }) => {
-      if (sessionId) this.store.setSession(c.id, c.provider, sessionId, promptHash);
+      if (sessionId) this.store.setSession(c.uid, c.id, c.provider, sessionId, promptHash);
       if (st.current) st.current.session_id = sessionId;
     });
     session.on('text', ({ delta }) => this.#onText(st, delta));
@@ -444,15 +530,15 @@ export class RunnerManager {
 
     // Memory: the newest notes always, plus older notes that match this message (FTS5).
     const byId = new Map();
-    for (const m of this.store.listMemory(c.id, { limit: 6 })) byId.set(m.id, m);
-    for (const m of this.store.listMemory(c.id, { query: msg.body, limit: 6 })) byId.set(m.id, m);
+    for (const m of this.store.listMemory(c.uid, { limit: 6 })) byId.set(m.id, m);
+    for (const m of this.store.listMemory(c.uid, { query: msg.body, limit: 6 })) byId.set(m.id, m);
     const memory = [...byId.values()].sort((a, b) => a.id - b.id).slice(-12);
     if (memory.length) {
-      parts.push(`Your memory notes (saved earlier; may be stale):\n${memory.map((m) => `- ${m.content}`).join('\n')}`);
+      parts.push(`Memory notes (saved earlier; may be stale):\n${memory.map((m) => `- ${m.scope === 'shared' ? '[shared] ' : ''}${m.content}`).join('\n')}`);
     }
 
     if (c.contextMessages > 0) {
-      const since = this.store.lastFinishedRunSeq(c.id, msg.channel);
+      const since = this.store.lastFinishedRunSeq(c.uid, msg.channel);
       const rows = this.db
         .readMessages({ channel: msg.channel, before_seq: msg.seq, limit: Math.min(200, c.contextMessages * 3) })
         .filter((m) => m.seq > since && m.sender !== c.id && !m.meta?.managed_notice);
@@ -473,6 +559,14 @@ export class RunnerManager {
   #runNext(st) {
     if (this.closed || st.current || !st.queue.length) return;
     const { msg, hop, run } = st.queue.shift();
+    if (st.config.approvalMode === 'yolo' && st.config.yoloExpiresAt && Date.parse(st.config.yoloExpiresAt) <= Date.now()) {
+      st.config = normalizeAgentConfig({ approvalMode: 'ask', id: st.config.id }, st.config);
+      this.store.saveAgentConfig(st.config);
+      st.session?.stop();
+      st.session = null;
+      this.#syncAgentRow(st.config, 'online');
+      this.#notice(msg, `Yolo mode for \`${st.config.id}\` expired; it is back to asking for approvals.`, `${st.config.id}:yolo`);
+    }
     const c = st.config;
     const ctx = {
       run_id: run.id,
@@ -548,6 +642,7 @@ export class RunnerManager {
       st.session?.respondPermission(p.requestId, { behavior: 'deny', message: 'No active run.' });
       return;
     }
+    const guard = protectedReason(p.toolName, p.input);
     if (p.toolName === 'ExitPlanMode' && c.autoAcceptPlan) {
       st.session.respondPermission(p.requestId, { behavior: 'allow' });
       ctx.activity.push({ id: p.toolUseId || p.requestId, name: 'plan', summary: 'Plan auto-accepted', status: 'ok' });
@@ -559,12 +654,15 @@ export class RunnerManager {
       id,
       run_id: ctx.run_id,
       agent_id: c.id,
+      instance_uid: c.uid,
       reply_seq: ctx.msg.seq,
       tool_name: p.toolName,
       summary: p.summary,
       input: p.input,
-      reason: p.reason,
-      can_always: Array.isArray(p.suggestions) && p.suggestions.length > 0,
+      reason: guard ? `Protected action: ${guard}. Never auto-approved.` : p.reason,
+      // Protected actions are approved one at a time, never "always".
+      can_always: !guard && Array.isArray(p.suggestions) && p.suggestions.length > 0,
+      protectedAction: Boolean(guard),
     });
     const timer = setTimeout(() => {
       if (!this.pendingApprovals.has(id)) return;
@@ -590,6 +688,11 @@ export class RunnerManager {
     if (!ctx) return;
     const c = st.config;
     st.current = null;
+    if (this.closed) {
+      // Hub is shutting down mid-run: record it for inspection instead of posting a half reply.
+      this.store.updateRun(ctx.run_id, { status: 'interrupted', error: 'hub stopped mid-run; check its work before retrying', ended_at: nowIso() });
+      return;
+    }
     // Any approval still open for this run can no longer be answered.
     for (const a of ctx.approvals) {
       const pending = this.pendingApprovals.get(a.id);
@@ -605,6 +708,7 @@ export class RunnerManager {
     if (status === 'interrupted') body = `${body ? `${body}\n\n` : ''}_Interrupted._`;
     else if (!r.ok) body = `${body ? `${body}\n\n` : ''}**Run failed:** ${String(r.error || 'unknown error').slice(0, 800)}`;
     if (!body) body = '_(no reply)_';
+    body = redactSecrets(body); // transcripts never keep key-shaped strings
     const meta = {
       managed: true,
       run_id: ctx.run_id,
@@ -651,7 +755,7 @@ export class RunnerManager {
   // ---------------- HTTP (/api/runner/*) ----------------
 
   /** Returns true when the request was handled. `readJsonBody` and `sendJson` come from server.mjs. */
-  async handleHttp(req, res, urlObj, { readJsonBody, sendJson, defaultHuman }) {
+  async handleHttp(req, res, urlObj, { readJsonBody, sendJson, defaultHuman, actor = 'api' }) {
     const p = urlObj.pathname;
     const m = req.method;
     try {
@@ -670,8 +774,19 @@ export class RunnerManager {
       }
       const apr = /^\/api\/runner\/approvals\/([A-Za-z0-9_-]+)$/.exec(p);
       if (apr && m === 'POST') {
+        // Approvals come from the owner's browser session only, never from an agent holding the API token.
+        if (actor !== 'human' && !this.config.runners?.apiApprovals) {
+          throw new RunnerHttpError(403, 'approvals must come from the owner in the web UI (set AGENT_HUB_API_APPROVALS=1 to allow API approvals)');
+        }
         const body = await readJsonBody(req);
-        return sendJson(res, 200, this.decideApproval(apr[1], { decision: body.decision, message: body.message, by: body.by || defaultHuman })), true;
+        return sendJson(res, 200, this.decideApproval(apr[1], { decision: body.decision, message: body.message, by: actor === 'human' ? defaultHuman : `api:${body.by || 'unknown'}` })), true;
+      }
+      const hc = /^\/api\/runner\/handles\/([A-Za-z0-9_@-]{1,40})$/.exec(p);
+      if (hc && m === 'GET') return sendJson(res, 200, this.checkHandle(hc[1].replace(/^@/, ''), urlObj.searchParams.get('base'))), true;
+      const retry = /^\/api\/runner\/runs\/([A-Za-z0-9_-]+)\/retry$/.exec(p);
+      if (retry && m === 'POST') {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, this.retryRun(retry[1], { confirm: body.confirm === true })), true;
       }
       const mem = /^\/api\/runner\/memory\/(\d+)$/.exec(p);
       if (mem && m === 'DELETE') {
@@ -692,20 +807,49 @@ export class RunnerManager {
         if (action === 'reset' && m === 'POST') return sendJson(res, 200, this.resetSession(id)), true;
         if (action === 'memory' && m === 'GET') {
           if (!this.agents.has(id)) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
-          return sendJson(res, 200, { memory: this.store.listMemory(id, { query: urlObj.searchParams.get('query') || '', limit: 100 }) }), true;
+          return sendJson(res, 200, { memory: this.store.listMemory(this.agents.get(id).config.uid, { query: urlObj.searchParams.get('query') || '', limit: 100 }) }), true;
         }
         if (action === 'memory' && m === 'POST') {
           if (!this.agents.has(id)) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
           const body = await readJsonBody(req);
-          return sendJson(res, 201, { note: this.store.addMemory({ agent_id: id, content: body.content, tags: body.tags, source: body.source || 'web' }) }), true;
+          const st = this.agents.get(id);
+          const note = this.store.addMemory({
+            agent_id: id,
+            owner_uid: st.config.uid,
+            scope: body.scope === 'shared' ? 'shared' : 'private',
+            content: body.content,
+            tags: body.tags,
+            source: actor === 'human' ? `owner:${defaultHuman}` : 'api',
+          });
+          return sendJson(res, 201, { note }), true;
         }
       }
       return false;
     } catch (err) {
       const status = err instanceof RunnerHttpError ? err.status : err.status || 400;
-      sendJson(res, status, { error: err.message });
+      sendJson(res, status, { error: err.message, ...(err.suggestion ? { suggestion: err.suggestion } : {}) });
       return true;
     }
+  }
+
+  /**
+   * Requeue a request after a restart. 'not_started' runs can be retried once; 'interrupted' runs may
+   * already have done work, so they need { confirm: true } after the operator has looked at them.
+   */
+  retryRun(runId, { confirm = false } = {}) {
+    const run = this.store.getRun(runId);
+    if (!run) throw new RunnerHttpError(404, `run '${runId}' not found`);
+    if (run.status === 'interrupted' && !confirm) {
+      throw new RunnerHttpError(409, 'this run was interrupted mid-way and may have done work; inspect it, then retry with confirm: true');
+    }
+    if (!['not_started', 'interrupted'].includes(run.status)) throw new RunnerHttpError(409, `run is '${run.status}', not retryable`);
+    const st = [...this.agents.values()].find((x) => x.config.uid === run.instance_uid);
+    if (!st) throw new RunnerHttpError(409, 'the agent that owned this run no longer exists');
+    const msg = run.trigger_seq ? this.db.getMessage(run.trigger_seq) : null;
+    if (!msg) throw new RunnerHttpError(409, 'the triggering message is gone');
+    this.store.updateRun(run.id, { status: 'retried' });
+    this.#enqueue(st, msg, run.hop || 0);
+    return { ok: true };
   }
 
   /** Stop every agent process and wait (bounded) for them to exit. */
@@ -725,6 +869,11 @@ export class RunnerManager {
     }
     await Promise.all(stops);
   }
+}
+
+function pickLeastBusy(pool) {
+  // Idle first, then shortest queue; ties go to the earliest-created instance (stable order).
+  return pool.slice().sort((a, b) => (a.current ? 1 : 0) - (b.current ? 1 : 0) || a.queue.length - b.queue.length)[0];
 }
 
 function readCodexMcpNames(env) {

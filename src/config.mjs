@@ -215,6 +215,11 @@ export function loadConfig(options = {}) {
             ? !['0', 'false', 'off'].includes(String(process.env.AGENT_HUB_RUNNERS).toLowerCase())
             : fileConfig.runners?.enabled !== false,
       maxHops: Math.max(1, Math.min(Number(options.runnerMaxHops || fileConfig.runners?.maxHops || 4), 20)),
+      // Approvals normally come only from the owner's browser session. Tests and automation can opt out.
+      apiApprovals:
+        options.runnerApiApprovals !== undefined
+          ? Boolean(options.runnerApiApprovals)
+          : process.env.AGENT_HUB_API_APPROVALS === '1' || fileConfig.runners?.apiApprovals === true,
     },
     webhook: {
       url: webhookUrl,

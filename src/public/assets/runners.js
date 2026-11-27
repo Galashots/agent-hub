@@ -209,8 +209,14 @@ function approvalHtml(a) {
     const input = JSON.stringify(a.input || {}, null, 2);
     detail = `<details class="approval-input"><summary>Full input</summary><pre>${escHtml(input.slice(0, 6000))}</pre></details>`;
   }
-  const title = isPlan ? 'Approve this plan?' : isQuestion ? 'The agent has a question' : `Allow ${escHtml(a.tool_name)}?`;
-  return `<div class="approval-card" data-approval-id="${escHtml(a.id)}">
+  const title = isPlan
+    ? 'Approve this plan?'
+    : isQuestion
+      ? 'The agent has a question'
+      : a.protected
+        ? `Protected action: allow ${escHtml(a.tool_name)} once?`
+        : `Allow ${escHtml(a.tool_name)}?`;
+  return `<div class="approval-card ${a.protected ? 'approval-protected' : ''}" data-approval-id="${escHtml(a.id)}">
     <div class="approval-head">
       ${iconSvg('shield')}
       <strong>${title}</strong>
@@ -220,7 +226,7 @@ function approvalHtml(a) {
     ${detail}
     <div class="approval-actions">
       ${isQuestion ? '' : `<button type="button" class="btn-primary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow">${isPlan ? 'Approve plan' : 'Allow once'}</button>`}
-      ${a.can_always && !isPlan && !isQuestion ? `<button type="button" class="btn-secondary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow_always" title="Allow this exact rule for the rest of this agent session">Always allow (session)</button>` : ''}
+      ${a.can_always && !a.protected && !isPlan && !isQuestion ? `<button type="button" class="btn-secondary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow_always" title="Allow this exact rule for the rest of this agent session">Always allow (session)</button>` : ''}
       <input type="text" class="field-input compact flex-1" data-deny-note="${escHtml(a.id)}" placeholder="${isQuestion ? 'Your answer…' : 'Optional: tell the agent what to do instead…'}" maxlength="2000" />
       <button type="button" class="btn-danger btn-xs" data-approve="${escHtml(a.id)}" data-decision="deny">${isQuestion ? 'Send answer' : 'Deny'}</button>
     </div>
@@ -230,6 +236,7 @@ function approvalHtml(a) {
 function cardHtml(run) {
   const hue = agentHueClass(run.agent);
   const meta = [run.provider, run.model || 'default model', MODE_LABELS[run.approvalMode] || run.approvalMode].filter(Boolean).join(' · ');
+  const yolo = run.approvalMode === 'yolo' ? '<span class="tag-pill yolo-pill">YOLO</span>' : '';
   const waiting = run.status === 'awaiting_approval' ? 'Waiting for your approval' : 'Thinking';
   const text = run.text ? renderMarkdown(run.text, knownAgents()) : `<span class="run-thinking">${waiting}…</span>`;
   return `<article class="run-card ${hue} ${run.status === 'awaiting_approval' ? 'needs-approval' : ''}" data-run-id="${escHtml(run.run_id)}">
@@ -238,6 +245,7 @@ function cardHtml(run) {
       <div class="msg-head">
         <span class="msg-sender">@${escHtml(run.agent)}</span>
         ${statusPill(run.status)}
+        ${yolo}
         <span class="mono-meta">${escHtml(meta)}</span>
         ${run.reply_to ? `<button type="button" class="tag-pill clickable" data-jump-seq="${run.reply_to}">↳ #${run.reply_to}</button>` : ''}
         <span class="flex-1"></span>
@@ -406,13 +414,38 @@ function renderManagedList() {
       return `<button type="button" class="managed-row ${agentHueClass(c.id)} ${active ? 'active' : ''}" data-edit-agent="${escHtml(c.id)}">
         <span class="agent-color-tick" aria-hidden="true"></span>
         <span class="managed-row-main">
-          <span class="managed-row-title">@${escHtml(c.id)} <span class="mono-meta">${escHtml(provider(c.provider)?.label || c.provider)}</span></span>
-          <span class="mono-meta">${escHtml(c.model || 'default')} · ${escHtml(MODE_LABELS[c.approvalMode] || c.approvalMode)}${s.queue ? ` · ${s.queue} queued` : ''}</span>
+          <span class="managed-row-title">@${escHtml(c.id)} <span class="mono-meta">role @${escHtml(c.role)} · ${escHtml(provider(c.provider)?.label || c.provider)}</span></span>
+          <span class="mono-meta">${escHtml(c.model || 'default')}${c.effort ? ` · ${escHtml(c.effort)}` : ''} · ${escHtml(MODE_LABELS[c.approvalMode] || c.approvalMode)}${yoloLeft(c)}${s.queue ? ` · ${s.queue} queued` : ''}</span>
         </span>
         <span class="tag-pill">${escHtml(s.status === 'awaiting_approval' ? 'approval' : s.status)}</span>
       </button>`;
     })
     .join('');
+}
+
+function yoloLeft(c) {
+  if (c.approvalMode !== 'yolo' || !c.yoloExpiresAt) return '';
+  const mins = Math.max(0, Math.round((Date.parse(c.yoloExpiresAt) - Date.now()) / 60000));
+  return ` (${mins} min left)`;
+}
+
+let handleTimer = 0;
+async function checkHandleField() {
+  const hint = $('acIdHint');
+  const handle = $('acId').value.trim().toLowerCase().replace(/^@/, '');
+  if (rs.editingId || !handle) {
+    hint.textContent = '';
+    hint.className = 'field-hint mono-meta';
+    return null;
+  }
+  try {
+    const r = await api(`/api/runner/handles/${encodeURIComponent(handle)}?base=${encodeURIComponent($('acRole').value.trim() || handle)}`);
+    hint.textContent = r.free ? `@${r.handle} is free` : `${r.detail}. Try @${r.suggestion}`;
+    hint.className = `field-hint mono-meta ${r.free ? 'hint-ok' : 'hint-bad'}`;
+    return r;
+  } catch {
+    return null;
+  }
 }
 
 function setOptions(select, values, current) {
@@ -461,12 +494,23 @@ function updateYoloVisibility(prevMode) {
 function fillForm(cfg, quickProvider = null) {
   rs.editingId = cfg?.id || null;
   const pid = cfg?.provider || quickProvider || 'claude';
-  const defaults = { claude: 'claude', codex: 'codex', antigravity: 'gemini', 'openai-compat': 'byo' };
-  const takenIds = new Set(rs.agents.map((a) => a.config.id));
-  let suggested = defaults[pid] || pid;
-  if (!cfg && takenIds.has(suggested)) suggested = `${suggested}2`;
-  $('acId').value = cfg?.id || suggested;
+  const p = provider(pid);
+  const role = cfg?.role || p?.defaultRole || pid;
+  $('acRole').value = role;
+  $('acId').value = cfg?.id || `${role}-1`;
   $('acId').disabled = Boolean(cfg);
+  if (!cfg) {
+    // Ask the server for a handle nobody holds (managed or connected), e.g. claude-1, claude-2…
+    checkHandleField().then((r) => {
+      if (r && !r.free && r.suggestion) {
+        $('acId').value = r.suggestion;
+        checkHandleField();
+      }
+    });
+  } else {
+    $('acIdHint').textContent = `instance ${cfg.uid || ''}`;
+    $('acIdHint').className = 'field-hint mono-meta';
+  }
   $('acName').value = cfg?.display_name && cfg.display_name !== cfg.id ? cfg.display_name : '';
   $('acProvider').innerHTML = rs.info.providers.map((p) => `<option value="${escHtml(p.id)}">${escHtml(p.label)}</option>`).join('');
   $('acProvider').value = pid;
@@ -497,6 +541,7 @@ function readForm() {
   const pid = $('acProvider').value;
   const body = {
     id: $('acId').value.trim().toLowerCase().replace(/^@/, ''),
+    role: $('acRole').value.trim().toLowerCase().replace(/^@/, ''),
     display_name: $('acName').value.trim(),
     provider: pid,
     model: $('acModel').value.trim(),
@@ -516,7 +561,10 @@ function readForm() {
     apiKeyEnv: $('acKeyEnv').value.trim(),
   };
   if (pid === 'claude') body.autocompact = $('acAutocompact').value ? Number($('acAutocompact').value) : null;
-  if ($('acYoloConfirm').checked) body.confirmYolo = true;
+  if ($('acYoloConfirm').checked) {
+    body.confirmYolo = true;
+    body.yoloMinutes = Number($('acYoloMinutes').value) || 60;
+  }
   return body;
 }
 
@@ -538,10 +586,15 @@ async function saveForm(e) {
     if (idx >= 0) rs.agents[idx] = saved;
     else rs.agents.push(saved);
     showToast(editing ? `Saved @${saved.config.id}` : `@${saved.config.id} is ready. Mention it in any channel.`, 'success');
+    if (res.agent.warning) showToast(res.agent.warning, 'info', 6000);
     fillForm(saved.config);
     rs.ctx.afterAgentsChanged();
   } catch (err) {
     $('acError').textContent = err.message;
+    if (err.data?.suggestion && !editing) {
+      $('acId').value = err.data.suggestion;
+      checkHandleField();
+    }
   }
 }
 
@@ -552,7 +605,7 @@ async function loadMemory(id) {
       ? memory
           .map(
             (m) => `<li class="memory-item">
-              <span class="memory-text">${escHtml(m.content)}</span>
+              <span class="memory-text">${m.scope === 'shared' ? '<span class="tag-pill">shared</span> ' : ''}${escHtml(m.content)}</span>
               <span class="mono-meta">${escHtml(formatRelativeTime(m.created_at))}${m.source ? ` · ${escHtml(m.source)}` : ''}</span>
               <button type="button" class="ghost-icon-btn" data-del-memory="${m.id}" aria-label="Delete note">${iconSvg('trash')}</button>
             </li>`,
@@ -568,6 +621,12 @@ function bindDialog() {
   $('closeAgentsBtn').addEventListener('click', () => $('agentsDialog').close());
   $('agentConfigForm').addEventListener('submit', saveForm);
   $('acProvider').addEventListener('change', () => applyProviderToForm($('acProvider').value, {}));
+  const debouncedCheck = () => {
+    clearTimeout(handleTimer);
+    handleTimer = setTimeout(checkHandleField, 250);
+  };
+  $('acId').addEventListener('input', debouncedCheck);
+  $('acRole').addEventListener('input', debouncedCheck);
   $('acApprovalModes').addEventListener('change', () => {
     const cfg = rs.agents.find((a) => a.config.id === rs.editingId)?.config;
     updateYoloVisibility(cfg?.approvalMode);
@@ -619,7 +678,7 @@ function bindDialog() {
     const content = $('acMemoryInput').value.trim();
     if (!id || !content) return;
     try {
-      await api(`/api/runner/agents/${encodeURIComponent(id)}/memory`, { method: 'POST', body: JSON.stringify({ content }) });
+      await api(`/api/runner/agents/${encodeURIComponent(id)}/memory`, { method: 'POST', body: JSON.stringify({ content, scope: $('acMemoryScope').value }) });
       $('acMemoryInput').value = '';
       loadMemory(id);
     } catch (err) {

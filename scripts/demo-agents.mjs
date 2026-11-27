@@ -72,6 +72,7 @@ if (realClaude) {
 }
 ensure({
   id: 'fake',
+  role: 'demo',
   display_name: 'Scripted demo agent',
   provider: 'claude',
   command: [process.execPath, path.join(__dirname, '..', 'test', 'fixtures', 'fake-claude.mjs')],

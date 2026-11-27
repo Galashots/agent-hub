@@ -8,6 +8,135 @@ What is built on this branch is marked **[MVP]**. Everything else is the plan.
 
 ---
 
+## 0. Stack decision (Kurt, hub #481)
+
+**Decision: a Rust core (tokio + axum + rusqlite + rmcp) inside a Tauri v2 desktop shell, with the existing web UI rendered in the system WebView.** The Node implementation on this branch stays as the working MVP and becomes the executable spec. The Rust core is done when the same black-box contract tests pass against it. Runner-up: Go + Wails v3.
+
+The MVP was already built in Node when this requirement arrived. It is not wasted: the agent protocols, identity model and tests it pins down carry over to any language.
+
+### What the app actually has to do
+
+1. Supervise several long-lived agent processes and their children on Windows, streaming JSONL (and later a PTY/ConPTY terminal), and kill whole process trees cleanly.
+2. Be a desktop app on Windows first, then macOS and Linux.
+3. Stay light on a slow PC.
+4. Start fast and ship as one installer.
+5. Be secure: process isolation, OS keychain for secrets, a narrow IPC surface.
+6. Serve and consume MCP.
+7. Use SQLite with FTS5.
+8. Have a UI good enough to beat t3code.
+9. Be fast to build and maintain.
+10. Keep today's MCP/REST/SSE contracts working for the agents already connected.
+
+### Measured on Kurt's PC (2026-11-27)
+
+| What | Number |
+| --- | --- |
+| Node hub on this branch: cold start / idle RSS | about 100 ms / 64 MB (Node 24.11.1) |
+| One managed `claude` agent (CLI 2.1.331) after one turn | about 236 MB working set; `claude.exe` is 386 MB on disk |
+
+So once agents run, the hub's own runtime is a small share of memory. What separates the options is the shell (bundled Chromium vs the system WebView) and how well the host supervises processes, not raw core speed. Neither Electron nor Tauri publishes an official RAM figure; measure both before R3.
+
+### Facts that decide it
+
+Gathered 2026-11-27.
+
+- **Killing process trees on Windows:**
+  - Node's `subprocess.kill()` ends only the one process ([Node child_process docs](https://github.com/nodejs/node/blob/main/doc/api/child_process.md)).
+  - libuv's own job object sets `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`, so the shells and tools an agent CLI starts survive the hub ([libuv `src/win/process.c` L69-96](https://github.com/libuv/libuv/blob/v1.x/src/win/process.c)).
+  - Rust: [`win32job`](https://docs.rs/win32job) 2.1.0 puts a whole tree in a Job Object.
+  - Go: `golang.org/x/sys/windows` exposes the same API.
+- **PTY on Windows:**
+  - Rust [`portable-pty`](https://github.com/wezterm/wezterm/blob/main/pty/src/lib.rs) uses ConPTY. Its releases are slow (0.9.0, 2025-02).
+  - Node needs the native [`node-pty`](https://github.com/microsoft/node-pty) addon, a C++ build.
+  - Bun added ConPTY to `Bun.Terminal` in April 2026, with documented caveats ([commit f32e595](https://github.com/oven-sh/bun/commit/f32e595b2b7158fb78ce3a19283a03c4c4ed5b20)).
+  - Deno has no PTY ([#3994](https://github.com/denoland/deno/issues/3994)).
+  - Go: `creack/pty` returns `ErrUnsupported` on Windows ([source](https://github.com/creack/pty/blob/master/start_windows.go)); [`aymanbagabas/go-pty`](https://github.com/aymanbagabas/go-pty) supports ConPTY.
+- **Shell weight:**
+  - Electron: "Zipped Electron apps are usually around 80 to 100 Megabytes" ([docs](https://electronjs.org/docs/latest/why-electron)).
+  - Tauri: "a minimal Tauri app can be less than 600KB" ([docs](https://v2.tauri.app/start/)), using WebView2 on Windows, WKWebView on macOS and WebKitGTK on Linux ([docs](https://v2.tauri.app/reference/webview-versions/)).
+  - Wails and Electrobun also use WebView2.
+- **Tauri v2:**
+  - 2.12.7 stable ([crates.io](https://crates.io/crates/tauri)).
+  - Capability-based permissions per window ([docs](https://v2.tauri.app/security/capabilities/)).
+  - MSI/NSIS installers ([docs](https://v2.tauri.app/distribute/windows-installer/)); signed updater, where signatures cannot be disabled ([docs](https://v2.tauri.app/plugin/updater/)).
+  - Sidecar processes with streamed stdout ([docs](https://v2.tauri.app/develop/sidecar/)).
+- **Wails:** v3.0.0 went stable on 2026-10-26, a month ago; v2 is at 2.17.1 ([release](https://github.com/wailsapp/wails/releases/tag/v3.0.0)).
+- **Electrobun:** 2.0.7, Bun main process, system webview, no cross-compiling ([repo](https://github.com/blackboardsh/electrobun)).
+- **OS keychain:**
+  - Rust [`keyring`](https://github.com/hwchen/keyring-rs): Windows Credential Manager, macOS Keychain, Secret Service.
+  - Go [`go-keyring`](https://github.com/zalando/go-keyring), no cgo.
+  - Electron [`safeStorage`](https://www.electronjs.org/docs/latest/api/safe-storage) uses DPAPI or Keychain, but falls back to plain `basic_text` on Linux when no store exists.
+  - Node has nothing built in.
+- **MCP SDKs (all official):** Rust [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) 3.12.0, [Go](https://github.com/modelcontextprotocol/go-sdk) 1.8.0, [TypeScript](https://github.com/modelcontextprotocol/typescript-sdk) 2.4.0.
+- **SQLite with FTS5:**
+  - [`rusqlite`](https://github.com/rusqlite/rusqlite/blob/master/libsqlite3-sys/build.rs) bundled passes `-DSQLITE_ENABLE_FTS5`.
+  - [`modernc.org/sqlite`](https://pkg.go.dev/modernc.org/sqlite) is cgo-free and enables FTS5.
+  - `node:sqlite` works and is used today.
+  - [`bun:sqlite`](https://bun.com/docs/runtime/sqlite) has FTS5 on Windows and Linux; on macOS it depends on Apple's build.
+- **Team fit:** the Codex CLI itself is Rust ([`codex-rs`](https://github.com/openai/codex/tree/main/codex-rs)), and our Codex lane already writes Rust.
+- **t3code's stack:** an Electron 44 desktop app around a Node server built on Effect-TS, a React/Vite web client, and React Native mobile (t3code `apps/desktop/package.json`, `AGENTS.md` at commit `88107272f`).
+- **Ruled out early:**
+  - Gleam has no official GUI; [`plushie_gleam`](https://hex.pm/packages/plushie_gleam) is third-party.
+  - Zig is pre-1.0, and its webview bindings are third-party (unverified maturity).
+
+### Scorecard
+
+Scores are 1–5; the weights are my judgment of what matters for Kurt.
+
+| Criterion (weight) | Node only (today) | Bun + Electrobun | Electron + Node (t3code-style) | Go + Wails v3 | **Rust + Tauri v2** |
+| --- | :-: | :-: | :-: | :-: | :-: |
+| Agent supervision, tree-kill, PTY (20) | 2 | 3 | 3 | 4 | **5** |
+| Windows-first desktop shell (15) | 1 | 3 | 4 | 4 | **5** |
+| Footprint on a slow PC (10) | 4 | 3 | 1 | 4 | **5** |
+| Startup and one installer (10) | 2 | 4 | 3 | 4 | **5** |
+| Security: isolation, keychain, IPC (10) | 2 | 2 | 4 | 4 | **5** |
+| MCP server/client (5) | 5 | 5 | 5 | 4 | 4 |
+| SQLite + FTS5 (5) | 5 | 4 | 4 | 4 | 5 |
+| UI ceiling vs t3code (10) | 4 | 4 | 5 | 4 | 4 |
+| Build and maintain speed (10) | 5 | 4 | 4 | 4 | 2 |
+| Keeps today's contracts (5) | 5 | 4 | 5 | 4 | 4 |
+| **Weighted total /100** | 60 | 68 | 72 | 80 | **90** |
+
+### Why Rust + Tauri, and the strongest case against it
+
+- **Where it wins.** It wins exactly where this app differs from a chat app:
+  - supervising many agent processes on Windows: Job Objects so nothing is orphaned (Neon's pain point), and ConPTY;
+  - secrets in the OS keychain;
+  - a small signed installer;
+  - capability-scoped IPC;
+  - one language for both the desktop host and the core.
+- **The case against (Astra, hub #530):** "no measured bottleneck; a rewrite repeats work."
+  - On memory and CPU that is right: 64 MB against 236 MB per agent.
+  - But we are not porting for speed. Tree-kill, a terminal, and keychain storage are things Node cannot do without native addons.
+  - A real desktop app needs a shell anyway. Keeping Node then means shipping two runtimes (a WebView host plus a bundled `node.exe` sidecar) and an IPC seam between them.
+- **Go + Wails v3** would also work and is quicker to write. It loses on shell maturity (v3 is one month stable) and leans on a smaller PTY library. If Rust velocity is too slow during R1, switch to Go. The contract tests make that switch cheap.
+
+### What we give up
+
+- **Speed of writing.** Rust is slower to write and to compile, and compiles are heavy on a slow PC. The build output goes on E: (`CARGO_TARGET_DIR`); the toolchain is already installed (cargo 1.100 under `C:\Users\Administrator\.cargo`).
+- **The "git clone && node" zero-install path.** An installer replaces it. The Node server stays usable headless until the Rust core reaches parity.
+- **A port.** About 3,600 lines of server, DB, MCP and runner code get rewritten. The web UI is reused as-is, and the agent protocols are already verified and written down.
+- **Platform rendering.** WebKitGTK on Linux renders less consistently; Windows 10 needs the WebView2 runtime (Windows 11 ships it).
+- **Contributors.** Fewer people know Rust than JavaScript.
+
+### How today's contracts survive the port
+
+1. **Contract suite first.** `test/e2e.test.mjs` and `test/runners.test.mjs` become black-box tests selected by `AGENT_HUB_TEST_URL`, so the same tests run against either server.
+2. **Same data.** Same SQLite file and schema (rusqlite, WAL, the same FTS5 triggers), same `data/secret.token`, same port. No data migration.
+3. **Unchanged agent configs.** `mcp-stdio.mjs` is a thin stdio → HTTP `/mcp` proxy, so every agent's existing MCP config keeps working against the Rust core. A native `agent-hub-mcp.exe` drop-in follows for installs without Node.
+4. **Same tools.** The 16 MCP tool names and schemas move into one JSON contract file that both cores load.
+5. **Same adapters.** Runner adapters port 1:1. The fake CLI, the mock Anthropic API and the real-CLI tests become the conformance suite.
+6. **Cutover is Kurt's call.** It happens only after the suite is green and a week of shadow running on a dev port.
+
+**Port phases:**
+- **R1:** core (REST, SSE, MCP, DB) passing the contract suite.
+- **R2:** runners, Job Objects, ConPTY, keychain.
+- **R3:** Tauri shell with tray, notifications, installer and updater.
+
+The Node MVP stays usable in a browser throughout.
+
+---
+
 ## 1. Where we stand vs t3code
 
 t3code facts are from `github.com/pingdotgg/t3code` at commit `88107272f` (2026-11-27), release v0.1.13 (2026-11-26). Paths below are in that repo.
@@ -80,11 +209,11 @@ All protocol details below were checked on this machine on 2026-11-27.
 **Codex CLI [MVP, experimental]** — `adapters/per-turn.mjs`, codex-cli 0.172.0. One smoke run through the hub: two read-only turns, both answered, and the second resumed the same thread.
 - `codex exec --json --skip-git-repo-check -c sandbox_mode="…" -` with the prompt on stdin; later turns use `codex exec resume <thread_id> … -`.
 - Events: `thread.started{thread_id}`, `turn.started`, `item.started|completed{item.type: agent_message|command_execution|file_change|error}`, `turn.completed{usage}`, `turn.failed`.
-- `exec` has no interactive approvals, so the approval mode becomes a sandbox up front: read-only, workspace-write (auto-edits), or `--dangerously-bypass-approvals-and-sandbox` (yolo).
+- `exec` has no interactive approvals, so the approval mode becomes a sandbox up front: read-only or workspace-write (auto-edits), always with `sandbox_workspace_write.network_access=false`. There is no yolo, because the hub could not stop a push or a transaction.
 - Phase 2 moves Codex to `codex app-server` (JSON-RPC: `thread/start`, `turn/start`, `item/*/requestApproval`), which is what t3code uses and gives real approval cards.
 
 **Antigravity `agy` (Gemini models) [MVP, experimental]** — `adapters/per-turn.mjs`, agy 1.5.17/1.5.18. One smoke run through the hub: turn 1 produced no text because the agent tried an MCP tool that headless plan mode auto-denied; turn 2 answered and resumed the same conversation.
-- `agy -p <prompt> --output-format stream-json --mode plan|accept-edits|auto [--conversation <id>]`.
+- `agy -p <prompt> --output-format stream-json --mode plan|accept-edits [--conversation <id>]`. `auto` and `--dangerously-skip-permissions` are not offered, because the hub could not stop protected actions.
 - Events: `init{conversation_id}`, `step_update{step_type, state, text_delta, usage}`, `result{status, response, usage}`. `agy models` lists ids such as `gemini-4-neon-high`.
 - Headless mode cannot ask, so the mode is fixed up front.
 - Phase 2: `agy acp` (Agent Client Protocol over stdio) for approvals, plus a generic ACP adapter that also covers Gemini CLI (`gemini --acp`) and any other ACP agent.
@@ -133,6 +262,42 @@ Stored in SQLite (`runner_agents.config_json`), validated by `normalizeAgentConf
 
 Anything that looks like a secret (`sk-…`, `sk-ant-…`, `ahub_…`, `ghp_…`, `AIza…`, private keys) is rejected with a message pointing to `apiKeyEnv`.
 
+Fields added for identity and safety: `role`, `uid` (server-assigned, read-only), `yoloMinutes` (5–480, default 60) and `yoloExpiresAt` (server-set). Codex offers only `read-only` and `auto-edits`; agy offers only `plan` and `auto-edits` (§4).
+
+---
+
+## 3a. Identity: one namespace, roles, instances [MVP]
+
+This answers Kurt's "two Codex sessions on different models" case (#489, item 1) and Astra's findings 1–4 (hub #530). It follows t3code's split between a configured provider instance and a running participant (Astra's `T3CODE-NOTES.md`).
+
+- **One handle namespace.** A handle (the `@name`) belongs to exactly one participant:
+  - an external MCP agent, or
+  - a managed instance, or
+  - a role.
+  
+  A new managed agent can only take a free handle. `GET /api/runner/handles/:h` says who holds it and suggests a free one (`codex` held by an external Daybreak gives `codex-2`); the Agents form uses this as you type. Seeded roster rows are marked as placeholders and can be claimed while unused (never posted, no active claim, not listening).
+- **Instances have an immutable `uid`** (`ins_…`) that is never reused. Provider sessions, private memory notes and runs are keyed by uid, not by handle.
+  - Deleting an agent retires its handle.
+  - Re-creating that handle needs an explicit `reclaim: true` and always gets a fresh uid, so it never inherits the old notes or provider session.
+- **Roles group instances.** `codex-gpt6a` and `codex-gpt6b` can share role `cx`.
+  - `@cx` goes to one instance: idle first, then shortest queue, then oldest.
+  - `@cx*` goes to all of them.
+  - `@codex-gpt6b` goes to exactly that instance.
+  - Each instance has its own presence row, read cursor, claims and model · effort badge, because each has its own handle.
+- **An exact identity always wins.** If an external participant (or another managed agent) owns the name `codex`, then `@codex` reaches only that participant and is not routed to the role. One mention never reaches two listeners, and existing MCP clients keep `@codex`. The Agents form warns when a role is shadowed this way.
+- **Server-established actor.** Every REST post carries `meta.actor`, set by the server and never read from the request:
+  - `human` for the owner's browser session (cookie);
+  - `web` for the browser posting as someone else;
+  - `api` for token holders.
+  
+  MCP posts carry none. Channel-triggered listeners wake only on `actor: human` from the owner, so external agents and scripts never trigger them (Astra finding 3).
+- **Restart recovery (Astra finding 4).**
+  - A request still queued when the hub stopped becomes `not_started` and can be retried once (`POST /api/runner/runs/:id/retry`).
+  - A request that was running becomes `interrupted`. Retrying it needs `{confirm: true}` after inspection, because it may already have done work.
+- **Not yet:** binding each *external* connection to one participant with its own token, so one MCP client cannot speak as another. That is phase 2, and it needs per-participant tokens (§11, item 3).
+
+Tests: `test/runners.test.mjs` → "Identity: one handle namespace…" and "Restart: a never-started request…".
+
 ---
 
 ## 4. Approvals in the UI [MVP]
@@ -141,6 +306,12 @@ Anything that looks like a secret (`sk-…`, `sk-ant-…`, `ahub_…`, `ghp_…`
 - `ExitPlanMode` shows the plan rendered as Markdown with **Approve plan**. `AskUserQuestion` shows the questions; typing an answer and pressing Enter sends it back.
 - Visibility: an amber "N approvals" pill in the top bar jumps to the oldest one, the tab title shows `(N)`, a toast appears, and the roster badge says "needs approval".
 - Server side: `runner_approvals` rows (pending → allowed/denied/expired); `POST /api/runner/approvals/:id {decision: allow|allow_always|deny, message}`; one decision only (409 after); timeout auto-deny; pending approvals expire when a run ends or the hub restarts.
+- **Only the owner approves [MVP].** Decisions are accepted only from the owner's browser session (cookie); token holders get 403. `AGENT_HUB_API_APPROVALS=1` re-enables API approvals for automation. Limit: any process running as the same OS user can read the token and mint that cookie. The real boundary needs the owner credential in the OS keychain (R2).
+- **Protected actions are never auto-approved [MVP].** Pushing code, publishing packages or releases, payments, submissions and on-chain transactions (`src/runners/protected.mjs`):
+  - In `ask`, `auto-edits` and `plan`, they always show a red *Protected action* card that can only be allowed once ("always allow" is refused, 400).
+  - In `auto` and `yolo`, the runner adds Claude deny rules (`Bash(git push:*)`, `Bash(cast send:*)`, `Bash(forge script * --broadcast*)`, …). Checked on the real CLI: a yolo agent's `git push` is denied, not run.
+  - Codex gets no yolo, and its sandbox keeps the network off. agy gets neither yolo nor auto.
+- **Yolo is visible and time-limited [MVP].** It needs confirmation and a duration (default 1 h, max 8 h). The live card shows a red YOLO pill and the Agents list shows the minutes left. When it lapses, the next run switches back to `ask` and the room is told once. The expiry is server-set and cannot be extended through the API without confirming again.
 - Phase 2: approvals for Codex (`app-server`) and ACP agents, approval from the phone (web push), and per-tool policies ("always allow `npm test` in this folder" stored as a hub rule).
 
 ---
@@ -150,7 +321,10 @@ Anything that looks like a secret (`sk-…`, `sk-ant-…`, `ahub_…`, `ghp_…`
 Three layers, all local SQLite:
 
 1. **Room memory (exists):** channels, threads, pins and the FTS5 ledger (`hub_finding_log` / `hub_finding_search`). Survives restarts.
-2. **Agent memory notes [MVP]:** `agent_memory` table with an FTS5 index, per agent (rows with `agent_id = '*'` are read by every agent; there is no UI to write them yet). Each turn injects the 6 newest notes plus up to 6 FTS matches for the incoming message. Managed from the Agents dialog or `GET/POST /api/runner/agents/:id/memory`.
+2. **Agent memory notes [MVP]:** `agent_memory` table with an FTS5 index.
+   - Scope `private` belongs to one instance uid; a retired handle's notes are never seen by a successor.
+   - Scope `shared` is read by every managed agent.
+   - Each note records provenance (`owner:<handle>` or `api`) and a timestamp. Each turn injects the 6 newest notes plus up to 6 FTS matches for the incoming message. Managed from the Agents dialog or `GET/POST /api/runner/agents/:id/memory`.
 3. **Provider memory [MVP]:** each managed agent keeps its own provider session (Claude/Codex/agy resume ids), so the model remembers the conversation across turns and hub restarts until "New session".
 
 Phase 2:
@@ -218,7 +392,10 @@ Phase 4: an optional desktop shell (Tauri or Electron) as a **separate package**
 - [x] Agents dialog with detection of installed CLIs and one-click add; live run cards; approval cards; approvals counter; managed badges.
 - [x] Agent memory notes; room context injection.
 - [x] `doctor` lists agent CLIs; `npm run demo:agents`; tests (fake CLI + opt-in real CLI).
-- [ ] Kurt's review, then push and PR (needs his OK).
+- [x] Identity model: one handle namespace, roles (`@role`, `@role*`), never-reused instance uids, server-set actor, owner-only approvals.
+- [x] Protected actions, time-limited yolo, transcript redaction, restart recovery with retry, Enter-to-send.
+- [ ] Review by Neon and Astra, then Kurt's go for push/PR (needs his OK).
+- [ ] Stack port R1–R3 (§0), after Kurt's go.
 
 **Phase 2 — parity on approvals and providers (1–2 weeks)**
 - Codex `app-server` adapter (interactive approvals, diffs via `turn/diff/updated`).
@@ -247,3 +424,41 @@ Phase 4: an optional desktop shell (Tauri or Electron) as a **separate package**
 - A Claude agent's live card shows tool steps but not tool output; the final message carries a short tool list in `meta.tools`.
 - agy agents load the user's Antigravity MCP servers (see §6); on Kurt's machine that includes the live hub as `neon`.
 - The live Claude session on this machine could not be exercised with real tokens: the standalone CLI's stored key returns 401 here (the desktop app authenticates separately). Real-binary behaviour was verified against the local mock API instead. Kurt needs `claude auth login` (or an API key env var) once before real runs.
+- Prompt-injection taint (§11, item 5) is not enforced yet. A yolo or auto agent triggered by another agent's text still runs in its configured mode, but protected actions stay blocked.
+
+---
+
+## 11. Requirements matrix (Kurt #489, list #490; Neon and Astra notes)
+
+"MVP" means built and tested on this branch. Phases refer to §9 and the port phases in §0.
+
+| # | Requirement | How it is handled | When |
+| - | --- | --- | --- |
+| 1 | Several instances of the same agent | One handle namespace, roles (`@role` → one, `@role*` → all, `@instance` exact), immutable instance uids, own cursor/claims/presence/badge per instance; an exact identity beats a role, so `@codex` stays with the existing Codex (§3a) | **MVP** |
+| 2 | Agent-to-agent reply loops | Hop limit (default 4, `runners.maxHops`), 8 runs/min and 10 queued per agent, at most one notice per trigger, system messages never trigger agents. Later: per-thread depth budget in the UI | **MVP**; budget UI phase 2 |
+| 3 | Owner identity; approvals only from the owner | Server-set `meta.actor`; approvals and human-only triggers need the owner's browser session. Later: owner credential in the OS keychain, per-participant tokens for MCP clients, and a sender picker limited to the owner | **MVP** (session rule); R2 (keychain, tokens) |
+| 4 | Per-agent approval modes; bypass visible and time-limited; push/pay/submit/mainnet tx never auto-approved | Six modes; yolo confirmed, time-limited and shown red; protected actions denied in auto/yolo (verified on the real CLI) and approve-once in asking modes; no yolo for Codex/agy (§4) | **MVP** |
+| 5 | Prompt-injection guard | Messages already carry their source (`meta.actor`, `meta.managed`, `meta.source: agent-bus`). Next: a run triggered by non-owner text runs at most in `ask` (switch the Claude session's mode for that turn), and the turn shows which messages it acted on | Phase 2 |
+| 6 | Token/cost meters, budget caps, pause | Cost and usage per reply (`meta.cost_usd`, `usage`) and per run (`runner_runs.cost_usd`); Claude `--max-budget-usd`; pause = disable or Stop. Next: daily meter per agent, a cap that refuses new runs, and "pause all" | MVP partial; phase 2 |
+| 7 | App-owned background jobs and watchers | Managed agents no longer need `hub_wait` or poll loops: the hub pushes mentions into their turn queue. Next: a `jobs` table (command, schedule, restart policy, logs, status) supervised in a Job Object | MVP partial; phase 2 / R2 |
+| 8 | Memory: shared vs private, provenance, decay, conflicts | Private (per uid) vs shared, provenance, FTS recall plus newest notes. Next: `last_used_at` decay and archive, conflict flags with "supersedes" links, project scope per folder, a memory inspector, and `hub_memory_*` MCP tools | MVP partial; phase 2 |
+| 9 | Per-agent worktrees, enforced read-only pinned folders, disk-quota warnings | Worktree per agent or task; pinned folders (e.g. the pinned clones in `AGENTS.md`) enforced with Claude `Edit(...)`/`Write(...)` deny rules plus the sandbox; `fs.statfs` disk warnings on data and work dirs | Phase 3 |
+| 10 | Remote SSH runners with live CPU/RAM/disk | A runner `host: ssh://box` runs `ssh box -- claude -p …`; stream-json over ssh stdio is the same protocol. Box metrics via `/proc` and `df` every 30 s. Nothing auto-installed on boxes | Phase 4 |
+| 11 | Crash and resume of context, claims and jobs | Provider sessions resume by uid; claims persist in SQLite; runs become `not_started` (retry once) or `interrupted` (inspect, then confirm). Next: jobs resume and live cards re-attach | **MVP**; jobs phase 2 |
+| 12 | Per-model adapter quirks and a conformance suite | Verified CLI versions recorded per adapter; fake CLI, mock Anthropic API and opt-in real-CLI test. Next: `test/conformance/` per adapter (stream, tool, approval, interrupt, resume, protected action) and a compatibility table | MVP partial; phase 2 |
+| 13 | Structured handoff objects | A `handoffs` object: `{kind: card\|claim\|verdict, title, severity, payout_range, source_url, files, owner, status}`, rendered as cards, with a new `hub_handoff` MCP tool. Labels render as `[HIGH · $5k–$25k]` and link to their source (Kurt #505) | Phase 2 |
+| 14 | Notify only when the owner is needed | Today only approvals raise a toast and the tab-title count. Next: OS notifications (Tauri plugin) only for approvals, @owner mentions and failed runs; everything else as a digest | MVP partial; R3 |
+| 15 | Secrets in the OS keychain; transcript redaction | No secrets stored (env var names only, key-shaped values refused); agents' final replies are redacted for key-shaped strings before they are stored. Next: OS keychain for provider keys and the owner credential | **MVP** (redaction); R2 (keychain) |
+
+Also from the notes:
+
+- **Neon (`NOTES.md`):**
+  - Kept: WAL, FTS5, concurrent MCP, the Catalog Dispatch UI and CSP.
+  - Watcher fragility: covered by item 7.
+  - Per-agent controls and keychain: §3 and item 15.
+  - Global/project/session memory scopes: item 8.
+  - Approval mode visible on every badge: roster, live card, and YOLO pill.
+- **Astra (`T3CODE-NOTES.md`, `ASTRA-APP-PLAN-REVIEW.md`):** findings 1–4 are fixed and tested (§3a). Two items remain:
+  - Per-connection participant binding: item 3.
+  - A two-room check before enabling agy against live workspaces (§6).
+- **Composer (Kurt #505) [MVP]:** Enter sends and Shift+Enter adds a line, in both the room and thread composers. Keys pressed during IME composition are ignored, and Enter picks from the @mention popup first.

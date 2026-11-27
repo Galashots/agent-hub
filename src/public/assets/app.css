@@ -1961,3 +1961,10 @@ svg.icon {
 }
 
 .run-meta { margin-top: 4px; font-size: 11px; color: var(--text-muted); }
+.field-hint { min-height: 14px; font-size: 11px; }
+.field-hint.hint-ok { color: var(--green); }
+.field-hint.hint-bad { color: var(--red); }
+.inline-select { display: inline-block; width: auto; padding: 1px 4px; margin: 0 2px; }
+.approval-card.approval-protected { border-color: var(--red-border); background: var(--red-soft); }
+.approval-card.approval-protected .approval-head .icon { color: var(--red); }
+.yolo-pill { color: var(--red); border-color: var(--red-border); background: var(--red-soft); }

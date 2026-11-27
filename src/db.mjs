@@ -303,7 +303,9 @@ export class HubDB {
     }
     for (const a of config.roster || []) {
       if (a?.id && !this.getAgent(a.id)) {
-        this.upsertAgent(a);
+        // Seeded non-human entries are placeholders until someone actually uses the handle.
+        const isHuman = normalizeAgent(a.id, this.aliases) === this.defaultHuman;
+        this.upsertAgent({ ...a, metadata: { ...(a.metadata || {}), ...(isHuman ? {} : { placeholder: true }) } });
       }
     }
     if (config.welcomeMessage && this.getLatestSeq() === 0) {

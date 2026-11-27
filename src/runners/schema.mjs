@@ -15,6 +15,7 @@ export const PROVIDERS = {
     contexts: ['default', '1m'],
     approvalModes: ['ask', 'auto-edits', 'auto', 'plan', 'read-only', 'yolo'],
     interactiveApprovals: true,
+    defaultRole: 'claude',
     notes: 'Long-lived `claude -p` process speaking stream-json on stdin/stdout; tool approvals arrive as control_request/can_use_tool.',
   },
   codex: {
@@ -26,9 +27,10 @@ export const PROVIDERS = {
     efforts: ['', 'minimal', 'low', 'medium', 'high', 'xhigh'],
     speeds: ['standard'],
     contexts: ['default'],
-    approvalModes: ['read-only', 'auto-edits', 'yolo'],
+    approvalModes: ['read-only', 'auto-edits'],
     interactiveApprovals: false,
-    notes: 'One `codex exec --json` process per turn, resumed by thread id (`codex exec resume <id> -`). Interactive approvals need `codex app-server` (roadmap phase 2).',
+    defaultRole: 'codex',
+    notes: 'No yolo: exec cannot ask, so the hub could not stop a push or a transaction. Auto-edits = workspace-write sandbox with network off. One `codex exec --json` process per turn, resumed by thread id (`codex exec resume <id> -`). Interactive approvals need `codex app-server` (roadmap phase 2).',
   },
   antigravity: {
     id: 'antigravity',
@@ -39,8 +41,9 @@ export const PROVIDERS = {
     efforts: ['', 'low', 'medium', 'high', 'xhigh', 'max'],
     speeds: ['standard'],
     contexts: ['default'],
-    approvalModes: ['plan', 'auto-edits', 'auto', 'yolo'],
+    approvalModes: ['plan', 'auto-edits'],
     interactiveApprovals: false,
+    defaultRole: 'agy',
     notes:
       'One `agy -p --output-format stream-json` process per turn, resumed with --conversation. Run `agy models` for model ids. Headless mode cannot ask for approvals. Caution: agy always starts the MCP servers in your Antigravity config (there is no per-run override yet); if one of them is another Agent Hub, that hub sees this agent connect.',
   },
@@ -55,6 +58,7 @@ export const PROVIDERS = {
     contexts: ['default'],
     approvalModes: ['read-only'],
     interactiveApprovals: false,
+    defaultRole: 'byo',
     notes: 'Streams /chat/completions from any OpenAI-compatible server (OpenRouter, LM Studio, Ollama, vLLM, xAI…). Chat only: no tools.',
   },
 };
@@ -65,7 +69,7 @@ export const APPROVAL_MODES = {
   auto: "The provider's own safety classifier decides; anything it escalates asks you.",
   plan: 'Read-only until the plan is approved (or auto-accepted).',
   'read-only': 'Never asks: anything that would need approval is denied.',
-  yolo: 'Every command and edit runs without asking. Needs explicit confirmation.',
+  yolo: 'Commands and edits run without asking, for a limited time. Push, publish, payments, submissions and on-chain transactions stay blocked. Needs explicit confirmation.',
 };
 
 const ID_RE = /^[a-z][a-z0-9_-]{0,31}$/;
@@ -84,6 +88,15 @@ const SECRET_PATTERNS = [
   /\bxai-[A-Za-z0-9]{20,}/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
 ];
+
+/** Replace secret-shaped substrings (API keys, tokens, private keys) before text is stored or broadcast. */
+export function redactSecrets(text) {
+  let out = String(text ?? '');
+  for (const re of SECRET_PATTERNS) {
+    out = out.replace(new RegExp(re.source, 'g'), (m) => `[redacted ${m.slice(0, 4)}…]`);
+  }
+  return out;
+}
 
 export function looksLikeSecret(value) {
   const s = String(value ?? '');
@@ -163,9 +176,21 @@ export function normalizeAgentConfig(input = {}, existing = null) {
 
   const approvalMode = pickEnum(merged.approvalMode, p.approvalModes, p.approvalModes[0], 'approvalMode');
   const prevMode = existing?.approvalMode;
+  const enteringYolo = approvalMode === 'yolo' && (prevMode !== 'yolo' || input.confirmYolo === true);
   if (approvalMode === 'yolo' && prevMode !== 'yolo' && input.confirmYolo !== true) {
-    throw new Error("approvalMode 'yolo' bypasses every permission check; resend with confirmYolo: true to enable it");
+    throw new Error("approvalMode 'yolo' bypasses permission checks; resend with confirmYolo: true to enable it");
   }
+  // Yolo is always time-limited; when it lapses the runner drops the agent back to 'ask'.
+  const yoloMinutes = Math.max(5, Math.min(Number(merged.yoloMinutes ?? 60) || 60, 480));
+  // Server-controlled: never taken from input, only set when entering (or re-confirming) yolo.
+  let yoloExpiresAt = approvalMode === 'yolo' ? existing?.yoloExpiresAt || null : null;
+  if (enteringYolo) yoloExpiresAt = new Date(Date.now() + yoloMinutes * 60_000).toISOString();
+
+  // Role: groups instances. @role reaches one instance, @role* all of them.
+  const role = String(merged.role ?? p.defaultRole ?? providerId).trim().toLowerCase().replace(/^@/, '');
+  if (!ID_RE.test(role)) throw new Error('role must be 1-32 chars: lowercase letters, digits, - or _, starting with a letter');
+  if (RESERVED_IDS.has(role)) throw new Error(`role '${role}' is reserved`);
+  // role === id is allowed: an exact handle always wins, so @<id> simply addresses this instance.
 
   const cwd = cleanText(merged.cwd, 500).trim();
   const baseUrl = cleanText(merged.baseUrl, 300).trim();
@@ -216,6 +241,8 @@ export function normalizeAgentConfig(input = {}, existing = null) {
 
   return {
     id,
+    uid: existing?.uid || null, // assigned by the server on create, never taken from input
+    role,
     display_name: cleanText(merged.display_name || merged.displayName || '', 80).trim() || id,
     provider: providerId,
     command,
@@ -227,6 +254,8 @@ export function normalizeAgentConfig(input = {}, existing = null) {
     context: pickEnum(merged.context, p.contexts, 'default', 'context'),
     autocompact: providerId === 'claude' ? autocompact : null,
     approvalMode,
+    yoloMinutes,
+    yoloExpiresAt,
     autoAcceptPlan: Boolean(merged.autoAcceptPlan),
     allowedTools: cleanList(merged.allowedTools, TOOL_RE, 'allowedTools'),
     disallowedTools: cleanList(merged.disallowedTools, TOOL_RE, 'disallowedTools'),

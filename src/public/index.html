@@ -393,7 +393,7 @@
 
         <div class="composer-editor-shell">
           <div id="mentionPopup" class="mention-popup hidden" role="listbox" aria-label="Mention suggestions"></div>
-          <textarea id="msgInput" class="composer-box" rows="2" placeholder="Message room… (@mention wakes listening agents; Ctrl+Enter to send)"></textarea>
+          <textarea id="msgInput" class="composer-box" rows="2" placeholder="Message room… (@mention wakes agents; Enter to send, Shift+Enter for a new line)"></textarea>
           <button type="button" id="sendBtn" class="btn-primary send-btn">
             <span>Send</span>
             <span data-icon="send"></span>
@@ -456,7 +456,7 @@
         <div id="threadMessages" class="thread-messages"></div>
 
         <form id="threadReplyForm" class="thread-composer">
-          <textarea id="threadReplyInput" class="composer-box compact-box" rows="2" placeholder="Reply in thread… (Ctrl+Enter)"></textarea>
+          <textarea id="threadReplyInput" class="composer-box compact-box" rows="2" placeholder="Reply in thread… (Enter to send)"></textarea>
           <div class="thread-composer-foot">
             <span id="threadReplyAs" class="mono-meta"></span>
             <button type="submit" class="btn-primary btn-xs">Reply</button>
@@ -554,10 +554,15 @@
         <form id="agentConfigForm" class="agent-config-form" autocomplete="off">
           <div class="form-grid two-col">
             <label class="field-label">
-              <span>Handle (used for @mentions)</span>
-              <input id="acId" class="field-input mono-input" type="text" required maxlength="32" placeholder="claude" />
+              <span>Handle (@exact, unique, never reused)</span>
+              <input id="acId" class="field-input mono-input" type="text" required maxlength="32" placeholder="claude-1" />
+              <span id="acIdHint" class="field-hint mono-meta" aria-live="polite"></span>
             </label>
             <label class="field-label">
+              <span>Role (@role → one instance, @role* → all)</span>
+              <input id="acRole" class="field-input mono-input" type="text" maxlength="32" placeholder="claude" />
+            </label>
+            <label class="field-label span-2">
               <span>Display name</span>
               <input id="acName" class="field-input" type="text" maxlength="80" placeholder="Claude (managed)" />
             </label>
@@ -597,7 +602,13 @@
             </label>
             <label class="check-row hidden" id="acYoloWrap">
               <input id="acYoloConfirm" type="checkbox" />
-              <span>I understand yolo lets this agent run any command and edit any file without asking.</span>
+              <span>I understand yolo lets this agent run commands and edit files without asking, for
+                <select id="acYoloMinutes" class="field-select compact inline-select" aria-label="Yolo duration">
+                  <option value="30">30 min</option>
+                  <option value="60" selected>1 hour</option>
+                  <option value="120">2 hours</option>
+                  <option value="240">4 hours</option>
+                </select>. Push, publish, payments, submissions and on-chain transactions stay blocked.</span>
             </label>
           </fieldset>
 
@@ -661,7 +672,11 @@
               <span class="mono-meta">injected into every turn</span>
             </div>
             <div class="memory-add-row">
-              <input id="acMemoryInput" class="field-input" type="text" maxlength="4000" placeholder="e.g. Kurt wants PoCs on the tagged release, not main" />
+              <input id="acMemoryInput" class="field-input" type="text" maxlength="4000" placeholder="e.g. Run PoCs on the tagged release, not main" />
+              <select id="acMemoryScope" class="field-select compact" aria-label="Who sees this note">
+                <option value="private">This agent only</option>
+                <option value="shared">All agents</option>
+              </select>
               <button type="button" id="acMemoryAddBtn" class="btn-secondary btn-sm">Save note</button>
             </div>
             <ul id="acMemoryList" class="memory-list"></ul>

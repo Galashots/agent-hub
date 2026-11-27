@@ -112,7 +112,8 @@ async function handleTurn(fullText) {
     await streamText(`Handing over to @${mention[1]} for review.`);
     return result('ok');
   }
-  await streamText(`Echo (${model}/${mode}): ${lastLine.slice(0, 120)}`);
+  // Drop "@" so an echo never re-mentions anyone (that would start agent-to-agent hops in tests).
+  await streamText(`Echo (${model}/${mode}): ${lastLine.replace(/@/g, '').slice(0, 120)}`);
   return result('ok');
 }
 

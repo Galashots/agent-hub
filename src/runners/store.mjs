@@ -20,6 +20,10 @@ export class RunnerStore {
   }
 
   migrate() {
+    // Pre-release dev databases keyed sessions by handle. Those rows cannot be attributed to an instance
+    // safely, so drop them (the feature was never released; provider sessions simply start fresh).
+    const cols = this.db.prepare('PRAGMA table_info(runner_sessions)').all();
+    if (cols.length && !cols.some((c) => c.name === 'instance_uid')) this.db.exec('DROP TABLE runner_sessions;');
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS runner_agents (
         id TEXT PRIMARY KEY,
@@ -28,7 +32,8 @@ export class RunnerStore {
         updated_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS runner_sessions (
-        agent_id TEXT PRIMARY KEY,
+        instance_uid TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
         provider TEXT NOT NULL,
         session_id TEXT NOT NULL,
         prompt_hash TEXT NOT NULL DEFAULT '',
@@ -76,6 +81,13 @@ export class RunnerStore {
       );
       CREATE INDEX IF NOT EXISTS idx_agent_memory_agent ON agent_memory(agent_id, id);
     `);
+    this.hub.addColumnIfMissing('runner_runs', 'instance_uid', "TEXT NOT NULL DEFAULT ''");
+    this.hub.addColumnIfMissing('runner_approvals', 'instance_uid', "TEXT NOT NULL DEFAULT ''");
+    this.hub.addColumnIfMissing('runner_approvals', 'protected', 'INTEGER NOT NULL DEFAULT 0');
+    this.hub.addColumnIfMissing('agent_memory', 'owner_uid', "TEXT NOT NULL DEFAULT ''");
+    this.hub.addColumnIfMissing('agent_memory', 'scope', "TEXT NOT NULL DEFAULT 'private'");
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_agent_memory_owner ON agent_memory(owner_uid, id);');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_runner_runs_uid ON runner_runs(instance_uid, started_at);');
     this.memoryFts = false;
     try {
       this.db.exec(`
@@ -93,7 +105,9 @@ export class RunnerStore {
     }
     // Approvals left pending by a previous process can never be answered (the CLI that asked is gone).
     this.db.prepare("UPDATE runner_approvals SET status = 'expired', decided_at = ? WHERE status = 'pending'").run(nowIso());
-    this.db.prepare("UPDATE runner_runs SET status = 'aborted', ended_at = ?, error = 'hub restarted' WHERE status IN ('running','awaiting_approval','queued')").run(nowIso());
+    // A queued request never started: it can be retried once. A running one may have done work: inspect first.
+    this.db.prepare("UPDATE runner_runs SET status = 'not_started', ended_at = ?, error = 'hub restarted before it started' WHERE status = 'queued'").run(nowIso());
+    this.db.prepare("UPDATE runner_runs SET status = 'interrupted', ended_at = ?, error = 'hub restarted mid-run; check its work before retrying' WHERE status IN ('running','awaiting_approval')").run(nowIso());
   }
 
   // ---------------- Agent configs ----------------
@@ -118,38 +132,38 @@ export class RunnerStore {
     return this.getAgentConfig(config.id);
   }
 
-  deleteAgentConfig(id) {
-    this.db.prepare('DELETE FROM runner_sessions WHERE agent_id = ?').run(id);
+  deleteAgentConfig(id, uid = '') {
+    if (uid) this.db.prepare('DELETE FROM runner_sessions WHERE instance_uid = ?').run(uid);
     return this.db.prepare('DELETE FROM runner_agents WHERE id = ?').run(id).changes > 0;
   }
 
   // ---------------- Provider sessions (resume ids) ----------------
 
-  getSession(agentId) {
-    return this.db.prepare('SELECT * FROM runner_sessions WHERE agent_id = ?').get(agentId) || null;
+  getSession(uid) {
+    return this.db.prepare('SELECT * FROM runner_sessions WHERE instance_uid = ?').get(uid) || null;
   }
 
-  setSession(agentId, provider, sessionId, promptHash = '') {
+  setSession(uid, agentId, provider, sessionId, promptHash = '') {
     this.db
       .prepare(`
-        INSERT INTO runner_sessions (agent_id, provider, session_id, prompt_hash, updated_at) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(agent_id) DO UPDATE SET provider = excluded.provider, session_id = excluded.session_id,
+        INSERT INTO runner_sessions (instance_uid, agent_id, provider, session_id, prompt_hash, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(instance_uid) DO UPDATE SET provider = excluded.provider, session_id = excluded.session_id,
           prompt_hash = excluded.prompt_hash, updated_at = excluded.updated_at
       `)
-      .run(agentId, provider, sessionId, promptHash, nowIso());
+      .run(uid, agentId, provider, sessionId, promptHash, nowIso());
   }
 
-  clearSession(agentId) {
-    this.db.prepare('DELETE FROM runner_sessions WHERE agent_id = ?').run(agentId);
+  clearSession(uid) {
+    this.db.prepare('DELETE FROM runner_sessions WHERE instance_uid = ?').run(uid);
   }
 
   // ---------------- Runs ----------------
 
-  createRun({ agent_id, channel, trigger_seq, hop }) {
+  createRun({ agent_id, instance_uid = '', channel, trigger_seq, hop }) {
     const id = `run_${crypto.randomUUID().slice(0, 12)}`;
     this.db
-      .prepare('INSERT INTO runner_runs (id, agent_id, channel, trigger_seq, status, hop, started_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(id, agent_id, channel, trigger_seq ?? null, 'queued', hop || 0, nowIso());
+      .prepare('INSERT INTO runner_runs (id, agent_id, instance_uid, channel, trigger_seq, status, hop, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(id, agent_id, instance_uid, channel, trigger_seq ?? null, 'queued', hop || 0, nowIso());
     return this.getRun(id);
   }
 
@@ -177,22 +191,22 @@ export class RunnerStore {
     return this.db.prepare('SELECT * FROM runner_runs ORDER BY started_at DESC LIMIT ?').all(lim);
   }
 
-  lastFinishedRunSeq(agentId, channel) {
+  lastFinishedRunSeq(uid, channel) {
     const r = this.db
-      .prepare("SELECT MAX(reply_seq) AS s FROM runner_runs WHERE agent_id = ? AND channel = ? AND status IN ('done','error','interrupted')")
-      .get(agentId, channel);
+      .prepare("SELECT MAX(reply_seq) AS s FROM runner_runs WHERE instance_uid = ? AND channel = ? AND status IN ('done','error','interrupted')")
+      .get(uid, channel);
     return Number(r?.s || 0);
   }
 
   // ---------------- Approvals ----------------
 
-  createApproval({ id, run_id, agent_id, reply_seq, tool_name, summary, input, reason, can_always }) {
+  createApproval({ id, run_id, agent_id, instance_uid = '', reply_seq, tool_name, summary, input, reason, can_always, protectedAction = false }) {
     this.db
       .prepare(`
-        INSERT INTO runner_approvals (id, run_id, agent_id, reply_seq, tool_name, summary, input_json, reason, can_always, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+        INSERT INTO runner_approvals (id, run_id, agent_id, instance_uid, reply_seq, tool_name, summary, input_json, reason, can_always, protected, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
       `)
-      .run(id, run_id, agent_id, reply_seq ?? null, tool_name, summary || '', JSON.stringify(input || {}).slice(0, 20000), reason || '', can_always ? 1 : 0, nowIso());
+      .run(id, run_id, agent_id, instance_uid, reply_seq ?? null, tool_name, summary || '', JSON.stringify(input || {}).slice(0, 20000), reason || '', can_always ? 1 : 0, protectedAction ? 1 : 0, nowIso());
     return this.getApproval(id);
   }
 
@@ -228,12 +242,14 @@ export class RunnerStore {
 
   // ---------------- Agent memory ----------------
 
-  addMemory({ agent_id, content, tags = [], source = '' }) {
+  /** scope 'private' = only this instance (by uid); 'shared' = every managed agent. source = provenance. */
+  addMemory({ agent_id, owner_uid = '', scope = 'private', content, tags = [], source = '' }) {
     const text = String(content || '').trim();
     if (!text) throw new Error('memory content cannot be empty');
+    if (!['private', 'shared'].includes(scope)) throw new Error("scope must be 'private' or 'shared'");
     const info = this.db
-      .prepare('INSERT INTO agent_memory (agent_id, content, tags_json, source, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(agent_id, text.slice(0, 4000), JSON.stringify((tags || []).map(String).slice(0, 12)), String(source).slice(0, 120), nowIso());
+      .prepare('INSERT INTO agent_memory (agent_id, owner_uid, scope, content, tags_json, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(agent_id, owner_uid, scope, text.slice(0, 4000), JSON.stringify((tags || []).map(String).slice(0, 12)), String(source).slice(0, 120), nowIso());
     return this.getMemory(Number(info.lastInsertRowid));
   }
 
@@ -246,7 +262,7 @@ export class RunnerStore {
     return this.db.prepare('DELETE FROM agent_memory WHERE id = ?').run(Number(id)).changes > 0;
   }
 
-  listMemory(agentId, { query = '', limit = 50 } = {}) {
+  listMemory(uid, { query = '', limit = 50 } = {}) {
     const lim = Math.max(1, Math.min(Number(limit) || 50, 200));
     const q = String(query || '').trim();
     let rows;
@@ -256,17 +272,17 @@ export class RunnerStore {
         rows = this.db
           .prepare(`
             SELECT m.* FROM agent_memory m JOIN agent_memory_fts f ON f.rowid = m.id
-            WHERE (m.agent_id = ? OR m.agent_id = '*') AND agent_memory_fts MATCH ? ORDER BY m.id DESC LIMIT ?
+            WHERE ((m.owner_uid = ? AND m.owner_uid != '') OR m.scope = 'shared') AND agent_memory_fts MATCH ? ORDER BY m.id DESC LIMIT ?
           `)
-          .all(agentId, expr.replace(/ AND /g, ' OR '), lim);
+          .all(uid, expr.replace(/ AND /g, ' OR '), lim);
       } catch {
         rows = null;
       }
     }
     if (!rows) {
       rows = this.db
-        .prepare("SELECT * FROM agent_memory WHERE agent_id = ? OR agent_id = '*' ORDER BY id DESC LIMIT ?")
-        .all(agentId, lim);
+        .prepare("SELECT * FROM agent_memory WHERE (owner_uid = ? AND owner_uid != '') OR scope = 'shared' ORDER BY id DESC LIMIT ?")
+        .all(uid, lim);
     }
     return rows.map((r) => ({ ...r, tags: parse(r.tags_json, []) }));
   }
@@ -283,6 +299,7 @@ function hydrateApproval(r) {
     input: parse(r.input_json, {}),
     reason: r.reason,
     can_always: Boolean(r.can_always),
+    protected: Boolean(r.protected),
     status: r.status,
     decided_by: r.decided_by,
     note: r.note,
