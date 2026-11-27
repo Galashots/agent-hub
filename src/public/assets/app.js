@@ -967,6 +967,20 @@ function bindEvents() {
       return;
     }
 
+    // "Send as new message…": prepare a draft with the edited text; the author still presses Send.
+    const asNew = e.target.closest('[data-edit-as-new]');
+    if (asNew) {
+      const text = $('messageList').querySelector(`[data-edit-textarea="${asNew.dataset.editAsNew}"]`)?.value || '';
+      state.editingSeq = null;
+      renderMessages({ stickToBottom: false });
+      const box = $('msgInput');
+      box.value = box.value.trim() ? `${box.value.trim()}\n${text}` : text;
+      box.focus();
+      box.setSelectionRange(box.value.length, box.value.length);
+      updateNotifyBar();
+      return;
+    }
+
     const saveEdit = e.target.closest('[data-save-edit]');
     if (saveEdit) {
       const seq = Number(saveEdit.dataset.saveEdit);
@@ -978,6 +992,8 @@ function bindEvents() {
           body: JSON.stringify({ body: ta.value }),
         });
         state.editingSeq = null;
+        // The message_updated event often lands before this resolves; redraw so the edit box closes.
+        renderMessages({ stickToBottom: false });
         showToast(`Updated #${seq}`, 'success', 2000);
       } catch (err) {
         showToast(err.message, 'error');

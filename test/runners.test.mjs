@@ -708,6 +708,64 @@ test('Qualified @role#instance delivery, delete-mid-run race, and Codex system p
   }
 });
 
+test('Edits never notify: no runner, bridge file, waiter wake or new message from REST or MCP edits', async () => {
+  const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
+  const busDir = fs.mkdtempSync(path.join(base, 'ahub-editbus-'));
+  fs.mkdirSync(path.join(busDir, 'inbox'), { recursive: true });
+  const { url, call, cleanup } = await startHub({ busDir, bridgeEnabled: true });
+  const sse = sseCollector(url);
+  await sse.ready;
+  const busFiles = (agent) => {
+    try {
+      return fs.readdirSync(path.join(busDir, 'inbox', agent)).filter((f) => f.endsWith('.md')).length;
+    } catch {
+      return 0;
+    }
+  };
+  const runsFor = (id) => sse.events.filter((e) => e.event === 'run_started' && e.data.run.agent === id).length;
+  try {
+    await call('POST', '/api/runner/agents', { id: 'ed', provider: 'claude', command: [process.execPath, FAKE_CLAUDE], hubTools: false, contextMessages: 0 });
+    await call('POST', '/api/agents', { agent: 'watcher' });
+
+    // To + overlapping text mention: one delivery row, one run.
+    const both = (await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@ed hello', to: ['ed'] })).json.message;
+    assert.deepEqual(both.delivered_to.map((d) => d.agent), ['ed']);
+    assert.equal(both.delivered_to[0].uid?.startsWith('ins_'), true, 'managed recipients carry their instance identity');
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'ed', 15000, 'initial run');
+
+    // A message to nobody, then edited (REST, then MCP) to mention the runner and an external agent.
+    const plain = (await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: 'status note' })).json.message;
+    await sse.waitFor((e) => e.event === 'message' && e.data.seq === plain.seq, 5000, 'plain message event');
+    const [runsBefore, filesEd, filesWatcher, messagesBefore] = [runsFor('ed'), busFiles('ed'), busFiles('watcher'), sse.events.filter((e) => e.event === 'message').length];
+    const restEdit = await call('PATCH', `/api/messages/${plain.seq}`, { body: 'status note for @ed and @watcher' });
+    assert.equal(restEdit.status, 200);
+    assert.deepEqual(restEdit.json.message.mentions.sort(), ['ed', 'watcher']);
+    assert.deepEqual(restEdit.json.message.delivered_to, [], 'an edit delivers to nobody');
+
+    // MCP hub_edit (Streamable HTTP).
+    const mcp = async (body, sid) => {
+      const res = await fetch(`${url}/mcp?agent=human`, { method: 'POST', headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json', ...(sid ? { 'Mcp-Session-Id': sid } : {}) }, body: JSON.stringify(body) });
+      return { sid: res.headers.get('mcp-session-id'), json: await res.json() };
+    };
+    const init = await mcp({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1' } } });
+    const edited = await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'hub_edit', arguments: { seq: plain.seq, body: 'status note, again for @ed' } } }, init.sid);
+    assert.ok(!edited.json.result.isError, JSON.stringify(edited.json));
+
+    await new Promise((r) => setTimeout(r, 1200));
+    assert.equal(runsFor('ed'), runsBefore, 'no runner started by an edit');
+    assert.equal(busFiles('ed'), filesEd, 'no bridge file for the runner');
+    assert.equal(busFiles('watcher'), filesWatcher, 'no bridge file for the external agent');
+    assert.equal(sse.events.filter((e) => e.event === 'message').length, messagesBefore, 'no new message event');
+    assert.ok(sse.events.filter((e) => e.event === 'message_updated' && e.data.seq === plain.seq).length >= 2, 'edits are broadcast as message_updated');
+    const waited = (await call('GET', `/api/wait?agent=watcher&since_seq=${plain.seq - 1}&timeout=1`)).json;
+    assert.deepEqual(waited.messages.filter((m) => m.seq === plain.seq), [], 'mention-only wait ignores edited-in mentions');
+  } finally {
+    sse.close();
+    await cleanup();
+    fs.rmSync(busDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
 test('Restart: a never-started request can be retried once; an interrupted one needs confirmation', async () => {
   const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
   const dataDir = fs.mkdtempSync(path.join(base, 'ahub-restart-'));

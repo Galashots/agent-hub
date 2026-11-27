@@ -284,7 +284,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       const latestSeq = db.getLatestSeq();
       const cursor = me ? db.getCursor(me) : 0;
       const unreadMentions = me
-        ? db.readMessages({ since_seq: cursor, mentions_for: me, limit: 50 }).filter((m) => m.sender !== me)
+        ? db.readMessages({ since_seq: cursor, delivered_for: me, limit: 50 }).filter((m) => m.sender !== me)
         : [];
       const recent = db.readMessages({ limit: Math.min(Number(args.recent_limit) || 15, 50) });
       return {

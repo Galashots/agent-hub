@@ -168,3 +168,58 @@ test('renderMarkdown neutralizes XSS vectors and renders safe formatting + menti
   assert.ok(html.includes('data-jump-seq="42"'));
   assert.ok(html.includes('data-copy-code="true"'));
 });
+
+test('HubDB: original delivery is immutable across edits; old databases are upgraded once without inventing recipients', () => {
+  const dir = fs.mkdtempSync(path.join(process.env.AGENT_HUB_TEST_TMP || os.tmpdir(), 'ahub-deliveries-'));
+  const dbPath = path.join(dir, 'hub.sqlite');
+  try {
+    let db = new HubDB(dbPath);
+    for (const id of ['alice', 'bob', 'carol']) db.upsertAgent({ id });
+    const m1 = db.postMessage({ sender: 'human', body: 'hi @alice @bob', to: ['bob'] });
+    assert.deepEqual(m1.delivered_to.map((d) => d.agent), ['alice', 'bob'], 'To + text overlap is delivered once');
+    assert.deepEqual(m1.mentions, ['alice', 'bob']);
+    assert.deepEqual(m1.to, ['bob']);
+    assert.ok(m1.delivered_to.every((d) => d.origin === 'send' && d.at === m1.created_at));
+    const m2 = db.postMessage({ sender: 'human', body: 'heads up @all' });
+    assert.deepEqual(m2.delivered_to.map((d) => d.agent), ['alice', 'bob', 'carol'], '@all is snapshotted at send time');
+    db.upsertAgent({ id: 'dave' });
+    assert.ok(!db.getMessage(m2.seq).delivered_to.some((d) => d.agent === 'dave'), 'later signups gain no original delivery');
+
+    // Editing changes current mentions and search, never the original delivery.
+    const before = JSON.stringify(m1.delivered_to);
+    const e1 = db.editMessage(m1.seq, { body: 'actually @carol' });
+    assert.deepEqual(e1.mentions, ['carol']);
+    assert.equal(JSON.stringify(e1.delivered_to), before);
+    assert.ok(db.readMessages({ mentions_for: 'carol' }).some((m) => m.seq === m1.seq), 'search follows the text');
+    assert.ok(!db.readMessages({ delivered_for: 'carol' }).some((m) => m.seq === m1.seq), 'edits deliver to nobody new');
+    assert.ok(db.readMessages({ delivered_for: 'alice' }).some((m) => m.seq === m1.seq), 'original recipient keeps it');
+    assert.ok(db.readMessages({ mentions_for: 'bob' }).some((m) => m.seq === m1.seq), 'explicit To stays searchable');
+
+    // Simulate a pre-upgrade database: no delivery rows, no marker, and an edit made by old code
+    // (text changed, mention index left as originally routed).
+    const m3 = db.postMessage({ sender: 'human', body: 'ping @alice' });
+    db.db.exec('DELETE FROM message_deliveries; DELETE FROM hub_meta;');
+    db.db.prepare("UPDATE messages SET body = 'ping @carol', edited_at = '2026-01-01T00:00:00Z' WHERE seq = ?").run(m3.seq);
+    db.close();
+
+    db = new HubDB(dbPath);
+    const r3 = db.getMessage(m3.seq);
+    assert.deepEqual(r3.delivered_to, [{ agent: 'alice', at: m3.created_at, origin: 'reconstructed' }], 'original target kept, labelled reconstructed');
+    assert.deepEqual(r3.mentions, ['carol'], 'current text re-parsed on upgrade');
+    assert.ok(db.readMessages({ mentions_for: 'carol' }).some((m) => m.seq === m3.seq));
+    assert.ok(!db.readMessages({ delivered_for: 'carol' }).some((m) => m.seq === m3.seq));
+    const r2 = db.getMessage(m2.seq);
+    assert.ok(r2.delivered_to.some((d) => d.agent === '*' && d.origin === 'reconstructed'), 'a surviving wildcard stays a wildcard');
+    assert.ok(!r2.delivered_to.some((d) => d.agent === 'dave'), 'no invented people');
+    const snapshot = JSON.stringify(db.db.prepare('SELECT * FROM message_deliveries ORDER BY seq, agent_id').all());
+    db.close();
+
+    db = new HubDB(dbPath); // second open: migration does not run again
+    assert.equal(JSON.stringify(db.db.prepare('SELECT * FROM message_deliveries ORDER BY seq, agent_id').all()), snapshot, 'no duplicates, timestamps unchanged');
+    const m4 = db.postMessage({ sender: 'human', body: 'new @dave' });
+    assert.deepEqual(m4.delivered_to.map((d) => [d.agent, d.origin]), [['dave', 'send']]);
+    db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});

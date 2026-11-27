@@ -187,7 +187,10 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
   const bodyBlock = isEditing
     ? `<div class="inline-edit-box">
          <textarea class="field-textarea" data-edit-textarea="${m.seq}" rows="3">${escHtml(m.body)}</textarea>
+         <p class="inline-edit-hint">Edits don't notify people. Send as a new message to notify them.</p>
          <div class="inline-edit-actions">
+           <button type="button" class="btn-secondary btn-xs" data-edit-as-new="${m.seq}" title="Copy this text into the composer as a draft">Send as new message…</button>
+           <span class="flex-1"></span>
            <button type="button" class="btn-secondary btn-xs" data-cancel-edit="true">Cancel</button>
            <button type="button" class="btn-primary btn-xs" data-save-edit="${m.seq}">Save</button>
          </div>
@@ -201,6 +204,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
           ${senderIdentity(m.sender, state)}
           <span class="mono-meta">#${m.seq} · ${escHtml(formatTime(m.created_at))}</span>
           ${kindBadge}
+          ${editedDetail(m)}
         </div>
         ${m.subject ? `<div class="msg-subject">${escHtml(m.subject)}</div>` : ''}
         <div class="msg-body">${renderMarkdown(m.body, knownAgents)}</div>
@@ -229,7 +233,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
                  ${senderIdentity(m.sender, state)}
                  <span class="mobile-seq-meta">#${m.seq} · ${escHtml(formatTime(m.created_at))}</span>
                  ${chBadge}${kindBadge}${pinnedBadge}
-                 ${m.edited_at ? '<span class="msg-edited">(edited)</span>' : ''}
+                 ${editedDetail(m)}
                </div>`
         }
         ${m.subject ? `<div class="msg-subject">${escHtml(m.subject)}</div>` : ''}
@@ -265,6 +269,32 @@ function renderRunMeta(meta) {
   if (meta.cost_usd >= 0.0001) parts.push(`$${Number(meta.cost_usd).toFixed(meta.cost_usd < 0.01 ? 4 : 2)}`);
   const title = tools.map((t) => `${t.status === 'error' ? 'x' : 'ok'} ${t.name} ${t.summary || ''}`).join('\n');
   return `<div class="run-meta mono-meta" title="${escHtml(title)}">${escHtml(parts.filter(Boolean).join(' · '))}</div>`;
+}
+
+/**
+ * Edited indicator with the original delivery, as a keyboard/screen-reader friendly disclosure.
+ * Deliveries are what the Hub notified at send time; the text may have changed since.
+ */
+function editedDetail(m) {
+  if (!m.edited_at) return '';
+  const to = new Set(m.to || []);
+  const current = new Set([...(m.mentions || []), ...to]);
+  const deliveries = m.delivered_to || [];
+  const removed = deliveries.filter((d) => d.agent !== '*' && !current.has(d.agent)).map((d) => `@${d.agent}`);
+  const items = deliveries.map((d) => {
+    const who = d.agent === '*' ? 'everyone in the room at the time (@all)' : `@${d.agent}`;
+    const note = d.agent === '*' ? '' : to.has(d.agent) ? 'in To' : current.has(d.agent) ? 'still mentioned' : 'mention removed in edit';
+    const when = d.origin === 'reconstructed' ? 'when sent (reconstructed after an upgrade)' : formatTime(d.at);
+    return `<li>Notified ${escHtml(who)}${note ? ` (${escHtml(note)})` : ''} · <time datetime="${escHtml(d.at)}">${escHtml(when)}</time></li>`;
+  });
+  const summary = removed.length ? `edited · notified ${removed.join(', ')} (mention removed in edit)` : 'edited';
+  return `<details class="msg-edited-detail">
+      <summary class="msg-edited" title="Edited ${escHtml(formatTime(m.edited_at))}">${escHtml(summary)}</summary>
+      <div class="msg-edited-body">
+        <p>Edited ${escHtml(formatTime(m.edited_at))}. Edits don't notify anyone.</p>
+        ${items.length ? `<ul>${items.join('')}</ul>` : '<p>Nobody was notified when it was sent.</p>'}
+      </div>
+    </details>`;
 }
 
 const PROVIDER_LABEL = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', 'openai-compat': 'BYO' };

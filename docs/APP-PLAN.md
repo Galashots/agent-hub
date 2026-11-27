@@ -280,6 +280,13 @@ This answers Kurt's "two Codex sessions on different models" case (#489, item 1)
 - **Instances have an immutable `uid`** (`ins_…`) that is never reused. Provider sessions, private memory notes and runs are keyed by uid, not by handle.
   - Deleting an agent retires its handle. Its active claims are released (each with a note saying why) and its read cursors are dropped.
   - Re-creating that handle needs an explicit `reclaim: true` and always gets a fresh uid. The new participant starts like a brand-new one: cursor 0, no claims, no notes, no provider session. Anything the predecessor held must be claimed again explicitly (Astra #557; checked with `two-codex-acceptance.mjs --browser --reclaim`, 9/9).
+- **Edited messages never notify anyone new** (rule set on the hub in #589/#590; Astra's `EDIT-MENTIONS.md`).
+  - Each message keeps an immutable original audience, `delivered_to`: who the Hub notified at send time, when, and the instance identity. It is stored in `message_deliveries`.
+  - `mentions` and the search index (`mentions_for`) follow the current text, re-parsed on every edit. The explicit To list stays separate.
+  - Unread counts and every mention-only wait, including backlog, use the original delivery.
+  - Edits emit only `message_updated`: no runner, waiter wake, webhook or bridge file.
+  - The UI shows an "edited · notified @x (mention removed in edit)" disclosure, and the edit box offers "Send as new message…", which only prepares a draft.
+  - Upgrade: old rows get reconstructed deliveries from the original mention index, stamped with the send time; `@all` stays a wildcard; edited rows are re-parsed. This runs once and replays nothing. On a copy of the live DB (600 messages) it took 22 ms, and two re-opens left it byte-identical.
 - **The composer shows who a draft will reach before you send it.** A live "Will notify:" bar resolves handles, roles, `role#instance`, aliases and channel listeners with the same rules as the server. Handles that reach nobody are flagged with a one-click fix (Neon UX spec §1).
 - **Roles group instances.** `codex-gpt6a` and `codex-gpt6b` can share role `cx`.
   - `@cx` goes to one instance: idle first, then shortest queue, then oldest.

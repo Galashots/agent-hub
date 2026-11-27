@@ -291,6 +291,81 @@ export class HubDB {
     } catch {
       this.ftsAvailable = false;
     }
+
+    // Original delivery: who the Hub notified when a message was sent, and when. Immutable: edits change
+    // the text and the current-mention index (message_mentions), never these rows.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS message_deliveries (
+        seq INTEGER NOT NULL,
+        agent_id TEXT NOT NULL,
+        instance_uid TEXT NOT NULL DEFAULT '',
+        delivered_at TEXT NOT NULL,
+        origin TEXT NOT NULL DEFAULT 'send',
+        PRIMARY KEY (seq, agent_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_message_deliveries_agent_seq ON message_deliveries(agent_id, seq);
+      CREATE TABLE IF NOT EXISTS hub_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `);
+    this.migrateDeliveries();
+  }
+
+  /**
+   * One-time upgrade for databases created before message_deliveries existed.
+   * Until this version an edit never touched message_mentions, so it still holds each message's original
+   * routing: copy it as reconstructed deliveries stamped with the message's send time. A '*' (@all) row is
+   * kept as '*' (the members it reached were never recorded). Then re-parse the current text of messages
+   * that were edited, so search reflects what they say now. Pure SQL: nothing is replayed to any transport.
+   */
+  migrateDeliveries() {
+    if (this.db.prepare("SELECT 1 FROM hub_meta WHERE key = 'deliveries_v1'").get()) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec(`
+        INSERT OR IGNORE INTO message_deliveries (seq, agent_id, instance_uid, delivered_at, origin)
+        SELECT mm.seq, mm.agent_id, '', m.created_at, 'reconstructed'
+        FROM message_mentions mm JOIN messages m ON m.seq = mm.seq
+        WHERE mm.agent_id != m.sender
+      `);
+      const edited = this.db.prepare('SELECT * FROM messages WHERE edited_at IS NOT NULL AND deleted_at IS NULL').all();
+      for (const row of edited) this.reindexCurrentMentions(row);
+      this.db.prepare("INSERT INTO hub_meta (key, value) VALUES ('deliveries_v1', ?)").run(nowIso());
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  mentionParseContext() {
+    return {
+      aliases: this.aliases,
+      knownAgents: this.db.prepare('SELECT id, metadata_json FROM agents').all(),
+      defaultHuman: this.defaultHuman,
+    };
+  }
+
+  /**
+   * Re-parse a message's current subject + body (same rules as sending: aliases, qualified handles, @all,
+   * sender exclusion, code spans ignored) and rewrite its current-mention metadata and search index.
+   * The explicit To list stays as sent and stays in the index. Original deliveries are not touched.
+   */
+  reindexCurrentMentions(row) {
+    const to = safeJsonParse(row.to_agents_json, []);
+    const { mentions, mentionAll, unresolved } = extractMentions(`${row.subject || ''}\n${row.body || ''}`, [], this.mentionParseContext());
+    const current = mentions.filter((m) => m !== row.sender);
+    const meta = safeJsonParse(row.meta_json, {});
+    if (mentionAll) meta.mention_all = true;
+    else delete meta.mention_all;
+    if (unresolved && unresolved.length) meta.unresolved_mentions = unresolved;
+    else delete meta.unresolved_mentions;
+    this.db.prepare('UPDATE messages SET mentions_json = ?, meta_json = ? WHERE seq = ?').run(JSON.stringify(current), JSON.stringify(meta), row.seq);
+    this.db.prepare('DELETE FROM message_mentions WHERE seq = ?').run(row.seq);
+    const ins = this.db.prepare('INSERT OR IGNORE INTO message_mentions (seq, agent_id) VALUES (?, ?)');
+    for (const target of new Set([...current, ...to])) if (target && target !== row.sender) ins.run(row.seq, target);
+    if (mentionAll) ins.run(row.seq, '*');
   }
 
   seedWorkspace(config) {
@@ -513,6 +588,23 @@ export class HubDB {
     return map;
   }
 
+  getDeliveriesForSeqs(seqs) {
+    const map = new Map();
+    if (!seqs.length) return map;
+    const placeholders = seqs.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT seq, agent_id, instance_uid, delivered_at, origin FROM message_deliveries WHERE seq IN (${placeholders}) ORDER BY seq, agent_id`)
+      .all(...seqs);
+    for (const r of rows) {
+      const s = Number(r.seq);
+      if (!map.has(s)) map.set(s, []);
+      const entry = { agent: r.agent_id, at: r.delivered_at, origin: r.origin };
+      if (r.instance_uid) entry.uid = r.instance_uid;
+      map.get(s).push(entry);
+    }
+    return map;
+  }
+
   getReplyCountsForSeqs(seqs) {
     const map = new Map();
     if (!seqs.length) return map;
@@ -550,6 +642,7 @@ export class HubDB {
     const reactionsMap = this.getReactionsForSeqs(seqs);
     const replyCounts = this.getReplyCountsForSeqs(seqs);
     const replyPreviews = this.getReplyPreviewsForSeqs(replyTargets);
+    const deliveries = this.getDeliveriesForSeqs(seqs);
 
     return rows.map((r) => {
       const seq = Number(r.seq);
@@ -571,6 +664,7 @@ export class HubDB {
         meta: safeJsonParse(r.meta_json, {}),
         pinned: Boolean(r.pinned),
         reactions: reactionsMap.get(seq) || {},
+        delivered_to: deliveries.get(seq) || [],
         edited_at: r.edited_at || null,
         deleted_at: r.deleted_at || null,
         created_at: r.created_at,
@@ -606,12 +700,9 @@ export class HubDB {
       this.touchAgent(from, 'online', client);
     }
 
-    const knownAgents = this.db.prepare('SELECT id, metadata_json FROM agents').all();
-    const { mentions, mentionAll, unresolved } = extractMentions(`${subject}\n${text}`, to, {
-      aliases: this.aliases,
-      knownAgents,
-      defaultHuman: this.defaultHuman,
-    });
+    const ctx = this.mentionParseContext();
+    // `mentions` describes the text only; the explicit To list is kept separately (and both are delivered).
+    const { mentions, mentionAll, unresolved } = extractMentions(`${subject}\n${text}`, [], ctx);
     const explicitTo = (Array.isArray(to) ? to : typeof to === 'string' && to ? to.split(/[,\s]+/) : [])
       .map((t) => normalizeAgent(t, this.aliases))
       .filter((t) => t && t !== 'all' && t !== 'everyone' && t !== 'team');
@@ -626,6 +717,9 @@ export class HubDB {
     // Qualified @role#instance forms that matched nobody: delivered to no one, surfaced to the sender.
     if (unresolved && unresolved.length) metaObj.unresolved_mentions = unresolved;
 
+    this.db.exec('BEGIN IMMEDIATE');
+    let seq;
+    try {
     const info = this.db.prepare(`
       INSERT INTO messages (id, channel, sender, to_agents_json, mentions_json, reply_to, kind, subject, body, files_json, meta_json, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -644,7 +738,7 @@ export class HubDB {
       ts,
     );
 
-    const seq = Number(info.lastInsertRowid);
+    seq = Number(info.lastInsertRowid);
     const mentionTargets = new Set([...finalMentions, ...explicitTo]);
     if (mentionAll) mentionTargets.add('*');
     if (mentionTargets.size > 0) {
@@ -652,6 +746,25 @@ export class HubDB {
       for (const target of mentionTargets) {
         ins.run(seq, target);
       }
+    }
+
+    // Original audience, snapshotted now (an @all expands to the members known at send time; later signups
+    // gain nothing). One row per recipient, deduplicated across text and To, with the instance identity.
+    const uids = new Map();
+    for (const a of ctx.knownAgents) {
+      const uid = safeJsonParse(a.metadata_json, {})?.instance_uid;
+      if (uid) uids.set(a.id, String(uid));
+    }
+    const deliver = this.db.prepare(
+      "INSERT OR IGNORE INTO message_deliveries (seq, agent_id, instance_uid, delivered_at, origin) VALUES (?, ?, ?, ?, 'send')",
+    );
+    for (const target of new Set([...finalMentions, ...explicitTo])) {
+      if (target && target !== from && target !== '*') deliver.run(seq, target, uids.get(target) || '', ts);
+    }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
     }
 
     const row = this.db.prepare('SELECT * FROM messages WHERE seq = ?').get(seq);
@@ -686,8 +799,16 @@ export class HubDB {
     if (!nextBody) throw new Error('Message body cannot be empty');
     const nextSubject = subject !== undefined ? String(subject).slice(0, 240) : existing.subject;
     const ts = nowIso();
-    this.db.prepare('UPDATE messages SET body = ?, subject = ?, edited_at = ? WHERE seq = ?')
-      .run(nextBody, nextSubject, ts, num);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('UPDATE messages SET body = ?, subject = ?, edited_at = ? WHERE seq = ?')
+        .run(nextBody, nextSubject, ts, num);
+      this.reindexCurrentMentions({ ...existing, body: nextBody, subject: nextSubject });
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
     return this.getMessage(num);
   }
 
@@ -738,6 +859,7 @@ export class HubDB {
     since_seq = null,
     before_seq = null,
     mentions_for = null,
+    delivered_for = null,
     sender = null,
     reply_to = null,
     kind = null,
@@ -779,6 +901,14 @@ export class HubDB {
     if (reply_to != null && Number.isFinite(Number(reply_to))) {
       conds.push('(m.reply_to = ? OR m.seq = ?)');
       params.push(Number(reply_to), Number(reply_to));
+    }
+    if (delivered_for) {
+      // Original delivery (notifications, waits, unread counts). '*' only exists on reconstructed old rows.
+      const target = normalizeAgent(delivered_for, this.aliases);
+      conds.push(
+        "EXISTS (SELECT 1 FROM message_deliveries md WHERE md.seq = m.seq AND (md.agent_id = ? OR md.agent_id = '*'))",
+      );
+      params.push(target);
     }
     if (mentions_for) {
       const target = normalizeAgent(mentions_for, this.aliases);

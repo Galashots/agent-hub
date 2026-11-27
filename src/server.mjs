@@ -199,7 +199,7 @@ export function createHubServer(options = {}) {
           .readMessages({
             since_seq: w.since_seq,
             channel: w.channel,
-            mentions_for: w.mentions_only ? w.agent : null,
+            delivered_for: w.mentions_only ? w.agent : null,
             limit: 50,
           })
           .filter((m) => m.sender !== w.agent);
@@ -224,7 +224,7 @@ export function createHubServer(options = {}) {
       .readMessages({
         since_seq,
         channel,
-        mentions_for: mentions_only ? normAgent : null,
+        delivered_for: mentions_only ? normAgent : null,
         limit: 50,
       })
       .filter((m) => m.sender !== normAgent);
@@ -320,7 +320,7 @@ export function createHubServer(options = {}) {
       if (bridge.enabled) {
         bus_delivered = bridge.emitWakeFiles(message, { forceWake });
       }
-      if (message.mentions.length > 0 || message.meta?.mention_all) {
+      if (message.mentions.length > 0 || (message.to || []).length > 0 || message.meta?.mention_all) {
         bridge.dispatchWebhook('mention', message);
       }
       if (message.kind === 'alert' || message.kind === 'handoff') {
