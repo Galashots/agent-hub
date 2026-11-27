@@ -104,6 +104,11 @@ async function agents() {
       console.log(`- ${p.id}: already there`);
       continue;
     }
+    if (p.provider === 'antigravity') {
+      // Google: wrapping agy in other applications is not supported on consumer plans (docs/APP-PLAN.md §12.1).
+      console.log(`- ${p.id}: not created. Google does not support running agy inside other apps on consumer plans (https://antigravity.google/docs/faq/). If agy is signed in with your own Google Cloud project or Gemini Enterprise, add it in Agents and pick that account; or use the "Gemini API" model with your own key.`);
+      continue;
+    }
     // Defaults on purpose: asking/read-only/plan approval mode, own MCP servers off, a scratch folder.
     const r = await api('POST', '/api/runner/agents', { id: p.id, provider: p.provider, role: p.role, cwd: work });
     if (r.status === 201) {

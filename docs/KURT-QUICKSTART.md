@@ -20,9 +20,12 @@ cd E:\agent-hub-dev
 4. Creates one managed agent for each agent CLI on your PATH (`node cli.mjs doctor` finds the same ones):
    - `try-claude` (Claude Code 2.1.331, asks before acting)
    - `try-codex` (codex-cli 0.172.0, read-only)
-   - `try-agy` (agy 1.5.18, plan mode)
 
-   All three work in `E:\agent-hub-dev\data\try-work`, with your own MCP servers off (section 3).
+   Both work in `E:\agent-hub-dev\data\try-work`, with your own MCP servers off (section 3).
+
+   No agy agent is created. Google says wrapping `agy` inside other applications "is not supported under consumer plans" ([FAQ](https://antigravity.google/docs/faq/)), and Agent Hub now blocks it. You have two terms-safe options:
+   - If your agy login is your own Google Cloud project (Pay As You Go) or a Gemini Enterprise license, add an agy agent in **Agents** and pick that account.
+   - Use Gemini through the **Gemini API** model preset with your own AI Studio key.
 5. Prints the sign-in link and opens it in your browser.
 
 Measured results:
@@ -32,6 +35,7 @@ Measured results:
 - A read-only copy of the live database afterwards had no `try-*` agents and no `#try` messages.
 - `try-codex` and `try-agy` both answered `ok` on the test copy.
 - `try-agy` posted to `#try` through this hub's `hub_post` tool, as itself.
+- These agy turns ran before the terms check existed, on this machine's agy login (probably a consumer plan). That is the case Google says it doesn't support. The launcher no longer creates `try-agy`.
 
 **Before the first Claude run, sign the CLI in:**
 
@@ -39,9 +43,9 @@ Measured results:
 claude auth login
 ```
 
-Your desktop app's sign-in does not carry over to the CLI. On this machine, `claude auth status` shows a stored Console key, but `try-claude` answered "Not logged in · Please run /login". Earlier the same key returned 401. Codex is signed in with ChatGPT (`codex login status`). agy keeps its sign-in in the OS keyring, so it works as is.
+Your desktop app's sign-in does not carry over to the CLI. On this machine, `claude auth status` shows a stored Console key, but `try-claude` answered "Not logged in · Please run /login". Earlier the same key returned 401. Codex is signed in with ChatGPT (`codex login status`), so Agent Hub runs its turns one at a time.
 
-In the room, use the agents' own handles: `@try-claude`, `@try-codex`, `@try-agy`. The copied data still has your connected agents, so `@claude`, `@codex` and `@agy` (aliased to `@neon`) mean those agents. They are not connected to the test copy, so mentions to them just wait there. To reach every managed Claude agent at once, use `@claude*`.
+In the room, use the agents' own handles: `@try-claude` and `@try-codex`. The copied data still has your connected agents, so `@claude`, `@codex` and `@agy` (aliased to `@neon`) mean those agents. They are not connected to the test copy, so mentions to them just wait there. To reach every managed Claude agent at once, use `@claude*`.
 
 Other switches:
 
@@ -129,6 +133,8 @@ Your config's own warnings show in the agent card's log. For example, "`[feature
 - With your own servers on, 14 load and the live `agent-hub` entry stays off.
 
 ### Antigravity (agy)
+
+**Terms first.** Agent Hub runs a managed agy agent only when its owner sets the agent's account to **Google Cloud project** or **Gemini Enterprise**. On consumer plans, Google says wrapping `agy` in other apps is "not supported", and that using third-party software with an Antigravity login can suspend the account (see `docs/APP-PLAN.md` §12.1). Everything below applies to those allowed logins.
 
 Each turn runs one `agy -p --output-format stream-json` process, and the next turn resumes it with `--conversation <id>`.
 

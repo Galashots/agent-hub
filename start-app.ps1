@@ -8,7 +8,8 @@
     1. copies the live database with SQLite's online backup API (live file opened read-only), on the
        first run or with -FreshCopy, plus hub.config.json with the bridge and webhook removed;
     2. starts this build on the test port with that copy (bridge off, no webhook, its own token);
-    3. creates managed agents try-claude / try-codex / try-agy for the agent CLIs on PATH;
+    3. creates managed agents try-claude / try-codex for the agent CLIs on PATH (no agy: Google does
+       not support wrapping agy in other apps on consumer plans);
     4. prints the sign-in link and opens it.
   Nothing replaces the live hub or your agent apps until you do the cutover in docs/KURT-QUICKSTART.md.
 
