@@ -101,14 +101,18 @@ if (-not $running) {
     $env:AGENT_HUB_BRIDGE = '0'
     foreach ($n in 'AGENT_HUB_WEBHOOK_URL', 'AGENT_HUB_WEBHOOK_SECRET', 'AGENT_HUB_TOKEN') { [Environment]::SetEnvironmentVariable($n, $null, 'Process') }
     $log = Join-Path $DataDir 'hub.log'
-    Start-Process -FilePath $node -ArgumentList @('--no-warnings', "`"$server`"") -WorkingDirectory $root -WindowStyle Hidden `
-      -RedirectStandardOutput $log -RedirectStandardError (Join-Path $DataDir 'hub.err.log') | Out-Null
+    $errLog = Join-Path $DataDir 'hub.err.log'
+    # cmd.exe does the log redirection, and Start-Process (no -Redirect*) uses ShellExecute, which
+    # passes no handles on. With -RedirectStandardOutput the server inherited this script's stdout,
+    # so a caller capturing our output (`$out = start-app.cmd`) waited until the server stopped (Astra #644).
+    $inner = "`"$node`" --no-warnings `"$server`" > `"$log`" 2> `"$errLog`""
+    Start-Process -FilePath $env:ComSpec -ArgumentList "/d /s /c `"$inner`"" -WorkingDirectory $root -WindowStyle Hidden | Out-Null
   } finally {
     foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $saved[$n], 'Process') }
   }
   $deadline = (Get-Date).AddSeconds(20)
   while ((Get-Date) -lt $deadline -and -not (Test-Health)) { Start-Sleep -Milliseconds 200 }
-  if (-not (Test-Health)) { throw "The test hub did not start on $baseUrl. See $log and $(Join-Path $DataDir 'hub.err.log')." }
+  if (-not (Test-Health)) { throw "The test hub did not start on $baseUrl. See $log and $errLog." }
 }
 
 if (-not $NoAgents) {

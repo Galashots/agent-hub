@@ -276,19 +276,17 @@ export class RunnerManager {
   }
 
   /**
-   * A channel was deleted: drop it from agents' channel lists. An agent that listened only there keeps the
-   * stale name, so it listens nowhere (an empty list would mean every channel). Returns those agents.
+   * A channel was deleted: drop it from agents' channel lists. An agent that listened only there is saved
+   * as "listens nowhere" (noChannels), not as an empty list (every channel) and not with the stale name,
+   * which a re-created room would match (Astra #662). Returns those agents.
    */
   onChannelDeleted(name) {
     const stranded = [];
     for (const st of this.agents.values()) {
       if (!st.config.channels.includes(name)) continue;
       const rest = st.config.channels.filter((c) => c !== name);
-      if (!rest.length) {
-        stranded.push(st.config.id);
-        continue;
-      }
-      st.config = normalizeAgentConfig({ id: st.config.id, channels: rest }, st.config);
+      if (!rest.length) stranded.push(st.config.id);
+      st.config = normalizeAgentConfig({ id: st.config.id, channels: rest, noChannels: rest.length === 0 }, st.config);
       this.store.saveAgentConfig(st.config);
     }
     for (const st of this.agents.values()) {
@@ -434,7 +432,11 @@ export class RunnerManager {
     const fromManaged = Boolean(senderState) || msg.meta?.managed === true;
     // Only the owner, posting from the web UI session, counts as a human (actor set by the server).
     const fromHuman = msg.meta?.actor === 'human' && msg.sender === this.config.defaultHuman;
-    const eligible = (st) => st.config.enabled && msg.sender !== st.config.id && (!st.config.channels.length || st.config.channels.includes(msg.channel));
+    const eligible = (st) =>
+      st.config.enabled &&
+      !st.config.noChannels &&
+      msg.sender !== st.config.id &&
+      (!st.config.channels.length || st.config.channels.includes(msg.channel));
     const targets = new Set();
 
     // 1. Exact handles (@instance, to: [instance]) and @all from a non-agent sender.

@@ -67,6 +67,8 @@ Stops the test copy, keeps the old copy as `hub.sqlite.bak-<time>`, and copies t
 
 Uses another test port, doesn't open the browser and doesn't create agents. The script refuses port 18790, and it refuses any data folder inside the live one.
 
+For scripted smoke tests, you can capture the launcher's output, for example `$out = cmd /c start-app.cmd -NoBrowser`. It returns in a few seconds: the server runs detached and writes to `data\live-copy\hub.log`, so the capture doesn't wait for it (Astra #644).
+
 ## 2. What each harness keeps and loses
 
 A managed agent is the same CLI you use, started by the hub in headless mode. What it gets:

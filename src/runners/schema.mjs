@@ -270,6 +270,10 @@ export function normalizeAgentConfig(input = {}, existing = null) {
     disallowedTools: cleanList(merged.disallowedTools, TOOL_RE, 'disallowedTools'),
     systemPrompt: cleanText(merged.systemPrompt, 8000),
     channels,
+    // An explicit "listens nowhere" state (an empty channel list means every channel). Set when the only
+    // channel an agent listened in is deleted, so a room re-created under that name never re-binds it
+    // (Astra #662). Choosing channels again clears it; the owner can also clear it to listen everywhere.
+    noChannels: channels.length === 0 && Boolean(merged.noChannels),
     trigger,
     hubTools: merged.hubTools !== false,
     inheritUserMcp: Boolean(merged.inheritUserMcp),

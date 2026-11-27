@@ -764,10 +764,14 @@
                 <span>Compact memory at (tokens)</span>
                 <input id="acAutocompact" class="field-input mono-input" type="number" min="100000" step="50000" placeholder="Tool's default" />
               </label>
-              <label class="field-label">
-                <span>Listen in channels (comma-separated)</span>
+              <div class="field-label">
+                <label for="acChannels">Listen in channels (comma-separated)</label>
                 <input id="acChannels" class="field-input" type="text" placeholder="All channels" />
-              </label>
+                <span class="check-row hidden" id="acNoChannelsWrap">
+                  <input id="acNoChannels" type="checkbox" checked />
+                  <label for="acNoChannels">Listens nowhere (its only channel was deleted). Untick to listen in every channel, or type channels above.</label>
+                </span>
+              </div>
               <label class="field-label">
                 <span>Wake on</span>
                 <select id="acTrigger" class="field-select">

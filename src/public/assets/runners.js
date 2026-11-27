@@ -816,6 +816,9 @@ function fillForm(cfg, quickProvider = null) {
   $('acCwd').value = cfg?.cwd || '';
   refreshRecentFolders();
   $('acChannels').value = (cfg?.channels || []).join(', ');
+  $('acNoChannels').checked = Boolean(cfg?.noChannels);
+  $('acNoChannelsWrap').classList.toggle('hidden', !cfg?.noChannels);
+  $('acChannels').placeholder = cfg?.noChannels ? 'No channels: listens nowhere' : 'All channels';
   $('acTrigger').value = cfg?.trigger || 'mention';
   $('acBaseUrl').value = cfg?.baseUrl || '';
   $('acKeyEnv').value = cfg?.apiKeyEnv || '';
@@ -835,6 +838,7 @@ function fillForm(cfg, quickProvider = null) {
         cfg.context === '1m' ||
         cfg.autocompact ||
         cfg.inheritUserMcp ||
+        cfg.noChannels ||
         cfg.hubTools === false ||
         (cfg.role && cfg.role !== provider(cfg.provider)?.defaultRole)),
   );
@@ -862,6 +866,7 @@ function readForm() {
     autoAcceptPlan: $('acAutoPlan').checked,
     cwd: $('acCwd').value.trim(),
     channels: $('acChannels').value.split(',').map((s) => s.trim().replace(/^#/, '')).filter(Boolean),
+    noChannels: !$('acNoChannelsWrap').classList.contains('hidden') && $('acNoChannels').checked,
     trigger: $('acTrigger').value,
     systemPrompt: $('acSystem').value,
     hubTools: $('acHubTools').checked,

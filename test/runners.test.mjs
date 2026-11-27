@@ -1277,7 +1277,9 @@ test('Channels: delete writes an export, then removes the channel and every row 
     assert.ok(!(await call('GET', '/api/channels?include_archived=true')).json.channels.some((c) => c.name === 'doomed'));
     // Bindings: dropped where the agent has other channels; an agent that had only this one listens nowhere.
     assert.deepEqual((await call('GET', '/api/runner/agents/two-rooms')).json.agent.config.channels, ['general']);
-    assert.deepEqual((await call('GET', '/api/runner/agents/only-there')).json.agent.config.channels, ['doomed']);
+    const stranded = (await call('GET', '/api/runner/agents/only-there')).json.agent.config;
+    assert.deepEqual(stranded.channels, []);
+    assert.equal(stranded.noChannels, true, 'listens nowhere, not everywhere');
 
   } finally {
     await cleanup();
@@ -1528,5 +1530,50 @@ test('Memory: agents save and recall over MCP by scope; the owner manages notes;
     assert.equal((await owner('GET', '/api/memory')).json.memory.length, 2);
   } finally {
     await cleanup();
+  }
+});
+
+test('Channels: deleting an agent\'s only room leaves it listening nowhere, across a restart and a re-created room (Astra #662)', async () => {
+  const dataDir = fs.mkdtempSync(path.join(process.env.AGENT_HUB_TEST_TMP || os.tmpdir(), 'ahub-recreate-'));
+  const boot = async () => {
+    const hub = createHubServer({ host: '127.0.0.1', port: 0, dataDir, token: TOKEN, seed: true, bridgeEnabled: false, runnerApiAdmin: false });
+    const { url } = await hub.listen();
+    const login = await fetch(`${url}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: TOKEN }) });
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const owner = async (method, p, body) => {
+      const res = await fetch(`${url}${p}`, { method, headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+      return { status: res.status, json: await res.json().catch(() => ({})) };
+    };
+    return { hub, owner };
+  };
+  let { hub, owner } = await boot();
+  try {
+    await owner('POST', '/api/channels', { name: 'solo' });
+    await owner('POST', '/api/runner/agents', { id: 'lone', provider: 'claude', command: [process.execPath, FAKE_CLAUDE], hubTools: false, contextMessages: 0, channels: ['solo'], trigger: 'channel' });
+    assert.equal((await owner('DELETE', '/api/channels/solo')).status, 200);
+
+    await hub.close();
+    ({ hub, owner } = await boot()); // restart on the same data
+    assert.equal((await owner('GET', '/api/runner/agents/lone')).json.agent.config.noChannels, true);
+    await owner('POST', '/api/channels', { name: 'solo' }); // a new room with the old name
+    await owner('POST', '/api/messages', { channel: 'solo', sender: 'human', body: 'ordinary owner post in the re-created room' });
+    await owner('POST', '/api/messages', { channel: 'solo', sender: 'human', body: '@lone are you there?' });
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: 'and one in general' });
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal((await owner('GET', '/api/runner/runs?agent=lone')).json.runs.length, 0, 'no runs until the owner opts it back in');
+
+    // The owner opts it back in to the new room: now it listens there.
+    const patched = await owner('PATCH', '/api/runner/agents/lone', { channels: ['solo'] });
+    assert.equal(patched.json.agent.config.noChannels, false);
+    await owner('POST', '/api/messages', { channel: 'solo', sender: 'human', body: 'welcome back' });
+    let runs = [];
+    for (let i = 0; i < 60 && !runs.length; i++) {
+      runs = (await owner('GET', '/api/runner/runs?agent=lone')).json.runs;
+      if (!runs.length) await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(runs.length, 1);
+  } finally {
+    await hub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
