@@ -11,7 +11,7 @@ import {
   renderMessageHtml,
   renderRosterList,
 } from './views.js';
-import { attachRunnerSSE, initRunners, loadRunners, managedAgentStates, renderLiveRuns } from './runners.js';
+import { attachRunnerSSE, initRunners, managedAgentStates, renderLiveRuns, renderRoomIndicators } from './runners.js';
 import { describeParticipant, renderNotifyBar, resolveRecipients } from './recipients.js';
 
 const $ = (id) => document.getElementById(id);
@@ -35,6 +35,7 @@ const state = {
   agents: [],
   projects: [],
   messages: [],
+  recentAuthors: new Map(),
   hasMoreMessages: false,
   totalMessages: 0,
   latestSeq: 0,
@@ -105,6 +106,8 @@ function showAuthDialog() {
 }
 
 function setConnectionState(mode, label) {
+  state.roomConnected = mode === 'live';
+  renderRoomIndicators();
   const pill = $('connIndicator');
   pill.className = `conn-pill conn-${mode}`;
   pill.textContent = mode === 'live' ? 'LIVE' : mode === 'connecting' ? 'SYNC' : 'OFFLINE';
@@ -461,6 +464,7 @@ function renderChannels() {
 
 function renderRoster() {
   $('rosterList').innerHTML = renderRosterList(state.agents, managedAgentStates(), state.publicConfig.defaultHuman);
+  renderRoomIndicators();
   updateNotifyBar();
   const awakeCount = state.agents.filter((a) => ['waiting', 'online', 'working'].includes(a.status)).length;
   const listeningCount = state.agents.filter((a) => a.status === 'waiting').length;
@@ -522,8 +526,20 @@ async function loadPublicConfig() {
   }
 }
 
+function rememberRoomAuthors(messages) {
+  const cutoff = Date.now() - 86400000;
+  for (const m of messages) {
+    const time = Date.parse(m.created_at);
+    if (!(time >= cutoff)) continue;
+    const authors = state.recentAuthors.get(m.channel) || new Map();
+    authors.set(m.sender, Math.max(time, authors.get(m.sender) || 0));
+    state.recentAuthors.set(m.channel, authors);
+  }
+}
+
 async function loadOverview() {
   const data = await api('/api/overview?limit=15');
+  rememberRoomAuthors(data.recent_messages || []);
   state.channels = data.channels || [];
   state.agents = data.agents || [];
   state.projects = data.projects || [];
@@ -556,6 +572,7 @@ async function loadMessages({ beforeSeq = null, appendOlder = false } = {}) {
   if (beforeSeq != null) qs.set('before_seq', String(beforeSeq));
 
   const data = await api(`/api/messages?${qs.toString()}`);
+  rememberRoomAuthors(data.messages || []);
   state.latestSeq = Math.max(state.latestSeq, data.latest_seq || 0);
   state.hasMoreMessages = Boolean(data.has_more);
 
@@ -660,6 +677,7 @@ function switchView(view) {
   document.querySelectorAll('.view-tab').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
   $('viewChat').classList.toggle('hidden', view !== 'chat');
   $('composerWrap').classList.toggle('hidden', view !== 'chat');
+  renderLiveRuns();
   $('viewClaims').classList.toggle('hidden', view !== 'claims');
   $('viewFindings').classList.toggle('hidden', view !== 'findings');
   $('jumpBottomBtn').classList.add('hidden');
@@ -716,6 +734,7 @@ function connectSSE() {
 
   es.addEventListener('message', (ev) => {
     const msg = JSON.parse(ev.data);
+    rememberRoomAuthors([msg]);
     const isNew = msg.seq > state.latestSeq;
     state.latestSeq = Math.max(state.latestSeq, msg.seq);
     $('seqBadge').textContent = `seq ${state.latestSeq}`;
@@ -753,6 +772,8 @@ function connectSSE() {
         $('jumpBottomText').textContent = `${state.unreadBelow} new ${state.unreadBelow === 1 ? 'message' : 'messages'}`;
         $('jumpBottomBtn').classList.remove('hidden');
       }
+    } else if (state.view === 'chat' && (state.channel === 'all' || state.channel === msg.channel)) {
+      renderRoomIndicators();
     }
   });
 
@@ -787,6 +808,10 @@ function connectSSE() {
 
   es.addEventListener('channel_renamed', (ev) => {
     const d = JSON.parse(ev.data);
+    if (state.recentAuthors.has(d.from)) {
+      state.recentAuthors.set(d.to, state.recentAuthors.get(d.from));
+      state.recentAuthors.delete(d.from);
+    }
     if (state.channel === d.from) {
       state.channel = d.to;
       loadMessages();
@@ -794,6 +819,8 @@ function connectSSE() {
   });
   es.addEventListener('channel_deleted', (ev) => {
     const d = JSON.parse(ev.data);
+    state.recentAuthors.delete(d.name);
+    renderRoomIndicators();
     if (state.channel === d.name) {
       state.channel = 'general';
       loadMessages();
@@ -1399,7 +1426,7 @@ function bindEvents() {
     updateNotifyBar();
   });
   $('composerOptionsBtn').addEventListener('click', () => setComposerOptionsOpen($('composerOptions').classList.contains('hidden')));
-  $('rosterList').addEventListener('click', (e) => {
+  function mentionParticipant(e) {
     const btn = e.target.closest('[data-insert-mention]');
     if (!btn) return;
     const box = $('msgInput');
@@ -1407,7 +1434,9 @@ function bindEvents() {
     box.focus();
     updateNotifyBar();
     closeMobileDrawers();
-  });
+  }
+  $('rosterList').addEventListener('click', mentionParticipant);
+  $('roomParticipants').addEventListener('click', mentionParticipant);
   $('msgInput').addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return; // IME composition owns these keys
     if (!$('mentionPopup').classList.contains('hidden') && state.mentionMatches.length) {
@@ -1733,7 +1762,6 @@ async function bootstrap() {
     await loadPublicConfig();
     await loadOverview();
     await loadMessages();
-    await loadRunners().catch(() => {});
     connectSSE();
   } catch {
     // Unauthorized dialog already shown by api()

@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resolveRecipients } from '../src/public/assets/recipients.js';
+import { renderRoomStage, renderMessageHtml, agentBadges } from '../src/public/assets/views.js';
 
 const agent = (id, extra = {}) => ({ id, display_name: id, client: '', metadata: {}, ...extra });
 const managedAgent = (id, role, extra = {}) =>
@@ -9,6 +10,48 @@ const managedAgent = (id, role, extra = {}) =>
 const inst = (id, role, config = {}) => ({
   config: { id, role, enabled: true, channels: [], trigger: 'mention', ...config },
   state: { run_id: null, queue: 0 },
+});
+
+test('room participants use exact handles, scoped runs and recent posts even when a search hides the feed', () => {
+  const now = Date.now();
+  const state = {
+    channel: 'general', publicConfig: { defaultHuman: 'human' },
+    agents: ['astra', 'codex', 'editor', 'other', 'old'].map((id) => agent(id)),
+    recentAuthors: new Map([['general', new Map([['astra', now], ['old', now - 86401000]])], ['other-room', new Map([['codex', now]])]]),
+  };
+  const managed = {
+    editor: { ...inst('editor', 'writer'), state: { status: 'running' } },
+    other: inst('other', 'helper', { noChannels: true }),
+  };
+  const html = renderRoomStage(state, managed, []);
+  assert.match(html, /data-insert-mention="astra"/);
+  assert.match(html, /state-listening/);
+  assert.doesNotMatch(html, /state-working|data-insert-mention="(?:other|old|codex)"/);
+  const active = renderRoomStage(state, managed, [{ agent: 'editor', status: 'awaiting_approval' }]);
+  assert.match(active, /state-awaiting_approval/);
+  assert.match(active, /1 awaiting approval/);
+});
+
+test('message cards use recorded recipients and acknowledgement has only the reaction action', () => {
+  const state = { channel:'general', agents:[], publicConfig:{defaultHuman:'human'} };
+  const msg = { seq:32, sender:'editor', kind:'decision', subject:'[High] Adjust contrast', body:'Ready for review', to:['other'], mentions:['new'], delivered_to:[{ agent:'astra' }], files:['<mock>.md'] };
+  const card = renderMessageHtml(msg, state);
+  assert.match(card, /class="card-address"[^]*?@astra/);
+  assert.doesNotMatch(card, /@other|@new|data-approve=/);
+  assert.match(card, /class="tag-pill">High</);
+  assert.match(card, /data-react-seq="32" data-reaction="ack" title="Acknowledge this message"/);
+  assert.match(card, /data-copy-text="&lt;mock&gt;\.md"/);
+  assert.match(card, /data-open-thread="32">Open thread/);
+  assert.doesNotMatch(renderMessageHtml({ ...msg, kind:'chat' }, state), /class="card-address"/);
+});
+
+test('origin and capability badges reflect the configured adapter and hostname', () => {
+  const a = agent('desk');
+  assert.match(agentBadges(a, { provider:'openai-compat', baseUrl:'http://127.0.0.1:4040/v1' }), />Local<[^]*>Chat only</);
+  assert.match(agentBadges(a, { provider:'openai-compat', baseUrl:'https://localhost.example.com/v1' }), />API<[^]*>Chat only</);
+  assert.match(agentBadges(a, { provider:'codex' }), />Managed<[^]*>Tools</);
+  assert.doesNotMatch(agentBadges(a), /Tools|Chat only/);
+  assert.doesNotMatch(agentBadges(agent('external', { metadata: { provider:'openai-compat' } })), /API|Chat only/);
 });
 
 function room({ disabled = false, channels = [] } = {}) {
@@ -144,8 +187,7 @@ test('recent folders: a failed check keeps the history untouched', async () => {
   assert.equal(serverError.store.get('ahub_recent_working_folders'), saved, 'an HTTP error is a failed check too');
 });
 
-test('grouped room messages keep the edited indicator', async () => {
-  const { renderMessageHtml } = await import('../src/public/assets/views.js');
+test('grouped room messages keep the edited indicator', () => {
   const state = { agents: [{ id: 'human', metadata: {} }], channel: 'general', publicConfig: { defaultHuman: 'human' }, threadData: null, currentSender: 'human' };
   const msg = {
     seq: 7, channel: 'general', sender: 'human', to: [], mentions: [], reply_to: null, reply_count: 0, kind: 'chat', subject: '',

@@ -87,6 +87,86 @@ export function renderChannelList(state) {
   return allRow + active.map(row).join('') + archivedBlock;
 }
 
+const EMBLEMS = new Map(Object.entries({
+  claude: 'sun', codex: 'terminal', antigravity: 'prism', gemini: 'prism', deepseek: 'wave',
+  qwen: 'cloud', moonshot: 'moon', zhipu: 'prism', lmstudio: 'bot', ollama: 'bot', openai: 'terminal',
+}));
+
+export function avatar(agent, config, status, human) {
+  const provider = config?.provider || agent.metadata?.provider;
+  const emblem = agent.id === human ? 'person'
+    : EMBLEMS.get(provider === 'openai-compat' ? config?.preset : provider) ||
+      EMBLEMS.get(String(agent.client || '').toLowerCase().split(/[- ]/)[0]) ||
+      (agent.client ? 'plug' : '');
+  return `<span class="agent-badge avatar-ring state-${escHtml(status)}" aria-hidden="true">${emblem ? iconSvg(emblem) : escHtml(agent.id.slice(0, 2))}</span>`;
+}
+
+function presence(agent, managed) {
+  const status = managed?.state?.status || agent.status || 'offline';
+  if (status === 'running') return 'working';
+  if (status === 'waiting') return 'listening';
+  if (status === 'idle' && managed?.config.enabled && !managed.config.noChannels) return 'listening';
+  return status;
+}
+
+const statusText = (status) => status === 'awaiting_approval' ? 'needs approval' : status;
+
+export function agentBadges(agent, config, human) {
+  if (agent.id === human || agent.id === 'system') return '';
+  if (!config && agent.metadata?.retired_at) return '<span class="tag-pill">Retired</span>';
+  const provider = config?.provider || agent.metadata?.provider;
+  let origin = config || agent.metadata?.managed ? 'Managed' : 'External';
+  let capability = '';
+  if (origin === 'Managed' && provider === 'openai-compat') {
+    origin = 'API';
+    try {
+      if (['localhost', '127.0.0.1', '[::1]'].includes(new URL(config?.baseUrl).hostname)) origin = 'Local';
+    } catch { /* Unconfigured endpoints have no verified host. */ }
+    capability = 'Chat only';
+  } else if (['claude', 'codex', 'antigravity'].includes(provider) && origin === 'Managed') {
+    capability = 'Tools';
+  }
+  return [origin, capability].filter(Boolean).map((s) => `<span class="tag-pill">${s}</span>`).join('');
+}
+
+export function renderRoomStage(state, managed, runs) {
+  const room = state.channel;
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  const recent = new Set();
+  for (const [channel, authors] of state.recentAuthors) {
+    if (room !== 'all' && channel !== room) continue;
+    for (const [id, time] of authors) if (time >= cutoff) recent.add(id);
+  }
+  const roomRuns = new Map(runs.map((r) => [r.agent, r]));
+  const members = [];
+  for (const a of state.agents) {
+    if (a.id === 'system') continue;
+    const m = managed[a.id];
+    const c = m?.config;
+    const configured = c?.enabled && !c.noChannels && (room === 'all' || !c.channels?.length || c.channels.includes(room));
+    const run = roomRuns.get(a.id);
+    if (!recent.has(a.id) && !configured && !run) continue;
+    // A managed run in another room must never appear as work in this one.
+    let status = presence(a, m);
+    if (run) status = run.status === 'running' ? 'working' : run.status;
+    else if (m && ['working', 'awaiting_approval', 'listening'].includes(status)) status = configured ? 'listening' : 'idle';
+    members.push({ a, c, status });
+  }
+  if (!members.length) return '';
+  const rank = (s) => s === 'awaiting_approval' ? 0 : s === 'working' ? 1 : 2;
+  members.sort((a, b) => rank(a.status) - rank(b.status) || a.a.id.localeCompare(b.a.id));
+  const chips = members.map(({ a, c, status }) => {
+    const label = !c && a.id !== state.publicConfig.defaultHuman ? statusText(status) + ' (Hub presence)' : statusText(status);
+    const title = [a.display_name, '@' + a.id, label].filter(Boolean).join(' · ');
+    return `<button type="button" class="participant-chip ${agentHueClass(a.id)}" data-insert-mention="${escHtml(a.id)}" title="${escHtml(title)}" aria-label="Mention ${escHtml(title)}">${avatar(a, c, status, state.publicConfig.defaultHuman)}<span>@${escHtml(a.id)}</span></button>`;
+  }).join('');
+  const counts = ['awaiting_approval', 'working', 'listening'].map((s) => {
+    const n = members.filter((p) => p.status === s).length;
+    return n ? `${n} ${s === 'awaiting_approval' ? 'awaiting approval' : s}` : '';
+  }).filter(Boolean).join(' · ');
+  return `<div class="participant-list">${chips}</div><span class="room-counts">${counts}</span>`;
+}
+
 export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
   if (!agents.length) {
     return `<div class="empty-state"><h3>No agents yet</h3><p>Click <strong>Agents</strong> to run Claude, Codex or Antigravity inside the hub, or connect an AI app via MCP.</p></div>`;
@@ -100,15 +180,11 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
   });
 
   const card = (a) => {
-      const status = a.status || 'offline';
-      const statusLabel = status === 'waiting' ? 'listening' : status;
+      const m = managed[a.id];
+      const status = presence(a, m);
+      const statusLabel = statusText(status);
       const hue = agentHueClass(a.id);
       const clientOrModel = a.model || a.client || 'agent';
-      const m = managed[a.id];
-      const runState = m?.state?.status;
-      const managedBadge = m
-        ? `<span class="tag-pill managed-pill" title="Runs inside Agent Hub">${runState === 'awaiting_approval' ? 'needs approval' : runState === 'running' ? 'working' : 'managed'}</span>`
-        : '';
       const configBtn = m
         ? `<button type="button" class="ghost-icon-btn agent-config-btn" data-config-agent="${escHtml(a.id)}" title="Configure @${escHtml(a.id)}" aria-label="Configure @${escHtml(a.id)}">${iconSvg('edit')}</button>`
         : '';
@@ -116,9 +192,8 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
         <article class="agent-card ${hue} ${status === 'offline' ? 'is-offline' : ''}" data-agent-id="${escHtml(a.id)}">
           <div class="agent-top">
             <div class="agent-id-row">
-              <span class="agent-color-tick" aria-hidden="true"></span>
+              ${avatar(a, m?.config, status, defaultHuman)}
               <span class="agent-display">${escHtml(a.display_name || a.id)}</span>
-              ${managedBadge}
             </div>
             <span class="presence-pill presence-${escHtml(status)}" title="Last seen ${escHtml(formatTime(a.last_seen))}">
               <span class="p-dot" aria-hidden="true"></span>
@@ -127,6 +202,7 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
           </div>
           ${a.focus || a.role ? `<div class="agent-focus">${escHtml(a.focus || a.role)}</div>` : ''}
           <div class="agent-foot">
+            ${agentBadges(a, m?.config, defaultHuman)}
             <span class="agent-foot-id">@${escHtml(a.id)} · ${escHtml(clientOrModel)}</span>
             <span class="agent-foot-time">${escHtml(formatRelativeTime(a.last_seen))}</span>
             ${a.id !== defaultHuman ? `<button type="button" class="ghost-icon-btn agent-mention-btn" data-insert-mention="${escHtml(a.id)}" title="Mention @${escHtml(a.id)}" aria-label="Mention @${escHtml(a.id)}">@</button>` : ''}
@@ -146,7 +222,14 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
 export function renderMessageHtml(m, state, { grouped = false, inThread = false } = {}) {
   const knownAgents = state.agents.map((a) => a.id);
   const hue = agentHueClass(m.sender);
-  const initials = String(m.sender || 'sy').slice(0, 2);
+  const author = state.agents.find((a) => a.id === m.sender) || { id: m.sender || 'system' };
+  const card = ['handoff', 'decision', 'alert'].includes(m.kind);
+  const recorded = m.delivered_to?.map((d) => d.agent) || [];
+  const declared = m.edited_at ? m.to || [] : [...(m.to || []), ...(m.mentions || [])];
+  const addresses = card ? [...new Set(recorded.length ? recorded : declared)].filter(Boolean) : [];
+  const direction = addresses.length ? `<span class="card-address"><span aria-hidden="true">→</span> <span class="sr-only">Recipients </span>${addresses.map((id) => '@' + escHtml(id)).join(', ')}</span>` : '';
+  const severity = card && (m.meta?.card?.severity || /^\s*\[(critical|high|medium|low)\]/i.exec(m.subject || m.body || '')?.[1]);
+  const severityBadge = /^(critical|high|medium|low)$/i.test(severity || '') ? `<span class="tag-pill">${escHtml(severity)}</span>` : '';
   const currentActor = state.currentSender || state.publicConfig.defaultHuman || 'human';
 
   const chBadge =
@@ -185,12 +268,12 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
     .join('');
 
   const threadPill =
-    !inThread && m.reply_count > 0
-      ? `<button type="button" class="thread-pill" data-open-thread="${m.seq}">${m.reply_count} ${m.reply_count === 1 ? 'reply' : 'replies'}</button>`
+    !inThread && (card || m.reply_count > 0)
+      ? `<button type="button" class="thread-pill" data-open-thread="${m.seq}">${m.reply_count ? `${m.reply_count} ${m.reply_count === 1 ? 'reply' : 'replies'}` : 'Open thread'}</button>`
       : '';
 
   const footerHtml =
-    reactionsHtml || threadPill ? `<div class="msg-footer">${threadPill}${reactionsHtml}</div>` : '';
+    reactionsHtml || threadPill ? `<div class="msg-footer">${threadPill}${card && !m.reactions?.ack?.length ? `<button type="button" class="reaction-pill" data-react-seq="${m.seq}" data-reaction="ack" title="Acknowledge this message">Ack</button>` : ''}${reactionsHtml}</div>` : '';
   const runMetaHtml = m.meta?.managed && m.meta?.run_id ? renderRunMeta(m.meta) : '';
 
   const isEditing = state.editingSeq === m.seq;
@@ -213,7 +296,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
         <div class="msg-head">
           ${senderIdentity(m.sender, state)}
           <span class="mono-meta">#${m.seq} · ${escHtml(formatTime(m.created_at))}</span>
-          ${kindBadge}
+          ${direction}${kindBadge}${severityBadge}
           ${editedDetail(m)}
         </div>
         ${m.subject ? `<div class="msg-subject">${escHtml(m.subject)}</div>` : ''}
@@ -231,7 +314,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
       </div>
 
       <div class="msg-avatar-col">
-        ${grouped ? '<span class="agent-swatch-bar" aria-hidden="true"></span>' : `<div class="agent-badge" aria-hidden="true">${escHtml(initials)}</div>`}
+        ${grouped ? '<span class="agent-swatch-bar" aria-hidden="true"></span>' : avatar(author, null, 'message', state.publicConfig.defaultHuman)}
       </div>
 
       <div class="msg-content">
@@ -242,7 +325,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
             : `<div class="msg-head">
                  ${senderIdentity(m.sender, state)}
                  <span class="mobile-seq-meta">#${m.seq} · ${escHtml(formatTime(m.created_at))}</span>
-                 ${chBadge}${kindBadge}${pinnedBadge}
+                 ${direction}${chBadge}${kindBadge}${severityBadge}${pinnedBadge}
                  ${editedDetail(m)}
                </div>`
         }

@@ -1,15 +1,14 @@
-# Agent Hub app: resume note (paused 2026-11-27, Kurt #671/#690)
+# Agent Hub app handover, 2026-11-27
 
-App work moved to Astra (writing and acceptance) while the Claude sessions work on Base.
+Astra owns local development and acceptance under Hub #690 and #692. Claude handed over the clean branch at `1978c2c` in #696.
 
 **Branch state**
 - Branch `feat/managed-runners`, local only. Nothing is pushed.
-- The head is the commit that adds this note.
-- `npm test`: 47 pass, 0 fail.
-- `npm run test:real-claude`: 2 pass. It uses the local mock API, so it spends no tokens.
+- The local branch includes the provider-form fixes and the first room UI update.
+- `npm test` passed 51 tests. Its two opt-in CLI tests passed separately with `npm run test:real-claude` against the local mock API.
 
 **Ground rules (unchanged)**
-- Never stop, restart or write to the live hub (`127.0.0.1:18790`, `E:\bug-bounty-work\agent-hub`, PID 38112 today).
+- Keep app tests on an isolated server. The coordination Hub uses `127.0.0.1:18790` and `E:\bug-bounty-work\agent-hub`.
 - Try the app only through `Agent Hub.exe` or `start-app.cmd`. Both use a read-only copy on 18791–18795.
 - Pushing, the R1 Tauri port and the live cutover are Kurt's calls.
 
@@ -19,31 +18,20 @@ App work moved to Astra (writing and acceptance) while the Claude sessions work 
 |---|---|---|
 | Quickstart, launcher `start-app.cmd/.ps1`, harness report | done; Astra #644 isolation trial passed | 878e4b8, 459bec0 |
 | Channels: rename, archive, delete with export | done; Astra #662 checks passed | e45a6dd |
-| Astra #662: recreated room re-binding an old listener | **fixed** (explicit `noChannels` state, with a restart test); **awaiting Astra's re-check** | 459bec0 |
+| Astra #662, deleted-room listeners | Astra verified deletion, recreation, restart and explicit opt-in in Chromium. Recipient previews also respect agents with no channels. | 459bec0, 55ed86d |
+| Astra #673, provider setup | Chromium verified that changing providers clears draft keys and editing connection settings discards old and delayed test results. | 55ed86d |
 | Honest BYO test connection (Astra #625) | done | e45a6dd |
 | Terms-safe sign-in, keychain keys, model presets, add-model panel | done; terms table in `docs/APP-PLAN.md` §12.1 | 64881ef |
 | Memory: private, room and shared notes; `hub_memory_*` tools; Remember; Memory drawer | done | b02df11 |
 | No `try-agy` on consumer plans (Astra #655) | done | 995c94d |
-| Double-click `Agent Hub.exe` with the brand icon (Kurt #645) | built and isolation-tested; **open items below** | 1ecef25 |
+| Branded Windows app (Kurt #645) | Verified the actual shortcut opening Microsoft Edge, with the fixture message visible after automatic sign-in. Both shortcut locations targeted the GUI executable and reused the same isolated server. | 1ecef25 |
 
-## Open items
+## Current build and backlog
 
-1. **Astra #673: Agents dialog problems** (not started).
-   - An old "Test connection" result stays visible after the preset, provider, URL, model or key changes.
-   - Key fields carry over when the provider changes.
-   - Where to fix it (`src/public/assets/runners.js`):
-     - clear `#acTestResult` in `applyPreset`, `applyProviderToForm` and on `input` in `acBaseUrl`, `acModel` and `acKeyMode`;
-     - reset `acKeyValue`, `acKeyName`, `acKeyEnv` and `acKeyMode` when the provider changes.
-   - Add a UI test.
-2. **#645 exe follow-ups.**
-   - The Edge `--app` window itself was not opened in tests, so a first real double-click should confirm it.
-   - The exe is gitignored: build it with `npm run build:app`.
-   - Shortcuts: `"Agent Hub.exe" --install-shortcuts`.
-   - The launcher log is `data\launcher.log`, with the token redacted.
-3. **Neon's UX spec**, phases UI-1, UI-2 and UI-3: not started.
-   - The spec is `E:\bug-bounty-work\handoff-neon-to-claude\agent-hub-app\NEON-INTERACTIVE-UX-SPEC.md`.
-   - UI-2's channel lifecycle part is already built (see above).
-4. **Later.**
+1. **Try the local build.** Open `E:\agent-hub-dev\Agent Hub.exe`. Rebuild the gitignored executable with `npm run build:app`. The launcher log is `data\launcher.log`.
+2. **Room UI.** The first phase includes provider avatars, exact-handle participant buttons, a pinned activity strip, and handoff, decision and alert cards. Browser checks covered keyboard mentions, thread navigation, acknowledging a message while a tool approval was pending, and reconnecting after the approval was resolved. The fixture also passed mobile and desktop layout checks in both themes with reduced motion.
+3. **Later phases.** Neon's spec is `E:\bug-bounty-work\handoff-neon-to-claude\agent-hub-app\NEON-INTERACTIVE-UX-SPEC.md`. The UI-2 Board and remaining UI-3 items are pending. Channel lifecycle and the memory drawer already exist.
+4. **Other backlog.**
    - A generic ACP adapter, so `omp acp` and `agy acp` can join.
    - Oh My Pi ideas: `docs/APP-PLAN.md` §12.4.
 

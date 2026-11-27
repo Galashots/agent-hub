@@ -161,6 +161,7 @@
       <div id="recoveryBanner" class="recovery-banner hidden" role="region" aria-label="Requests interrupted by a restart"></div>
 
       <!-- CHAT FEED -->
+      <section id="roomParticipants" class="room-participants hidden" aria-label="Room participants"></section>
       <section id="viewChat" class="feed-pane" aria-label="Message stream">
         <div id="loadOlderWrap" class="load-older-wrap hidden">
           <button type="button" id="loadOlderBtn" class="btn-secondary btn-xs">Load older messages</button>
@@ -362,6 +363,7 @@
 
       <!-- COMPOSER -->
       <div id="composerWrap" class="composer-wrap">
+        <div id="roomActivity" class="room-activity hidden" role="group" aria-label="Current activity in this room"></div>
         <div id="replyBanner" class="reply-banner hidden">
           <span id="replyText">Replying to #</span>
           <button type="button" id="cancelReplyBtn" class="btn-secondary btn-xs">Cancel</button>

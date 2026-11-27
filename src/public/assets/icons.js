@@ -1,6 +1,11 @@
 // Stroke-consistent 1.75px minimal vector icon set (zero external dependencies)
 
 const PATHS = {
+  terminal: '<path d="m12 2 9 5v10l-9 5-9-5V7z"/><path d="m7 9 3 3-3 3m6 0h4"/>',
+  prism: '<path d="m12 2 9 16-9 4-9-4zM12 2v20M3 18l9-5 9 5"/>',
+  wave: '<path d="M2 15c4 0 7-7 11-7 3 0 4 3 4 5 2 0 4-2 5-4M3 19c4 0 7-4 11-4 3 0 4 2 7 0"/>',
+  cloud: '<path d="M6 18a5 5 0 0 1-1-10 7 7 0 0 1 13-1 5.5 5.5 0 0 1 0 11H6Z"/><path d="m10 14 2-5 2 5"/>',
+  person: '<circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/>',
   chat: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
   lock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
   book: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>',

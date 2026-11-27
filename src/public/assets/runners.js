@@ -3,7 +3,7 @@
 import { api, showToast } from './api.js';
 import { iconSvg } from './icons.js';
 import { escHtml, renderMarkdown } from './markdown.js';
-import { agentHueClass, formatRelativeTime } from './views.js';
+import { agentHueClass, avatar, agentBadges, formatRelativeTime, renderRoomStage } from './views.js';
 import { bindRecentFolders, refreshRecentFolders, rememberWorkingFolder } from './recent-folders.js';
 
 const $ = (id) => document.getElementById(id);
@@ -30,6 +30,8 @@ const rs = {
   ctx: null,
   recovery: [],
   openSteps: new Set(),
+  eventVersion: 0,
+  loadedStream: null,
   tick: 0,
 };
 
@@ -55,7 +57,7 @@ function fmtElapsed(startIso) {
 }
 
 export function managedAgentStates() {
-  const map = {};
+  const map = Object.create(null);
   for (const a of rs.agents) map[a.config.id] = a;
   return map;
 }
@@ -63,6 +65,16 @@ export function managedAgentStates() {
 export function initRunners(ctx) {
   rs.ctx = ctx;
   bindDialog();
+  $('roomActivity').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-view-run]');
+    if (!chip) return;
+    const card = $('liveRuns').querySelector(`[data-run-id="${CSS.escape(chip.dataset.viewRun)}"]`);
+    const target = card?.querySelector('.approval-card[data-approval-id]') || card;
+    if (!target) return;
+    target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: 'center', behavior: 'instant' });
+  });
   $('liveRuns').addEventListener('click', onLiveClick);
   $('liveRuns').addEventListener('keydown', (e) => {
     const note = e.target.closest?.('[data-deny-note]');
@@ -102,18 +114,27 @@ export function initRunners(ctx) {
   });
 }
 
-export async function loadRunners() {
+async function loadRunners(source) {
+  if (source !== rs.ctx.state.es) return;
   rs.enabled = Boolean(rs.ctx.state.publicConfig.runnersEnabled);
   $('agentsBtn').classList.toggle('hidden', !rs.enabled);
   if (!rs.enabled) return;
+  const version = rs.eventVersion;
   const [agents, live, approvals] = await Promise.all([
     api('/api/runner/agents'),
     api('/api/runner/live'),
     api('/api/runner/approvals?status=pending'),
   ]);
+  if (source !== rs.ctx.state.es) return;
+  // A stream event can overtake these requests. Keep it and get a consistent snapshot once the stream settles.
+  if (version !== rs.eventVersion) {
+    setTimeout(() => refreshRunnerSnapshot(source), 1000);
+    return;
+  }
   rs.agents = agents.agents || [];
   rs.live = new Map((live.runs || []).map((r) => [r.run_id, r]));
   rs.approvals = new Map((approvals.approvals || []).map((a) => [a.id, a]));
+  rs.loadedStream = source;
   for (const run of rs.live.values()) {
     run.approvals = (run.approvals || []).map((a) => rs.approvals.get(a.id) || a);
   }
@@ -193,10 +214,18 @@ async function onRecoveryClick(e) {
   }
 }
 
+function refreshRunnerSnapshot(es) {
+  loadRunners(es).catch(() => {
+    if (es === rs.ctx.state.es && !$('authDialog').open) setTimeout(() => refreshRunnerSnapshot(es), 5000);
+  });
+}
+
 export function attachRunnerSSE(es) {
+  es.addEventListener('ready', () => refreshRunnerSnapshot(es));
   const on = (name, fn) =>
     es.addEventListener(name, (ev) => {
       try {
+        rs.eventVersion++;
         fn(JSON.parse(ev.data));
       } catch {
         /* ignore malformed */
@@ -209,7 +238,9 @@ export function attachRunnerSSE(es) {
   on('run_delta', ({ run_id, delta }) => {
     const run = rs.live.get(run_id);
     if (!run) return;
+    const wasEmpty = !run.text;
     run.text = (run.text || '') + delta;
+    if (wasEmpty && run.text) renderRoomIndicators();
     scheduleText(run_id);
   });
   on('run_activity', ({ run_id, activity }) => {
@@ -271,6 +302,34 @@ function visibleRuns() {
     .sort((a, b) => String(a.started_at).localeCompare(String(b.started_at)));
 }
 
+// Keep button nodes (and keyboard focus) in place when a stream event leaves the controls unchanged.
+const indicatorMarkup = new WeakMap();
+function updateIndicator(el, html, key) {
+  if (indicatorMarkup.get(el) === html) return;
+  const focused = el.contains(document.activeElement) ? document.activeElement.getAttribute(key) : null;
+  el.innerHTML = html;
+  el.classList.toggle('hidden', !html);
+  indicatorMarkup.set(el, html);
+  if (focused) el.querySelector(`[${key}="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+}
+
+export function renderRoomIndicators() {
+  const { state } = rs.ctx;
+  const current = state.roomConnected && (!state.publicConfig.runnersEnabled || rs.loadedStream === state.es);
+  const runs = current ? visibleRuns() : [];
+  const stage = current && state.view === 'chat' ? renderRoomStage(state, managedAgentStates(), runs) : '';
+  updateIndicator($('roomParticipants'), stage, 'data-insert-mention');
+  const chips = runs.map((r) => {
+    const approval = r.approvals?.some((a) => a.status === 'pending');
+    const step = r.activity?.findLast((a) => a.status === 'running');
+    const label = approval ? 'Needs approval' : step ? step.name : r.text ? 'Writing a reply' : r.status === 'queued' ? 'Queued' : 'Working';
+    return `<button type="button" class="activity-chip ${agentHueClass(r.agent)}${approval ? ' needs-approval' : ''}" data-view-run="${escHtml(r.run_id)}" title="${approval ? 'View pending approval' : 'View live activity'}">
+      ${iconSvg(approval ? 'shield' : 'chat')}<strong>@${escHtml(r.agent)}</strong> <span>${escHtml(label)}</span>
+      <span class="run-elapsed" data-started="${escHtml(r.started_at)}"></span></button>`;
+  }).join('');
+  updateIndicator($('roomActivity'), chips, 'data-view-run');
+}
+
 export function renderLiveRuns({ scroll = false } = {}) {
   const el = $('liveRuns');
   if (!el) return;
@@ -278,6 +337,7 @@ export function renderLiveRuns({ scroll = false } = {}) {
   const pane = $('viewChat');
   const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 160;
   el.innerHTML = runs.map(cardHtml).join('');
+  renderRoomIndicators();
   if (scroll && nearBottom) pane.scrollTop = pane.scrollHeight;
 }
 
@@ -358,7 +418,7 @@ function cardHtml(run) {
   const waiting = run.status === 'awaiting_approval' ? 'Waiting for your approval' : 'Thinking';
   const text = run.text ? renderMarkdown(run.text, knownAgents()) : `<span class="run-thinking">${waiting}…</span>`;
   return `<article class="run-card ${hue} ${run.status === 'awaiting_approval' ? 'needs-approval' : ''}" data-run-id="${escHtml(run.run_id)}">
-    <div class="msg-avatar-col"><div class="agent-badge" aria-hidden="true">${escHtml(String(run.agent).slice(0, 2))}</div></div>
+    <div class="msg-avatar-col">${avatar({ id: run.agent }, { provider: run.provider, preset: managedAgentStates()[run.agent]?.config.preset }, run.status === 'running' ? 'working' : run.status, rs.ctx.state.publicConfig.defaultHuman)}</div>
     <div class="run-main">
       <div class="msg-head">
         <span class="msg-sender">@${escHtml(run.agent)}</span>
@@ -381,6 +441,7 @@ function patchCard(runId) {
   const run = rs.live.get(runId);
   const el = document.querySelector(`.run-card[data-run-id="${CSS.escape(runId)}"]`);
   if (!run || !el) return renderLiveRuns();
+  renderRoomIndicators();
   // Keep a half-typed deny note across re-renders.
   const notes = {};
   el.querySelectorAll('[data-deny-note]').forEach((n) => (notes[n.dataset.denyNote] = n.value));
@@ -732,9 +793,10 @@ function renderManagedList() {
     .map(({ config: c, state: s }) => {
       const active = c.id === rs.editingId;
       return `<button type="button" class="managed-row ${agentHueClass(c.id)} ${active ? 'active' : ''}" data-edit-agent="${escHtml(c.id)}">
-        <span class="agent-color-tick" aria-hidden="true"></span>
+        ${avatar({ id: c.id }, c, s.status === 'running' ? 'working' : s.status, rs.ctx.state.publicConfig.defaultHuman)}
         <span class="managed-row-main">
           <span class="managed-row-title">@${escHtml(c.id)} <span class="mono-meta">role @${escHtml(c.role)} · ${escHtml(provider(c.provider)?.label || c.provider)}</span></span>
+          <span class="agent-origins">${agentBadges({ id: c.id }, c, rs.ctx.state.publicConfig.defaultHuman)}</span>
           <span class="mono-meta">${escHtml(c.model || 'default')}${c.effort ? ` · ${escHtml(c.effort)}` : ''} · ${escHtml(MODE_LABELS[c.approvalMode] || c.approvalMode)}${yoloLeft(c)}${s.queue ? ` · ${s.queue} queued` : ''}</span>
         </span>
         ${s.terms?.block ? '<span class="terms-flag" title="Blocked by the provider\'s terms; open to see why">blocked</span>' : ''}
