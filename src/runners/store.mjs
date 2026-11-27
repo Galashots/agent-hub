@@ -80,6 +80,14 @@ export class RunnerStore {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_agent_memory_agent ON agent_memory(agent_id, id);
+      -- Names of API keys kept in the OS keychain. The values never touch this database.
+      CREATE TABLE IF NOT EXISTS runner_keys (
+        name TEXT PRIMARY KEY,
+        provider TEXT NOT NULL DEFAULT '',
+        label TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
     this.hub.addColumnIfMissing('runner_runs', 'instance_uid', "TEXT NOT NULL DEFAULT ''");
     this.hub.addColumnIfMissing('runner_approvals', 'instance_uid', "TEXT NOT NULL DEFAULT ''");
@@ -119,6 +127,22 @@ export class RunnerStore {
   getAgentConfig(id) {
     const r = this.db.prepare('SELECT config_json FROM runner_agents WHERE id = ?').get(id);
     return r ? parse(r.config_json, null) : null;
+  }
+
+  listKeys() {
+    return this.db.prepare('SELECT name, provider, label, created_at, updated_at FROM runner_keys ORDER BY name').all();
+  }
+
+  recordKey(name, { provider = '', label = '' } = {}) {
+    const ts = nowIso();
+    this.db
+      .prepare(`INSERT INTO runner_keys (name, provider, label, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(name) DO UPDATE SET provider = excluded.provider, label = excluded.label, updated_at = excluded.updated_at`)
+      .run(name, String(provider).slice(0, 40), String(label).slice(0, 80), ts, ts);
+  }
+
+  forgetKey(name) {
+    return this.db.prepare('DELETE FROM runner_keys WHERE name = ?').run(name).changes > 0;
   }
 
   saveAgentConfig(config) {

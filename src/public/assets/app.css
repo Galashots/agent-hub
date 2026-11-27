@@ -2122,3 +2122,25 @@ svg.icon {
 .ch-dlg-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .ch-dlg-spacer { flex: 1; }
 .composer-archived-note { font-size: 12.5px; color: var(--text-secondary); padding: 6px 2px; }
+
+/* Accounts & terms notice and the BYO model panel in the Agents dialog. */
+.terms-box { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--text-secondary); }
+.terms-box:empty { display: none; }
+.terms-box .terms-ok { color: var(--green, var(--text-secondary)); }
+.terms-box .terms-warn { color: var(--amber, var(--text-secondary)); }
+.terms-box .terms-block { color: var(--red); font-weight: 600; }
+.terms-box a { color: inherit; text-decoration: underline; }
+.byo-box { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); }
+.byo-head { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+.preset-tiles { display: flex; flex-wrap: wrap; gap: 6px; }
+.preset-tile { border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--bg-surface); color: var(--text-primary); padding: 5px 10px; font-size: 12.5px; cursor: pointer; }
+.preset-tile[aria-pressed="true"] { border-color: var(--accent-border); background: var(--accent-soft); }
+.preset-tile .mono-meta { margin-left: 4px; }
+.key-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.key-row .field-input { flex: 1; min-width: 120px; }
+.key-row .compact { flex: 0 0 120px; }
+.byo-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.test-result { font-size: 12.5px; }
+.test-result.ok { color: var(--green, var(--text-primary)); }
+.test-result.bad { color: var(--red); }
+.managed-row .terms-flag { color: var(--red); font-size: 11.5px; }

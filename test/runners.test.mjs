@@ -1002,7 +1002,7 @@ test('User MCP servers: off by default, and turned on they never include another
   };
   const mcpState = async (id) => (await call('GET', `/api/runner/agents/${id}`)).json.agent.state.mcp;
   const mk = (id, provider, command, inheritUserMcp) =>
-    call('POST', '/api/runner/agents', { id, provider, command, cwd: workDir, inheritUserMcp, hubTools: provider !== 'antigravity', contextMessages: 0 });
+    call('POST', '/api/runner/agents', { id, provider, command, cwd: workDir, inheritUserMcp, hubTools: provider !== 'antigravity', contextMessages: 0, ...(provider === 'antigravity' ? { agyAccount: 'cloud-project' } : {}) });
   try {
     for (const inherit of [false, true]) {
       const sfx = inherit ? 'on' : 'off';
@@ -1041,7 +1041,7 @@ test('User MCP servers: off by default, and turned on they never include another
     assert.equal(fs.readFileSync(path.join(home, '.gemini', 'antigravity', 'mcp_config.json'), 'utf8'), before);
 
     // agy with hub tools: this hub's server, as the agent itself, replaces the user's hub entry.
-    await call('POST', '/api/runner/agents', { id: 'aghub', provider: 'antigravity', command: [process.execPath, FAKE_AGY], cwd: workDir, inheritUserMcp: true, contextMessages: 0 });
+    await call('POST', '/api/runner/agents', { id: 'aghub', provider: 'antigravity', agyAccount: 'cloud-project', command: [process.execPath, FAKE_AGY], cwd: workDir, inheritUserMcp: true, contextMessages: 0 });
     await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@aghub hello' });
     assert.match(await lastReply('aghub'), /servers=cloudrun,agent-hub hubAs=aghub home=home/);
     assert.deepEqual((await mcpState('aghub')).loads, ['agent-hub (this hub)', 'cloudrun']);
@@ -1339,6 +1339,132 @@ test('BYO test connection: only a real reply succeeds; 200 JSON errors, stream e
     }
     assert.deepEqual((await listModels({ baseUrl: base('ok') })).models, ['model-a', 'model-b']);
   } finally {
+    server.close();
+  }
+});
+
+// ---------------- Accounts & terms: official CLIs under the user's login, BYO keys in the keychain ----------------
+
+test('Terms: agy needs a Cloud project or Enterprise login; coding-plan endpoints and subscription tokens are blocked', async () => {
+  const { checkTerms } = await import('../src/runners/terms.mjs');
+  const agy = normalizeAgentConfig({ id: 'g', provider: 'antigravity' });
+  assert.match(checkTerms(agy).block, /not support wrapping agy.*consumer plans/);
+  assert.equal(checkTerms(normalizeAgentConfig({ id: 'g', provider: 'antigravity', agyAccount: 'cloud-project' })).block, null);
+  assert.equal(checkTerms(normalizeAgentConfig({ id: 'g', provider: 'antigravity', agyAccount: 'enterprise' })).block, null);
+  assert.match(checkTerms(normalizeAgentConfig({ id: 'g', provider: 'antigravity', agyAccount: 'consumer' })).block, /consumer plans/);
+  const compat = (baseUrl) => normalizeAgentConfig({ id: 'm', provider: 'openai-compat', baseUrl, model: 'x' });
+  assert.match(checkTerms(compat('https://coding-intl.dashscope.aliyuncs.com/v1')).block, /Qwen Coding Plan/);
+  assert.match(checkTerms(compat('https://api.kimi.com/coding/v1')).block, /Kimi Code/);
+  assert.match(checkTerms(compat('https://api.z.ai/api/coding/paas/v4')).block, /GLM Coding Plan/);
+  assert.equal(checkTerms(compat('https://api.z.ai/api/paas/v4')).block, null, 'the normal GLM API is fine');
+  assert.match(checkTerms(compat('https://dashscope-intl.aliyuncs.com/compatible-mode/v1'), { resolveKey: () => 'sk-sp-abc' }).block, /Coding Plan key/);
+  assert.match(checkTerms(compat('https://openrouter.ai/api/v1'), { resolveKey: () => 'sk-ant-oat01-abc' }).block, /Claude subscription/);
+  const claudeGateway = normalizeAgentConfig({ id: 'c', provider: 'claude', baseUrl: 'https://gateway.example/v1', apiKeyEnv: 'K' });
+  assert.match(checkTerms(claudeGateway, { resolveKey: () => 'sk-ant-oat01-abc' }).block, /cannot be sent to a custom base URL/);
+  assert.equal(checkTerms(normalizeAgentConfig({ id: 'c', provider: 'claude' })).block, null, 'the claude CLI under its own login is fine');
+  assert.ok(checkTerms(normalizeAgentConfig({ id: 'c', provider: 'claude' })).warnings.some((w) => /ordinary, individual use/.test(w)));
+});
+
+test('Terms: Agent Hub source never opens a vendor login store', () => {
+  const { FORBIDDEN_CREDENTIAL_FILES } = { FORBIDDEN_CREDENTIAL_FILES: ['.credentials.json', 'auth.json', 'oauth_creds.json', 'google_accounts.json'] };
+  const root = path.join(__dirname, '..', 'src');
+  const hits = [];
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (/\.(mjs|js)$/.test(e.name) && !p.endsWith(`runners${path.sep}terms.mjs`)) {
+        const text = fs.readFileSync(p, 'utf8');
+        for (const f of FORBIDDEN_CREDENTIAL_FILES) if (text.includes(f)) hits.push(`${path.relative(root, p)}: ${f}`);
+      }
+    }
+  };
+  walk(root);
+  assert.deepEqual(hits, []);
+});
+
+test('Terms in the runner: blocked agents never start; keychain keys are used but never echoed; test route; Codex one at a time', async () => {
+  const http = await import('node:http');
+  const { Keychain, memoryBackend } = await import('../src/runners/keychain.mjs');
+  const keychain = new Keychain({ backend: memoryBackend() });
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push(req.headers.authorization || '');
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: 'pong' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  const FAKE_AGY = path.join(__dirname, 'fixtures', 'fake-agy.mjs');
+  const { call, owner, cleanup } = await startHub({ runnerApiAdmin: false, runnerKeychain: keychain });
+  const waitRun = async (id) => {
+    for (let i = 0; i < 100; i++) {
+      const r = (await call('GET', `/api/runner/runs?agent=${id}`)).json.runs[0];
+      if (r && !['queued', 'running'].includes(r.status)) return r;
+      await new Promise((res) => setTimeout(res, 100));
+    }
+    throw new Error(`no finished run for ${id}`);
+  };
+  try {
+    // Keys: owner only, stored in the keychain, never returned; subscription tokens refused.
+    assert.equal((await call('PUT', '/api/runner/keys/deepseek', { value: 'sk-test-123' })).status, 403);
+    assert.equal((await owner('PUT', '/api/runner/keys/claudeplan', { value: 'sk-ant-oat01-xyz' })).status, 400);
+    assert.equal((await owner('PUT', '/api/runner/keys/qwencoding', { value: 'sk-sp-xyz' })).status, 400);
+    const put = await owner('PUT', '/api/runner/keys/deepseek', { value: 'sk-test-123', provider: 'deepseek' });
+    assert.equal(put.status, 200);
+    assert.ok(!JSON.stringify(put.json).includes('sk-test-123'), 'value never echoed');
+    assert.equal(put.json.key.ref, 'keychain:deepseek');
+    const listed = (await call('GET', '/api/runner/keys')).json;
+    assert.deepEqual(listed.keys.map((k) => k.name), ['deepseek']);
+    assert.ok(!JSON.stringify(listed).includes('sk-test-123'));
+
+    // Test connection with the keychain key: a real reply, labelled as a protocol check.
+    const tested = await owner('POST', '/api/runner/providers/test', { baseUrl, model: 'm', apiKeyRef: 'keychain:deepseek' });
+    assert.equal(tested.json.ok, true, JSON.stringify(tested.json));
+    assert.equal(tested.json.reply, 'pong');
+    assert.equal(tested.json.verification, 'protocol');
+    assert.equal(seen.at(-1), 'Bearer sk-test-123');
+    const blockedTest = await owner('POST', '/api/runner/providers/test', { baseUrl: 'https://api.z.ai/api/coding/paas/v4', model: 'glm-5.3' });
+    assert.equal(blockedTest.json.blocked, true);
+    assert.equal((await call('POST', '/api/runner/providers/test', { baseUrl, model: 'm' })).status, 403, 'agent token cannot use the owner keys');
+    assert.equal((await call('GET', '/api/runner/presets')).json.presets.some((p) => p.id === 'deepseek'), true);
+
+    // A BYO agent uses the keychain key at run time.
+    await owner('POST', '/api/runner/agents', { id: 'ds', provider: 'openai-compat', baseUrl, model: 'm', apiKeyRef: 'keychain:deepseek', contextMessages: 0 });
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@ds hello' });
+    assert.equal((await waitRun('ds')).status, 'done');
+    assert.equal(seen.at(-1), 'Bearer sk-test-123');
+
+    // agy without a declared Cloud/Enterprise login never starts, and the agent card says why.
+    await owner('POST', '/api/runner/agents', { id: 'agy1', provider: 'antigravity', command: [process.execPath, FAKE_AGY], contextMessages: 0 });
+    assert.match((await call('GET', '/api/runner/agents/agy1')).json.agent.state.terms.block, /consumer plans/);
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@agy1 hello' });
+    const agyRun = await waitRun('agy1');
+    assert.equal(agyRun.status, 'error');
+    assert.match(agyRun.error, /antigravity\.google\/docs\/faq/);
+    await owner('PATCH', '/api/runner/agents/agy1', { agyAccount: 'cloud-project' });
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@agy1 again' });
+    for (let i = 0; i < 60; i++) {
+      if ((await call('GET', '/api/runner/runs?agent=agy1')).json.runs.filter((r) => r.status === 'done').length) break;
+      await new Promise((res) => setTimeout(res, 100));
+    }
+    assert.equal((await call('GET', '/api/runner/runs?agent=agy1')).json.runs[0].status, 'done');
+
+    // Codex on a ChatGPT login: two agents mentioned together still run one after the other.
+    await owner('POST', '/api/runner/agents', { id: 'cxa', provider: 'codex', command: [process.execPath, FAKE_CODEX], hubTools: false, contextMessages: 0 });
+    await owner('POST', '/api/runner/agents', { id: 'cxb', provider: 'codex', command: [process.execPath, FAKE_CODEX], hubTools: false, contextMessages: 0 });
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@cxa @cxb SLOW please' });
+    const windows = [];
+    for (const id of ['cxa', 'cxb']) {
+      assert.equal((await waitRun(id)).status, 'done');
+      const body = (await call('GET', `/api/messages?channel=general&sender=${id}&limit=1&mark_read=false`)).json.messages[0].body;
+      const [, a, b] = /window=(\d+)-(\d+)/.exec(body);
+      windows.push([Number(a), Number(b)]);
+    }
+    windows.sort((x, y) => x[0] - y[0]);
+    assert.ok(windows[1][0] >= windows[0][1], `Codex turns overlapped: ${JSON.stringify(windows)}`);
+  } finally {
+    await cleanup();
     server.close();
   }
 });

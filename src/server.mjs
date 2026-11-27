@@ -375,6 +375,7 @@ export function createHubServer(options = {}) {
       maxHops: config.runners.maxHops,
       sessionFactory: options.runnerSessionFactory || null,
       env: options.runnerEnv || process.env,
+      keychain: options.runnerKeychain || undefined, // tests: an in-memory keychain
     });
     runtime.runner = runner;
   }

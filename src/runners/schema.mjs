@@ -201,6 +201,15 @@ export function normalizeAgentConfig(input = {}, existing = null) {
     throw new Error('baseUrl must be an http(s) URL');
   }
 
+  // A key in the OS keychain, by name only ("keychain:deepseek"); see src/runners/keychain.mjs.
+  const apiKeyRefRaw = String(merged.apiKeyRef ?? '').trim();
+  if (apiKeyRefRaw && !/^keychain:[a-z0-9][a-z0-9_.-]{0,63}$/.test(apiKeyRefRaw)) {
+    throw new Error('apiKeyRef must look like keychain:<name> (a-z, 0-9, ., - and _)');
+  }
+  const apiKeyRef = apiKeyRefRaw;
+  // agy: which Google account type its CLI is signed in with (Agent Hub cannot see it). Managed agy
+  // agents run only for cloud-project or enterprise; see src/runners/terms.mjs.
+  const agyAccount = providerId === 'antigravity' ? pickEnum(merged.agyAccount, ['', 'consumer', 'cloud-project', 'enterprise'], '', 'agyAccount') : '';
   const apiKeyEnv = String(merged.apiKeyEnv ?? '').trim();
   if (apiKeyEnv && !ENV_NAME_RE.test(apiKeyEnv)) throw new Error('apiKeyEnv must be an environment variable NAME (e.g. OPENROUTER_API_KEY), not the key itself');
 
@@ -269,6 +278,9 @@ export function normalizeAgentConfig(input = {}, existing = null) {
     approvalTimeoutSec: Math.max(30, Math.min(Number(merged.approvalTimeoutSec ?? 900) || 900, 86400)),
     baseUrl,
     apiKeyEnv,
+    apiKeyRef,
+    agyAccount,
+    preset: /^[a-z0-9-]{1,32}$/.test(String(merged.preset || '')) ? String(merged.preset) : '',
     env,
     enabled: merged.enabled !== false,
   };

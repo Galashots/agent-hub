@@ -484,7 +484,167 @@ function updateAgentsBadge() {
 
 async function loadProviders(refresh = false) {
   rs.info = await api(`/api/runner/providers${refresh ? '?refresh=true' : ''}`);
+  try {
+    rs.presets = await api('/api/runner/presets');
+  } catch {
+    rs.presets = { presets: [], terms: {} };
+  }
   return rs.info;
+}
+
+// ---------- Accounts & terms, and the BYO model panel ----------
+
+function renderTermsBox(pid, cfg = {}) {
+  const t = rs.presets?.terms?.[pid];
+  if (!t) {
+    $('acTermsBox').innerHTML = '';
+    return;
+  }
+  const lines = [`<span class="terms-ok">${escHtml(t.signIn)}</span>`];
+  const agent = rs.agents.find((a) => a.config.id === rs.editingId);
+  const block = agent?.state?.terms?.block || (pid === 'antigravity' && !['cloud-project', 'enterprise'].includes($('acAgyAccount').value) ? t.forbidden[0] : '');
+  if (block) lines.push(`<span class="terms-block">Will not start: ${escHtml(block)}</span>`);
+  for (const w of t.warnings || []) lines.push(`<span class="terms-warn">${escHtml(w)}</span>`);
+  const linkLabel = (u) => {
+    const x = new URL(u);
+    const tail = x.pathname.split('/').filter(Boolean).pop() || '';
+    return `${x.host}${tail ? `/…/${tail}` : ''}`;
+  };
+  if (t.sources?.length) lines.push(`<span>Terms: ${t.sources.map((u) => `<a href="${escHtml(u)}" target="_blank" rel="noopener noreferrer">${escHtml(linkLabel(u))}</a>`).join(' · ')}</span>`);
+  $('acTermsBox').innerHTML = lines.join('');
+}
+
+function presetFor(id) {
+  return (rs.presets?.presets || []).find((p) => p.id === id) || null;
+}
+
+function renderPresetTiles(selected) {
+  const tiles = (rs.presets?.presets || [])
+    .map((p) => `<button type="button" class="preset-tile" data-preset="${escHtml(p.id)}" aria-pressed="${p.id === selected}">${escHtml(p.label)}${p.group === 'local' ? '<span class="mono-meta">no key</span>' : ''}</button>`)
+    .join('');
+  $('acPresetTiles').innerHTML = `${tiles}<button type="button" class="preset-tile" data-preset="" aria-pressed="${!selected}">Custom</button>`;
+}
+
+function applyPreset(id, cfg = {}) {
+  const p = presetFor(id);
+  renderPresetTiles(id);
+  const urls = p ? [{ label: p.label, baseUrl: p.baseUrl }, ...(p.altBaseUrls || [])] : [];
+  const current = cfg.baseUrl || p?.baseUrl || $('acBaseUrl').value;
+  const opts = urls.map((u) => `<option value="${escHtml(u.baseUrl)}">${escHtml(u.label)} · ${escHtml(u.baseUrl)}</option>`);
+  if (current && !urls.some((u) => u.baseUrl === current)) opts.push(`<option value="${escHtml(current)}">${escHtml(current)}</option>`);
+  opts.push('<option value="__custom">Other URL…</option>');
+  $('acBaseAlt').innerHTML = opts.join('');
+  $('acBaseAlt').value = current || '__custom';
+  $('acBaseUrl').value = current || '';
+  $('acBaseUrlWrap').classList.toggle('hidden', $('acBaseAlt').value !== '__custom' && Boolean(p));
+  $('acModelList').innerHTML = (p?.models || []).map((m) => `<option value="${escHtml(m)}"></option>`).join('');
+  if (!cfg.model && p?.models?.length && !$('acModel').value) $('acModel').value = p.models[0];
+  $('acPresetNote').textContent = [p?.note, p ? `Models checked ${rs.presets.checked}; Detect models asks the server for its current list.` : 'Any OpenAI-compatible endpoint: base URL ending in /v1 (or the provider\'s equivalent).'].filter(Boolean).join(' ');
+  const keyMode = cfg.apiKeyRef ? 'keychain' : cfg.apiKeyEnv ? 'env' : p?.group === 'local' ? 'none' : 'keychain';
+  $('acKeyMode').value = keyMode;
+  $('acKeyName').value = cfg.apiKeyRef ? cfg.apiKeyRef.slice(9) : p?.id || '';
+  if (!cfg.apiKeyEnv && p?.keyEnv) $('acKeyEnv').placeholder = p.keyEnv;
+  rs.preset = id || '';
+  syncKeyMode();
+}
+
+function syncKeyMode() {
+  const mode = $('acKeyMode').value;
+  $('acKeychainRow').classList.toggle('hidden', mode !== 'keychain');
+  $('acKeyEnvWrap').classList.toggle('hidden', mode !== 'env');
+  const known = (rs.keys || []).some((k) => k.name === $('acKeyName').value.trim());
+  $('acKeyHint').textContent =
+    mode === 'keychain'
+      ? known
+        ? `Key "${$('acKeyName').value.trim()}" is saved in ${rs.presets?.keyStore || 'the keychain'}. Paste a new one to replace it.`
+        : `Paste the key and press Save key. It goes to ${rs.presets?.keyStore || 'the OS keychain'} and is never shown again.`
+      : mode === 'env'
+        ? 'Name of an environment variable set before Agent Hub starts.'
+        : 'Local servers usually need no key.';
+}
+
+async function loadKeys() {
+  try {
+    rs.keys = (await api('/api/runner/keys')).keys || [];
+  } catch {
+    rs.keys = [];
+  }
+}
+
+function byoKeyFields() {
+  const mode = $('acKeyMode').value;
+  if (mode === 'keychain') return { apiKeyRef: `keychain:${$('acKeyName').value.trim()}`, apiKeyEnv: '' };
+  if (mode === 'env') return { apiKeyEnv: $('acKeyEnv').value.trim(), apiKeyRef: '' };
+  return { apiKeyEnv: '', apiKeyRef: '' };
+}
+
+function bindByo() {
+  $('acPresetTiles').addEventListener('click', (e) => {
+    const t = e.target.closest('[data-preset]');
+    if (!t) return;
+    $('acModel').value = '';
+    applyPreset(t.dataset.preset, {});
+  });
+  $('acBaseAlt').addEventListener('change', () => {
+    const v = $('acBaseAlt').value;
+    $('acBaseUrlWrap').classList.toggle('hidden', v !== '__custom');
+    if (v !== '__custom') $('acBaseUrl').value = v;
+    else $('acBaseUrl').focus();
+  });
+  $('acKeyMode').addEventListener('change', syncKeyMode);
+  $('acKeyName').addEventListener('input', syncKeyMode);
+  $('acAgyAccount').addEventListener('change', () => renderTermsBox($('acProvider').value));
+  $('acSaveKey').addEventListener('click', async () => {
+    const name = $('acKeyName').value.trim();
+    const value = $('acKeyValue').value;
+    if (!name || !value) {
+      $('acKeyHint').textContent = 'Give the key a name and paste the key.';
+      return;
+    }
+    try {
+      await api(`/api/runner/keys/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify({ value, provider: rs.preset || 'custom' }) });
+      $('acKeyValue').value = '';
+      await loadKeys();
+      syncKeyMode();
+      showToast(`Key "${name}" saved to ${rs.presets?.keyStore || 'the keychain'}`, 'success');
+    } catch (err) {
+      $('acKeyHint').textContent = err.message;
+    }
+  });
+  const probe = async (kind) => {
+    const out = $('acTestResult');
+    out.className = 'test-result';
+    out.textContent = kind === 'test' ? 'Testing…' : 'Asking for models…';
+    try {
+      const body = { baseUrl: $('acBaseUrl').value.trim(), model: $('acModel').value.trim(), ...byoKeyFields() };
+      if (!body.apiKeyRef) delete body.apiKeyRef;
+      if (!body.apiKeyEnv) delete body.apiKeyEnv;
+      const r = await api(`/api/runner/providers/${kind === 'test' ? 'test' : 'models'}`, { method: 'POST', body: JSON.stringify(body) });
+      if (kind === 'models') {
+        if (r.models?.length) {
+          $('acModelList').innerHTML = r.models.map((m) => `<option value="${escHtml(m)}"></option>`).join('');
+          out.className = 'test-result ok';
+          out.textContent = `${r.models.length} models found: pick one in Model.`;
+        } else {
+          out.className = 'test-result bad';
+          out.textContent = `No model list: ${r.error || 'empty'}. Type the model id.`;
+        }
+        return;
+      }
+      if (r.ok) {
+        out.className = 'test-result ok';
+        out.textContent = `Connected: the model replied "${r.reply}" in ${r.ms} ms (chat only).`;
+      } else {
+        out.className = 'test-result bad';
+        out.textContent = `${r.blocked ? 'Not allowed' : 'Failed'}: ${r.error}`;
+      }
+    } catch (err) {
+      out.className = 'test-result bad';
+      out.textContent = err.message;
+    }
+  };
+  $('acTestConn').addEventListener('click', () => probe('test'));
+  $('acDetectModels').addEventListener('click', () => probe('models'));
 }
 
 function provider(id) {
@@ -499,6 +659,7 @@ async function openAgentsDialog(agentId = null) {
       $('providerStrip').innerHTML = '<span class="mono-meta">Detecting installed AI tools…</span>';
       await loadProviders();
     }
+    await loadKeys();
     renderProviderStrip();
     renderManagedList();
     const existing = agentId ? rs.agents.find((a) => a.config.id === agentId) : rs.agents[0];
@@ -514,7 +675,7 @@ function renderProviderStrip() {
       const d = p.detected || {};
       const state = !p.command ? 'byo' : d.found ? 'found' : 'missing';
       const ver = d.version ? ` ${d.version.replace(/\(.*\)/, '').trim()}` : '';
-      const label = state === 'byo' ? 'any endpoint' : state === 'found' ? `found${ver}` : 'not installed';
+      const label = state === 'byo' ? 'DeepSeek, Qwen, Kimi, GLM, OpenRouter, Gemini, local…' : state === 'found' ? `found${ver}` : 'not installed';
       return `<button type="button" class="provider-chip provider-${state}" data-quick-provider="${escHtml(p.id)}" ${state === 'missing' ? 'disabled' : ''} title="${escHtml(p.notes)}">
         <span class="provider-name">${escHtml(p.label)}</span>
         <span class="mono-meta">${escHtml(label)}${p.status === 'experimental' ? ' · experimental' : ''}</span>
@@ -540,6 +701,7 @@ function renderManagedList() {
           <span class="managed-row-title">@${escHtml(c.id)} <span class="mono-meta">role @${escHtml(c.role)} · ${escHtml(provider(c.provider)?.label || c.provider)}</span></span>
           <span class="mono-meta">${escHtml(c.model || 'default')}${c.effort ? ` · ${escHtml(c.effort)}` : ''} · ${escHtml(MODE_LABELS[c.approvalMode] || c.approvalMode)}${yoloLeft(c)}${s.queue ? ` · ${s.queue} queued` : ''}</span>
         </span>
+        ${s.terms?.block ? '<span class="terms-flag" title="Blocked by the provider\'s terms; open to see why">blocked</span>' : ''}
         <span class="tag-pill">${escHtml(s.status === 'awaiting_approval' ? 'approval' : s.status)}</span>
       </button>`;
     })
@@ -607,6 +769,14 @@ function applyProviderToForm(pid, cfg = {}) {
   $('acKeyEnvWrap').classList.toggle('hidden', !(isByo || isClaude));
   $('acBaseUrl').placeholder = isByo ? 'https://openrouter.ai/api/v1' : 'Optional: Anthropic-compatible gateway';
   $('acKeyEnv').placeholder = isByo ? 'OPENROUTER_API_KEY' : 'Optional: env var holding the key';
+  // BYO models: endpoint and key move into the Model provider panel; Claude keeps them under Advanced.
+  $('acByoBox').classList.toggle('hidden', !isByo);
+  const home = isByo ? $('acByoFields') : $('acAdvancedGrid');
+  home.append($('acBaseUrlWrap'), $('acKeyEnvWrap'));
+  if (isByo) applyPreset(cfg.preset ?? rs.preset ?? 'deepseek', cfg);
+  $('acAgyAccountWrap').classList.toggle('hidden', pid !== 'antigravity');
+  if (pid === 'antigravity') $('acAgyAccount').value = cfg.agyAccount || '';
+  renderTermsBox(pid, cfg);
   updateYoloVisibility(cfg.approvalMode);
 }
 
@@ -700,6 +870,8 @@ function readForm() {
     baseUrl: $('acBaseUrl').value.trim(),
     apiKeyEnv: $('acKeyEnv').value.trim(),
   };
+  if (pid === 'openai-compat') Object.assign(body, byoKeyFields(), { preset: rs.preset || '' });
+  if (pid === 'antigravity') body.agyAccount = $('acAgyAccount').value;
   if (pid === 'claude') body.autocompact = $('acAutocompact').value ? Number($('acAutocompact').value) : null;
   if (!rs.editingId && $('acReclaim').checked) body.reclaim = true;
   if ($('acYoloConfirm').checked) {
@@ -761,9 +933,13 @@ async function loadMemory(id) {
 
 function bindDialog() {
   bindRecentFolders();
+  bindByo();
   $('closeAgentsBtn').addEventListener('click', () => $('agentsDialog').close());
   $('agentConfigForm').addEventListener('submit', saveForm);
-  $('acProvider').addEventListener('change', () => applyProviderToForm($('acProvider').value, {}));
+  $('acProvider').addEventListener('change', () => {
+    $('acModel').value = ''; // a model id belongs to one tool
+    applyProviderToForm($('acProvider').value, {});
+  });
   const debouncedCheck = () => {
     clearTimeout(handleTimer);
     handleTimer = setTimeout(checkHandleField, 250);

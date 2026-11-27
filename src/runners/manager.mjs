@@ -14,13 +14,17 @@ import { nowIso } from '../config.mjs';
 import { ClaudeSession } from './adapters/claude.mjs';
 import { OpenAICompatSession } from './adapters/openai-compat.mjs';
 import { PerTurnSession } from './adapters/per-turn.mjs';
-import { buildChildEnv, resolveAgentCommand, resolveCommand } from './env.mjs';
+import { buildChildEnv, killTree, resolveAgentCommand, resolveCommand } from './env.mjs';
 import { handleStatus, newInstanceUid, parseRoleMentions, suggestHandle } from './identity.mjs';
 import { protectedReason } from './protected.mjs';
 import { eligibleRecentFolders } from './recent-folders.mjs';
 import { PROVIDERS, describeProviders, normalizeAgentConfig, redactSecrets } from './schema.mjs';
 import { RunnerStore } from './store.mjs';
 import { homeOf, planUserMcp } from './user-mcp.mjs';
+import { KEY_NAME_RE, Keychain } from './keychain.mjs';
+import { MODEL_PRESETS, PRESETS_CHECKED, BLOCKED_ENDPOINTS, blockedEndpoint, blockedKeyKind } from './presets.mjs';
+import { PROVIDER_TERMS, TERMS_CHECKED, checkTerms, looksLikeClaudeOAuth } from './terms.mjs';
+import { listModels, testConnection } from './adapters/openai-compat.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MCP_STDIO_PATH = path.resolve(__dirname, '..', '..', 'mcp-stdio.mjs');
@@ -58,6 +62,11 @@ export class RunnerManager {
     this.sessionFactory = options.sessionFactory || null;
     this.baseEnv = options.env || process.env;
     this.store = new RunnerStore(this.db);
+    // BYO API keys live in the OS keychain (tests pass an in-memory one).
+    this.keychain = options.keychain || new Keychain();
+    // Codex on a ChatGPT login runs one turn at a time (OpenAI: one saved login, no concurrent jobs).
+    // Unknown counts as ChatGPT until `codex login status` says otherwise.
+    this.codexLogin = { kind: 'unknown', at: 0, checking: false };
     this.agents = new Map(); // id -> { config, session, sessionKey, queue, current, recentRuns, logs }
     this.live = new Map(); // run_id -> live view
     this.pendingApprovals = new Map(); // approval id -> { agentId, requestId, timer }
@@ -158,6 +167,8 @@ export class RunnerManager {
         recent_logs: st.logs.slice(-8),
         // Harness inventory from the provider's own startup report (Claude: init event), null until first run.
         harness: st.inventory,
+        // Accounts & terms: a block (the agent will not start) or warnings, from src/runners/terms.mjs.
+        terms: checkTerms(st.config),
         // Which of the user's own MCP servers this agent loads and which are switched off (set at session start).
         // Names only: the raw entries (agyKeep) can hold the user's own tokens in env or args.
         mcp: st.mcpPlan
@@ -219,6 +230,38 @@ export class RunnerManager {
     this.#syncAgentRow(config, 'online');
     this.#broadcastAgents();
     return { ...this.#agentView(this.agents.get(config.id)), warning };
+  }
+
+  /** Serialize Codex turns unless the CLI reports an API-key login. */
+  #codexSerial() {
+    if (Date.now() - this.codexLogin.at > 10 * 60_000) this.#refreshCodexLogin();
+    return this.codexLogin.kind !== 'api-key';
+  }
+
+  #refreshCodexLogin() {
+    if (this.codexLogin.checking) return;
+    const any = [...this.agents.values()].find((o) => o.config.provider === 'codex');
+    const cmd = any ? resolveAgentCommand(any.config, PROVIDERS.codex.command, { env: this.baseEnv }) : null;
+    if (!cmd) return;
+    this.codexLogin.checking = true;
+    // `codex login status` is the CLI's own report ("Logged in using ChatGPT" / "using an API key");
+    // Agent Hub never opens the login file Codex keeps.
+    const child = spawn(cmd.file, [...cmd.prefixArgs, 'login', 'status'], { env: buildChildEnv({}, this.baseEnv), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    child.stdout.on('data', (d) => (out += d));
+    child.stderr.on('data', (d) => (out += d));
+    const done = () => {
+      this.codexLogin = { kind: /api key/i.test(out) ? 'api-key' : /chatgpt/i.test(out) ? 'chatgpt' : 'unknown', at: Date.now(), checking: false };
+    };
+    child.on('error', done);
+    child.on('close', done);
+    setTimeout(() => killTree(child), 15000).unref?.();
+  }
+
+  #kickCodex(except) {
+    for (const o of this.agents.values()) {
+      if (o !== except && o.config.provider === 'codex' && !o.current && o.queue.length) setImmediate(() => this.#runNext(o));
+    }
   }
 
   /** A channel was renamed: agents that listened in it now listen in the new name. */
@@ -511,16 +554,32 @@ export class RunnerManager {
     return session;
   }
 
+  /** The key an agent uses: its env var, or its keychain entry. Never logged or returned. */
+  #resolveKey(c) {
+    if (c.apiKeyEnv) return this.baseEnv[c.apiKeyEnv] || '';
+    if (c.apiKeyRef) return this.keychain.get(c.apiKeyRef.slice('keychain:'.length)) || '';
+    return '';
+  }
+
+  #requireKey(c) {
+    const key = this.#resolveKey(c);
+    if (key) return key;
+    if (c.apiKeyEnv) throw new Error(`environment variable ${c.apiKeyEnv} is not set`);
+    throw new Error(`key '${c.apiKeyRef.slice('keychain:'.length)}' was not found in ${this.keychain.storeName}; add it again in Agents → Add model`);
+  }
+
   #createSession(c, { resumeId, systemPrompt, st = null }) {
+    // Accounts & terms first: what a provider forbids never starts (src/runners/terms.mjs).
+    const terms = checkTerms(c, { resolveKey: () => this.#resolveKey(c) });
+    if (st) st.terms = terms;
+    if (terms.block) throw new Error(terms.block);
     const dataDir = this.config.dataDir;
     const extraEnv = { ...(c.env || {}) };
     if (c.provider === 'claude') {
-      // BYO Anthropic-compatible endpoint (e.g. a gateway or proxy). The key comes from the named env var.
+      // BYO Anthropic-compatible endpoint (e.g. a gateway or proxy). The key comes from the named env var
+      // or the keychain; a Claude plan login needs neither (the CLI signs itself in).
       if (c.baseUrl) extraEnv.ANTHROPIC_BASE_URL = c.baseUrl;
-      if (c.apiKeyEnv) {
-        if (!this.baseEnv[c.apiKeyEnv]) throw new Error(`environment variable ${c.apiKeyEnv} is not set`);
-        extraEnv.ANTHROPIC_API_KEY = this.baseEnv[c.apiKeyEnv];
-      }
+      if (c.apiKeyEnv || c.apiKeyRef) extraEnv.ANTHROPIC_API_KEY = this.#requireKey(c);
     }
     let mcpConfigFile = null;
     // This hub's MCP server, bound to the managed agent's own id. No secrets: mcp-stdio reads the hub
@@ -583,7 +642,7 @@ export class RunnerManager {
       if (s) return s;
     }
     if (c.provider === 'openai-compat') {
-      return new OpenAICompatSession({ config: c, env, systemPrompt });
+      return new OpenAICompatSession({ config: c, env, systemPrompt, apiKey: c.apiKeyEnv || c.apiKeyRef ? this.#requireKey(c) : '' });
     }
     const command = resolveAgentCommand(c, PROVIDERS[c.provider].command, { env });
     if (!command) {
@@ -661,6 +720,9 @@ export class RunnerManager {
 
   #runNext(st) {
     if (this.closed || st.deleted || st.current || !st.queue.length) return;
+    if (st.config.provider === 'codex' && this.#codexSerial() && [...this.agents.values()].some((o) => o !== st && o.config.provider === 'codex' && o.current)) {
+      return; // started when the running Codex turn ends (see #kickCodex)
+    }
     const { msg, hop, run } = st.queue.shift();
     if (this.db.getChannel(msg.channel)?.archived) {
       this.store.updateRun(run.id, { status: 'not_started', error: `#${msg.channel} was archived before this run started`, ended_at: nowIso() });
@@ -894,6 +956,7 @@ export class RunnerManager {
     this.#broadcast('run_finished', { run_id: ctx.run_id, agent: c.id, status, message_seq: posted?.seq ?? null });
     this.#broadcastAgents();
     setImmediate(() => this.#runNext(st));
+    if (c.provider === 'codex') this.#kickCodex(st);
   }
 
   // ---------------- HTTP (/api/runner/*) ----------------
@@ -922,6 +985,53 @@ export class RunnerManager {
         const { folders } = await readJsonBody(req);
         if (!Array.isArray(folders) || folders.length > 8) throw new RunnerHttpError(400, 'expected up to eight folder paths');
         return sendJson(res, 200, { folders: await eligibleRecentFolders(folders, this.config.runners.protectedFolders) }), true;
+      }
+      if (m === 'GET' && p === '/api/runner/presets') {
+        return sendJson(res, 200, { presets: MODEL_PRESETS, checked: PRESETS_CHECKED, blocked: BLOCKED_ENDPOINTS.map((b) => ({ pattern: String(b.re), why: b.why, source: b.source })), terms: PROVIDER_TERMS, termsChecked: TERMS_CHECKED, keyStore: this.keychain.storeName }), true;
+      }
+      if (m === 'GET' && p === '/api/runner/keys') {
+        return sendJson(res, 200, { keys: this.store.listKeys(), store: this.keychain.storeName }), true;
+      }
+      const keyMatch = /^\/api\/runner\/keys\/([^/]+)$/.exec(p);
+      if (keyMatch && (m === 'PUT' || m === 'DELETE')) {
+        // (owner-only: enforced by the gate at the top of handleHttp)
+        const name = decodeURIComponent(keyMatch[1]);
+        if (!KEY_NAME_RE.test(name)) throw new RunnerHttpError(400, 'key names use a-z, 0-9, ., - and _ (up to 64)');
+        if (m === 'DELETE') {
+          const removed = this.keychain.delete(name);
+          this.store.forgetKey(name);
+          return sendJson(res, 200, { ok: true, removed }), true;
+        }
+        const body = await readJsonBody(req);
+        const value = String(body.value ?? '');
+        if (looksLikeClaudeOAuth(value)) throw new RunnerHttpError(400, 'That is a Claude subscription (OAuth) token. Anthropic allows it only inside Claude Code itself; use a Console API key.');
+        const kind = blockedKeyKind(value);
+        if (kind) throw new RunnerHttpError(400, `That is ${kind}.`);
+        try {
+          this.keychain.set(name, value);
+        } catch (err) {
+          throw new RunnerHttpError(400, err.message);
+        }
+        this.store.recordKey(name, { provider: body.provider || '', label: body.label || '' });
+        // The value is never echoed back.
+        return sendJson(res, 200, { ok: true, key: { name, ref: `keychain:${name}`, store: this.keychain.storeName } }), true;
+      }
+      if (m === 'POST' && (p === '/api/runner/providers/test' || p === '/api/runner/providers/models')) {
+        const body = await readJsonBody(req);
+        const baseUrl = String(body.baseUrl || '').trim();
+        if (!/^https?:\/\/[^\s]+$/i.test(baseUrl)) throw new RunnerHttpError(400, 'baseUrl (http/https) is required');
+        const blocked = blockedEndpoint(baseUrl);
+        if (blocked) return sendJson(res, 200, { ok: false, blocked: true, error: `${blocked.why} (${blocked.source})` }), true;
+        let apiKey = '';
+        if (body.apiKeyEnv) apiKey = this.baseEnv[String(body.apiKeyEnv)] || '';
+        else if (body.apiKeyRef && /^keychain:/.test(String(body.apiKeyRef))) apiKey = this.keychain.get(String(body.apiKeyRef).slice(9)) || '';
+        if ((body.apiKeyEnv || body.apiKeyRef) && !apiKey) return sendJson(res, 200, { ok: false, error: 'the key is not set (env var empty or keychain entry missing)' }), true;
+        if (looksLikeClaudeOAuth(apiKey) || blockedKeyKind(apiKey)) return sendJson(res, 200, { ok: false, blocked: true, error: 'this key type may not be used from Agent Hub (see Accounts & terms)' }), true;
+        if (p.endsWith('/models')) return sendJson(res, 200, await listModels({ baseUrl, apiKey })), true;
+        const model = String(body.model || '').trim();
+        if (!model) throw new RunnerHttpError(400, 'model is required');
+        // "protocol": our adapter against this endpoint with this key. Not a claim that a vendor is verified.
+        return sendJson(res, 200, { ...(await testConnection({ baseUrl, model, apiKey })), verification: 'protocol' }), true;
       }
       if (m === 'GET' && p === '/api/runner/providers') {
         return sendJson(res, 200, await this.describeProviders({ refresh: urlObj.searchParams.get('refresh') === 'true' })), true;

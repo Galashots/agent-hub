@@ -707,7 +707,8 @@ function connectSSE() {
     if (state.channel === d.name) {
       state.channel = 'general';
       loadMessages();
-      showToast(`#${d.name} was deleted`, 'info');
+      // The owner who deleted it gets their own toast from the dialog.
+      if (!(chDlg.mode === 'delete' && chDlg.name === d.name)) showToast(`#${d.name} was deleted`, 'info');
     }
   });
 

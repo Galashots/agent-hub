@@ -638,6 +638,53 @@
             </div>
           </div>
 
+          <div id="acTermsBox" class="terms-box" aria-live="polite"></div>
+          <label class="field-label hidden" id="acAgyAccountWrap">
+            <span>How is agy signed in?</span>
+            <select id="acAgyAccount" class="field-select">
+              <option value="">Choose…</option>
+              <option value="cloud-project">My own Google Cloud project (Pay As You Go)</option>
+              <option value="enterprise">A Gemini Enterprise license</option>
+              <option value="consumer">A personal plan (free, Google AI Pro or Ultra): not allowed here</option>
+            </select>
+          </label>
+
+          <div id="acByoBox" class="byo-box hidden">
+            <div class="byo-head">
+              <span class="field-label-text">Model provider</span>
+              <span class="tag-pill chat-only-pill" title="API models answer in the room. They have no file or shell tools; use a CLI agent for tool work.">Chat only</span>
+            </div>
+            <div id="acPresetTiles" class="preset-tiles" role="group" aria-label="Model presets"></div>
+            <p id="acPresetNote" class="field-hint"></p>
+            <div class="form-grid two-col" id="acByoFields">
+              <label class="field-label">
+                <span>Endpoint</span>
+                <select id="acBaseAlt" class="field-select"></select>
+              </label>
+              <div class="field-label">
+                <span>API key</span>
+                <div class="key-row">
+                  <select id="acKeyMode" class="field-select compact" aria-label="Where the key comes from">
+                    <option value="keychain">Saved in this computer's keychain</option>
+                    <option value="env">From an environment variable</option>
+                    <option value="none">No key (local server)</option>
+                  </select>
+                </div>
+                <div class="key-row" id="acKeychainRow">
+                  <input id="acKeyValue" class="field-input mono-input" type="password" autocomplete="off" placeholder="Paste key (never shown again)" />
+                  <input id="acKeyName" class="field-input mono-input compact" type="text" maxlength="64" placeholder="key name" aria-label="Key name in the keychain" />
+                  <button type="button" id="acSaveKey" class="btn-secondary btn-xs">Save key</button>
+                </div>
+                <span id="acKeyHint" class="field-hint mono-meta" aria-live="polite"></span>
+              </div>
+            </div>
+            <div class="byo-actions">
+              <button type="button" id="acDetectModels" class="btn-secondary btn-xs">Detect models</button>
+              <button type="button" id="acTestConn" class="btn-secondary btn-xs">Test connection</button>
+              <span id="acTestResult" class="test-result" aria-live="polite"></span>
+            </div>
+          </div>
+
           <fieldset class="approval-fieldset">
             <legend>How much freedom?</legend>
             <div id="acApprovalModes" class="approval-modes" role="radiogroup" aria-label="Approval mode"></div>
@@ -669,7 +716,7 @@
 
           <details class="advanced-drawer" id="acAdvanced">
             <summary>Advanced settings (role, speed, context, channels, endpoint, tools)</summary>
-            <div class="form-grid two-col">
+            <div class="form-grid two-col" id="acAdvancedGrid">
               <label class="field-label">
                 <span>Role (@role → one instance, @role* → all)</span>
                 <input id="acRole" class="field-input mono-input" type="text" maxlength="32" placeholder="claude" />
