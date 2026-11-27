@@ -553,11 +553,15 @@
 
         <form id="agentConfigForm" class="agent-config-form" autocomplete="off">
           <div class="form-grid two-col">
-            <label class="field-label">
-              <span>Handle (@exact, unique, never reused)</span>
+            <div class="field-label">
+              <label for="acId">Handle (@exact, unique, never reused)</label>
               <input id="acId" class="field-input mono-input" type="text" required maxlength="32" placeholder="claude-1" />
               <span id="acIdHint" class="field-hint mono-meta" aria-live="polite"></span>
-            </label>
+              <span class="check-row hidden" id="acReclaimWrap">
+                <input id="acReclaim" type="checkbox" />
+                <label for="acReclaim">Reuse this name with a fresh identity (the old agent's notes and session are not carried over)</label>
+              </span>
+            </div>
             <label class="field-label">
               <span>Role (@role → one instance, @role* → all)</span>
               <input id="acRole" class="field-input mono-input" type="text" maxlength="32" placeholder="claude" />

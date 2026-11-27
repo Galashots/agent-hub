@@ -75,7 +75,8 @@ export function parseRoleMentions(text, roles) {
   const all = new Set();
   if (!text || !roles.size) return { one, all };
   const stripped = String(text).replace(/```[\s\S]*?```/g, ' ').replace(/`[^`\n]+`/g, ' ');
-  const re = /(?:^|[^a-zA-Z0-9_.-])@([a-zA-Z][a-zA-Z0-9_-]{0,31})(\*)?(?![a-zA-Z0-9_-])/g;
+  // `(?![…#])`: a qualified @role#instance is resolved by extractMentions, never as a bare role.
+  const re = /(?:^|[^a-zA-Z0-9_.-])@([a-zA-Z][a-zA-Z0-9_-]{0,31})(\*)?(?![a-zA-Z0-9_#-])/g;
   let m;
   while ((m = re.exec(stripped)) !== null) {
     const name = m[1].toLowerCase();

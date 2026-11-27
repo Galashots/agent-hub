@@ -15,6 +15,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
+import { killTree } from '../env.mjs';
 import { claudeProtectedDenyRules } from '../protected.mjs';
 import { summarizeToolInput } from './summaries.mjs';
 
@@ -138,7 +139,13 @@ export class ClaudeSession extends EventEmitter {
       this.emit('log', { stream: 'spawn', text: err.message });
       this.#onExit(null, null, err.message);
     });
-    child.on('exit', (code, signal) => this.#onExit(code, signal));
+    // 'close' fires once stdout has drained, so a final `result` line is never lost. If a grandchild keeps
+    // the pipe open after the CLI exited, fall back to the exit event shortly after.
+    child.on('close', (code, signal) => this.#onExit(code, signal));
+    child.on('exit', (code, signal) => {
+      const t = setTimeout(() => this.#onExit(code, signal), 2000);
+      t.unref?.();
+    });
   }
 
   sendTurn(text) {
@@ -187,20 +194,14 @@ export class ClaudeSession extends EventEmitter {
   stop() {
     if (!this.child || this.exited) return Promise.resolve();
     const c = this.child;
-    const exited = new Promise((resolve) => c.once('exit', resolve));
+    const exited = new Promise((resolve) => c.once('close', resolve));
     try {
       c.stdin.end();
     } catch {
       /* ignore */
     }
     const t = setTimeout(() => {
-      if (!this.exited) {
-        try {
-          c.kill();
-        } catch {
-          /* ignore */
-        }
-      }
+      if (!this.exited) killTree(c); // the CLI and every tool process it started
     }, 1500);
     t.unref?.();
     return Promise.race([exited, new Promise((r) => setTimeout(r, 4000).unref?.())]).finally(() => clearTimeout(t));

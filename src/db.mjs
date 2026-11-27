@@ -606,8 +606,8 @@ export class HubDB {
       this.touchAgent(from, 'online', client);
     }
 
-    const knownAgents = this.db.prepare('SELECT id FROM agents').all();
-    const { mentions, mentionAll } = extractMentions(`${subject}\n${text}`, to, {
+    const knownAgents = this.db.prepare('SELECT id, metadata_json FROM agents').all();
+    const { mentions, mentionAll, unresolved } = extractMentions(`${subject}\n${text}`, to, {
       aliases: this.aliases,
       knownAgents,
       defaultHuman: this.defaultHuman,
@@ -623,6 +623,8 @@ export class HubDB {
 
     const metaObj = { ...meta };
     if (mentionAll) metaObj.mention_all = true;
+    // Qualified @role#instance forms that matched nobody: delivered to no one, surfaced to the sender.
+    if (unresolved && unresolved.length) metaObj.unresolved_mentions = unresolved;
 
     const info = this.db.prepare(`
       INSERT INTO messages (id, channel, sender, to_agents_json, mentions_json, reply_to, kind, subject, body, files_json, meta_json, created_at)

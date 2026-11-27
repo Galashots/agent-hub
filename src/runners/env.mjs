@@ -1,6 +1,36 @@
 // Child-process environment and command resolution for managed agents.
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+
+/**
+ * Kill a child and everything it started. On Windows, `child.kill()` ends only the one process (and
+ * libuv lets grandchildren break away), so use `taskkill /T /F` for the tree. Errors are ignored
+ * (the process may already be gone).
+ */
+export function killTree(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === 'win32' && child.pid) {
+    try {
+      const k = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      k.on('error', () => {
+        try {
+          child.kill();
+        } catch {
+          /* ignore */
+        }
+      });
+      return;
+    } catch {
+      /* fall through */
+    }
+  }
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    /* ignore */
+  }
+}
 
 // When Agent Hub itself is launched from inside a Claude Code / Agent SDK host session, that host's
 // session variables leak into every child. A nested `claude` then tries to use the host's auth bridge

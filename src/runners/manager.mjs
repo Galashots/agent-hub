@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { nowIso } from '../config.mjs';
 import { ClaudeSession } from './adapters/claude.mjs';
 import { OpenAICompatSession } from './adapters/openai-compat.mjs';
-import { PerTurnSession, codexUserMcpServers } from './adapters/per-turn.mjs';
+import { PerTurnSession, codexUnisolatableServers, codexUserMcpServers } from './adapters/per-turn.mjs';
 import { buildChildEnv, resolveAgentCommand, resolveCommand } from './env.mjs';
 import { handleStatus, newInstanceUid, parseRoleMentions, suggestHandle } from './identity.mjs';
 import { protectedReason } from './protected.mjs';
@@ -226,8 +226,14 @@ export class RunnerManager {
   deleteAgent(id) {
     const st = this.agents.get(id);
     if (!st) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
-    if (st.current) this.interrupt(id);
+    st.deleted = true;
+    for (const item of st.queue) this.store.updateRun(item.run.id, { status: 'cancelled', ended_at: nowIso() });
     st.queue = [];
+    if (st.current) {
+      const ctx = st.current;
+      st.current = null;
+      this.#closeOutRun(st, ctx, 'agent deleted mid-run; check its work');
+    }
     st.session?.stop();
     this.agents.delete(id);
     // Provider session goes; private notes and runs stay attached to the retired uid (history/provenance)
@@ -320,6 +326,11 @@ export class RunnerManager {
     if (this.closed || !msg || msg.deleted_at) return;
     // System messages (including our own notices) never start agents: that would loop.
     if (msg.sender === 'system' || msg.meta?.managed_notice) return;
+    const unresolved = Array.isArray(msg.meta?.unresolved_mentions) ? msg.meta.unresolved_mentions : [];
+    if (unresolved.length) {
+      const list = unresolved.map((u) => `\`${u}\``).join(', ');
+      this.#notice(msg, `${list} did not match any agent with that role, so it was not delivered. Use the exact handle (for example \`codex-2\`) or \`role#handle\` of an existing instance.`, 'unresolved');
+    }
     const msgHop = Number(msg.meta?.hop || 0);
     const senderState = this.agents.get(msg.sender);
     // A managed agent that posts via its hub MCP tools mid-run inherits its run's hop count.
@@ -442,6 +453,12 @@ export class RunnerManager {
     session.on('exit', () => {
       if (st.session === session) st.session = null;
     });
+    if (c.provider === 'codex' && !c.inheritUserMcp) {
+      const leaky = codexUnisolatableServers(readCodexMcpNames(this.baseEnv));
+      if (leaky.length) {
+        st.logs.push({ at: nowIso(), stream: 'warning', text: `These Codex MCP servers cannot be switched off for this agent (name is not a bare TOML key) and will load: ${leaky.join(', ')}` });
+      }
+    }
     return session;
   }
 
@@ -494,7 +511,7 @@ export class RunnerManager {
     if (c.provider === 'claude') {
       return new ClaudeSession({ config: c, command, cwd, env, resumeSessionId: resumeId, systemPrompt, mcpConfigFile });
     }
-    return new PerTurnSession({ kind: c.provider, config: c, command, cwd, env, resumeSessionId: resumeId, codexMcp });
+    return new PerTurnSession({ kind: c.provider, config: c, command, cwd, env, resumeSessionId: resumeId, codexMcp, systemPrompt });
   }
 
   #systemPrompt(c) {
@@ -557,7 +574,7 @@ export class RunnerManager {
   }
 
   #runNext(st) {
-    if (this.closed || st.current || !st.queue.length) return;
+    if (this.closed || st.deleted || st.current || !st.queue.length) return;
     const { msg, hop, run } = st.queue.shift();
     if (st.config.approvalMode === 'yolo' && st.config.yoloExpiresAt && Date.parse(st.config.yoloExpiresAt) <= Date.now()) {
       st.config = normalizeAgentConfig({ approvalMode: 'ask', id: st.config.id }, st.config);
@@ -683,14 +700,29 @@ export class RunnerManager {
     this.#broadcast('runners_updated', { agents: this.listAgents() });
   }
 
+  /** Record a run as interrupted without posting a reply (hub stopping, or the agent was deleted). */
+  #closeOutRun(st, ctx, reason) {
+    for (const a of ctx.approvals) {
+      const pending = this.pendingApprovals.get(a.id);
+      if (!pending) continue;
+      clearTimeout(pending.timer);
+      this.pendingApprovals.delete(a.id);
+      const resolved = this.store.resolveApproval(a.id, { status: 'expired', decided_by: 'system', note: reason });
+      if (resolved && !this.closed) this.#broadcast('approval_resolved', { approval: resolved });
+    }
+    this.store.updateRun(ctx.run_id, { status: 'interrupted', error: reason, ended_at: nowIso() });
+    this.live.delete(ctx.run_id);
+    if (!this.closed) this.#broadcast('run_finished', { run_id: ctx.run_id, agent: st.config.id, status: 'interrupted', message_seq: null });
+  }
+
   #onTurnEnd(st, r) {
     const ctx = st.current;
     if (!ctx) return;
     const c = st.config;
     st.current = null;
-    if (this.closed) {
-      // Hub is shutting down mid-run: record it for inspection instead of posting a half reply.
-      this.store.updateRun(ctx.run_id, { status: 'interrupted', error: 'hub stopped mid-run; check its work before retrying', ended_at: nowIso() });
+    if (this.closed || st.deleted) {
+      // Hub stopping or agent deleted mid-run: record it for inspection; never post as (or revive) the handle.
+      this.#closeOutRun(st, ctx, this.closed ? 'hub stopped mid-run; check its work before retrying' : 'agent deleted mid-run; check its work');
       return;
     }
     // Any approval still open for this run can no longer be answered.
@@ -759,6 +791,20 @@ export class RunnerManager {
     const p = urlObj.pathname;
     const m = req.method;
     try {
+      // Every state change is the owner's: an agent holding the API token must not be able to create
+      // agents, switch one to yolo, change its command, retry runs, edit memory, or approve its own tools.
+      if (m !== 'GET' && actor !== 'human') {
+        const isApproval = p.startsWith('/api/runner/approvals/');
+        const allowed = isApproval ? this.config.runners?.apiApprovals : this.config.runners?.apiAdmin;
+        if (!allowed) {
+          throw new RunnerHttpError(
+            403,
+            isApproval
+              ? 'approvals must come from the owner in the web UI (set AGENT_HUB_API_APPROVALS=1 to allow API approvals)'
+              : 'changing managed agents is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)',
+          );
+        }
+      }
       if (m === 'GET' && p === '/api/runner/providers') {
         return sendJson(res, 200, await this.describeProviders({ refresh: urlObj.searchParams.get('refresh') === 'true' })), true;
       }
@@ -774,10 +820,7 @@ export class RunnerManager {
       }
       const apr = /^\/api\/runner\/approvals\/([A-Za-z0-9_-]+)$/.exec(p);
       if (apr && m === 'POST') {
-        // Approvals come from the owner's browser session only, never from an agent holding the API token.
-        if (actor !== 'human' && !this.config.runners?.apiApprovals) {
-          throw new RunnerHttpError(403, 'approvals must come from the owner in the web UI (set AGENT_HUB_API_APPROVALS=1 to allow API approvals)');
-        }
+        // (owner-only: enforced by the gate at the top of handleHttp)
         const body = await readJsonBody(req);
         return sendJson(res, 200, this.decideApproval(apr[1], { decision: body.decision, message: body.message, by: actor === 'human' ? defaultHuman : `api:${body.by || 'unknown'}` })), true;
       }

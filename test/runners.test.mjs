@@ -5,7 +5,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { buildClaudeArgs, claudePermissionMode } from '../src/runners/adapters/claude.mjs';
-import { buildAgyArgs, buildCodexArgs, codexUserMcpServers } from '../src/runners/adapters/per-turn.mjs';
+import { buildAgyArgs, buildCodexArgs, codexUnisolatableServers, codexUserMcpServers } from '../src/runners/adapters/per-turn.mjs';
+import { extractMentions } from '../src/config.mjs';
+import { claudeProtectedDenyRules, protectedReason } from '../src/runners/protected.mjs';
 import { buildChildEnv, resolveCommand } from '../src/runners/env.mjs';
 import { looksLikeSecret, normalizeAgentConfig, redactSecrets } from '../src/runners/schema.mjs';
 import { createHubServer } from '../src/server.mjs';
@@ -13,6 +15,7 @@ import { startMockAnthropic } from './fixtures/mock-anthropic.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_CLAUDE = path.join(__dirname, 'fixtures', 'fake-claude.mjs');
+const FAKE_CODEX = path.join(__dirname, 'fixtures', 'fake-codex.mjs');
 const TOKEN = 'ahub_test_token_runner_0123456789abcdef0123456789';
 
 // ---------------- Unit: schema ----------------
@@ -130,6 +133,45 @@ test('codex and antigravity args follow their CLIs (verified flags)', () => {
   assert.equal(agy[agy.indexOf('--mode') + 1], 'plan');
 });
 
+test('protected actions: git -C/compound push, shell tool variants, no false positive on read-only RPC', () => {
+  const bash = (command) => protectedReason('Bash', { command });
+  assert.ok(bash('git push origin main'));
+  assert.ok(bash('git -C repo push origin main'), 'git -C <dir> push');
+  assert.ok(bash('git -c core.sshCommand=x push'), 'git -c k=v push');
+  assert.ok(bash('cd repo && git push'), 'compound');
+  assert.ok(bash('git.exe push'), 'Windows git.exe');
+  assert.ok(bash('forge script S.s.sol --rpc-url x --broadcast'));
+  assert.ok(bash('cast send 0xabc "f()" --rpc-url http://127.0.0.1:8545'), 'transactions are protected whatever the RPC');
+  assert.equal(bash('git -C repo status'), '');
+  assert.equal(bash('cast call 0xabc "f()" --rpc-url https://eth-mainnet.example'), '', 'read-only mainnet call is fine');
+  assert.equal(bash('forge test --fork-url https://eth-mainnet.example'), '');
+  assert.ok(protectedReason('exec_command', { cmd: ['git', 'push'] }), 'codex-style shell tool with argv array');
+  assert.ok(protectedReason('mcp__github__create_pull_request', {}));
+  const rules = claudeProtectedDenyRules();
+  for (const r of ['Bash(git push:*)', 'Bash(* git push*)', 'Bash(git -C * push*)', 'Bash(forge script * --broadcast*)']) assert.ok(rules.includes(r), r);
+  assert.deepEqual(codexUnisolatableServers(['agent-hub', 'my.hub', 'with space', 'ok_1']), ['my.hub', 'with space']);
+  const cx = buildCodexArgs(normalizeAgentConfig({ id: 'cx', provider: 'codex' }), { disableMcp: ['agent-hub', 'my.hub'] });
+  assert.ok(cx.includes('mcp_servers.agent-hub.enabled=false'));
+  assert.ok(!cx.some((a) => a.includes('my.hub')), 'never emit a key codex would misparse');
+});
+
+test('extractMentions: @role#instance resolves only to a matching instance, never falls back to @role', () => {
+  const known = [
+    { id: 'codex', metadata_json: '{}' },
+    { id: 'astra', metadata_json: JSON.stringify({ role: 'codex', instance_uid: 'ins_abc123def456' }) },
+    { id: 'other', metadata_json: JSON.stringify({ role: 'claude', instance_uid: 'ins_zzz999yyy888' }) },
+  ];
+  const ex = (t) => extractMentions(t, [], { knownAgents: known });
+  assert.deepEqual(ex('@codex#astra hi').mentions, ['astra']);
+  assert.deepEqual(ex('@codex#ins_abc123def456 hi').mentions, ['astra']);
+  const typo = ex('@codex#astar hi');
+  assert.deepEqual(typo.mentions, [], 'typo reaches nobody');
+  assert.deepEqual(typo.unresolved, ['codex#astar']);
+  assert.deepEqual(ex('@codex#other hi').unresolved, ['codex#other'], 'instance must have that role');
+  assert.deepEqual(ex('@codex#554 see that').mentions, ['codex'], 'numeric suffix stays a #seq reference');
+  assert.deepEqual(ex('@astra plain').mentions, ['astra']);
+});
+
 // ---------------- Unit: child env & command resolution ----------------
 
 test('buildChildEnv strips host-session vars only when nested inside an agent host', () => {
@@ -229,7 +271,7 @@ function sseCollector(url) {
 async function startHub(extra = {}) {
   const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
   const tmpDir = fs.mkdtempSync(path.join(base, 'ahub-runner-'));
-  const hub = createHubServer({ host: '127.0.0.1', port: 0, dataDir: tmpDir, token: TOKEN, seed: true, bridgeEnabled: false, ...extra });
+  const hub = createHubServer({ host: '127.0.0.1', port: 0, dataDir: tmpDir, token: TOKEN, seed: true, bridgeEnabled: false, runnerApiAdmin: true, ...extra });
   const { url } = await hub.listen();
   const headers = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
   const call = async (method, p, body) => {
@@ -537,10 +579,95 @@ test('Identity: one handle namespace across external and managed agents, roles, 
   }
 });
 
+test('Auth boundary: only the owner can change managed agents, retry runs or edit memory', async () => {
+  const { call, owner, cleanup } = await startHub({ runnerApiAdmin: false });
+  try {
+    const cfg = { id: 'guarded', provider: 'claude', command: [process.execPath, FAKE_CLAUDE], hubTools: false };
+    const denied = await call('POST', '/api/runner/agents', cfg);
+    assert.equal(denied.status, 403, 'token holders cannot create agents');
+    assert.match(denied.json.error, /owner/);
+    assert.equal((await owner('POST', '/api/runner/agents', cfg)).status, 201, 'the owner can');
+    assert.equal((await call('PATCH', '/api/runner/agents/guarded', { approvalMode: 'yolo', confirmYolo: true })).status, 403, 'no self-escalation to yolo');
+    assert.equal((await call('PATCH', '/api/runner/agents/guarded', { command: ['cmd', '/c', 'calc'] })).status, 403);
+    assert.equal((await call('POST', '/api/runner/agents/guarded/interrupt')).status, 403);
+    assert.equal((await call('POST', '/api/runner/agents/guarded/reset')).status, 403);
+    assert.equal((await call('POST', '/api/runner/agents/guarded/memory', { content: 'x' })).status, 403);
+    assert.equal((await call('POST', '/api/runner/runs/run_nope/retry', {})).status, 403);
+    assert.equal((await call('DELETE', '/api/runner/memory/1')).status, 403);
+    assert.equal((await call('DELETE', '/api/runner/agents/guarded')).status, 403);
+    assert.equal((await call('GET', '/api/runner/agents')).status, 200, 'reading stays open to token holders');
+    assert.equal((await owner('PATCH', '/api/runner/agents/guarded', { model: 'opus' })).status, 200);
+    assert.equal((await owner('DELETE', '/api/runner/agents/guarded')).status, 200);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('Qualified @role#instance delivery, delete-mid-run race, and Codex system prompt', async () => {
+  const { url, call, cleanup } = await startHub();
+  const sse = sseCollector(url);
+  await sse.ready;
+  const fake = [process.execPath, FAKE_CLAUDE];
+  const runsFor = (id) => sse.events.filter((e) => e.event === 'run_started' && e.data.run.agent === id).length;
+  const settle = (ms = 800) => new Promise((r) => setTimeout(r, ms));
+  try {
+    // External Codex owns @codex; managed "astra" is an instance of role codex.
+    await call('POST', '/api/agents', { agent: 'codex', client: 'codex' });
+    await call('POST', '/api/messages', { channel: 'general', sender: 'codex', body: 'daybreak online' });
+    const astra = await call('POST', '/api/runner/agents', { id: 'astra', role: 'codex', provider: 'claude', command: fake, hubTools: false, contextMessages: 0 });
+    assert.equal(astra.status, 201, JSON.stringify(astra.json));
+    const uid = astra.json.agent.config.uid;
+
+    let posted = await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@codex#astra please check' });
+    assert.deepEqual(posted.json.message.mentions, ['astra'], 'qualified form never reaches the external @codex');
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'astra', 15000, 'astra via role#handle');
+    posted = await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: `@codex#${uid} by uid` });
+    assert.deepEqual(posted.json.message.mentions, ['astra']);
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'astra' && runsFor('astra') >= 2, 15000, 'astra via role#uid');
+    const before = runsFor('astra');
+    posted = await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@codex#astar typo' });
+    assert.deepEqual(posted.json.message.mentions, [], 'typo reaches nobody');
+    await sse.waitFor((e) => e.event === 'message' && e.data.sender === 'system' && /codex#astar/.test(e.data.body) && /not delivered/.test(e.data.body), 10000, 'unresolved notice');
+    await settle();
+    assert.equal(runsFor('astra'), before, 'no run for an unresolved qualified mention');
+
+    // Deleting an agent mid-run: the run is closed out, nothing is posted as it, its row stays retired.
+    await call('POST', '/api/runner/agents', { id: 'doomed', provider: 'claude', command: fake, hubTools: false, contextMessages: 0 });
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@doomed SLOW please' });
+    await sse.waitFor((e) => e.event === 'run_delta' && sse.events.some((x) => x.event === 'run_started' && x.data.run.agent === 'doomed' && x.data.run.run_id === e.data.run_id), 15000, 'doomed streaming');
+    assert.equal((await call('DELETE', '/api/runner/agents/doomed')).status, 200);
+    const fin = await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'doomed', 10000, 'doomed closed out');
+    assert.equal(fin.data.status, 'interrupted');
+    await settle(1500);
+    const fromDoomed = (await call('GET', '/api/messages?channel=general&sender=doomed&limit=5&mark_read=false')).json.messages;
+    assert.equal(fromDoomed.length, 0, 'no reply posted under a deleted handle');
+    const row = (await call('GET', '/api/agents')).json.agents.find((a) => a.id === 'doomed');
+    assert.equal(row.metadata.managed, false);
+    assert.equal(row.declared_status, 'offline', 'roster row not revived');
+    assert.equal((await call('GET', '/api/runner/live')).json.runs.length, 0, 'no stale live card');
+
+    // Codex (per-turn) gets the system prompt on its first turn only, and its last JSONL line is not lost.
+    const cx = await call('POST', '/api/runner/agents', { id: 'cx1', provider: 'codex', command: [process.execPath, FAKE_CODEX], hubTools: false, contextMessages: 0 });
+    assert.equal(cx.status, 201, JSON.stringify(cx.json));
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@cx1 first' });
+    const f1 = await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'cx1', 15000, 'cx1 first');
+    assert.equal(f1.data.status, 'done', 'turn.completed (last line before exit) was read');
+    let reply = (await call('GET', '/api/messages?channel=general&sender=cx1&limit=1&mark_read=false')).json.messages[0].body;
+    assert.match(reply, /resumed=false instructions=true me=cx1/);
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@cx1 second' });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'cx1' && sse.events.filter((x) => x.event === 'run_finished' && x.data.agent === 'cx1').length >= 2, 15000, 'cx1 second');
+    reply = (await call('GET', '/api/messages?channel=general&sender=cx1&limit=1&mark_read=false')).json.messages[0].body;
+    assert.match(reply, /resumed=true instructions=false/);
+  } finally {
+    sse.close();
+    await cleanup();
+  }
+});
+
 test('Restart: a never-started request can be retried once; an interrupted one needs confirmation', async () => {
   const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
   const dataDir = fs.mkdtempSync(path.join(base, 'ahub-restart-'));
-  const make = () => createHubServer({ host: '127.0.0.1', port: 0, dataDir, token: TOKEN, seed: true, bridgeEnabled: false });
+  const make = () => createHubServer({ host: '127.0.0.1', port: 0, dataDir, token: TOKEN, seed: true, bridgeEnabled: false, runnerApiAdmin: true });
   const client = (url) => async (method, p, body) => {
     const res = await fetch(`${url}${p}`, { method, headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
     return { status: res.status, json: await res.json().catch(() => ({})) };

@@ -297,8 +297,10 @@ async function decide(id, decision, message = '') {
       method: 'POST',
       body: JSON.stringify({ decision, message, by: rs.ctx.state.currentSender || rs.ctx.state.publicConfig.defaultHuman }),
     });
+    return true;
   } catch (err) {
     showToast(err.message, 'error');
+    return false;
   }
 }
 
@@ -308,7 +310,8 @@ async function onLiveClick(e) {
     const id = approve.dataset.approve;
     const note = document.querySelector(`[data-deny-note="${CSS.escape(id)}"]`)?.value.trim() || '';
     approve.disabled = true;
-    await decide(id, approve.dataset.decision, approve.dataset.decision === 'deny' ? note : '');
+    const ok = await decide(id, approve.dataset.decision, approve.dataset.decision === 'deny' ? note : '');
+    if (!ok && approve.isConnected) approve.disabled = false; // let the owner try again
     return;
   }
   const stop = e.target.closest('[data-stop-agent]');
@@ -319,6 +322,7 @@ async function onLiveClick(e) {
       showToast(`Interrupting @${stop.dataset.stopAgent}…`, 'info', 1800);
     } catch (err) {
       showToast(err.message, 'error');
+      if (stop.isConnected) stop.disabled = false;
     }
     return;
   }
@@ -442,6 +446,9 @@ async function checkHandleField() {
     const r = await api(`/api/runner/handles/${encodeURIComponent(handle)}?base=${encodeURIComponent($('acRole').value.trim() || handle)}`);
     hint.textContent = r.free ? `@${r.handle} is free` : `${r.detail}. Try @${r.suggestion}`;
     hint.className = `field-hint mono-meta ${r.free ? 'hint-ok' : 'hint-bad'}`;
+    // A retired name can be reused explicitly, always with a fresh identity.
+    $('acReclaimWrap').classList.toggle('hidden', r.kind !== 'retired');
+    if (r.kind !== 'retired') $('acReclaim').checked = false;
     return r;
   } catch {
     return null;
@@ -502,7 +509,7 @@ function fillForm(cfg, quickProvider = null) {
   if (!cfg) {
     // Ask the server for a handle nobody holds (managed or connected), e.g. claude-1, claude-2…
     checkHandleField().then((r) => {
-      if (r && !r.free && r.suggestion) {
+      if (r && !r.free && r.kind !== 'retired' && r.suggestion) {
         $('acId').value = r.suggestion;
         checkHandleField();
       }
@@ -561,6 +568,7 @@ function readForm() {
     apiKeyEnv: $('acKeyEnv').value.trim(),
   };
   if (pid === 'claude') body.autocompact = $('acAutocompact').value ? Number($('acAutocompact').value) : null;
+  if (!rs.editingId && $('acReclaim').checked) body.reclaim = true;
   if ($('acYoloConfirm').checked) {
     body.confirmYolo = true;
     body.yoloMinutes = Number($('acYoloMinutes').value) || 60;

@@ -220,6 +220,11 @@ export function loadConfig(options = {}) {
         options.runnerApiApprovals !== undefined
           ? Boolean(options.runnerApiApprovals)
           : process.env.AGENT_HUB_API_APPROVALS === '1' || fileConfig.runners?.apiApprovals === true,
+      // Likewise, creating/changing/deleting managed agents, retrying runs and editing memory is owner-only.
+      apiAdmin:
+        options.runnerApiAdmin !== undefined
+          ? Boolean(options.runnerApiAdmin)
+          : process.env.AGENT_HUB_API_ADMIN === '1' || fileConfig.runners?.apiAdmin === true,
     },
     webhook: {
       url: webhookUrl,
@@ -266,6 +271,24 @@ export function extractMentions(text, explicitTo = [], { aliases = DEFAULT_ALIAS
       .map((id) => normalizeAgentWithAliases(id, aliases))
       .filter(Boolean),
   );
+  // For qualified @role#instance mentions: instance uid -> handle, and handle -> role (managed agents).
+  const uidToId = new Map();
+  const idToRole = new Map();
+  for (const a of knownAgents || []) {
+    if (!a || typeof a !== 'object') continue;
+    let meta = a.metadata;
+    if (!meta && a.metadata_json) {
+      try {
+        meta = JSON.parse(a.metadata_json);
+      } catch {
+        meta = null;
+      }
+    }
+    const id = normalizeAgentWithAliases(a.id, aliases);
+    if (meta?.instance_uid) uidToId.set(String(meta.instance_uid).toLowerCase(), id);
+    if (meta?.role) idToRole.set(id, String(meta.role).toLowerCase());
+  }
+  const unresolved = [];
 
   const list = Array.isArray(explicitTo)
     ? explicitTo
@@ -289,10 +312,20 @@ export function extractMentions(text, explicitTo = [], { aliases = DEFAULT_ALIAS
     const stripped = text
       .replace(/```[\s\S]*?```/g, ' ')
       .replace(/`[^`\n]+`/g, ' ');
-    const re = /(?:^|[^a-zA-Z0-9_.-])@([a-zA-Z][a-zA-Z0-9_-]{0,31})\b/g;
+    const re = /(?:^|[^a-zA-Z0-9_.-])@([a-zA-Z][a-zA-Z0-9_-]{0,31})(?:#([A-Za-z0-9_-]{1,40}))?\b/g;
     let m;
     while ((m = re.exec(stripped)) !== null) {
       const raw = m[1].toLowerCase();
+      const qual = m[2] ? m[2].toLowerCase() : '';
+      if (qual && /[a-z]/.test(qual)) {
+        // Qualified @role#instance (handle or ins_ uid): only that instance, and only if it has that role.
+        // Never falls back to @role, so a typo cannot reach the wrong participant. (@name#123 stays a #seq ref.)
+        const target = knownSet.has(qual) ? qual : uidToId.get(qual) || '';
+        const role = target ? idToRole.get(target) : '';
+        if (target && (role === raw || target === raw)) found.add(target);
+        else unresolved.push(`${raw}#${qual}`);
+        continue;
+      }
       if (raw === 'all' || raw === 'everyone' || raw === 'team') {
         mentionAll = true;
       } else if (aliases[raw]) {
@@ -309,7 +342,7 @@ export function extractMentions(text, explicitTo = [], { aliases = DEFAULT_ALIAS
     }
   }
 
-  return { mentions: [...found], mentionAll };
+  return { mentions: [...found], mentionAll, unresolved };
 }
 
 export function ensureDataDir(dataDir) {

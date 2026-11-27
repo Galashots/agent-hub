@@ -10,6 +10,7 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
+import { killTree } from '../env.mjs';
 
 const CODEX_SANDBOX = { 'read-only': 'read-only', 'auto-edits': 'workspace-write' };
 const AGY_MODE = { plan: 'plan', 'auto-edits': 'accept-edits', auto: 'auto' };
@@ -33,12 +34,20 @@ export function codexUserMcpServers(tomlText) {
   return [...names];
 }
 
+/** User MCP servers whose names cannot be switched off with `-c` (dots, spaces…). */
+export function codexUnisolatableServers(names = []) {
+  return names.filter((n) => !/^[A-Za-z0-9_-]+$/.test(n));
+}
+
 export function buildCodexArgs(config, { resumeId = null, disableMcp = [], hubMcp = null } = {}) {
   const args = ['exec'];
   if (resumeId) args.push('resume');
   args.push('--json', '--skip-git-repo-check');
   if (config.model) args.push('-m', config.model);
   if (config.effort) args.push('-c', `model_reasoning_effort="${config.effort}"`);
+  // Only bare names: codex reads `mcp_servers."a.b"` as a new server literally named with quotes and then
+  // refuses to start ("invalid transport", checked with codex-cli 0.172.0). Non-bare names are reported
+  // to the operator instead (see codexUnisolatableServers).
   for (const name of disableMcp) {
     if (/^[A-Za-z0-9_-]+$/.test(name)) args.push('-c', `mcp_servers.${name}.enabled=false`);
   }
@@ -130,8 +139,9 @@ function parseAgy(ev, emit, state) {
 }
 
 export class PerTurnSession extends EventEmitter {
-  constructor({ kind, config, command, cwd, env, resumeSessionId = null, codexMcp = {} }) {
+  constructor({ kind, config, command, cwd, env, resumeSessionId = null, codexMcp = {}, systemPrompt = '' }) {
     super();
+    this.systemPrompt = systemPrompt;
     this.kind = kind; // 'codex' | 'antigravity'
     this.codexMcp = codexMcp; // { disableMcp: [], hubMcp: {command, args} | null }
     this.config = config;
@@ -150,9 +160,13 @@ export class PerTurnSession extends EventEmitter {
 
   start() {}
 
-  sendTurn(text) {
+  sendTurn(rawText) {
     this.busy = true;
     this.interrupted = false;
+    const text =
+      !this.sessionId && this.systemPrompt
+        ? `<instructions>\n${this.systemPrompt}\n</instructions>\n\n${rawText}`
+        : rawText;
     const state = { sessionId: this.sessionId, ok: false, error: null, usage: null, resultText: '', wroteText: false, seenSteps: new Set() };
     const args =
       this.kind === 'codex'
@@ -193,6 +207,7 @@ export class PerTurnSession extends EventEmitter {
       if (!this.busy) return;
       this.busy = false;
       this.child = null;
+      clearTimeout(exitFallback);
       const failed = this.interrupted || errMsg || (!state.ok && (state.error || code !== 0));
       this.emit('turn_end', {
         ok: !failed,
@@ -208,8 +223,14 @@ export class PerTurnSession extends EventEmitter {
         denials: [],
       });
     };
+    let exitFallback = null;
     child.on('error', (err) => finish(null, err.message));
-    child.on('exit', (code) => finish(code));
+    // 'close' fires after stdout/stderr have drained, so the last JSONL line is never lost.
+    child.on('close', (code) => finish(code));
+    child.on('exit', (code) => {
+      exitFallback = setTimeout(() => finish(code), 2000);
+      exitFallback.unref?.();
+    });
   }
 
   respondPermission() {
@@ -219,18 +240,14 @@ export class PerTurnSession extends EventEmitter {
   interrupt() {
     if (!this.child) return false;
     this.interrupted = true;
-    try {
-      this.child.kill();
-    } catch {
-      /* ignore */
-    }
+    killTree(this.child); // the CLI and anything it started
     return true;
   }
 
   stop() {
     const c = this.child;
     if (!c) return Promise.resolve();
-    const exited = new Promise((resolve) => c.once('exit', resolve));
+    const exited = new Promise((resolve) => c.once('close', resolve));
     this.interrupt();
     return Promise.race([exited, new Promise((r) => setTimeout(r, 4000).unref?.())]);
   }

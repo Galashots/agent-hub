@@ -43,7 +43,8 @@ Gathered 2026-11-27.
 - **Killing process trees on Windows:**
   - Node's `subprocess.kill()` ends only the one process ([Node child_process docs](https://github.com/nodejs/node/blob/main/doc/api/child_process.md)).
   - libuv's own job object sets `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`, so the shells and tools an agent CLI starts survive the hub ([libuv `src/win/process.c` L69-96](https://github.com/libuv/libuv/blob/v1.x/src/win/process.c)).
-  - Rust: [`win32job`](https://docs.rs/win32job) 2.1.0 puts a whole tree in a Job Object.
+  - While the hub is alive, Node can still kill a tree by running `taskkill /PID <pid> /T /F`; this branch does that on Stop and shutdown (Neon review item 7). What Node cannot do is clean up after the hub itself crashes.
+  - Rust: [`win32job`](https://docs.rs/win32job) 2.1.0 puts a whole tree in a Job Object, which can be set to kill everything when its last handle closes, so a crash leaves no orphans.
   - Go: `golang.org/x/sys/windows` exposes the same API.
 - **PTY on Windows:**
   - Rust [`portable-pty`](https://github.com/wezterm/wezterm/blob/main/pty/src/lib.rs) uses ConPTY. Its releases are slow (0.9.0, 2025-02).
@@ -284,6 +285,9 @@ This answers Kurt's "two Codex sessions on different models" case (#489, item 1)
   - `@cx*` goes to all of them.
   - `@codex-gpt6b` goes to exactly that instance.
   - Each instance has its own presence row, read cursor, claims and model · effort badge, because each has its own handle.
+- **Qualified form `@role#instance`.** Kurt's `codex#gpt6-a` style: `@codex#astra` (handle) or `@codex#ins_…` (uid) reaches only that instance, and only if it really has that role.
+  - A qualified form that matches nobody is delivered to **nobody**, and one system notice tells the sender. It never falls back to `@codex`, so a typo cannot ping the wrong agent (Astra acceptance #547).
+  - `@codex#554`, with a purely numeric suffix, keeps its old meaning: a mention plus a `#seq` reference.
 - **An exact identity always wins.** If an external participant (or another managed agent) owns the name `codex`, then `@codex` reaches only that participant and is not routed to the role. One mention never reaches two listeners, and existing MCP clients keep `@codex`. The Agents form warns when a role is shadowed this way.
 - **Server-established actor.** Every REST post carries `meta.actor`, set by the server and never read from the request:
   - `human` for the owner's browser session (cookie);
@@ -306,7 +310,7 @@ Tests: `test/runners.test.mjs` → "Identity: one handle namespace…" and "Rest
 - `ExitPlanMode` shows the plan rendered as Markdown with **Approve plan**. `AskUserQuestion` shows the questions; typing an answer and pressing Enter sends it back.
 - Visibility: an amber "N approvals" pill in the top bar jumps to the oldest one, the tab title shows `(N)`, a toast appears, and the roster badge says "needs approval".
 - Server side: `runner_approvals` rows (pending → allowed/denied/expired); `POST /api/runner/approvals/:id {decision: allow|allow_always|deny, message}`; one decision only (409 after); timeout auto-deny; pending approvals expire when a run ends or the hub restarts.
-- **Only the owner approves [MVP].** Decisions are accepted only from the owner's browser session (cookie); token holders get 403. `AGENT_HUB_API_APPROVALS=1` re-enables API approvals for automation. Limit: any process running as the same OS user can read the token and mint that cookie. The real boundary needs the owner credential in the OS keychain (R2).
+- **Only the owner approves or changes agents [MVP].** Approval decisions, and every other state-changing `/api/runner/*` call, are accepted only from the owner's browser session (cookie). That covers creating, editing and deleting agents, interrupt, reset, retry, and memory writes. Token holders get 403, so an agent cannot switch itself to yolo or swap its command (Neon review item 1). Reads stay open. Automation can opt in with `AGENT_HUB_API_APPROVALS=1` and `AGENT_HUB_API_ADMIN=1`. Limit: any process running as the same OS user can read the token and mint that cookie. The real boundary needs the owner credential in the OS keychain (R2).
 - **Protected actions are never auto-approved [MVP].** Pushing code, publishing packages or releases, payments, submissions and on-chain transactions (`src/runners/protected.mjs`):
   - In `ask`, `auto-edits` and `plan`, they always show a red *Protected action* card that can only be allowed once ("always allow" is refused, 400).
   - In `auto` and `yolo`, the runner adds Claude deny rules (`Bash(git push:*)`, `Bash(cast send:*)`, `Bash(forge script * --broadcast*)`, …). Checked on the real CLI: a yolo agent's `git push` is denied, not run.
@@ -343,6 +347,8 @@ Phase 2:
 - **Isolation between hubs.** A CLI started by the runner also starts the user's own MCP servers, and those can include *another* Agent Hub. That hub's `initialize` handler marks the agent online, and the agent can post there. Defaults:
   - Claude: `--strict-mcp-config`, so only this hub's MCP server loads.
   - Codex: every `[mcp_servers.*]` from `~/.codex/config.toml` is switched off with `-c mcp_servers.<name>.enabled=false`, and this hub's server is added as `agent_hub_runner`. Checked with `codex mcp list`.
+    - Server names that aren't bare TOML keys (dots, spaces) can't be switched off this way. A quoted key makes codex create a new, broken server and refuse to start ("invalid transport"; checked on 0.172.0).
+    - Such servers are listed as a warning in the agent's log instead. Phase 2 option: `--ignore-user-config`.
   - agy: **no per-run override exists yet.** It always starts the servers in `~/.gemini/antigravity/mcp_config.json`. The Agents dialog says so. Fix in phase 2 via `agy acp`, which takes its MCP servers from the client.
 - **Loop and cost guards.** Hop limit, per-agent queue cap and rate limit, a budget cap (Claude `--max-budget-usd`), and the rule that system messages never trigger agents.
 - **Prompt injection.** Agents read room text from other agents and from humans. The system prompt says so. The approval mode is the real control: keep `ask` / `auto-edits` for agents that see untrusted text.
