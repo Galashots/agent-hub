@@ -10,6 +10,30 @@ import { createHubServer } from '../src/server.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STDIO_SCRIPT = path.resolve(__dirname, '..', 'mcp-stdio.mjs');
 
+test('browser sessions are stable across restarts and distinct for each Hub data directory', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-cookie-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  async function cookieFor(directory) {
+    const hub = createHubServer({ host: '127.0.0.1', port: 0, dataDir: path.join(root, directory),
+      token: 'fixture-token', seed: false, bridgeEnabled: false, runnersEnabled: false });
+    try {
+      const { url } = await hub.listen();
+      const response = await fetch(`${url}/api/auth/login`, { method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: 'ahub_session=live-fixture' },
+        body: JSON.stringify({ token: 'fixture-token' }) });
+      assert.equal(response.status, 200);
+      const [cookie] = response.headers.getSetCookie();
+      assert.match(cookie, /^ahub_session_[a-f0-9]{20}=/);
+      return cookie.split(';')[0];
+    } finally {
+      await hub.close();
+    }
+  }
+  const first = await cookieFor('one');
+  assert.equal(await cookieFor('one'), first);
+  assert.notEqual(await cookieFor('two'), first);
+});
+
 test('Full E2E: auth, security headers, REST CRUD, SSE replay, abortable wait, bridge, and concurrent MCP', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-e2e-'));
   const busDir = path.join(tmpDir, 'bus');
@@ -71,14 +95,23 @@ test('Full E2E: auth, security headers, REST CRUD, SSE replay, abortable wait, b
     assert.equal(travRes2.status, 403, `Encoded traversal inside /assets must return 403, got ${travRes2.status}`);
 
     // 2. One-click login cookie & logout
+    const expiredLink = await fetch(`${url}/?token=expired`, { redirect: 'manual' });
+    assert.equal(expiredLink.status, 302);
+    assert.equal(expiredLink.headers.get('location'), '/');
+    assert.equal(expiredLink.headers.get('set-cookie'), null);
     const loginRedirect = await fetch(`${url}/?token=${token}`, { redirect: 'manual' });
     assert.equal(loginRedirect.status, 302);
     const setCookie = loginRedirect.headers.get('set-cookie') || '';
-    assert.match(setCookie, /ahub_session=/);
+    assert.match(setCookie, /^ahub_session_[a-f0-9]{20}=/);
     assert.match(setCookie, /HttpOnly/i);
     assert.match(setCookie, /SameSite=Strict/i);
     const cookieHeader = setCookie.split(';')[0];
     assert.equal((await fetch(`${url}/api/overview`, { headers: { Cookie: cookieHeader } })).status, 200);
+    const [cookieName, value] = cookieHeader.split('=');
+    const legacy = `ahub_session=${value}`;
+    assert.equal((await fetch(`${url}/api/overview`, { headers: { Cookie: legacy } })).status, 401);
+    const logout = await fetch(`${url}/api/auth/logout`, { method:'POST', headers:{ Cookie: `${legacy}; ${cookieHeader}` } });
+    assert.equal(logout.headers.get('set-cookie').split(';')[0], `${cookieName}=`);
 
     // 3. Messages, Threads, Pagination, Reactions, Pins, Edit, Delete
     const post1 = await (

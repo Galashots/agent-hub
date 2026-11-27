@@ -1658,6 +1658,8 @@ svg.icon {
 .modal-head h2 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.015em; }
 .modal-desc { margin: 0; font-size: 13px; color: var(--text-secondary); line-height: 1.5; }
 .modal-desc.tight { margin-top: 4px; }
+.auth-manual summary { color: var(--text-secondary); cursor: pointer; }
+.auth-manual form { display: grid; gap: 8px; margin-top: 10px; }
 
 .connect-controls {
   display: flex;

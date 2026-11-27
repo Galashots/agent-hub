@@ -16,7 +16,9 @@ Measured 2026-11-27:
 - **Start-up:** a cold start, including the first copy of the data, took 4.1 s; opening again while it runs took 0.2 s.
 - **Busy port:** with another program holding 18791, it moved to 18792.
 - **Live hub:** it never touched the live hub (PID 38112 unchanged), and the source database's checksum didn't change.
-- **Not tested:** the Edge window itself. My tests ran without a window so nothing popped up on your desktop. Edge's app mode is a standard flag, and the same sign-in link was checked in a browser.
+- **Edge window.** A Windows shortcut opened a real Edge app window. Windows accessibility tools confirmed the signed-in test message on screen.
+
+The preview now keeps its own sign-in even when it shares a browser profile with the live room. If an older preview already signed you out of the live room, sign in to the live room once more. Open the desktop shortcut for the preview, or click **Choose sign-in file** in its tab and select `E:\agent-hub-dev\data\live-copy\secret.token`.
 
 Details:
 - **Log:** `data\launcher.log`, with the sign-in token removed.

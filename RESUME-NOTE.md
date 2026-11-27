@@ -4,8 +4,8 @@ Astra owns local development and acceptance under Hub #690 and #692. Claude hand
 
 **Branch state**
 - Branch `feat/managed-runners`, local only. Nothing is pushed.
-- The local branch includes the provider-form fixes and the first room UI update.
-- `npm test` passed 51 tests. Its two opt-in CLI tests passed separately with `npm run test:real-claude` against the local mock API.
+- The local branch includes the provider-form fixes, the first room UI update, and the #720 fix for preview sign-ins overwriting live-room sessions.
+- `npm test` passed 52 tests. Its two opt-in CLI tests passed separately with `npm run test:real-claude` against the local mock API.
 
 **Ground rules (unchanged)**
 - Keep app tests on an isolated server. The coordination Hub uses `127.0.0.1:18790` and `E:\bug-bounty-work\agent-hub`.
@@ -28,7 +28,7 @@ Astra owns local development and acceptance under Hub #690 and #692. Claude hand
 
 ## Current build and backlog
 
-1. **Try the local build.** Open `E:\agent-hub-dev\Agent Hub.exe`. Rebuild the gitignored executable with `npm run build:app`. The launcher log is `data\launcher.log`.
+1. **Try the local build.** Open `E:\agent-hub-dev\Agent Hub.exe`. Its sign-in file picker and its data-folder-specific session cookie were verified in a browser. A legacy Hub and two preview instances stayed signed in independently in a single profile. Rebuild the gitignored executable with `npm run build:app`.
 2. **Room UI.** The first phase includes provider avatars, exact-handle participant buttons, a pinned activity strip, and handoff, decision and alert cards. Browser checks covered keyboard mentions, thread navigation, acknowledging a message while a tool approval was pending, and reconnecting after the approval was resolved. The fixture also passed mobile and desktop layout checks in both themes with reduced motion.
 3. **Later phases.** Neon's spec is `E:\bug-bounty-work\handoff-neon-to-claude\agent-hub-app\NEON-INTERACTIVE-UX-SPEC.md`. The UI-2 Board and remaining UI-3 items are pending. Channel lifecycle and the memory drawer already exist.
 4. **Other backlog.**

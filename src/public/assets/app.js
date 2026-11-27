@@ -101,8 +101,10 @@ function openRightDrawer() {
 
 function showAuthDialog() {
   const dlg = $('authDialog');
-  if (!dlg.open) dlg.showModal();
-  $('tokenInput').focus();
+  if (!dlg.open) {
+    dlg.showModal();
+    $('authChooseFile').focus();
+  }
 }
 
 function setConnectionState(mode, label) {
@@ -1717,10 +1719,8 @@ function bindEvents() {
   });
 
   // Auth Login Form
-  $('authForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
+  async function signIn(tok) {
     $('authErr').textContent = '';
-    const tok = $('tokenInput').value.trim();
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
@@ -1728,13 +1728,33 @@ function bindEvents() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: tok }),
       });
-      if (!res.ok) throw new Error('Invalid local access token');
+      if (res.status === 401) throw new Error('That token does not unlock this Hub. Choose the file for this copy of Agent Hub, or reopen its desktop shortcut.');
+      if (!res.ok) throw new Error('Agent Hub could not sign you in. Please try again.');
       $('tokenInput').value = '';
       $('authDialog').close();
       await bootstrap();
     } catch (err) {
-      $('authErr').textContent = err.message;
+      $('authErr').textContent = err instanceof TypeError ? 'Could not reach Agent Hub. Reopen the app and try again.' : err.message;
     }
+  }
+  $('authChooseFile').addEventListener('click', () => $('authFile').click());
+  $('authFile').addEventListener('change', async () => {
+    const file = $('authFile').files[0];
+    $('authFile').value = '';
+    if (!file) return;
+    if (file.name.toLowerCase() !== 'secret.token' || file.size > 4096) {
+      $('authErr').textContent = 'Choose the file named secret.token in this Hub’s data folder.';
+      return;
+    }
+    try {
+      await signIn((await file.text()).trim());
+    } catch {
+      $('authErr').textContent = 'Could not read that file. Choose it again or paste your token.';
+    }
+  });
+  $('authForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    signIn($('tokenInput').value.trim());
   });
 
   // Global keyboard shortcuts

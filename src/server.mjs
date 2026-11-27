@@ -18,7 +18,6 @@ import { HubDB } from './db.mjs';
 import { executeTool, handleMcpRpc } from './mcp-core.mjs';
 import { RunnerManager } from './runners/manager.mjs';
 
-const COOKIE_NAME = 'ahub_session';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MCP_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -144,6 +143,10 @@ export function createHubServer(options = {}) {
   });
   const token = options.token || loadOrCreateToken(config);
   const sessionSecret = crypto.createHash('sha256').update(`session:${token}`).digest('hex');
+  // Browsers share cookies across ports. The data folder identifies this Hub even when its preview port changes.
+  const folder = config.dataDir;
+  const instance = crypto.createHash('sha256').update(process.platform === 'win32' ? folder.toLowerCase() : folder).digest('hex').slice(0, 20);
+  const cookieName = `ahub_session_${instance}`;
 
   if (options.seed !== false) {
     db.seedWorkspace(config);
@@ -428,7 +431,7 @@ export function createHubServer(options = {}) {
       return 'query';
     }
     const cookies = parseCookies(req.headers.cookie || '');
-    if (cookies[COOKIE_NAME] && timingSafeTokenEqual(cookies[COOKIE_NAME], sessionSecret)) {
+    if (cookies[cookieName] && timingSafeTokenEqual(cookies[cookieName], sessionSecret)) {
       return 'cookie';
     }
     return '';
@@ -502,11 +505,12 @@ export function createHubServer(options = {}) {
       // Public static Web UI shell + assets (strict CSP, zero inline scripts/styles)
       if (req.method === 'GET' && pathname === '/') {
         const qTok = urlObj.searchParams.get('token');
-        if (qTok && timingSafeTokenEqual(qTok.trim(), token)) {
+        if (qTok !== null) {
+          const valid = qTok && timingSafeTokenEqual(qTok.trim(), token);
           res.writeHead(302, {
             ...BASE_SECURITY_HEADERS,
             Location: '/',
-            'Set-Cookie': `${COOKIE_NAME}=${sessionSecret}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`,
+            ...(valid ? { 'Set-Cookie': `${cookieName}=${sessionSecret}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000` } : {}),
             'Cache-Control': 'no-store',
           });
           return res.end();
@@ -541,7 +545,7 @@ export function createHubServer(options = {}) {
           200,
           { ok: true },
           {
-            'Set-Cookie': `${COOKIE_NAME}=${sessionSecret}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`,
+            'Set-Cookie': `${cookieName}=${sessionSecret}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`,
           },
         );
       }
@@ -552,7 +556,7 @@ export function createHubServer(options = {}) {
           200,
           { ok: true },
           {
-            'Set-Cookie': `${COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+            'Set-Cookie': `${cookieName}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
           },
         );
       }
@@ -1143,7 +1147,7 @@ if (invokedFile && thisFile === invokedFile) {
       console.log(
         `[agent-hub] listening on ${url} (pid=${process.pid}, preset=${hub.config.preset}, bridge=${hub.bridge.enabled ? 'on' : 'off'})`,
       );
-      console.log(`[agent-hub] quick login URL: ${url}/?token=${hub.token}`);
+      console.log('[agent-hub] Open the desktop shortcut to sign in, or choose secret.token on the sign-in screen.');
     })
     .catch((err) => {
       if (err.code === 'EADDRINUSE') {

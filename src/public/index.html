@@ -483,20 +483,26 @@
 
   <!-- AUTH MODAL -->
   <dialog id="authDialog" class="modal-dialog" aria-labelledby="authTitle">
-    <form id="authForm" class="modal-card">
+    <div class="modal-card">
       <div class="modal-head">
-        <h2 id="authTitle">Unlock Local Agent Hub</h2>
+        <h2 id="authTitle">Sign in to Agent Hub</h2>
       </div>
       <p class="modal-desc">
-        Enter the bearer token from your local <code>data/secret.token</code> file, or run <code>agent-hub url</code> for a one-click browser link.
+        On Windows, open your <strong>Agent Hub</strong> shortcut or double-click <strong>Agent Hub.exe</strong>. It opens the desktop app already signed in.
       </p>
-      <label class="field-label">
-        <span>Local Access Token</span>
-        <input id="tokenInput" class="field-input mono-input" type="password" placeholder="ahub_…" autocomplete="off" required />
-      </label>
+      <p class="modal-desc" id="authFileHelp">To sign in here, choose <code>secret.token</code> from this Hub’s data folder. For the Windows preview, open <code>data\live-copy</code> inside the Agent Hub folder.</p>
+      <button id="authChooseFile" type="button" class="btn-primary full-width" aria-describedby="authFileHelp">Choose sign-in file</button>
+      <input id="authFile" type="file" accept=".token" hidden />
+      <details class="auth-manual">
+        <summary>Paste a token instead</summary>
+        <form id="authForm">
+          <label class="field-label" for="tokenInput">Access token</label>
+          <input id="tokenInput" class="field-input mono-input" type="password" autocomplete="off" required />
+          <button type="submit" class="btn-secondary">Sign in</button>
+        </form>
+      </details>
       <div id="authErr" class="form-error" role="alert"></div>
-      <button type="submit" class="btn-primary full-width">Unlock Session</button>
-    </form>
+    </div>
   </dialog>
 
   <!-- CHANNEL SETTINGS MODAL: rename, topic, archive / unarchive, delete (with a typed confirmation) -->
