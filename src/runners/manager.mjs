@@ -199,6 +199,9 @@ export class RunnerManager {
     const warning = this.#checkRole(config);
     // A new participant always gets a fresh, never-reused identity, even when it reuses a retired name.
     config.uid = newInstanceUid();
+    // A reclaimed name or a claimed placeholder starts like a brand-new participant: no read position,
+    // no claims. Anything the predecessor held must be claimed again explicitly.
+    if (reclaiming || status.kind === 'placeholder') this.#retireParticipantState(config.id, 'name reused by a new participant');
     this.store.saveAgentConfig(config);
     this.agents.set(config.id, this.#newState(config));
     this.#syncAgentRow(config, 'online');
@@ -239,6 +242,7 @@ export class RunnerManager {
     // Provider session goes; private notes and runs stay attached to the retired uid (history/provenance)
     // and are never visible to a later agent that reclaims this name.
     this.store.deleteAgentConfig(id, st.config.uid);
+    this.#retireParticipantState(id, `owner ${id} (${st.config.uid}) was deleted`);
     const row = this.db.getAgent(id);
     if (row) this.db.upsertAgent({ id, status: 'offline', metadata: { ...row.metadata, managed: false, retired_at: nowIso() } });
     this.#broadcastAgents();
@@ -698,6 +702,23 @@ export class RunnerManager {
     this.#broadcast('approval_requested', { approval });
     this.#broadcast('run_status', { run_id: ctx.run_id, status: 'awaiting_approval' });
     this.#broadcast('runners_updated', { agents: this.listAgents() });
+  }
+
+  /**
+   * Retirement rule for a handle: release its active claims (with a note) and drop its read cursors, so
+   * whoever uses the name next never inherits them implicitly. Returns how many claims were released.
+   */
+  #retireParticipantState(handle, reason) {
+    const ts = nowIso();
+    const released = this.db.db
+      .prepare(
+        "UPDATE claims SET status = 'released', notes = CASE WHEN notes = '' THEN ? ELSE notes || char(10) || ? END, updated_at = ? WHERE owner = ? AND status = 'active'",
+      )
+      .run(`released: ${reason}`, `released: ${reason}`, ts, handle).changes;
+    this.db.db.prepare('DELETE FROM agent_cursors WHERE agent_id = ?').run(handle);
+    this.db.db.prepare('DELETE FROM channel_cursors WHERE agent_id = ?').run(handle);
+    if (released) this.#broadcast('claims_updated', { released_owner: handle, count: released });
+    return released;
   }
 
   /** Record a run as interrupted without posting a reply (hub stopping, or the agent was deleted). */

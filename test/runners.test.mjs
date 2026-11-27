@@ -527,6 +527,11 @@ test('Identity: one handle namespace across external and managed agents, roles, 
     await call('POST', '/api/runner/agents/mem1/memory', { content: 'private note of the first mem1' });
     await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@mem1 hi' });
     await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'mem1', 15000, 'mem1 run');
+    // The first mem1 holds a claim and has read its mentions (cursor > 0).
+    assert.equal((await call('POST', '/api/claims', { owner: 'mem1', target: 'sidebar example', scope_key: 'sample:sidebar' })).status, 200);
+    await call('GET', '/api/messages?channel=general&mentions_for=mem1&since_seq=0&limit=50');
+    const oldCursor = (await call('GET', '/api/overview?agent=mem1')).json.your_cursor;
+    assert.ok(oldCursor > 0, 'precondition: the first mem1 has a read position');
     const oldView = (await call('GET', '/api/runner/agents/mem1')).json.agent;
     assert.ok(oldView.state.session_id);
     assert.equal((await call('DELETE', '/api/runner/agents/mem1')).status, 200);
@@ -538,6 +543,11 @@ test('Identity: one handle namespace across external and managed agents, roles, 
     assert.notEqual(reclaimed.json.agent.config.uid, oldView.config.uid, 'fresh instance id');
     assert.equal(reclaimed.json.agent.state.session_id, null, 'fresh provider session');
     assert.equal((await call('GET', '/api/runner/agents/mem1/memory')).json.memory.length, 0, 'fresh private notes');
+    assert.equal((await call('GET', '/api/overview?agent=mem1')).json.your_cursor, 0, `fresh read position (old was ${oldCursor})`);
+    assert.equal((await call('GET', '/api/claims?owner=mem1&status=active')).json.claims.length, 0, 'no inherited active claim');
+    const oldClaim = (await call('GET', '/api/claims?owner=mem1&status=all')).json.claims.find((c) => c.scope_key === 'sample:sidebar');
+    assert.equal(oldClaim.status, 'released');
+    assert.match(oldClaim.notes, /released: owner mem1 \(ins_[a-z0-9]+\) was deleted/);
     await call('POST', '/api/runner/agents/cx-a/memory', { content: 'team rule: cite file:line', scope: 'shared' });
     assert.ok((await call('GET', '/api/runner/agents/cx-b/memory')).json.memory.some((m) => m.scope === 'shared'), 'shared notes reach every agent');
 
