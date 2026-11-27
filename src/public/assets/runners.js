@@ -8,14 +8,14 @@ import { agentHueClass, formatRelativeTime } from './views.js';
 const $ = (id) => document.getElementById(id);
 
 const MODE_LABELS = {
-  ask: 'Ask every time',
-  'auto-edits': 'Auto-accept edits',
-  auto: 'Auto (classifier)',
+  ask: 'Ask me first',
+  'auto-edits': 'Auto-edit files',
+  auto: 'Provider decides',
   plan: 'Plan first',
   'read-only': 'Read-only',
-  yolo: 'Yolo (bypass)',
+  yolo: 'Timed full auto',
 };
-const OPTION_LABELS = { '': 'CLI default', standard: 'Standard', fast: 'Fast', default: 'Default', '1m': '1M tokens' };
+const OPTION_LABELS = { '': "Tool's default", standard: 'Standard', fast: 'Fast', default: 'Standard', '1m': 'Extended (1M)' };
 
 const rs = {
   enabled: false,
@@ -27,7 +27,31 @@ const rs = {
   dirty: new Set(),
   frame: 0,
   ctx: null,
+  recovery: [],
+  openSteps: new Set(),
+  tick: 0,
 };
+
+function loadDismissed() {
+  try {
+    return new Set(JSON.parse(localStorage.getItem('ahub_recovery_dismissed') || '[]'));
+  } catch {
+    return new Set();
+  }
+}
+
+function saveDismissed(set) {
+  try {
+    localStorage.setItem('ahub_recovery_dismissed', JSON.stringify([...set].slice(-200)));
+  } catch {
+    /* per-viewer convenience only */
+  }
+}
+
+function fmtElapsed(startIso) {
+  const sec = Math.max(0, Math.floor((Date.now() - Date.parse(startIso)) / 1000));
+  return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, '0')}s`;
+}
 
 export function managedAgentStates() {
   const map = {};
@@ -47,6 +71,29 @@ export function initRunners(ctx) {
     }
   });
   $('approvalsPill').addEventListener('click', jumpToFirstApproval);
+  $('recoveryBanner').addEventListener('click', onRecoveryClick);
+  $('liveRuns').addEventListener(
+    'toggle',
+    (e) => {
+      const d = e.target.closest?.('details[data-steps-run]');
+      if (!d) return;
+      if (d.open) rs.openSteps.add(d.dataset.stepsRun);
+      else rs.openSteps.delete(d.dataset.stepsRun);
+    },
+    true,
+  );
+  $('acStarters').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-starter]');
+    if (!chip) return;
+    const box = $('acSystem');
+    box.value = box.value.trim() ? `${box.value.trim()}\n${chip.dataset.starter}` : chip.dataset.starter;
+    box.focus();
+  });
+  rs.tick = setInterval(() => {
+    document.querySelectorAll('.run-elapsed[data-started]').forEach((el) => {
+      el.textContent = fmtElapsed(el.dataset.started);
+    });
+  }, 1000);
   $('agentsBtn').addEventListener('click', () => openAgentsDialog());
   $('rosterList').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-config-agent]');
@@ -70,8 +117,79 @@ export async function loadRunners() {
     run.approvals = (run.approvals || []).map((a) => rs.approvals.get(a.id) || a);
   }
   updateAgentsBadge();
+  rs.ctx.renderRoster(); // managed badges and groups need the runner list
   renderLiveRuns();
   updateApprovalsPill();
+  await loadRecovery();
+}
+
+// ---------------- Restart recovery ----------------
+
+async function loadRecovery() {
+  try {
+    const { runs } = await api('/api/runner/runs?limit=100');
+    const dismissed = loadDismissed();
+    rs.recovery = (runs || []).filter((r) => (r.status === 'not_started' || r.status === 'interrupted') && !dismissed.has(r.id));
+  } catch {
+    rs.recovery = [];
+  }
+  renderRecovery();
+}
+
+function renderRecovery() {
+  const el = $('recoveryBanner');
+  if (!rs.recovery.length) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    return;
+  }
+  const n = rs.recovery.length;
+  const items = rs.recovery
+    .map((r) => {
+      const where = r.trigger_seq ? `<button type="button" class="tag-pill clickable" data-recovery-jump="${r.trigger_seq}">#${r.trigger_seq}</button>` : '';
+      const what =
+        r.status === 'not_started'
+          ? '<span>never started</span>'
+          : '<span class="recovery-warn">stopped mid-run, so it may already have changed files</span>';
+      const retry =
+        r.status === 'not_started'
+          ? `<button type="button" class="btn-primary btn-xs" data-recovery-retry="${escHtml(r.id)}">Retry now</button>`
+          : `<button type="button" class="btn-secondary btn-xs" data-recovery-retry="${escHtml(r.id)}" data-confirm="1">Retry anyway</button>`;
+      return `<li><strong>@${escHtml(r.agent_id)}</strong> in #${escHtml(r.channel)} ${where} ${what} ${retry}
+        <button type="button" class="ghost-icon-btn" data-recovery-dismiss="${escHtml(r.id)}" aria-label="Dismiss">${iconSvg('close')}</button></li>`;
+    })
+    .join('');
+  el.innerHTML = `<div class="recovery-head"><strong>The hub restarted while ${n} ${n === 1 ? 'request was' : 'requests were'} unfinished</strong>
+      <button type="button" class="btn-secondary btn-xs" data-recovery-dismiss-all="1">Dismiss all</button></div><ul>${items}</ul>`;
+  el.classList.remove('hidden');
+}
+
+async function onRecoveryClick(e) {
+  const jump = e.target.closest('[data-recovery-jump]');
+  if (jump) return rs.ctx.jumpToMessage(Number(jump.dataset.recoveryJump));
+  const dismissAll = e.target.closest('[data-recovery-dismiss-all]');
+  const dismissOne = e.target.closest('[data-recovery-dismiss]');
+  if (dismissAll || dismissOne) {
+    const set = loadDismissed();
+    for (const r of dismissAll ? rs.recovery : rs.recovery.filter((x) => x.id === dismissOne.dataset.recoveryDismiss)) set.add(r.id);
+    saveDismissed(set);
+    rs.recovery = rs.recovery.filter((r) => !set.has(r.id));
+    return renderRecovery();
+  }
+  const retry = e.target.closest('[data-recovery-retry]');
+  if (!retry) return;
+  const confirmNeeded = retry.dataset.confirm === '1';
+  if (confirmNeeded && !window.confirm('This request was stopped mid-run and may already have changed files. Check its work first. Retry anyway?')) return;
+  retry.disabled = true;
+  try {
+    await api(`/api/runner/runs/${encodeURIComponent(retry.dataset.recoveryRetry)}/retry`, { method: 'POST', body: JSON.stringify({ confirm: confirmNeeded }) });
+    rs.recovery = rs.recovery.filter((r) => r.id !== retry.dataset.recoveryRetry);
+    renderRecovery();
+    showToast('Requeued', 'success', 1800);
+  } catch (err) {
+    showToast(err.message, 'error');
+    if (retry.isConnected) retry.disabled = false;
+  }
 }
 
 export function attachRunnerSSE(es) {
@@ -172,20 +290,19 @@ function statusPill(status) {
   return `<span class="presence-pill ${cls}"><span class="p-dot" aria-hidden="true"></span><span>${escHtml(label)}</span></span>`;
 }
 
-function activityHtml(activity = []) {
+function activityHtml(activity = [], runId = '') {
   if (!activity.length) return '';
-  const items = activity
-    .slice(-8)
-    .map(
-      (a) => `<li class="run-act run-act-${escHtml(a.status)}">
+  const row = (a) => `<li class="run-act run-act-${escHtml(a.status)}">
         <span class="run-act-dot" aria-hidden="true"></span>
         <span class="run-act-name">${escHtml(a.name)}</span>
         <span class="run-act-sum">${escHtml(a.summary || '')}</span>
-      </li>`,
-    )
-    .join('');
-  const more = activity.length > 8 ? `<li class="run-act run-act-more">+${activity.length - 8} earlier steps</li>` : '';
-  return `<ul class="run-activity" aria-label="Tool activity">${more}${items}</ul>`;
+      </li>`;
+  const last = activity[activity.length - 1];
+  const earlier = activity.slice(0, -1).slice(-30);
+  const fold = earlier.length
+    ? `<details class="run-steps" data-steps-run="${escHtml(runId)}" ${rs.openSteps.has(runId) ? 'open' : ''}><summary>${earlier.length} earlier ${earlier.length === 1 ? 'step' : 'steps'}</summary><ul class="run-activity">${earlier.map(row).join('')}</ul></details>`
+    : '';
+  return `<div class="run-activity-wrap">${fold}<ul class="run-activity" aria-label="Current step">${row(last)}</ul></div>`;
 }
 
 function approvalHtml(a) {
@@ -245,13 +362,14 @@ function cardHtml(run) {
       <div class="msg-head">
         <span class="msg-sender">@${escHtml(run.agent)}</span>
         ${statusPill(run.status)}
+        <span class="run-elapsed mono-meta" data-started="${escHtml(run.started_at)}" title="Time since it started">${fmtElapsed(run.started_at)}</span>
         ${yolo}
         <span class="mono-meta">${escHtml(meta)}</span>
         ${run.reply_to ? `<button type="button" class="tag-pill clickable" data-jump-seq="${run.reply_to}">↳ #${run.reply_to}</button>` : ''}
         <span class="flex-1"></span>
         <button type="button" class="btn-secondary btn-xs" data-stop-agent="${escHtml(run.agent)}" title="Interrupt this agent">${iconSvg('stop')}<span>Stop</span></button>
       </div>
-      ${activityHtml(run.activity)}
+      ${activityHtml(run.activity, run.run_id)}
       <div class="msg-body run-text">${text}</div>
       <div class="run-approvals">${(run.approvals || []).map(approvalHtml).join('')}</div>
     </div>
@@ -535,6 +653,19 @@ function fillForm(cfg, quickProvider = null) {
   $('acEnabled').checked = cfg ? cfg.enabled !== false : true;
   $('acAutoPlan').checked = Boolean(cfg?.autoAcceptPlan);
   applyProviderToForm(pid, cfg || {});
+  $('acAdvanced').open = Boolean(
+    cfg &&
+      (cfg.channels?.length ||
+        cfg.trigger !== 'mention' ||
+        cfg.baseUrl ||
+        cfg.apiKeyEnv ||
+        cfg.speed === 'fast' ||
+        cfg.context === '1m' ||
+        cfg.autocompact ||
+        cfg.inheritUserMcp ||
+        cfg.hubTools === false ||
+        (cfg.role && cfg.role !== provider(cfg.provider)?.defaultRole)),
+  );
   $('acSaveBtn').textContent = cfg ? 'Save changes' : 'Create agent';
   $('acDeleteBtn').classList.toggle('hidden', !cfg);
   $('acResetBtn').classList.toggle('hidden', !cfg);

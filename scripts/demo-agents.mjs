@@ -45,14 +45,13 @@ const { url } = await hub.listen();
 
 const runner = hub.runtime.runner;
 const ensure = (cfg) => {
-  try {
-    runner.createAgent(cfg);
-  } catch (err) {
-    if (!/already exists/.test(err.message)) throw err;
+  if (runner.listAgents().some((a) => a.config.id === cfg.id)) {
     // Re-running with --dir: keep the user's edits, but point at this run's mock API and paths.
     const { id, baseUrl, cwd, command } = cfg;
     runner.updateAgent(id, { baseUrl, cwd, command });
+    return;
   }
+  runner.createAgent(cfg);
 };
 const realClaude = resolveCommand('claude');
 if (realClaude) {

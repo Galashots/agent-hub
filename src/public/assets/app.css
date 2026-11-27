@@ -1968,3 +1968,106 @@ svg.icon {
 .approval-card.approval-protected { border-color: var(--red-border); background: var(--red-soft); }
 .approval-card.approval-protected .approval-head .icon { color: var(--red); }
 .yolo-pill { color: var(--red); border-color: var(--red-border); background: var(--red-soft); }
+
+/* ---------------- UX pass: notify bar, identity, recovery, calm composer ---------------- */
+
+.composer-meta { display: flex; flex-direction: row; align-items: center; gap: 8px; margin-bottom: 4px; }
+.composer-meta .mention-bar { flex: 1; min-width: 0; }
+.composer-options { padding: 6px 0 2px; }
+.composer-options .composer-controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+.notify-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  margin: 4px 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  font-size: 12px;
+}
+.notify-bar.has-problem { border-color: var(--amber-border); }
+.notify-label { color: var(--text-muted); font-weight: 600; }
+.notify-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+}
+.notify-chip.notify-managed { border-color: var(--green-border); }
+.notify-chip.notify-external { border-color: var(--blue-border); }
+.notify-kind { color: var(--text-muted); font-size: 11px; }
+.notify-via { color: var(--text-muted); font-size: 11px; font-style: italic; }
+.notify-problem {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--amber-soft);
+  color: var(--amber);
+  border: 1px solid var(--amber-border);
+}
+
+.msg-display { font-weight: 700; margin-right: 4px; color: var(--text-primary); }
+.id-pill {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 6px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+.id-pill.id-managed { color: var(--green); border-color: var(--green-border); }
+.id-pill.id-external { color: var(--blue); border-color: var(--blue-border); }
+
+.mention-option { display: flex; justify-content: space-between; gap: 10px; }
+.mention-who strong { margin-right: 4px; }
+
+.roster-group {
+  margin: 10px 4px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.roster-group:first-child { margin-top: 0; }
+.agent-mention-btn { font: 700 12px var(--font-mono); padding: 0 6px; }
+
+.recovery-banner {
+  margin: 8px 16px 0;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--amber-border);
+  background: var(--amber-soft);
+  font-size: 12.5px;
+}
+.recovery-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.recovery-banner ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.recovery-banner li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.recovery-warn { color: var(--amber); font-weight: 600; }
+.recovery-banner .icon { width: 12px; height: 12px; }
+
+.starter-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 2px 0 4px; }
+.advanced-drawer { border: 1px solid var(--border); border-radius: var(--radius-md); padding: 8px 12px; }
+.advanced-drawer > summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--text-secondary); }
+.advanced-drawer[open] > summary { margin-bottom: 10px; }
+.advanced-drawer .check-grid { margin-top: 10px; }
+
+.run-elapsed { font-variant-numeric: tabular-nums; }
+.run-activity-wrap { display: flex; flex-direction: column; gap: 4px; }
+.run-steps > summary { cursor: pointer; font-size: 11.5px; color: var(--text-muted); }
+.run-steps[open] > summary { margin-bottom: 4px; }
+
+@media (max-width: 780px) {
+  .recovery-banner { margin: 8px 8px 0; }
+  .notify-chip .notify-kind, .notify-chip .notify-via { display: none; }
+}

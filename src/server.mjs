@@ -700,6 +700,7 @@ export function createHubServer(options = {}) {
           defaultHuman: config.defaultHuman,
           bridgeEnabled: Boolean(bridge?.enabled),
           runnersEnabled: Boolean(runner),
+          aliases: config.aliases, // lets the composer preview resolve @aliases exactly like the server
           ftsAvailable: db.ftsAvailable,
           projects: db.listProjects(),
         });

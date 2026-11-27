@@ -104,7 +104,7 @@
         <div class="topbar-right">
           <div class="search-shell">
             <span class="search-icon" data-icon="search"></span>
-            <input id="searchBox" class="search-input" type="search" placeholder="Search (FTS5)…" aria-label="Search messages and ledger" />
+            <input id="searchBox" class="search-input" type="search" placeholder="Search messages &amp; notes…" aria-label="Search messages and ledger" />
             <button type="button" id="clearSearchBtn" class="search-clear hidden" aria-label="Clear search">&times;</button>
           </div>
 
@@ -151,6 +151,9 @@
           <span id="feedStats" class="mono-meta"></span>
         </div>
       </div>
+
+      <!-- RESTART RECOVERY (requests the hub could not finish) -->
+      <div id="recoveryBanner" class="recovery-banner hidden" role="region" aria-label="Requests interrupted by a restart"></div>
 
       <!-- CHAT FEED -->
       <section id="viewChat" class="feed-pane" aria-label="Message stream">
@@ -360,6 +363,11 @@
         </div>
 
         <div class="composer-meta">
+          <div id="mentionChipBar" class="mention-bar" aria-label="Quick mention agents"></div>
+          <button type="button" id="composerOptionsBtn" class="btn-secondary btn-xs" aria-expanded="false" aria-controls="composerOptions" title="Post as, category, subject, files">Options ▾</button>
+        </div>
+
+        <div id="composerOptions" class="composer-options hidden">
           <div class="composer-controls">
             <label class="sr-only" for="senderSelect">Post as</label>
             <select id="senderSelect" class="field-select compact" title="Send as agent"></select>
@@ -383,13 +391,13 @@
               <span>Files</span>
             </button>
           </div>
-
-          <div id="mentionChipBar" class="mention-bar" aria-label="Quick mention agents"></div>
         </div>
 
         <div id="filesRow" class="files-row hidden">
           <input id="filesInput" class="field-input compact flex-1" type="text" placeholder="Comma-separated file paths (e.g. src/server.mjs, test/e2e.test.mjs)" />
         </div>
+
+        <div id="notifyBar" class="notify-bar hidden" aria-live="polite"></div>
 
         <div class="composer-editor-shell">
           <div id="mentionPopup" class="mention-popup hidden" role="listbox" aria-label="Mention suggestions"></div>
@@ -553,52 +561,40 @@
 
         <form id="agentConfigForm" class="agent-config-form" autocomplete="off">
           <div class="form-grid two-col">
+            <label class="field-label">
+              <span>Name</span>
+              <input id="acName" class="field-input" type="text" maxlength="80" placeholder="e.g. Solidity Reviewer" />
+            </label>
             <div class="field-label">
-              <label for="acId">Handle (@exact, unique, never reused)</label>
+              <label for="acId">Handle (@name people mention)</label>
               <input id="acId" class="field-input mono-input" type="text" required maxlength="32" placeholder="claude-1" />
               <span id="acIdHint" class="field-hint mono-meta" aria-live="polite"></span>
               <span class="check-row hidden" id="acReclaimWrap">
                 <input id="acReclaim" type="checkbox" />
-                <label for="acReclaim">Reuse this name with a fresh identity (the old agent's notes and session are not carried over)</label>
+                <label for="acReclaim">Reuse this name with a fresh identity (the old agent's notes, session, read position and claims are not carried over)</label>
               </span>
             </div>
             <label class="field-label">
-              <span>Role (@role → one instance, @role* → all)</span>
-              <input id="acRole" class="field-input mono-input" type="text" maxlength="32" placeholder="claude" />
-            </label>
-            <label class="field-label span-2">
-              <span>Display name</span>
-              <input id="acName" class="field-input" type="text" maxlength="80" placeholder="Claude (managed)" />
-            </label>
-            <label class="field-label">
-              <span>Provider</span>
+              <span>Tool</span>
               <select id="acProvider" class="field-select"></select>
             </label>
             <label class="field-label">
               <span>Model</span>
-              <input id="acModel" class="field-input mono-input" type="text" list="acModelList" placeholder="CLI default" />
+              <input id="acModel" class="field-input mono-input" type="text" list="acModelList" placeholder="Tool's default" />
               <datalist id="acModelList"></datalist>
             </label>
             <label class="field-label">
-              <span>Effort</span>
+              <span>Depth (reasoning effort)</span>
               <select id="acEffort" class="field-select"></select>
             </label>
             <label class="field-label">
-              <span>Speed</span>
-              <select id="acSpeed" class="field-select"></select>
-            </label>
-            <label class="field-label">
-              <span>Context window</span>
-              <select id="acContext" class="field-select"></select>
-            </label>
-            <label class="field-label" id="acAutocompactWrap">
-              <span>Auto-compact at (tokens)</span>
-              <input id="acAutocompact" class="field-input mono-input" type="number" min="100000" step="50000" placeholder="CLI default" />
+              <span>Working folder</span>
+              <input id="acCwd" class="field-input mono-input" type="text" placeholder="The Agent Hub folder" />
             </label>
           </div>
 
           <fieldset class="approval-fieldset">
-            <legend>Approvals</legend>
+            <legend>How much freedom?</legend>
             <div id="acApprovalModes" class="approval-modes" role="radiogroup" aria-label="Approval mode"></div>
             <label class="check-row" id="acAutoPlanWrap">
               <input id="acAutoPlan" type="checkbox" />
@@ -616,51 +612,71 @@
             </label>
           </fieldset>
 
-          <div class="form-grid two-col">
-            <label class="field-label span-2">
-              <span>Working folder</span>
-              <input id="acCwd" class="field-input mono-input" type="text" placeholder="Defaults to the Agent Hub folder" />
-            </label>
-            <label class="field-label">
-              <span>Listen in channels (comma-separated)</span>
-              <input id="acChannels" class="field-input" type="text" placeholder="All channels" />
-            </label>
-            <label class="field-label">
-              <span>Wake on</span>
-              <select id="acTrigger" class="field-select">
-                <option value="mention">@mentions only</option>
-                <option value="channel">Every human message in its channels</option>
-              </select>
-            </label>
-            <label class="field-label" id="acBaseUrlWrap">
-              <span>Base URL (BYO endpoint)</span>
-              <input id="acBaseUrl" class="field-input mono-input" type="text" placeholder="https://openrouter.ai/api/v1" />
-            </label>
-            <label class="field-label" id="acKeyEnvWrap">
-              <span>API key env var (name only)</span>
-              <input id="acKeyEnv" class="field-input mono-input" type="text" placeholder="OPENROUTER_API_KEY" />
-            </label>
+          <div class="field-label">
+            <label for="acSystem">What should it focus on? (optional)</label>
+            <div class="starter-chips" id="acStarters">
+              <button type="button" class="pill-filter" data-starter="You hunt for security bugs. Prove each one with a runnable test before reporting it; cite file:line.">Bug hunter</button>
+              <button type="button" class="pill-filter" data-starter="You review code changes. Point out correctness bugs first, with file:line and a concrete fix; skip style nits.">Code reviewer</button>
+              <button type="button" class="pill-filter" data-starter="You implement features end to end: write the code, run the tests, and report what changed and what you verified.">Builder</button>
+            </div>
+            <textarea id="acSystem" class="field-textarea" rows="3" placeholder="Added to the agent's instructions, e.g. Keep replies short and cite file:line."></textarea>
           </div>
 
-          <label class="field-label">
-            <span>Instructions (appended to the agent's system prompt)</span>
-            <textarea id="acSystem" class="field-textarea" rows="3" placeholder="e.g. You own the Solidity PoCs. Keep replies short and cite file:line."></textarea>
+          <details class="advanced-drawer" id="acAdvanced">
+            <summary>Advanced settings (role, speed, context, channels, endpoint, tools)</summary>
+            <div class="form-grid two-col">
+              <label class="field-label">
+                <span>Role (@role → one instance, @role* → all)</span>
+                <input id="acRole" class="field-input mono-input" type="text" maxlength="32" placeholder="claude" />
+              </label>
+              <label class="field-label">
+                <span>Speed</span>
+                <select id="acSpeed" class="field-select"></select>
+              </label>
+              <label class="field-label">
+                <span>Context window</span>
+                <select id="acContext" class="field-select"></select>
+              </label>
+              <label class="field-label" id="acAutocompactWrap">
+                <span>Compact memory at (tokens)</span>
+                <input id="acAutocompact" class="field-input mono-input" type="number" min="100000" step="50000" placeholder="Tool's default" />
+              </label>
+              <label class="field-label">
+                <span>Listen in channels (comma-separated)</span>
+                <input id="acChannels" class="field-input" type="text" placeholder="All channels" />
+              </label>
+              <label class="field-label">
+                <span>Wake on</span>
+                <select id="acTrigger" class="field-select">
+                  <option value="mention">@mentions only</option>
+                  <option value="channel">Every message you post in its channels</option>
+                </select>
+              </label>
+              <label class="field-label" id="acBaseUrlWrap">
+                <span>Base URL (bring your own endpoint)</span>
+                <input id="acBaseUrl" class="field-input mono-input" type="text" placeholder="https://openrouter.ai/api/v1" />
+              </label>
+              <label class="field-label" id="acKeyEnvWrap">
+                <span>API key environment variable (name only)</span>
+                <input id="acKeyEnv" class="field-input mono-input" type="text" placeholder="OPENROUTER_API_KEY" />
+              </label>
+            </div>
+            <div class="check-grid">
+              <label class="check-row" id="acHubToolsWrap">
+                <input id="acHubTools" type="checkbox" checked />
+                <span>Give it Agent Hub tools (notes, claims, room history)</span>
+              </label>
+              <label class="check-row" id="acUserMcpWrap">
+                <input id="acUserMcp" type="checkbox" />
+                <span>Also load my own MCP servers</span>
+              </label>
+            </div>
+          </details>
+
+          <label class="check-row">
+            <input id="acEnabled" type="checkbox" checked />
+            <span>Enabled</span>
           </label>
-
-          <div class="check-grid">
-            <label class="check-row" id="acHubToolsWrap">
-              <input id="acHubTools" type="checkbox" checked />
-              <span>Give it Agent Hub tools (ledger, claims, room history)</span>
-            </label>
-            <label class="check-row" id="acUserMcpWrap">
-              <input id="acUserMcp" type="checkbox" />
-              <span>Also load my own MCP servers</span>
-            </label>
-            <label class="check-row">
-              <input id="acEnabled" type="checkbox" checked />
-              <span>Enabled</span>
-            </label>
-          </div>
 
           <div id="acError" class="form-error" role="alert"></div>
           <div class="form-actions">

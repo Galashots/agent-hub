@@ -11,6 +11,7 @@ import {
   renderRosterList,
 } from './views.js';
 import { attachRunnerSSE, initRunners, loadRunners, managedAgentStates, renderLiveRuns } from './runners.js';
+import { describeParticipant, renderNotifyBar, resolveRecipients } from './recipients.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -134,7 +135,11 @@ function populateAgentControls() {
   const chips = ids
     .filter((id) => id !== state.currentSender)
     .slice(0, 6)
-    .map((id) => `<button type="button" class="mention-chip" data-mention="@${escHtml(id)}">@${escHtml(id)}</button>`);
+    .map((id) => {
+      const a = state.agents.find((x) => x.id === id);
+      const name = a?.display_name && a.display_name !== id ? a.display_name : '';
+      return `<button type="button" class="mention-chip" data-mention="@${escHtml(id)}" title="${escHtml(name ? `${name} · @${id}` : `@${id}`)}">@${escHtml(id)}</button>`;
+    });
   chips.push(`<button type="button" class="mention-chip" data-mention="@all">@all</button>`);
   $('mentionChipBar').innerHTML = chips.join('');
 }
@@ -193,7 +198,8 @@ function renderChannels() {
 }
 
 function renderRoster() {
-  $('rosterList').innerHTML = renderRosterList(state.agents, managedAgentStates());
+  $('rosterList').innerHTML = renderRosterList(state.agents, managedAgentStates(), state.publicConfig.defaultHuman);
+  updateNotifyBar();
   const awakeCount = state.agents.filter((a) => ['waiting', 'online', 'working'].includes(a.status)).length;
   const listeningCount = state.agents.filter((a) => a.status === 'waiting').length;
   $('onlineCountPill').textContent = String(awakeCount);
@@ -574,6 +580,7 @@ async function sendCurrentMessage() {
     });
     $('msgInput').value = '';
     $('subjectInput').value = '';
+    updateNotifyBar();
     $('filesInput').value = '';
     $('filesRow').classList.add('hidden');
     state.replyTo = null;
@@ -584,6 +591,39 @@ async function sendCurrentMessage() {
   } finally {
     $('sendBtn').disabled = false;
     $('msgInput').focus();
+  }
+}
+
+function composerChannel() {
+  return state.channel === 'all' ? $('postChannelSelect').value || 'general' : state.channel;
+}
+
+/** Who the current draft will reach, with one-click fixes for handles that reach nobody. */
+function updateNotifyBar() {
+  const bar = $('notifyBar');
+  if (!bar) return;
+  const result = resolveRecipients($('msgInput').value, {
+    agents: state.agents,
+    managed: managedAgentStates(),
+    aliases: state.publicConfig.aliases || {},
+    defaultHuman: state.publicConfig.defaultHuman || 'human',
+    sender: state.currentSender,
+    channel: composerChannel(),
+  });
+  const html = renderNotifyBar(result);
+  bar.innerHTML = html;
+  bar.classList.toggle('hidden', !html);
+  bar.classList.toggle('has-problem', result.problems.length > 0);
+}
+
+function setComposerOptionsOpen(open) {
+  $('composerOptions').classList.toggle('hidden', !open);
+  $('composerOptionsBtn').setAttribute('aria-expanded', String(open));
+  $('composerOptionsBtn').textContent = open ? 'Options ▴' : 'Options ▾';
+  try {
+    localStorage.setItem('ahub_composer_options', open ? '1' : '0');
+  } catch {
+    /* per-viewer convenience only */
   }
 }
 
@@ -612,7 +652,11 @@ function updateMentionAutocomplete() {
     (r) => r && !state.agents.some((a) => a.id === r),
   );
   const candidates = [
-    ...state.agents.map((a) => ({ id: a.id, label: a.display_name || a.id, status: a.status })),
+    ...state.agents.map((a) => {
+      const d = describeParticipant(a);
+      const who = a.id === state.publicConfig.defaultHuman ? 'You' : d.label;
+      return { id: a.id, label: a.display_name && a.display_name !== a.id ? a.display_name : '', status: [who, a.status].filter(Boolean).join(' · ') };
+    }),
     ...roleNames.flatMap((r) => [
       { id: r, label: 'role', status: 'role · least busy' },
       { id: `${r}*`, label: 'role', status: 'role · all instances' },
@@ -630,7 +674,7 @@ function updateMentionAutocomplete() {
     .map(
       (c, i) =>
         `<button type="button" class="mention-option ${i === state.mentionIdx ? 'selected' : ''}" data-pick-mention="${escHtml(c.id)}">
-           <span>@${escHtml(c.id)}</span>
+           <span class="mention-who">${c.label && c.label !== 'role' ? `<strong>${escHtml(c.label)}</strong> ` : ''}@${escHtml(c.id)}</span>
            <span class="mono-meta">${escHtml(c.status)}</span>
          </button>`,
     )
@@ -986,6 +1030,7 @@ function bindEvents() {
     state.currentSender = e.target.value;
     localStorage.setItem('ahub_sender', state.currentSender);
     populateAgentControls();
+    updateNotifyBar();
     if (state.threadData) renderThreadDrawer();
   });
   $('toggleFilesBtn').addEventListener('click', () => {
@@ -1002,6 +1047,7 @@ function bindEvents() {
     const box = $('msgInput');
     box.value = `${box.value}${box.value && !box.value.endsWith(' ') ? ' ' : ''}${chip.dataset.mention} `;
     box.focus();
+    updateNotifyBar();
   });
   $('mentionPopup').addEventListener('click', (e) => {
     const opt = e.target.closest('[data-pick-mention]');
@@ -1009,7 +1055,34 @@ function bindEvents() {
   });
 
   $('sendBtn').addEventListener('click', sendCurrentMessage);
-  $('msgInput').addEventListener('input', updateMentionAutocomplete);
+  $('msgInput').addEventListener('input', () => {
+    updateMentionAutocomplete();
+    updateNotifyBar();
+  });
+  $('postChannelSelect').addEventListener('change', updateNotifyBar);
+  $('notifyBar').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-fix-token]');
+    if (!btn) return;
+    const box = $('msgInput');
+    const token = btn.dataset.fixToken;
+    const idx = box.value.toLowerCase().indexOf(token.toLowerCase());
+    if (idx >= 0) {
+      const to = btn.dataset.fixTo;
+      box.value = (box.value.slice(0, idx) + to + box.value.slice(idx + token.length)).replace(/ {2,}/g, ' ');
+    }
+    box.focus();
+    updateNotifyBar();
+  });
+  $('composerOptionsBtn').addEventListener('click', () => setComposerOptionsOpen($('composerOptions').classList.contains('hidden')));
+  $('rosterList').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-insert-mention]');
+    if (!btn) return;
+    const box = $('msgInput');
+    box.value = `${box.value}${box.value && !/\s$/.test(box.value) ? ' ' : ''}@${btn.dataset.insertMention} `;
+    box.focus();
+    updateNotifyBar();
+    closeMobileDrawers();
+  });
   $('msgInput').addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return; // IME composition owns these keys
     if (!$('mentionPopup').classList.contains('hidden') && state.mentionMatches.length) {
@@ -1345,6 +1418,11 @@ async function bootstrap() {
 hydrateIcons();
 initTheme();
 bindEvents();
+try {
+  if (localStorage.getItem('ahub_composer_options') === '1') setComposerOptionsOpen(true);
+} catch {
+  /* ignore */
+}
 initRunners({
   state,
   renderRoster,

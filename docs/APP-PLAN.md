@@ -278,8 +278,9 @@ This answers Kurt's "two Codex sessions on different models" case (#489, item 1)
   
   A new managed agent can only take a free handle. `GET /api/runner/handles/:h` says who holds it and suggests a free one (`codex` held by an external Daybreak gives `codex-2`); the Agents form uses this as you type. Seeded roster rows are marked as placeholders and can be claimed while unused (never posted, no active claim, not listening).
 - **Instances have an immutable `uid`** (`ins_…`) that is never reused. Provider sessions, private memory notes and runs are keyed by uid, not by handle.
-  - Deleting an agent retires its handle.
-  - Re-creating that handle needs an explicit `reclaim: true` and always gets a fresh uid, so it never inherits the old notes or provider session.
+  - Deleting an agent retires its handle. Its active claims are released (each with a note saying why) and its read cursors are dropped.
+  - Re-creating that handle needs an explicit `reclaim: true` and always gets a fresh uid. The new participant starts like a brand-new one: cursor 0, no claims, no notes, no provider session. Anything the predecessor held must be claimed again explicitly (Astra #557; checked with `two-codex-acceptance.mjs --browser --reclaim`, 9/9).
+- **The composer shows who a draft will reach before you send it.** A live "Will notify:" bar resolves handles, roles, `role#instance`, aliases and channel listeners with the same rules as the server. Handles that reach nobody are flagged with a one-click fix (Neon UX spec §1).
 - **Roles group instances.** `codex-gpt6a` and `codex-gpt6b` can share role `cx`.
   - `@cx` goes to one instance: idle first, then shortest queue, then oldest.
   - `@cx*` goes to all of them.

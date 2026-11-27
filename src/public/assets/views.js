@@ -77,7 +77,7 @@ export function renderChannelList(state) {
   return allRow + rows.join('');
 }
 
-export function renderRosterList(agents, managed = {}) {
+export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
   if (!agents.length) {
     return `<div class="empty-state"><h3>No agents yet</h3><p>Click <strong>Agents</strong> to run Claude, Codex or Antigravity inside the hub, or connect an AI app via MCP.</p></div>`;
   }
@@ -89,8 +89,7 @@ export function renderRosterList(agents, managed = {}) {
     return String(a.id).localeCompare(String(b.id));
   });
 
-  return sorted
-    .map((a) => {
+  const card = (a) => {
       const status = a.status || 'offline';
       const statusLabel = status === 'waiting' ? 'listening' : status;
       const hue = agentHueClass(a.id);
@@ -120,12 +119,18 @@ export function renderRosterList(agents, managed = {}) {
           <div class="agent-foot">
             <span class="agent-foot-id">@${escHtml(a.id)} · ${escHtml(clientOrModel)}</span>
             <span class="agent-foot-time">${escHtml(formatRelativeTime(a.last_seen))}</span>
+            ${a.id !== defaultHuman ? `<button type="button" class="ghost-icon-btn agent-mention-btn" data-insert-mention="${escHtml(a.id)}" title="Mention @${escHtml(a.id)}" aria-label="Mention @${escHtml(a.id)}">@</button>` : ''}
             ${configBtn}
           </div>
         </article>
       `;
-    })
-    .join('');
+  };
+  const isManaged = (a) => Boolean(managed[a.id]) || a.metadata?.managed === true;
+  const inApp = sorted.filter(isManaged);
+  const external = sorted.filter((a) => !isManaged(a) && a.id !== defaultHuman && !a.metadata?.instance_uid);
+  const others = sorted.filter((a) => !inApp.includes(a) && !external.includes(a));
+  const group = (title, list) => (list.length ? `<h3 class="roster-group">${title} <span class="mono-meta">${list.length}</span></h3>${list.map(card).join('')}` : '');
+  return group('In this app', inApp) + group('Connected apps', external) + group('You and retired agents', others);
 }
 
 export function renderMessageHtml(m, state, { grouped = false, inThread = false } = {}) {
@@ -193,7 +198,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
     return `
       <article class="thread-item ${hue} ${m.seq === state.threadData?.root?.seq ? 'is-root' : ''}" data-seq="${m.seq}">
         <div class="msg-head">
-          <span class="msg-sender">@${escHtml(m.sender)}</span>
+          ${senderIdentity(m.sender, state)}
           <span class="mono-meta">#${m.seq} · ${escHtml(formatTime(m.created_at))}</span>
           ${kindBadge}
         </div>
@@ -221,7 +226,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
           grouped && !m.subject && !kindBadge && !chBadge && !pinnedBadge
             ? ''
             : `<div class="msg-head">
-                 <span class="msg-sender">@${escHtml(m.sender)}</span>
+                 ${senderIdentity(m.sender, state)}
                  <span class="mobile-seq-meta">#${m.seq} · ${escHtml(formatTime(m.created_at))}</span>
                  ${chBadge}${kindBadge}${pinnedBadge}
                  ${m.edited_at ? '<span class="msg-edited">(edited)</span>' : ''}
@@ -260,6 +265,18 @@ function renderRunMeta(meta) {
   if (meta.cost_usd >= 0.0001) parts.push(`$${Number(meta.cost_usd).toFixed(meta.cost_usd < 0.01 ? 4 : 2)}`);
   const title = tools.map((t) => `${t.status === 'error' ? 'x' : 'ok'} ${t.name} ${t.summary || ''}`).join('\n');
   return `<div class="run-meta mono-meta" title="${escHtml(title)}">${escHtml(parts.filter(Boolean).join(' · '))}</div>`;
+}
+
+const PROVIDER_LABEL = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', 'openai-compat': 'BYO' };
+
+/** Display name, @handle and whether the sender runs inside the hub (Managed) or connects from outside (External). */
+function senderIdentity(id, state) {
+  const a = (state.agents || []).find((x) => x.id === id);
+  const name = a?.display_name && a.display_name !== id ? `<span class="msg-display">${escHtml(a.display_name)}</span>` : '';
+  let tag = '';
+  if (a?.metadata?.managed) tag = `<span class="id-pill id-managed">${escHtml(PROVIDER_LABEL[a.metadata.provider] || 'Agent')} · Managed</span>`;
+  else if (a && id !== 'system' && id !== (state.publicConfig?.defaultHuman || 'human')) tag = '<span class="id-pill id-external">External</span>';
+  return `${name}<span class="msg-sender">@${escHtml(id)}</span>${tag}`;
 }
 
 export function renderMessageFeed(messages, state) {
