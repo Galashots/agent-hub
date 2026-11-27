@@ -525,7 +525,19 @@ function renderPresetTiles(selected) {
   $('acPresetTiles').innerHTML = `${tiles}<button type="button" class="preset-tile" data-preset="" aria-pressed="${!selected}">Custom</button>`;
 }
 
+let probeVersion = 0;
+
+function resetProviderTest() {
+  ++probeVersion;
+  const result = $('acTestResult');
+  result.textContent = '';
+  result.className = 'test-result';
+}
+
 function applyPreset(id, cfg = {}) {
+  resetProviderTest();
+  $('acKeyValue').value = '';
+  $('acKeyEnv').value = cfg.apiKeyEnv || '';
   const p = presetFor(id);
   renderPresetTiles(id);
   const urls = p ? [{ label: p.label, baseUrl: p.baseUrl }, ...(p.altBaseUrls || [])] : [];
@@ -579,22 +591,36 @@ function byoKeyFields() {
 }
 
 function bindByo() {
+  for (const id of ['acBaseUrl', 'acModel', 'acKeyName', 'acKeyValue', 'acKeyEnv']) {
+    $(id).addEventListener('input', resetProviderTest);
+  }
+  $('agentsDialog').addEventListener('close', () => {
+    $('acKeyValue').value = '';
+    resetProviderTest();
+  });
   $('acPresetTiles').addEventListener('click', (e) => {
     const t = e.target.closest('[data-preset]');
-    if (!t) return;
+    if (!t || t.dataset.preset === rs.preset) return;
     $('acModel').value = '';
     applyPreset(t.dataset.preset, {});
   });
   $('acBaseAlt').addEventListener('change', () => {
+    resetProviderTest();
     const v = $('acBaseAlt').value;
     $('acBaseUrlWrap').classList.toggle('hidden', v !== '__custom');
     if (v !== '__custom') $('acBaseUrl').value = v;
     else $('acBaseUrl').focus();
   });
-  $('acKeyMode').addEventListener('change', syncKeyMode);
+  $('acKeyMode').addEventListener('change', () => {
+    resetProviderTest();
+    $('acKeyValue').value = '';
+    syncKeyMode();
+  });
   $('acKeyName').addEventListener('input', syncKeyMode);
   $('acAgyAccount').addEventListener('change', () => renderTermsBox($('acProvider').value));
   $('acSaveKey').addEventListener('click', async () => {
+    resetProviderTest();
+    const preset = rs.preset;
     const name = $('acKeyName').value.trim();
     const value = $('acKeyValue').value;
     if (!name || !value) {
@@ -603,7 +629,10 @@ function bindByo() {
     }
     try {
       await api(`/api/runner/keys/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify({ value, provider: rs.preset || 'custom' }) });
-      $('acKeyValue').value = '';
+      if (rs.preset === preset && $('acKeyName').value.trim() === name && $('acKeyValue').value === value) {
+        $('acKeyValue').value = '';
+        resetProviderTest();
+      }
       await loadKeys();
       syncKeyMode();
       showToast(`Key "${name}" saved to ${rs.presets?.keyStore || 'the keychain'}`, 'success');
@@ -612,14 +641,20 @@ function bindByo() {
     }
   });
   const probe = async (kind) => {
+    const version = ++probeVersion;
     const out = $('acTestResult');
     out.className = 'test-result';
+    if ($('acKeyMode').value === 'keychain' && $('acKeyValue').value) {
+      out.textContent = 'Save the new key before testing this connection.';
+      return;
+    }
     out.textContent = kind === 'test' ? 'Testing…' : 'Asking for models…';
     try {
       const body = { baseUrl: $('acBaseUrl').value.trim(), model: $('acModel').value.trim(), ...byoKeyFields() };
       if (!body.apiKeyRef) delete body.apiKeyRef;
       if (!body.apiKeyEnv) delete body.apiKeyEnv;
       const r = await api(`/api/runner/providers/${kind === 'test' ? 'test' : 'models'}`, { method: 'POST', body: JSON.stringify(body) });
+      if (version !== probeVersion) return;
       if (kind === 'models') {
         if (r.models?.length) {
           $('acModelList').innerHTML = r.models.map((m) => `<option value="${escHtml(m)}"></option>`).join('');
@@ -639,6 +674,7 @@ function bindByo() {
         out.textContent = `${r.blocked ? 'Not allowed' : 'Failed'}: ${r.error}`;
       }
     } catch (err) {
+      if (version !== probeVersion) return;
       out.className = 'test-result bad';
       out.textContent = err.message;
     }
@@ -744,6 +780,12 @@ function setOptions(select, values, current) {
 function applyProviderToForm(pid, cfg = {}) {
   const p = provider(pid);
   if (!p) return;
+  resetProviderTest();
+  $('acKeyValue').value = '';
+  $('acKeyName').value = '';
+  $('acKeyMode').value = 'none';
+  $('acKeyEnv').value = cfg.apiKeyEnv || '';
+  $('acBaseUrl').value = cfg.baseUrl || '';
   setOptions($('acEffort'), p.efforts, cfg.effort ?? '');
   setOptions($('acSpeed'), p.speeds, cfg.speed ?? 'standard');
   setOptions($('acContext'), p.contexts, cfg.context ?? 'default');
@@ -876,6 +918,7 @@ function readForm() {
     apiKeyEnv: $('acKeyEnv').value.trim(),
   };
   if (pid === 'openai-compat') Object.assign(body, byoKeyFields(), { preset: rs.preset || '' });
+  else if (rs.agents.some(a => a.config.id === rs.editingId && a.config.provider !== pid)) body.apiKeyRef = '';
   if (pid === 'antigravity') body.agyAccount = $('acAgyAccount').value;
   if (pid === 'claude') body.autocompact = $('acAutocompact').value ? Number($('acAutocompact').value) : null;
   if (!rs.editingId && $('acReclaim').checked) body.reclaim = true;

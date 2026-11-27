@@ -49,6 +49,17 @@ test('preview: a channel-restricted agent says it only listens elsewhere', () =>
   assert.equal(inOps.recipients.find((x) => x.id === 'ops-bot').run, true, 'in #ops it does start');
 });
 
+test('preview: an agent with no channels receives a direct mention without starting a run', () => {
+  const ctx = room();
+  Object.assign(ctx.managed.astra.config, { noChannels: true, trigger: 'channel' });
+  const direct = resolveRecipients('@astra', ctx).recipients.find((r) => r.id === 'astra');
+  assert.equal(direct.run, false);
+  assert.match(direct.note, /no channels/);
+  assert.equal(resolveRecipients('hello', ctx).recipients.length, 0);
+  assert.match(resolveRecipients('@reviewer', ctx).problems[0].message, /no channels/);
+  assert.equal(resolveRecipients('@all', ctx).everyoneRuns, 1);
+});
+
 test('preview: a wrong-role qualified handle offers the exact handle, not just Remove', () => {
   const r = resolveRecipients('please @codex#astra take this', room());
   assert.equal(r.recipients.length, 0, 'nothing is delivered for the wrong role');

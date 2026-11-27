@@ -49,11 +49,12 @@ export function resolveRecipients(text, { agents = [], managed = {}, aliases = {
   const byId = new Map(agents.map((a) => [a.id, a]));
   const uidToId = new Map();
   for (const a of agents) if (a.metadata?.instance_uid) uidToId.set(String(a.metadata.instance_uid).toLowerCase(), a.id);
-  const listensHere = (m) => !m.config.channels?.length || m.config.channels.includes(channel);
+  const listensHere = (m) => !m.config.noChannels && (!m.config.channels?.length || m.config.channels.includes(channel));
   // Same eligibility as the server: enabled, not the sender, and listening in this channel.
   const eligible = (m) => m.config.enabled && m.config.id !== sender && listensHere(m);
   const whyNoRun = (m) => {
     if (!m.config.enabled) return 'disabled: reaches its inbox, will not start a run';
+    if (m.config.noChannels) return 'listens in no channels: reaches its inbox, will not start a run';
     if (!listensHere(m)) return `only listens in ${m.config.channels.map((c) => `#${c}`).join(', ')}: reaches its inbox, will not start a run here`;
     return '';
   };
@@ -76,7 +77,12 @@ export function resolveRecipients(text, { agents = [], managed = {}, aliases = {
   };
   const roleProblem = (token, role) => {
     const all = rolesAll.get(role) || [];
-    const reasons = all.map((m) => `@${m.config.id} ${m.config.enabled ? `only listens in ${m.config.channels.map((c) => `#${c}`).join(', ')}` : 'is disabled'}`);
+    const reasons = all.map((m) => {
+      if (!m.config.enabled) return `@${m.config.id} is disabled`;
+      if (m.config.noChannels) return `@${m.config.id} listens in no channels`;
+      if (m.config.id === sender) return `@${m.config.id} sent this message`;
+      return `@${m.config.id} only listens in ${m.config.channels.map((c) => `#${c}`).join(', ')}`;
+    });
     const fix = all.length === 1 ? `@${all[0].config.id}` : null;
     problems.push({ token, message: `${token} starts no run here (${reasons.join('; ')})${fix ? '; mentioning the instance reaches its inbox only' : ''}`, fix });
   };
