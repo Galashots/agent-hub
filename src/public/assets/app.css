@@ -2100,3 +2100,25 @@ svg.icon {
 
 .notify-chip.notify-inbox { border-style: dashed; border-color: var(--amber-border); }
 .notify-note { color: var(--amber); font-size: 11px; }
+
+/* Channel rows: settings button shows on hover or keyboard focus (and stays reachable by Tab). */
+.channel-row { position: relative; display: flex; align-items: center; }
+.channel-row .channel-btn { flex: 1; min-width: 0; }
+.channel-more {
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+  width: 24px; height: 24px; border: 1px solid transparent; border-radius: var(--radius-sm);
+  background: var(--bg-surface); color: var(--text-secondary); cursor: pointer; opacity: 0;
+  font-size: 14px; line-height: 1;
+}
+.channel-row:hover .channel-more, .channel-row:focus-within .channel-more { opacity: 1; }
+.channel-more:hover, .channel-more:focus-visible { color: var(--text-primary); border-color: var(--border-strong); opacity: 1; }
+.channel-row.archived .channel-label { text-decoration: line-through; text-decoration-color: var(--text-tertiary, var(--text-secondary)); }
+.channel-archived { margin-top: 8px; }
+.channel-archived > summary { cursor: pointer; font-size: 12px; color: var(--text-secondary); padding: 4px 10px; list-style: revert; }
+.new-ch-agents { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; color: var(--text-secondary); }
+.new-ch-agents:empty { display: none; }
+.new-ch-agents label { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border: 1px solid var(--border-strong); border-radius: 999px; cursor: pointer; }
+.ch-dlg-section { display: flex; flex-direction: column; gap: 10px; }
+.ch-dlg-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ch-dlg-spacer { flex: 1; }
+.composer-archived-note { font-size: 12.5px; color: var(--text-secondary); padding: 6px 2px; }

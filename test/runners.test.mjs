@@ -1150,3 +1150,195 @@ test('isHubEntry spots Agent Hub entries by name, mcp-stdio.mjs or hub port, not
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+// ---------------- Channel lifecycle: archive (read-only), rename, delete (export, then everything goes) ----------------
+
+test('Channels: archive is read-only and only Unarchive reverses it; a running reply still lands, but starts nothing', async () => {
+  const { call, owner, cleanup } = await startHub({ runnerApiAdmin: false });
+  try {
+    await owner('POST', '/api/runner/agents', { id: 'slowpoke', provider: 'claude', command: [process.execPath, FAKE_CLAUDE], hubTools: false, contextMessages: 0 });
+    await owner('POST', '/api/runner/agents', { id: 'helper', provider: 'claude', command: [process.execPath, FAKE_CLAUDE], hubTools: false, contextMessages: 0 });
+    assert.equal((await call('POST', '/api/channels', { name: 'scratch' })).status, 201);
+    await call('POST', '/api/messages', { channel: 'scratch', sender: 'human', body: 'before archive' });
+
+    // An agent token cannot archive; the owner can.
+    assert.equal((await call('PATCH', '/api/channels/scratch', { archived: true })).status, 403);
+    // Start a slow run whose reply hands off to @helper, then archive while it is still writing.
+    await owner('POST', '/api/messages', { channel: 'scratch', sender: 'human', body: '@slowpoke SLOW MENTION: helper' });
+    for (let i = 0; i < 40; i++) {
+      const r = (await call('GET', '/api/runner/runs?agent=slowpoke')).json.runs[0];
+      if (r?.status === 'running') break;
+      await new Promise((res) => setTimeout(res, 50));
+    }
+    assert.equal((await owner('PATCH', '/api/channels/scratch', { archived: true })).status, 200);
+
+    // Posting there is refused (REST and MCP alike), and "creating" it again does not un-archive it.
+    const refused = await call('POST', '/api/messages', { channel: 'scratch', sender: 'codex', body: 'late post' });
+    assert.equal(refused.status, 409);
+    assert.match(refused.json.error, /archived/);
+    assert.equal((await call('POST', '/api/channels', { name: 'scratch' })).status, 409);
+    const viaMcp = await call('POST', '/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'hub_post', arguments: { channel: 'scratch', body: 'mcp late post', from: 'codex' } } });
+    assert.match(JSON.stringify(viaMcp.json), /archived/);
+
+    // The running turn finishes into the archived channel, which stays archived, and its @helper starts nothing.
+    let run;
+    for (let i = 0; i < 80; i++) {
+      run = (await call('GET', '/api/runner/runs?agent=slowpoke')).json.runs[0];
+      if (run && run.status !== 'running' && run.status !== 'queued') break;
+      await new Promise((res) => setTimeout(res, 100));
+    }
+    assert.equal(run.status, 'done');
+    const reply = (await call('GET', '/api/messages?channel=scratch&sender=slowpoke&limit=1&mark_read=false')).json.messages[0];
+    assert.match(reply.body, /over to @helper/);
+    const chans = (await call('GET', '/api/channels?include_archived=true')).json.channels;
+    assert.equal(chans.find((c) => c.name === 'scratch').archived, true);
+    assert.ok(!(await call('GET', '/api/channels')).json.channels.some((c) => c.name === 'scratch'), 'hidden from the active list');
+    await new Promise((res) => setTimeout(res, 300));
+    assert.equal((await call('GET', '/api/runner/runs?agent=helper')).json.runs.length, 0, 'no run starts from an archived channel');
+
+    // Only an explicit Unarchive makes it postable again.
+    assert.equal((await owner('PATCH', '/api/channels/scratch', { archived: false })).status, 200);
+    assert.equal((await call('POST', '/api/messages', { channel: 'scratch', sender: 'codex', body: 'after unarchive' })).status, 201);
+    assert.equal((await owner('PATCH', '/api/channels/general', { archived: true })).status, 400);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('Channels: rename moves history, search, cursors and agent bindings; owner only; #general and clashes refused', async () => {
+  const { hub, call, owner, cleanup } = await startHub({ runnerApiAdmin: false });
+  try {
+    await call('POST', '/api/channels', { name: 'old-room' });
+    await call('POST', '/api/channels', { name: 'taken' });
+    await owner('POST', '/api/runner/agents', { id: 'bound', provider: 'claude', command: [process.execPath, FAKE_CLAUDE], hubTools: false, contextMessages: 0, channels: ['old-room'] });
+    await call('POST', '/api/messages', { channel: 'old-room', sender: 'codex', body: 'zebracorn findable text' });
+    await call('GET', '/api/messages?channel=old-room&agent=codex&limit=5'); // moves a read cursor
+
+    assert.equal((await call('PATCH', '/api/channels/old-room', { name: 'new-room' })).status, 403, 'agent token cannot rename');
+    assert.equal((await owner('PATCH', '/api/channels/old-room', { name: 'taken' })).status, 409);
+    assert.equal((await owner('PATCH', '/api/channels/old-room', { name: 'Bad Name!' })).status, 400);
+    assert.equal((await owner('PATCH', '/api/channels/general', { name: 'lobby' })).status, 400);
+    const ok = await owner('PATCH', '/api/channels/old-room', { name: 'new-room', topic: 'renamed' });
+    assert.equal(ok.status, 200, JSON.stringify(ok.json));
+    assert.equal(ok.json.channel.name, 'new-room');
+    assert.equal(ok.json.channel.topic, 'renamed');
+
+    const moved = (await call('GET', '/api/messages?channel=new-room&limit=5&mark_read=false')).json.messages;
+    assert.ok(moved.some((m) => m.body.includes('zebracorn')));
+    assert.equal((await call('GET', '/api/messages?channel=old-room&limit=5&mark_read=false')).json.messages.length, 0);
+    const found = (await call('GET', '/api/messages?query=zebracorn&limit=5&mark_read=false')).json.messages;
+    assert.deepEqual(found.map((m) => m.channel), ['new-room'], 'search index follows the rename');
+    const cursors = hub.db.db.prepare("SELECT channel FROM channel_cursors WHERE channel IN ('old-room', 'new-room')").all().map((r) => r.channel);
+    assert.ok(!cursors.includes('old-room'));
+    const bound = (await call('GET', '/api/runner/agents/bound')).json.agent.config.channels;
+    assert.deepEqual(bound, ['new-room']);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('Channels: delete writes an export, then removes the channel and every row of it in one go; nothing stays findable', async () => {
+  const { hub, call, owner, tmpDir, cleanup } = await startHub({ runnerApiAdmin: false });
+  try {
+    await call('POST', '/api/channels', { name: 'doomed' });
+    await owner('POST', '/api/runner/agents', { id: 'only-there', provider: 'claude', command: [process.execPath, FAKE_CLAUDE], hubTools: false, contextMessages: 0, channels: ['doomed'] });
+    await owner('POST', '/api/runner/agents', { id: 'two-rooms', provider: 'claude', command: [process.execPath, FAKE_CLAUDE], hubTools: false, contextMessages: 0, channels: ['doomed', 'general'] });
+    const m = (await owner('POST', '/api/messages', { channel: 'doomed', sender: 'human', body: '@two-rooms quokkavault secret plan', to: ['codex'] })).json.message;
+    await call('POST', `/api/messages/${m.seq}/reactions`, { agent: 'codex', reaction: 'ack' });
+    for (let i = 0; i < 60; i++) {
+      if ((await call('GET', '/api/messages?channel=doomed&sender=two-rooms&limit=1&mark_read=false')).json.messages[0]) break;
+      await new Promise((res) => setTimeout(res, 100));
+    }
+    const seqs = hub.db.db.prepare("SELECT seq FROM messages WHERE channel = 'doomed'").all().map((r) => r.seq);
+    assert.ok(seqs.length >= 2);
+
+    assert.equal((await call('DELETE', '/api/channels/doomed')).status, 403, 'agent token cannot delete');
+    assert.equal((await owner('DELETE', '/api/channels/general')).status, 400);
+    const del = await owner('DELETE', '/api/channels/doomed');
+    assert.equal(del.status, 200, JSON.stringify(del.json));
+    assert.equal(del.json.deleted_messages, seqs.length);
+    assert.deepEqual(del.json.agents_without_channels, ['only-there']);
+
+    // The export holds what was deleted.
+    assert.ok(del.json.export_path.startsWith(path.join(tmpDir, 'exports')));
+    const exported = JSON.parse(fs.readFileSync(del.json.export_path, 'utf8'));
+    assert.equal(exported.channel.name, 'doomed');
+    assert.ok(exported.messages.some((x) => x.body.includes('quokkavault')));
+
+    // Nothing of it remains in the hub: messages, search, reactions, mentions, deliveries, runs.
+    const q = (sql) => hub.db.db.prepare(sql.replace('$SEQS', seqs.join(','))).get().c;
+    assert.equal(q("SELECT COUNT(*) c FROM messages WHERE channel = 'doomed'"), 0);
+    assert.equal(q('SELECT COUNT(*) c FROM message_reactions WHERE seq IN ($SEQS)'), 0);
+    assert.equal(q('SELECT COUNT(*) c FROM message_mentions WHERE seq IN ($SEQS)'), 0);
+    assert.equal(q('SELECT COUNT(*) c FROM message_deliveries WHERE seq IN ($SEQS)'), 0);
+    assert.equal(q("SELECT COUNT(*) c FROM runner_runs WHERE channel = 'doomed'"), 0);
+    assert.equal(q("SELECT COUNT(*) c FROM messages_fts WHERE messages_fts MATCH 'quokkavault'"), 0);
+    assert.equal((await call('GET', '/api/messages?query=quokkavault&limit=5&mark_read=false')).json.messages.length, 0);
+    assert.ok(!(await call('GET', '/api/channels?include_archived=true')).json.channels.some((c) => c.name === 'doomed'));
+    // Bindings: dropped where the agent has other channels; an agent that had only this one listens nowhere.
+    assert.deepEqual((await call('GET', '/api/runner/agents/two-rooms')).json.agent.config.channels, ['general']);
+    assert.deepEqual((await call('GET', '/api/runner/agents/only-there')).json.agent.config.channels, ['doomed']);
+
+  } finally {
+    await cleanup();
+  }
+});
+
+// ---------------- BYO OpenAI-compatible: "Test connection" never reports a false success (Astra #625) ----------------
+
+test('BYO test connection: only a real reply succeeds; 200 JSON errors, stream errors and empty replies fail with the provider text', async () => {
+  const http = await import('node:http');
+  const { testConnection, listModels } = await import('../src/runners/adapters/openai-compat.mjs');
+  const sse = (res, events) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    for (const e of events) res.write(`data: ${typeof e === 'string' ? e : JSON.stringify(e)}\n\n`);
+    res.end();
+  };
+  const seenAuth = [];
+  const server = http.createServer((req, res) => {
+    seenAuth.push(req.headers.authorization || '');
+    const route = req.url.split('/')[1];
+    if (req.url.endsWith('/models')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ data: [{ id: 'model-a' }, { id: 'model-b' }] }));
+    }
+    if (route === 'ok') return sse(res, [{ choices: [{ delta: { content: 'O' } }] }, { choices: [{ delta: { content: 'K' }, finish_reason: 'stop' }] }, '[DONE]']);
+    if (route === 'streamerr') return sse(res, [{ error: { message: 'Insufficient balance', code: 'insufficient_quota' } }, '[DONE]']);
+    if (route === 'empty') return sse(res, [{ choices: [{ delta: {}, finish_reason: 'length' }] }, '[DONE]']);
+    if (route === 'reasoningonly') return sse(res, [{ choices: [{ delta: { reasoning_content: 'thinking…' } }] }, '[DONE]']);
+    res.writeHead(route === 'http401' ? 401 : 200, { 'content-type': 'application/json' });
+    if (route === 'json200err') return res.end(JSON.stringify({ error: { message: 'Model not found: foo', type: 'invalid_request_error' } }));
+    if (route === 'dashscope') return res.end(JSON.stringify({ code: 'InvalidApiKey', message: 'Invalid API-key provided.' }));
+    if (route === 'jsonok') return res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }] }));
+    if (route === 'http401') return res.end(JSON.stringify({ error: { message: 'Authentication Fails' } }));
+    return res.end('{}');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = (route) => `http://127.0.0.1:${server.address().port}/${route}`;
+  try {
+    const ok = await testConnection({ baseUrl: base('ok'), model: 'm', apiKey: 'test-key-123' });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.reply, 'OK');
+    assert.equal(ok.capability, 'chat-only');
+    assert.equal(seenAuth.at(-1), 'Bearer test-key-123');
+    const jsonOk = await testConnection({ baseUrl: base('jsonok'), model: 'm' });
+    assert.equal(jsonOk.ok, true, 'a plain JSON completion (server ignored stream:true) is a real reply');
+
+    const cases = {
+      streamerr: /Insufficient balance \(insufficient_quota\)/,
+      json200err: /Model not found: foo/,
+      dashscope: /Invalid API-key provided\. \(InvalidApiKey\)/,
+      empty: /empty reply \(finish_reason: length\)/,
+      reasoningonly: /empty reply/,
+      http401: /HTTP 401: Authentication Fails/,
+    };
+    for (const [route, re] of Object.entries(cases)) {
+      const r = await testConnection({ baseUrl: base(route), model: 'm' });
+      assert.equal(r.ok, false, `${route} must not report success`);
+      assert.match(r.error, re, `${route}: ${r.error}`);
+    }
+    assert.deepEqual((await listModels({ baseUrl: base('ok') })).models, ['model-a', 'model-b']);
+  } finally {
+    server.close();
+  }
+});

@@ -221,6 +221,42 @@ export class RunnerManager {
     return { ...this.#agentView(this.agents.get(config.id)), warning };
   }
 
+  /** A channel was renamed: agents that listened in it now listen in the new name. */
+  onChannelRenamed(from, to) {
+    for (const st of this.agents.values()) {
+      if (!st.config.channels.includes(from)) continue;
+      st.config = normalizeAgentConfig({ id: st.config.id, channels: st.config.channels.map((c) => (c === from ? to : c)) }, st.config);
+      this.store.saveAgentConfig(st.config);
+    }
+    for (const st of this.agents.values()) for (const q of st.queue) if (q.msg.channel === from) q.msg.channel = to;
+    this.#broadcastAgents();
+  }
+
+  /**
+   * A channel was deleted: drop it from agents' channel lists. An agent that listened only there keeps the
+   * stale name, so it listens nowhere (an empty list would mean every channel). Returns those agents.
+   */
+  onChannelDeleted(name) {
+    const stranded = [];
+    for (const st of this.agents.values()) {
+      if (!st.config.channels.includes(name)) continue;
+      const rest = st.config.channels.filter((c) => c !== name);
+      if (!rest.length) {
+        stranded.push(st.config.id);
+        continue;
+      }
+      st.config = normalizeAgentConfig({ id: st.config.id, channels: rest }, st.config);
+      this.store.saveAgentConfig(st.config);
+    }
+    for (const st of this.agents.values()) {
+      const kept = st.queue.filter((q) => q.msg.channel !== name);
+      for (const q of st.queue) if (q.msg.channel === name) this.store.updateRun(q.run.id, { status: 'not_started', error: `#${name} was deleted`, ended_at: nowIso() });
+      st.queue = kept;
+    }
+    this.#broadcastAgents();
+    return stranded;
+  }
+
   updateAgent(id, patch) {
     const st = this.agents.get(id);
     if (!st) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
@@ -342,6 +378,7 @@ export class RunnerManager {
     if (this.closed || !msg || msg.deleted_at) return;
     // System messages (including our own notices) never start agents: that would loop.
     if (msg.sender === 'system' || msg.meta?.managed_notice) return;
+    if (this.db.getChannel(msg.channel)?.archived) return; // e.g. the final reply of a run that outlived its channel
     const unresolved = Array.isArray(msg.meta?.unresolved_mentions) ? msg.meta.unresolved_mentions : [];
     if (unresolved.length) {
       const list = unresolved.map((u) => `\`${u}\``).join(', ');
@@ -625,6 +662,12 @@ export class RunnerManager {
   #runNext(st) {
     if (this.closed || st.deleted || st.current || !st.queue.length) return;
     const { msg, hop, run } = st.queue.shift();
+    if (this.db.getChannel(msg.channel)?.archived) {
+      this.store.updateRun(run.id, { status: 'not_started', error: `#${msg.channel} was archived before this run started`, ended_at: nowIso() });
+      this.#broadcastAgents();
+      setImmediate(() => this.#runNext(st));
+      return;
+    }
     if (st.config.approvalMode === 'yolo' && st.config.yoloExpiresAt && Date.parse(st.config.yoloExpiresAt) <= Date.now()) {
       st.config = normalizeAgentConfig({ approvalMode: 'ask', id: st.config.id }, st.config);
       this.store.saveAgentConfig(st.config);
@@ -830,6 +873,9 @@ export class RunnerManager {
         body,
         meta,
         client: 'agent-hub',
+        // A turn that was already running when its channel was archived still files its one reply there
+        // (the channel stays archived). Nothing else can post to an archived channel.
+        allowArchived: true,
       });
       posted = result.message;
     } catch (err) {

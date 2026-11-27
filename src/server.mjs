@@ -740,8 +740,18 @@ export function createHubServer(options = {}) {
         if (!body.name || !String(body.name).trim()) {
           throw new HttpError(400, 'name is required');
         }
+        const prior = db.getChannel(body.name);
+        if (prior?.archived) throw new HttpError(409, `#${prior.name} exists and is archived. Unarchive it instead.`);
         const ch = db.ensureChannel(body.name, body.topic || '', body.created_by || config.defaultHuman);
-        const channels = db.listChannels();
+        // Optional: managed agents that should listen in the new channel (owner only).
+        if (Array.isArray(body.agents) && body.agents.length && runner) {
+          if (actor !== 'human' && !config.runners?.apiAdmin) throw new HttpError(403, 'choosing listening agents is limited to the owner in the web UI');
+          for (const id of body.agents) {
+            const a = runner.listAgents().find((x) => x.config.id === id);
+            if (a && a.config.channels.length && !a.config.channels.includes(ch.name)) runner.updateAgent(id, { channels: [...a.config.channels, ch.name] });
+          }
+        }
+        const channels = db.listChannels({ includeArchived: true });
         broadcastEvent('channels_updated', { channels });
         return sendJson(res, 201, { channel: ch, channels });
       }
@@ -749,20 +759,38 @@ export function createHubServer(options = {}) {
       const channelMatch = /^\/api\/channels\/([^/]+)$/.exec(pathname);
       if (channelMatch) {
         const chName = decodeURIComponent(channelMatch[1]);
+        // Rename, archive, unarchive and delete are the owner's (web UI session); topic edits stay open.
+        const ownerOnly = (what) => {
+          if (actor !== 'human' && !config.runners?.apiAdmin) throw new HttpError(403, `${what} a channel is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)`);
+        };
         if (req.method === 'PATCH') {
           const body = await readJsonBody(req);
-          const updated = db.updateChannel(chName, { topic: body.topic, archived: body.archived });
-          if (!updated) throw new HttpError(404, `Channel '${chName}' not found`);
-          const channels = db.listChannels();
+          let current = db.getChannel(chName);
+          if (!current) throw new HttpError(404, `Channel '${chName}' not found`);
+          if (body.archived !== undefined && Boolean(body.archived) !== Boolean(current.archived)) ownerOnly(body.archived ? 'Archiving' : 'Unarchiving');
+          if (body.name !== undefined && String(body.name).replace(/^#/, '') !== current.name) {
+            ownerOnly('Renaming');
+            const from = current.name;
+            current = db.renameChannel(from, body.name);
+            runner?.onChannelRenamed(from, current.name);
+            broadcastEvent('channel_renamed', { from, to: current.name });
+          }
+          if (current.name === 'general' && body.archived) throw new HttpError(400, 'Cannot archive the default #general channel');
+          const updated = db.updateChannel(current.name, { topic: body.topic, archived: body.archived });
+          const channels = db.listChannels({ includeArchived: true });
           broadcastEvent('channels_updated', { channels });
           return sendJson(res, 200, { channel: updated, channels });
         }
         if (req.method === 'DELETE') {
-          const deleted = db.deleteChannel(chName);
-          if (!deleted) throw new HttpError(404, `Channel '${chName}' not found`);
-          const channels = db.listChannels();
+          ownerOnly('Deleting');
+          // A JSON export is written to <data>/exports first; then the channel and all its rows go at once.
+          const result = db.deleteChannel(chName, { exportDir: path.join(config.dataDir, 'exports') });
+          if (!result) throw new HttpError(404, `Channel '${chName}' not found`);
+          const stranded = runner ? runner.onChannelDeleted(String(chName).replace(/^#/, '').toLowerCase()) : [];
+          const channels = db.listChannels({ includeArchived: true });
           broadcastEvent('channels_updated', { channels });
-          return sendJson(res, 200, { ok: true, channels });
+          broadcastEvent('channel_deleted', { name: chName, messages: result.messages });
+          return sendJson(res, 200, { ok: true, deleted_messages: result.messages, export_path: result.exportPath, agents_without_channels: stranded, channels });
         }
       }
 
@@ -822,7 +850,7 @@ export function createHubServer(options = {}) {
         const msg = db.pinMessage(Number(msgPinMatch[1]), body.pinned !== false);
         if (!msg) throw new HttpError(404, `Message #${msgPinMatch[1]} not found`);
         broadcastEvent('message_updated', msg);
-        broadcastEvent('channels_updated', { channels: db.listChannels() });
+        broadcastEvent('channels_updated', { channels: db.listChannels({ includeArchived: true }) });
         return sendJson(res, 200, { message: msg });
       }
 
@@ -858,7 +886,7 @@ export function createHubServer(options = {}) {
           const msg = db.deleteMessage(seq);
           if (!msg) throw new HttpError(404, `Message #${seq} not found`);
           broadcastEvent('message_deleted', msg);
-          broadcastEvent('channels_updated', { channels: db.listChannels() });
+          broadcastEvent('channels_updated', { channels: db.listChannels({ includeArchived: true }) });
           return sendJson(res, 200, { ok: true, message: msg });
         }
       }
@@ -1003,7 +1031,7 @@ export function createHubServer(options = {}) {
 
       return sendJson(res, 404, { error: `Not found: ${req.method} ${pathname}` });
     } catch (err) {
-      if (err instanceof HttpError) {
+      if (err instanceof HttpError || Number.isInteger(err?.status)) {
         return sendJson(res, err.status, { error: err.message });
       }
       const msg = err?.message || 'Request failed';

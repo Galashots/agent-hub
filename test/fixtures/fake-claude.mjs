@@ -97,7 +97,8 @@ async function handleTurn(fullText) {
     return result('ok');
   }
   if (/SLOW/.test(text)) {
-    const finished = await streamText('one two three four five six seven eight nine ten eleven twelve', 150);
+    const handOff = /MENTION:\s*@?([a-z][a-z0-9_-]*)/.exec(text)?.[1];
+    const finished = await streamText('one two three four five six seven eight nine ten eleven twelve' + (handOff ? ` over to @${handOff}` : ''), 150);
     return finished ? result('ok') : result('Request interrupted by user', true);
   }
   const pingpong = /PINGPONG:\s*([a-z0-9_\- ]+)/.exec(text);

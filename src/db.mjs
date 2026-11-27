@@ -35,6 +35,13 @@ export function buildSafeFtsQuery(input) {
   return tokens.map((t) => `"${t}"*`).join(' AND ');
 }
 
+/** An error the HTTP layer answers with this status (409 archived, 400 bad name…). */
+export function statusError(status, message) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+
 export class HubDB {
   constructor(dbPath, options = {}) {
     if (dbPath && dbPath !== ':memory:') {
@@ -541,10 +548,62 @@ export class HubDB {
       INSERT INTO channels (name, topic, created_by, created_at, archived)
       VALUES (?, ?, ?, ?, 0)
       ON CONFLICT(name) DO UPDATE SET
-        topic = CASE WHEN excluded.topic != '' AND channels.topic = '' THEN excluded.topic ELSE channels.topic END,
-        archived = 0
+        topic = CASE WHEN excluded.topic != '' AND channels.topic = '' THEN excluded.topic ELSE channels.topic END
     `).run(ch, String(topic || '').slice(0, 240), normalizeAgent(createdBy, this.aliases) || 'system', ts);
+    // An archived channel stays archived here: posting or "creating" it again never un-archives it.
     return this.db.prepare('SELECT * FROM channels WHERE name = ?').get(ch);
+  }
+
+  getChannel(name) {
+    return this.db.prepare('SELECT * FROM channels WHERE name = ?').get(normalizeChannel(name)) || null;
+  }
+
+  /**
+   * Rename a channel and move everything that names it: messages (the FTS index follows through its
+   * update trigger), per-channel read cursors and managed-run history. #general cannot be renamed.
+   */
+  renameChannel(from, to) {
+    const a = normalizeChannel(from);
+    const raw = String(to || '').trim().replace(/^#/, '');
+    if (!/^[a-z0-9_-]{1,64}$/.test(raw)) throw statusError(400, 'Channel names use a-z, 0-9, - and _ (up to 64)');
+    const b = raw;
+    if (a === 'general') throw statusError(400, 'Cannot rename the default #general channel');
+    if (a === b) return this.getChannel(a);
+    if (!this.getChannel(a)) return null;
+    if (this.getChannel(b)) throw statusError(409, `#${b} already exists`);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('INSERT INTO channels (name, topic, created_by, created_at, archived) SELECT ?, topic, created_by, created_at, archived FROM channels WHERE name = ?').run(b, a);
+      this.db.prepare('UPDATE messages SET channel = ? WHERE channel = ?').run(b, a);
+      this.db.prepare('UPDATE channel_cursors SET channel = ? WHERE channel = ?').run(b, a);
+      if (this.hasTable('runner_runs')) this.db.prepare('UPDATE runner_runs SET channel = ? WHERE channel = ?').run(b, a);
+      this.db.prepare('DELETE FROM channels WHERE name = ?').run(a);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return this.getChannel(b);
+  }
+
+  /** Everything a channel export holds: the channel row and every message with its reactions and deliveries. */
+  exportChannel(name) {
+    const ch = normalizeChannel(name);
+    const channel = this.getChannel(ch);
+    if (!channel) return null;
+    const seqs = 'SELECT seq FROM messages WHERE channel = ?';
+    return {
+      exported_at: nowIso(),
+      channel,
+      messages: this.db.prepare('SELECT * FROM messages WHERE channel = ? ORDER BY seq').all(ch),
+      reactions: this.db.prepare(`SELECT * FROM message_reactions WHERE seq IN (${seqs}) ORDER BY seq`).all(ch),
+      mentions: this.db.prepare(`SELECT * FROM message_mentions WHERE seq IN (${seqs}) ORDER BY seq`).all(ch),
+      deliveries: this.db.prepare(`SELECT * FROM message_deliveries WHERE seq IN (${seqs}) ORDER BY seq`).all(ch),
+    };
+  }
+
+  hasTable(name) {
+    return Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
   }
 
   updateChannel(name, { topic, archived } = {}) {
@@ -558,11 +617,44 @@ export class HubDB {
     return this.db.prepare('SELECT * FROM channels WHERE name = ?').get(ch);
   }
 
-  deleteChannel(name) {
+  /**
+   * Delete a channel and everything in it, in one transaction: messages (and their FTS rows, through the
+   * delete trigger), reactions, mentions, deliveries, read cursors, bridge records and managed-run history.
+   * With exportDir, a JSON export is written first; if that write fails nothing is deleted.
+   * Returns null when the channel does not exist, else { messages, exportPath }.
+   */
+  deleteChannel(name, { exportDir = null } = {}) {
     const ch = normalizeChannel(name);
-    if (ch === 'general') throw new Error('Cannot delete the default #general channel');
-    const info = this.db.prepare('DELETE FROM channels WHERE name = ?').run(ch);
-    return info.changes > 0;
+    if (ch === 'general') throw statusError(400, 'Cannot delete the default #general channel');
+    if (!this.getChannel(ch)) return null;
+    let exportPath = null;
+    if (exportDir) {
+      const data = this.exportChannel(ch);
+      fs.mkdirSync(exportDir, { recursive: true });
+      exportPath = path.join(exportDir, `channel-${ch}-${nowIso().replace(/[:.]/g, '-')}.json`);
+      fs.writeFileSync(exportPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+    }
+    const seqs = 'SELECT seq FROM messages WHERE channel = ?';
+    let messages = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const t of ['message_reactions', 'message_mentions', 'message_deliveries']) {
+        this.db.prepare(`DELETE FROM ${t} WHERE seq IN (${seqs})`).run(ch);
+      }
+      this.db.prepare(`DELETE FROM bridge_files WHERE hub_seq IN (${seqs})`).run(ch);
+      if (this.hasTable('runner_runs')) {
+        if (this.hasTable('runner_approvals')) this.db.prepare('DELETE FROM runner_approvals WHERE run_id IN (SELECT id FROM runner_runs WHERE channel = ?)').run(ch);
+        this.db.prepare('DELETE FROM runner_runs WHERE channel = ?').run(ch);
+      }
+      this.db.prepare('DELETE FROM channel_cursors WHERE channel = ?').run(ch);
+      messages = this.db.prepare('DELETE FROM messages WHERE channel = ?').run(ch).changes;
+      this.db.prepare('DELETE FROM channels WHERE name = ?').run(ch);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return { messages, exportPath };
   }
 
   listChannels({ includeArchived = false } = {}) {
@@ -718,11 +810,15 @@ export class HubDB {
     meta = {},
     created_at = null,
     client = null,
+    allowArchived = false,
   }) {
     const ch = normalizeChannel(channel);
     const from = normalizeAgent(sender, this.aliases) || 'system';
     const text = String(body ?? '').trim();
     if (!text) throw new Error('Message body cannot be empty');
+    if (!allowArchived && this.getChannel(ch)?.archived) {
+      throw statusError(409, `#${ch} is archived. Unarchive it to post there.`);
+    }
 
     this.ensureChannel(ch, '', from);
     if (from !== 'system') {

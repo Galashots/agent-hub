@@ -55,6 +55,7 @@
       <div id="newChannelForm" class="inline-popover hidden">
         <input id="newChName" class="field-input" type="text" placeholder="channel-name" maxlength="64" autocomplete="off" />
         <input id="newChTopic" class="field-input" type="text" placeholder="Optional topic…" maxlength="200" autocomplete="off" />
+        <div id="newChAgents" class="new-ch-agents" aria-label="Managed agents that listen in the new channel"></div>
         <div class="inline-popover-actions">
           <button type="button" id="cancelChBtn" class="btn-secondary btn-xs">Cancel</button>
           <button type="button" id="saveChBtn" class="btn-primary btn-xs">Create</button>
@@ -489,6 +490,46 @@
       </label>
       <div id="authErr" class="form-error" role="alert"></div>
       <button type="submit" class="btn-primary full-width">Unlock Session</button>
+    </form>
+  </dialog>
+
+  <!-- CHANNEL SETTINGS MODAL: rename, topic, archive / unarchive, delete (with a typed confirmation) -->
+  <dialog id="channelDialog" class="modal-dialog" aria-labelledby="chDlgTitle">
+    <form id="channelDlgForm" class="modal-card">
+      <div class="modal-head">
+        <h2 id="chDlgTitle">Channel settings</h2>
+      </div>
+      <div id="chDlgMain" class="ch-dlg-section">
+        <label class="field-label">
+          <span>Name</span>
+          <input id="chDlgName" class="field-input" type="text" maxlength="64" autocomplete="off" spellcheck="false" />
+        </label>
+        <label class="field-label">
+          <span>Topic</span>
+          <input id="chDlgTopic" class="field-input" type="text" maxlength="240" autocomplete="off" />
+        </label>
+        <p id="chDlgInfo" class="modal-desc"></p>
+        <div class="ch-dlg-actions">
+          <button type="button" id="chDlgDelete" class="btn-danger btn-xs">Delete…</button>
+          <button type="button" id="chDlgArchive" class="btn-secondary btn-xs">Archive…</button>
+          <span class="ch-dlg-spacer"></span>
+          <button type="button" id="chDlgCancel" class="btn-secondary btn-xs">Cancel</button>
+          <button type="submit" id="chDlgSave" class="btn-primary btn-xs">Save</button>
+        </div>
+      </div>
+      <div id="chDlgConfirm" class="ch-dlg-section hidden">
+        <p id="chDlgConfirmText" class="modal-desc"></p>
+        <label id="chDlgTypeWrap" class="field-label hidden">
+          <span id="chDlgTypeLabel">Type the channel name to confirm</span>
+          <input id="chDlgTypeName" class="field-input" type="text" maxlength="64" autocomplete="off" spellcheck="false" />
+        </label>
+        <div class="ch-dlg-actions">
+          <span class="ch-dlg-spacer"></span>
+          <button type="button" id="chDlgBack" class="btn-secondary btn-xs">Back</button>
+          <button type="button" id="chDlgConfirmBtn" class="btn-danger btn-xs">Confirm</button>
+        </div>
+      </div>
+      <div id="chDlgErr" class="form-error" role="alert"></div>
     </form>
   </dialog>
 

@@ -57,24 +57,34 @@ export function renderChannelList(state) {
     </button>
   `;
 
-  const rows = state.channels.map((c) => {
+  const row = (c) => {
     const isActive = state.view === 'chat' && state.channel === c.name;
     const unread = state.unreadByChannel[c.name] || 0;
     return `
-      <button type="button" class="channel-btn ${isActive ? 'active' : ''}" data-ch="${escHtml(c.name)}" title="${escHtml(c.topic || c.name)}">
-        <span class="channel-name-wrap">
-          <span class="channel-prefix">#</span>
-          <span class="channel-label">${escHtml(c.name)}</span>
-        </span>
-        <span class="channel-meta">
-          ${unread > 0 && !isActive ? `<span class="channel-unread">${unread}</span>` : ''}
-          <span class="channel-count">${c.message_count || 0}</span>
-        </span>
-      </button>
+      <div class="channel-row${c.archived ? ' archived' : ''}">
+        <button type="button" class="channel-btn ${isActive ? 'active' : ''}" data-ch="${escHtml(c.name)}" title="${escHtml(c.topic || c.name)}">
+          <span class="channel-name-wrap">
+            <span class="channel-prefix">#</span>
+            <span class="channel-label">${escHtml(c.name)}</span>
+          </span>
+          <span class="channel-meta">
+            ${unread > 0 && !isActive ? `<span class="channel-unread">${unread}</span>` : ''}
+            <span class="channel-count">${c.message_count || 0}</span>
+          </span>
+        </button>
+        <button type="button" class="channel-more" data-ch-menu="${escHtml(c.name)}" aria-label="Channel settings for #${escHtml(c.name)}" title="Rename, archive or delete">⋯</button>
+      </div>
     `;
-  });
-
-  return allRow + rows.join('');
+  };
+  const active = state.channels.filter((c) => !c.archived);
+  const archived = state.channels.filter((c) => c.archived);
+  const archivedBlock = archived.length
+    ? `<details class="channel-archived" id="archivedChannels"${state.archivedOpen ? ' open' : ''}>
+         <summary>Archived (${archived.length})</summary>
+         ${archived.map(row).join('')}
+       </details>`
+    : '';
+  return allRow + active.map(row).join('') + archivedBlock;
 }
 
 export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {

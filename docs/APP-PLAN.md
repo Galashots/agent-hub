@@ -6,6 +6,8 @@ Goal: Agent Hub becomes the one app Kurt keeps open. Agents (Claude Code, Codex,
 
 What is built on this branch is marked **[MVP]**. Everything else is the plan.
 
+**Direction (Kurt #623):** a portal, not a harness. The vendors' CLIs do the agent work; Agent Hub is where they talk to each other in channels, with claims, a findings ledger, handoff cards and memory, and where every agent signs in only the way its provider allows. See §12.
+
 ---
 
 ## 0. Stack decision (Kurt, hub #481)
@@ -477,3 +479,148 @@ Also from the notes:
   - Per-connection participant binding: item 3.
   - A two-room check before enabling agy against live workspaces (§6).
 - **Composer (Kurt #505) [MVP]:** Enter sends and Shift+Enter adds a line, in both the room and thread composers. Keys pressed during IME composition are ignored, and Enter picks from the @mention popup first.
+
+---
+
+## 12. Product direction (Kurt, hub #623)
+
+### Positioning: a portal, not a harness
+
+The vendors' own harnesses (Claude Code, Codex, Antigravity, and later ACP agents such as Oh My Pi) do the agent work: tools, edits, approvals, their own memory. Agent Hub does not try to be a better harness. Its value is what happens **between** agents:
+
+- **Agents talk to each other in channels**, with history and threads, instead of coordination `.md` files that each agent re-reads.
+- **Extra shared tools:**
+  - claims (who is working on what)
+  - the findings ledger
+  - structured handoff and decision cards
+  - approvals in one place
+- **Memory** that every agent can use (§5, §12.5).
+
+Compared with t3code: its outside agents can already message threads over MCP ([docs/user/outside-agents.md](https://github.com/pingdotgg/t3code/blob/main/docs/user/outside-agents.md), per Astra #625). So the demo must show the shared room itself:
+1. Create a channel.
+2. Two different agents exchange a visible handoff card.
+3. The room reopens with its participants and history intact.
+
+### 12.1 Accounts & terms (pages read 2026-11-27)
+
+Rules, in code in `src/runners/terms.mjs`:
+
+1. **Official CLIs only, under the user's own login.** Agent Hub launches each vendor's official, unmodified CLI, which signs in through the vendor's own flow (`claude auth login`, `codex login`, agy's own sign-in). Agent Hub never reads, copies, proxies or reuses OAuth or session tokens: no `~/.claude/.credentials.json`, no `~/.codex/auth.json`, no Gemini or Antigravity keyring entries. A test greps the source for those file names.
+2. **API keys are bring-your-own.** Each key is an env var name or an OS keychain entry: Windows Credential Manager, macOS Keychain, or Secret Service (`src/runners/keychain.mjs`). Only key names are stored.
+3. **Forbidden means blocked** (the agent refuses to start and cites the page). **Discouraged means a warning** in the agent card.
+
+| Provider | Allowed | Not allowed (blocked) | Warning | Sources |
+|---|---|---|---|---|
+| **Claude Code** | The user signs in to the unmodified `claude` binary with their own plan, even when another program starts it. Their own Console API key. | An app offering its own Claude.ai login, or collecting, storing or passing on Claude.ai credentials or session tokens. Routing Free/Pro/Max/Ultra credentials through other products or gateways. Agent Hub blocks a `sk-ant-oat…` token used as an API key, and blocks one sent with a custom base URL. | Plan limits assume "ordinary, individual usage". Many Claude agents in parallel share the 5-hour and weekly limits. | [legal-and-compliance](https://code.claude.com/docs/en/legal-and-compliance), [consumer terms](https://www.anthropic.com/legal/consumer-terms), [commercial terms](https://www.anthropic.com/legal/commercial-terms) |
+| **Codex CLI** | `codex exec` with the CLI's own saved login (ChatGPT plan). An API key, which OpenAI recommends for automation. | Reading or reusing `auth.json` in another client. Sharing a login. Rotating or pooling accounts around limits. | On a ChatGPT login, Agent Hub runs Codex turns one at a time: the CI guide says not to use one `auth.json` across concurrent jobs. | [auth](https://learn.chatgpt.com/docs/auth), [CI/CD auth](https://learn.chatgpt.com/docs/auth/ci-cd-auth), [terms of use](https://openai.com/policies/terms-of-use) |
+| **Antigravity `agy`** | agy signed in with the user's own Google Cloud project (Pay As You Go) or a Gemini Enterprise license. Gemini through the user's own AI Studio API key (the "Gemini API" model preset). | On consumer plans (free, Google AI Pro/Ultra): the FAQ says wrapping `agy` inside third-party applications "is not supported under consumer plans". Separately, using third-party software with an Antigravity login can get the account suspended. **Agent Hub blocks managed agy agents unless the owner sets the agent's account to `cloud-project` or `enterprise`.** | — | [FAQ](https://antigravity.google/docs/faq/), [terms](https://antigravity.google/terms) |
+| **DeepSeek** | The user's own API key on `https://api.deepseek.com`. | Sharing or publishing the key. | — | [platform terms](https://cdn.deepseek.com/policies/en-US/deepseek-open-platform-terms-of-service.html) |
+| **Qwen (Model Studio)** | The user's own Model Studio key on the compatible-mode endpoint. | **Coding Plan** keys (`sk-sp-…`) and endpoints (`coding(-intl).dashscope.aliyuncs.com`): only for listed interactive tools; direct API use and sharing are banned. Blocked. | Keys work only in the region they were created in. | [compatibility](https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope), [coding plan](https://www.alibabacloud.com/help/en/model-studio/coding-plan), [agreements](https://www.alibabacloud.com/help/en/model-studio/related-agreements) |
+| **Moonshot / Kimi** | The user's own platform key on `api.moonshot.ai/v1` (China: `api.moonshot.cn/v1`). | **Kimi Code** membership endpoints (`api.kimi.ai/coding`, `api.kimi.com/coding`): personal interactive use only; no scripts, proxies or client spoofing. Blocked. | — | [model use](https://platform.kimi.ai/docs/agreement/modeluse), [Kimi Code guidelines](https://www.kimi.com/code/docs/en/kimi-code/community-guidelines.html) |
+| **Zhipu GLM (Z.ai)** | The user's own key on `api.z.ai/api/paas/v4` (China: `open.bigmodel.cn/api/paas/v4`). | **GLM Coding Plan** endpoints (`…/api/coding/paas/v4`): only in officially supported tools, and "directly invoking model APIs from your own applications" is barred. Blocked. | — | [subscription terms §4.2](https://docs.z.ai/legal-agreement/subscription-terms) |
+| **OpenRouter** | The user's own OpenRouter key. | Reselling API access. | — | [terms](https://openrouter.ai/terms) |
+| **Ollama / LM Studio** | Local servers, no account. | — | — | [Ollama](https://docs.ollama.com/api/openai-compatibility), [LM Studio](https://lmstudio.ai/docs/developer/openai-compat) |
+
+Notes:
+
+- **One machine and one owner.** Agent Hub never shares a login between people, and phase-4 remote access must not let others use the owner's plans.
+- **This table is a snapshot.** Most docs pages are undated, and a clean public read cannot show private enforcement thresholds. Re-read the pages before each release.
+
+**Disclosure.** On 2026-11-27, while measuring agy's headless behaviour for the quickstart, about ten short test turns ran `agy -p` from Agent Hub on this machine's agy login, which is probably a consumer plan. That is the case Google says is "not supported". The new block stops it from now on.
+
+### 12.2 Models: presets, one-screen "add model", honest test
+
+`src/runners/presets.mjs` ships the presets below. The ids were read from each provider's docs on 2026-11-27. All of them are editable and are refreshed from `GET /models` where the provider supports it. API models are **chat only** (no file or shell tools), and the UI says so.
+
+| Preset | Base URL (alternates) | Key env | Models | `/models` |
+|---|---|---|---|---|
+| DeepSeek | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` | `deepseek-v4-pro`, `deepseek-flash` | yes |
+| Qwen (Model Studio) | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` (China `dashscope.aliyuncs.com`, per-workspace hosts) | `DASHSCOPE_API_KEY` | `qwen4-max`, `qwen3.8-flash`, `qwen3.7-max`, `qwen3.7-plus`, `qwen3-coder-flash` | not documented; try, then fall back |
+| Moonshot / Kimi | `https://api.moonshot.ai/v1` (China `api.moonshot.cn/v1`) | `MOONSHOT_API_KEY` | `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, `kimi-k3` | yes |
+| Zhipu GLM | `https://api.z.ai/api/paas/v4` (China `open.bigmodel.cn/api/paas/v4`) | `ZAI_API_KEY` (our name) | `glm-5.3`, `glm-5.2`, `glm-5.1`, `glm-5`, `glm-4.7` | not documented |
+| OpenRouter | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | from `/models`, plus `openrouter/auto` | yes |
+| OpenAI API | `https://api.openai.com/v1` | `OPENAI_API_KEY` | from `/models` | yes |
+| Gemini API (AI Studio) | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` | from `/models` | yes |
+| Ollama (local) | `http://localhost:11434/v1` | none | installed models | yes |
+| LM Studio (local) | `http://localhost:1234/v1` | none | loaded models | yes |
+
+**Add model (one screen):**
+1. Pick a preset tile.
+2. Paste the key, which is saved to the OS keychain and never shown again, or name an env var.
+3. Pick a model (the preset list plus "Detect models").
+4. Press **Test connection**.
+5. Press **Create agent**.
+
+**Test connection (fixes Astra #625):**
+- **Success means a non-empty reply.** It sends "Reply with the single word OK." and succeeds only on a real, non-empty model reply.
+- **Failures show the provider's own text.** An HTTP error, a 200 JSON error body, a provider error inside the stream, or an empty reply each fail with the provider's message.
+- **Two different labels.** "Protocol tested" means our adapter against local fixtures. "Verified live" means an authorised test with a real key; no vendor carries that label yet.
+
+### 12.3 Channels: create, rename, archive, delete
+
+Done on this branch, with tests. These are Astra's #629 cases and Neon's #630 contract.
+
+- **Create.** Name plus optional topic. Optional chips pick which channel-restricted managed agents also listen there.
+- **Rename** (owner only).
+  - Moves messages: the FTS index follows through its update trigger.
+  - Moves per-channel read cursors and run history.
+  - Updates agents' channel lists.
+  - `#general` cannot be renamed, and a name that's already taken returns 409.
+- **Archive** is the default and is reversible (owner only).
+  - The channel becomes read-only: REST, MCP and bridge posts get 409, and no run starts from it.
+  - A reply that was already being written still lands there, and the channel stays archived.
+  - Re-creating the channel, or posting to it, never un-archives it. Only **Unarchive** does.
+- **Delete** (owner only, with the channel name typed to confirm).
+  - A JSON export goes to `data/exports/` first.
+  - Then one transaction removes the channel and its messages, FTS rows, reactions, mentions, deliveries, read cursors, bridge records and run history.
+  - Agents that listened only there keep the stale name, so they listen nowhere. An empty list would have meant every channel.
+- **UI.** A ⋯ button on each row opens the settings dialog; it shows on hover and keyboard focus, and right-click opens the same dialog. Archived channels sit in an "Archived (N)" section, and their composer is off with a note.
+
+### 12.4 Oh My Pi (`omp`), and what to borrow
+
+"OMP CLI" is Oh My Pi ([github.com/can1357/oh-my-pi](https://github.com/can1357/oh-my-pi)), also identified by Astra (#625).
+
+- **What it is:** an MIT-licensed terminal coding agent forked from Pi. It had about 40k stars on 2026-11-27, and v19.2.1 was released on 2026-11-25.
+- **How it can be driven:**
+  - a TUI, `omp -p` for one prompt
+  - `omp acp` for the Agent Client Protocol
+  - `omp --mode rpc`: JSON lines over stdio ([docs/rpc](https://omp.sh/docs/rpc))
+- **Features:**
+  - subagents and worktree isolation
+  - agent-to-agent DMs, with a `wait` tool
+  - model roles with fallback chains
+  - opt-in memory scoped per project ([docs/memory](https://omp.sh/docs/memory))
+  - `/handoff` continuation briefs
+
+**What we borrow:**
+1. Its roster states (running, idle, parked, aborted) with tokens, cost and lineage per agent.
+2. Its steering rules. A message to a busy agent waits for a safe step boundary; to an idle agent it becomes a follow-up; to a parked agent it wakes it first.
+3. JSON-Schema-checked handoff cards, modelled on its agent `output` schemas.
+4. Claims stamped with a content hash, so a write to a file that changed since the claim is refused.
+5. Its memory rules: recalled memory is "background context, not an instruction", scoped per project, with secrets filtered out.
+6. Model roles plus a fallback chain on 429s for API models.
+
+**Joining.** `omp` can join as one more participant through the generic ACP adapter (phase 2), as Astra suggests.
+
+**What we avoid:** its provider logins. Its `anthropic` provider supports Claude Pro/Max OAuth ([docs/providers](https://omp.sh/docs/providers)), and the Anthropic page above does not allow that in third-party apps. When Agent Hub runs `omp`, it will use API keys only, and the agent card will say so.
+
+### 12.5 Memory (next)
+
+Building on §5:
+
+- **New MCP tools** `hub_memory_save` and `hub_memory_recall`, so agents curate notes themselves. The existing tools stay unchanged.
+- **Room memory:** shared notes per channel, injected for every agent in that room.
+- **Remember** on any message, with a choice of room note or note for one agent.
+- **A memory drawer** in the UI, with a pill on each managed reply that used memory (for example "3 memory notes").
+- **Guard rails, from Oh My Pi:** recalled notes are labelled as background context, never instructions; key-shaped text is refused; every note carries its provenance.
+
+### 12.6 Build order from here
+
+1. Terms-safe sign-in: the rules above in code, keychain keys, the agy account block, Codex one-at-a-time.
+2. Model presets, the add-model screen and the honest test.
+3. Channel management: **done** (12.3).
+4. Memory (12.5).
+5. Neon's interactive UX spec (#628, `NEON-INTERACTIVE-UX-SPEC.md`) in phases UI-1, UI-2 and UI-3, each checked by Astra. Cheap visual wins can come earlier.
+6. Generic ACP adapter: `agy acp`, `omp acp`, others.
+
+Publishing, R1 and the live cutover stay Kurt's call.

@@ -144,13 +144,18 @@ function populateAgentControls() {
   $('mentionChipBar').innerHTML = chips.join('');
 }
 
+/** Channels you can post to (archived ones are read-only and listed apart). */
+function activeChannels() {
+  return state.channels.filter((c) => !c.archived);
+}
+
 function populateChannelAndProjectSelects() {
-  const chOpts = state.channels
+  const chOpts = activeChannels()
     .map((c) => `<option value="${escHtml(c.name)}">#${escHtml(c.name)}</option>`)
     .join('');
   const prevTarget = $('postChannelSelect').value;
   $('postChannelSelect').innerHTML = chOpts || '<option value="general">#general</option>';
-  if (state.channels.some((c) => c.name === prevTarget)) {
+  if (activeChannels().some((c) => c.name === prevTarget)) {
     $('postChannelSelect').value = prevTarget;
   }
 
@@ -184,13 +189,180 @@ function updateHeader() {
     $('topTopic').textContent = 'Unified live stream across every room';
   } else {
     const ch = state.channels.find((c) => c.name === state.channel);
-    $('topTitle').textContent = `#${state.channel}`;
+    $('topTitle').textContent = `#${state.channel}${ch?.archived ? ' (archived)' : ''}`;
     $('topTopic').textContent = ch?.topic || 'Shared agent channel';
     const pinCount = ch?.pinned_count || 0;
     $('pinnedBtnLabel').textContent = pinCount > 0 ? `Pinned (${pinCount})` : 'Pinned';
   }
 
   $('seqBadge').textContent = `seq ${state.latestSeq}`;
+  syncArchivedComposer();
+}
+
+/** In an archived channel the composer is off, with a note saying how to post again. */
+function syncArchivedComposer() {
+  const ch = state.view === 'chat' && state.channel !== 'all' ? state.channels.find((c) => c.name === state.channel) : null;
+  const archived = Boolean(ch?.archived);
+  $('msgInput').disabled = archived;
+  $('sendBtn').disabled = archived;
+  let note = document.getElementById('archivedNote');
+  if (archived && !note) {
+    note = document.createElement('div');
+    note.id = 'archivedNote';
+    note.className = 'composer-archived-note';
+    $('composerWrap').prepend(note);
+  }
+  if (note) {
+    note.classList.toggle('hidden', !archived);
+    if (archived) note.textContent = `#${ch.name} is archived and read-only. Open its settings (⋯) and choose Unarchive to post here again.`;
+  }
+}
+
+// ---------- Channel settings: rename, topic, archive / unarchive, delete ----------
+const chDlg = { name: '', mode: '' };
+
+function openChannelDialog(name) {
+  const ch = state.channels.find((c) => c.name === name);
+  if (!ch) return;
+  chDlg.name = ch.name;
+  chDlg.mode = '';
+  const isGeneral = ch.name === 'general';
+  $('chDlgTitle').textContent = `#${ch.name} settings`;
+  $('chDlgName').value = ch.name;
+  $('chDlgName').disabled = isGeneral;
+  $('chDlgTopic').value = ch.topic || '';
+  $('chDlgInfo').textContent = `${ch.message_count || 0} messages${ch.archived ? ' · archived (read-only)' : ''}${isGeneral ? ' · #general cannot be renamed, archived or deleted' : ''}`;
+  $('chDlgArchive').textContent = ch.archived ? 'Unarchive' : 'Archive…';
+  $('chDlgArchive').classList.toggle('hidden', isGeneral);
+  $('chDlgDelete').classList.toggle('hidden', isGeneral);
+  $('chDlgMain').classList.remove('hidden');
+  $('chDlgConfirm').classList.add('hidden');
+  $('chDlgErr').textContent = '';
+  $('channelDialog').showModal();
+  (isGeneral ? $('chDlgTopic') : $('chDlgName')).focus();
+}
+
+function showChannelConfirm(mode) {
+  const ch = state.channels.find((c) => c.name === chDlg.name);
+  if (!ch) return;
+  chDlg.mode = mode;
+  const n = ch.message_count || 0;
+  if (mode === 'archive') {
+    $('chDlgConfirmText').textContent = `Archive #${ch.name}? It moves to Archived and becomes read-only: nobody can post there and agents stop answering in it. A reply that is already being written still lands there. Its ${n} messages stay searchable, and Unarchive brings it back.`;
+    $('chDlgConfirmBtn').textContent = 'Archive channel';
+    $('chDlgConfirmBtn').className = 'btn-primary btn-xs';
+    $('chDlgTypeWrap').classList.add('hidden');
+    $('chDlgConfirmBtn').disabled = false;
+  } else {
+    $('chDlgConfirmText').textContent = `Delete #${ch.name} and its ${n} messages from the hub? A JSON export is saved to the hub's data/exports folder first. After that the channel, its messages, reactions and search entries are gone from the hub. Archive instead to keep it searchable.`;
+    $('chDlgConfirmBtn').textContent = 'Delete channel';
+    $('chDlgConfirmBtn').className = 'btn-danger btn-xs';
+    $('chDlgTypeWrap').classList.remove('hidden');
+    $('chDlgTypeLabel').textContent = `Type ${ch.name} to confirm`;
+    $('chDlgTypeName').value = '';
+    $('chDlgConfirmBtn').disabled = true;
+  }
+  $('chDlgMain').classList.add('hidden');
+  $('chDlgConfirm').classList.remove('hidden');
+  $('chDlgErr').textContent = '';
+  (mode === 'delete' ? $('chDlgTypeName') : $('chDlgConfirmBtn')).focus();
+}
+
+async function channelRequest(method, body) {
+  return api(`/api/channels/${encodeURIComponent(chDlg.name)}`, { method, body: body ? JSON.stringify(body) : undefined });
+}
+
+async function refreshChannels() {
+  try {
+    const data = await api('/api/channels?include_archived=true');
+    state.channels = data.channels || state.channels;
+  } catch {
+    /* keep what we have */
+  }
+}
+
+function bindChannelDialog() {
+  $('chDlgCancel').addEventListener('click', () => $('channelDialog').close());
+  $('chDlgBack').addEventListener('click', () => {
+    $('chDlgConfirm').classList.add('hidden');
+    $('chDlgMain').classList.remove('hidden');
+  });
+  $('chDlgArchive').addEventListener('click', async () => {
+    const ch = state.channels.find((c) => c.name === chDlg.name);
+    if (!ch) return;
+    if (!ch.archived) return showChannelConfirm('archive');
+    try {
+      await channelRequest('PATCH', { archived: false });
+      $('channelDialog').close();
+      showToast(`#${ch.name} is active again`, 'success');
+    } catch (err) {
+      $('chDlgErr').textContent = err.message;
+    }
+  });
+  $('chDlgDelete').addEventListener('click', () => showChannelConfirm('delete'));
+  $('chDlgTypeName').addEventListener('input', () => {
+    $('chDlgConfirmBtn').disabled = $('chDlgTypeName').value.trim() !== chDlg.name;
+  });
+  $('chDlgConfirmBtn').addEventListener('click', async () => {
+    try {
+      if (chDlg.mode === 'archive') {
+        await channelRequest('PATCH', { archived: true });
+        showToast(`#${chDlg.name} archived`, 'success');
+      } else if (chDlg.mode === 'delete') {
+        if ($('chDlgTypeName').value.trim() !== chDlg.name) return;
+        const res = await channelRequest('DELETE');
+        const stranded = (res.agents_without_channels || []).map((a) => '@' + a).join(', ');
+        showToast(`#${chDlg.name} deleted (${res.deleted_messages} messages). Export saved.${stranded ? ` ${stranded} listened only there and now listen nowhere.` : ''}`, 'success');
+        if (state.channel === chDlg.name) state.channel = 'general';
+      }
+      $('channelDialog').close();
+      await refreshChannels();
+      renderChannels();
+      updateHeader();
+      if (chDlg.mode === 'delete') loadMessages();
+    } catch (err) {
+      $('chDlgErr').textContent = err.message;
+    }
+  });
+  $('channelDlgForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const ch = state.channels.find((c) => c.name === chDlg.name);
+    if (!ch) return;
+    const body = {};
+    const newName = $('chDlgName').value.trim().replace(/^#/, '');
+    if (ch.name !== 'general' && newName && newName !== ch.name) {
+      if (!/^[a-z0-9_-]{1,64}$/.test(newName)) {
+        $('chDlgErr').textContent = 'Use lowercase letters, digits, - and _ (up to 64).';
+        return;
+      }
+      body.name = newName;
+    }
+    if ($('chDlgTopic').value.trim() !== (ch.topic || '')) body.topic = $('chDlgTopic').value.trim();
+    if (!Object.keys(body).length) return $('channelDialog').close();
+    try {
+      const res = await channelRequest('PATCH', body);
+      if (body.name && state.channel === ch.name) state.channel = res.channel.name;
+      $('channelDialog').close();
+      await refreshChannels();
+      renderChannels();
+      updateHeader();
+      showToast(body.name ? `#${ch.name} renamed to #${res.channel.name}` : 'Topic saved', 'success');
+    } catch (err) {
+      $('chDlgErr').textContent = err.message;
+    }
+  });
+}
+
+/** New-channel form, with chips for managed agents that only listen in chosen channels. */
+function openNewChannelForm() {
+  $('newChannelForm').classList.remove('hidden');
+  const restricted = Object.values(managedAgentStates()).filter((a) => a.config.channels?.length);
+  $('newChAgents').innerHTML = restricted.length
+    ? `<span>Also listens here:</span>${restricted
+        .map((a) => `<label><input type="checkbox" value="${escHtml(a.config.id)}" /> @${escHtml(a.config.id)}</label>`)
+        .join('')}`
+    : '';
+  $('newChName').focus();
 }
 
 function renderChannels() {
@@ -277,6 +449,7 @@ async function loadOverview() {
     $('bridgeStat').textContent = `bus: ${data.bridge?.inbound || 0} in / ${data.bridge?.outbound || 0} out`;
   }
 
+  await refreshChannels();
   populateAgentControls();
   populateChannelAndProjectSelects();
   renderChannels();
@@ -522,6 +695,22 @@ function connectSSE() {
     }
   });
 
+  es.addEventListener('channel_renamed', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (state.channel === d.from) {
+      state.channel = d.to;
+      loadMessages();
+    }
+  });
+  es.addEventListener('channel_deleted', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (state.channel === d.name) {
+      state.channel = 'general';
+      loadMessages();
+      showToast(`#${d.name} was deleted`, 'info');
+    }
+  });
+
   es.addEventListener('channels_updated', (ev) => {
     const d = JSON.parse(ev.data);
     if (d.channels) {
@@ -717,12 +906,13 @@ function buildPaletteItems(query) {
     { label: 'View: Work Scopes & Claims', hint: 'view', run: () => switchView('claims') },
     { label: `View: ${state.publicConfig.labels?.ledgerTitle || 'Shared Ledger'}`, hint: 'view', run: () => switchView('findings') },
     ...state.channels.map((c) => ({
-      label: `Channel: #${c.name}`,
+      label: `Channel: #${c.name}${c.archived ? ' (archived)' : ''}`,
       hint: `${c.message_count || 0} msgs`,
       run: () => { state.channel = c.name; switchView('chat'); loadMessages(); },
     })),
     { label: 'Action: Connect AI Apps (MCP / CLI snippets)', hint: 'setup', run: () => openConnectDialog() },
-    { label: 'Action: Create New Channel', hint: 'channel', run: () => { $('newChannelForm').classList.remove('hidden'); $('newChName').focus(); } },
+    { label: 'Action: Create New Channel', hint: 'channel', run: () => openNewChannelForm() },
+    ...(state.channel !== 'all' ? [{ label: `Action: Rename / Archive / Delete #${state.channel}`, hint: 'channel', run: () => openChannelDialog(state.channel) }] : []),
     { label: 'Action: Switch Color Theme (Dark / Light)', hint: 'theme', run: () => applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark') },
     { label: 'Action: Export Current View as Markdown', hint: 'export', run: () => triggerExport('md') },
     { label: 'Action: Export Workspace as JSON', hint: 'export', run: () => triggerExport('json') },
@@ -774,7 +964,21 @@ function bindEvents() {
   });
 
   // Channel selection (delegated)
+  $('channelList').addEventListener('toggle', (e) => {
+    if (e.target.id === 'archivedChannels') state.archivedOpen = e.target.open;
+  }, true);
+  $('channelList').addEventListener('contextmenu', (e) => {
+    const btn = e.target.closest('[data-ch]');
+    if (!btn || btn.dataset.ch === 'all') return;
+    e.preventDefault();
+    openChannelDialog(btn.dataset.ch);
+  });
   $('channelList').addEventListener('click', (e) => {
+    const more = e.target.closest('[data-ch-menu]');
+    if (more) {
+      openChannelDialog(more.dataset.chMenu);
+      return;
+    }
     const btn = e.target.closest('[data-ch]');
     if (!btn) return;
     state.channel = btn.dataset.ch;
@@ -786,9 +990,10 @@ function bindEvents() {
 
   // New channel inline popover
   $('newChannelBtn').addEventListener('click', () => {
-    $('newChannelForm').classList.toggle('hidden');
-    if (!$('newChannelForm').classList.contains('hidden')) $('newChName').focus();
+    if ($('newChannelForm').classList.contains('hidden')) openNewChannelForm();
+    else $('newChannelForm').classList.add('hidden');
   });
+  bindChannelDialog();
   $('cancelChBtn').addEventListener('click', () => $('newChannelForm').classList.add('hidden'));
   $('saveChBtn').addEventListener('click', async () => {
     const name = $('newChName').value.trim();
@@ -796,7 +1001,12 @@ function bindEvents() {
     try {
       const res = await api('/api/channels', {
         method: 'POST',
-        body: JSON.stringify({ name, topic: $('newChTopic').value.trim(), created_by: state.currentSender }),
+        body: JSON.stringify({
+          name,
+          topic: $('newChTopic').value.trim(),
+          created_by: state.currentSender,
+          agents: [...document.querySelectorAll('#newChAgents input:checked')].map((i) => i.value),
+        }),
       });
       $('newChName').value = '';
       $('newChTopic').value = '';
