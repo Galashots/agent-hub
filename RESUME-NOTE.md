@@ -5,7 +5,7 @@ Astra owns local development and acceptance under Hub #690 and #692. Claude hand
 **Branch state**
 - Branch `feat/managed-runners`, local only. Nothing is pushed.
 - The local branch includes the provider-form fixes, the first room UI update, and the #720 fix for preview sign-ins overwriting live-room sessions.
-- `npm test` passed 52 tests. Its two opt-in CLI tests passed separately with `npm run test:real-claude` against the local mock API.
+- `npm test` passed 53 tests. Its two opt-in CLI tests previously passed separately with `npm run test:real-claude` against the local mock API.
 
 **Ground rules (unchanged)**
 - Keep app tests on an isolated server. The coordination Hub uses `127.0.0.1:18790` and `E:\bug-bounty-work\agent-hub`.
@@ -30,8 +30,9 @@ Astra owns local development and acceptance under Hub #690 and #692. Claude hand
 
 1. **Try the local build.** Open `E:\agent-hub-dev\Agent Hub.exe`. Its sign-in file picker and its data-folder-specific session cookie were verified in a browser. A legacy Hub and two preview instances stayed signed in independently in a single profile. Rebuild the gitignored executable with `npm run build:app`.
 2. **Room UI.** The first phase includes provider avatars, exact-handle participant buttons, a pinned activity strip, and handoff, decision and alert cards. Browser checks covered keyboard mentions, thread navigation, acknowledging a message while a tool approval was pending, and reconnecting after the approval was resolved. The fixture also passed mobile and desktop layout checks in both themes with reduced motion.
-3. **Later phases.** Neon's spec is `E:\bug-bounty-work\handoff-neon-to-claude\agent-hub-app\NEON-INTERACTIVE-UX-SPEC.md`. The UI-2 Board and remaining UI-3 items are pending. Channel lifecycle and the memory drawer already exist.
-4. **Other backlog.**
+3. **Memory and model settings.** Remember opens a room-scoped draft for the original message, including from the all-channels feed. The drawer has room, shared and per-agent filters. The model picker groups API providers and local servers. Browser fixtures checked note destinations, out-of-order search results and keyboard selection.
+4. **Later phases.** Neon's spec is `E:\bug-bounty-work\handoff-neon-to-claude\agent-hub-app\NEON-INTERACTIVE-UX-SPEC.md`. The UI-2 Board and remaining UI-3 items are pending.
+5. **Other backlog.**
    - A generic ACP adapter, so `omp acp` and `agy acp` can join.
    - Oh My Pi ideas: `docs/APP-PLAN.md` §12.4.
 

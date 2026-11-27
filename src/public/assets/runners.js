@@ -580,10 +580,17 @@ function presetFor(id) {
 }
 
 function renderPresetTiles(selected) {
-  const tiles = (rs.presets?.presets || [])
-    .map((p) => `<button type="button" class="preset-tile" data-preset="${escHtml(p.id)}" aria-pressed="${p.id === selected}">${escHtml(p.label)}${p.group === 'local' ? '<span class="mono-meta">no key</span>' : ''}</button>`)
-    .join('');
-  $('acPresetTiles').innerHTML = `${tiles}<button type="button" class="preset-tile" data-preset="" aria-pressed="${!selected}">Custom</button>`;
+  const presets = rs.presets?.presets || [];
+  const tile = (p) => `<button type="button" class="preset-tile" data-preset="${escHtml(p.id)}" aria-pressed="${p.id === selected}">${escHtml(p.label)}</button>`;
+  const group = (label, items) => items.length
+    ? `<fieldset class="preset-group"><legend>${label}</legend>${items.map(tile).join('')}</fieldset>`
+    : '';
+  const hosted = presets.filter((p) => p.group !== 'local');
+  const local = presets.filter((p) => p.group === 'local');
+  const gallery = $('acPresetTiles');
+  const restoreFocus = gallery.contains(document.activeElement);
+  gallery.innerHTML = group('API providers', hosted) + group('Local servers', local) + tile({ id: '', label: 'Custom endpoint' });
+  if (restoreFocus) gallery.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
 }
 
 let probeVersion = 0;

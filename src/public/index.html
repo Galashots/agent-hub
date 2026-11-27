@@ -546,7 +546,7 @@
   </dialog>
 
   <!-- MEMORY DRAWER: room, shared and per-agent notes; add or remove -->
-  <dialog id="memoryDialog" class="modal-dialog modal-wide" aria-labelledby="memTitle">
+  <dialog id="memoryDialog" class="modal-dialog memory-drawer" aria-labelledby="memTitle">
     <div class="modal-card">
       <div class="modal-head">
         <div>
@@ -569,6 +569,13 @@
         </div>
         <div id="memErr" class="form-error" role="alert"></div>
       </form>
+      <fieldset id="memFilters" class="memory-filters">
+        <legend class="sr-only">Show notes for</legend>
+        <label><input type="radio" name="memFilter" value="all" checked />All notes</label>
+        <label><input type="radio" name="memFilter" value="room" /><span id="memRoomFilterLabel">This room</span></label>
+        <label><input type="radio" name="memFilter" value="shared" />Shared</label>
+        <label><input type="radio" name="memFilter" value="private" />Per agent</label>
+      </fieldset>
       <input id="memSearch" class="field-input" type="search" placeholder="Search notes…" aria-label="Search memory notes" />
       <div id="memoryList" class="memory-list"></div>
     </div>

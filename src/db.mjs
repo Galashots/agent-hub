@@ -630,13 +630,21 @@ export class HubDB {
    * Notes one identity may read: its own private notes, room notes of `channel`, and shared notes.
    * With `all: true` (the owner's memory drawer) every note, optionally limited to a channel's room notes.
    */
-  recallMemory({ owner_uid = '', channel = '', query = '', limit = 20, all = false } = {}) {
+  recallMemory({ owner_uid = '', channel = '', query = '', limit = 20, all = false, scope = '' } = {}) {
     const lim = Math.max(1, Math.min(Number(limit) || 20, 200));
     const ch = channel ? normalizeChannel(channel) : '';
-    const where = all
+    let where = all
       ? '1 = 1'
       : "((m.scope = 'private' AND m.owner_uid = ? AND m.owner_uid != '') OR m.scope = 'shared' OR (m.scope = 'room' AND m.channel = ? AND m.channel != ''))";
     const args = all ? [] : [owner_uid, ch];
+    if (all && ch) {
+      where += " AND (m.scope != 'room' OR m.channel = ?)";
+      args.push(ch);
+    }
+    if (all && scope) {
+      where += ' AND m.scope = ?';
+      args.push(scope);
+    }
     const q = String(query || '').trim();
     let rows = null;
     if (q && this.memoryFts) {

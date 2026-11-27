@@ -365,22 +365,40 @@ async function openMemoryDialog(prefill = null) {
     .filter((id) => id && id !== 'system' && id !== state.publicConfig.defaultHuman)
     .sort();
   $('memAgent').innerHTML = agents.map((id) => `<option value="${escHtml(id)}">@${escHtml(id)}</option>`).join('');
-  $('memScope').options[0].textContent = state.channel !== 'all' ? `This room (#${state.channel})` : 'This room (#general)';
+  setMemoryRoom(prefill?.channel || (state.channel !== 'all' ? state.channel : 'general'));
+  $('memFilters').querySelector(prefill ? '[value="room"]' : '[value="all"]').checked = true;
+  $('memScope').value = 'room';
+  $('memAgent').classList.add('hidden');
   $('memContent').value = prefill?.content || '';
   rememberSeq = prefill?.seq || null;
   $('memErr').textContent = '';
   $('memSearch').value = '';
   if (!$('memoryDialog').open) $('memoryDialog').showModal();
-  await loadMemoryList();
   $('memContent').focus();
+  await loadMemoryList();
 }
 
 let rememberSeq = null;
+let memoryRoom = 'general';
+let memoryListRequest = 0;
+
+function setMemoryRoom(channel) {
+  memoryRoom = channel;
+  $('memScope').options[0].textContent = channel ? `Room #${channel}` : 'Room deleted';
+  $('memRoomFilterLabel').textContent = channel ? `#${channel}` : 'Deleted room';
+}
 
 async function loadMemoryList() {
+  const request = ++memoryListRequest;
   try {
     const q = $('memSearch').value.trim();
-    const { memory } = await api(`/api/memory${q ? `?query=${encodeURIComponent(q)}` : ''}`);
+    const scope = $('memFilters').querySelector(':checked').value;
+    const qs = new URLSearchParams();
+    if (q) qs.set('query', q);
+    if (scope !== 'all') qs.set('scope', scope);
+    if (scope === 'room' && memoryRoom) qs.set('channel', memoryRoom);
+    const { memory } = scope === 'room' && !memoryRoom ? { memory: [] } : await api(`/api/memory?${qs}`);
+    if (request !== memoryListRequest) return;
     const groups = new Map();
     for (const n of memory) {
       const key = n.scope === 'room' ? `Room #${n.channel}` : n.scope === 'shared' ? 'Shared with all agents' : `Only @${n.agent_id}`;
@@ -399,18 +417,21 @@ async function loadMemoryList() {
               .join('')}</ul></section>`,
           )
           .join('')
-      : '<p class="mono-meta">No notes yet. Use Remember on any message, or let agents save their own with hub_memory_save.</p>';
+      : `<p class="mono-meta">${q ? 'No matching notes.' : 'No notes for this selection yet.'}</p>`;
   } catch (err) {
+    if (request !== memoryListRequest) return;
     $('memoryList').innerHTML = `<p class="form-error">${escHtml(err.message)}</p>`;
   }
 }
 
 function bindMemoryDialog() {
+  $('memFilters').addEventListener('change', loadMemoryList);
   $('memoryBtn').addEventListener('click', () => openMemoryDialog());
   $('closeMemoryBtn').addEventListener('click', () => $('memoryDialog').close());
   $('memScope').addEventListener('change', () => $('memAgent').classList.toggle('hidden', $('memScope').value !== 'private'));
   let searchTimer = null;
   $('memSearch').addEventListener('input', () => {
+    ++memoryListRequest;
     clearTimeout(searchTimer);
     searchTimer = setTimeout(loadMemoryList, 200);
   });
@@ -427,13 +448,17 @@ function bindMemoryDialog() {
   $('memoryForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const scope = $('memScope').value;
+    if (scope === 'room' && !memoryRoom) {
+      $('memErr').textContent = 'This room was deleted. Choose another audience or open Memory in a different room.';
+      return;
+    }
     try {
       await api('/api/memory', {
         method: 'POST',
         body: JSON.stringify({
           content: $('memContent').value,
           scope,
-          channel: state.channel !== 'all' ? state.channel : 'general',
+          channel: memoryRoom || undefined,
           agent: scope === 'private' ? $('memAgent').value : undefined,
           from_seq: rememberSeq || undefined,
         }),
@@ -810,6 +835,10 @@ function connectSSE() {
 
   es.addEventListener('channel_renamed', (ev) => {
     const d = JSON.parse(ev.data);
+    if ($('memoryDialog').open && memoryRoom === d.from) {
+      setMemoryRoom(d.to);
+      loadMemoryList();
+    }
     if (state.recentAuthors.has(d.from)) {
       state.recentAuthors.set(d.to, state.recentAuthors.get(d.from));
       state.recentAuthors.delete(d.from);
@@ -821,6 +850,10 @@ function connectSSE() {
   });
   es.addEventListener('channel_deleted', (ev) => {
     const d = JSON.parse(ev.data);
+    if ($('memoryDialog').open && memoryRoom === d.name) {
+      setMemoryRoom(null);
+      loadMemoryList();
+    }
     state.recentAuthors.delete(d.name);
     renderRoomIndicators();
     if (state.channel === d.name) {
@@ -1274,7 +1307,7 @@ function bindEvents() {
     const rememberBtn = e.target.closest('[data-remember-seq]');
     if (rememberBtn) {
       const m = state.messages.find((x) => x.seq === Number(rememberBtn.dataset.rememberSeq));
-      openMemoryDialog({ content: m ? `${m.body}`.slice(0, 1500) : '', seq: Number(rememberBtn.dataset.rememberSeq) });
+      if (m) openMemoryDialog({ content: m.body.slice(0, 1500), seq: m.seq, channel: m.channel });
       return;
     }
     const pinBtn = e.target.closest('[data-pin-seq]');

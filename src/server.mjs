@@ -740,7 +740,10 @@ export function createHubServer(options = {}) {
       if (pathname === '/api/memory' && req.method === 'GET') {
         const ch = urlObj.searchParams.get('channel') || '';
         const query = urlObj.searchParams.get('query') || '';
-        if (actor === 'human') return sendJson(res, 200, { memory: db.recallMemory({ all: true, query, limit: 200 }).filter((n) => !ch || n.scope !== 'room' || n.channel === ch) });
+        if (actor === 'human') {
+          const scope = urlObj.searchParams.get('scope') || '';
+          return sendJson(res, 200, { memory: db.recallMemory({ all: true, query, channel: ch, scope, limit: 200 }) });
+        }
         const who = String(urlObj.searchParams.get('agent') || '').toLowerCase();
         if (!who) throw new HttpError(400, 'agent is required');
         const uid = runner?.agents?.get(who)?.config?.uid || `ext:${who}`;

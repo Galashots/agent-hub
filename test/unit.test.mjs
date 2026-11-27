@@ -8,6 +8,23 @@ import { extractMentions, loadConfig } from '../src/config.mjs';
 import { HubDB, buildSafeFtsQuery } from '../src/db.mjs';
 import { renderMarkdown } from '../src/public/assets/markdown.js';
 
+test('owner memory filters the room and audience before limiting results', () => {
+  const db = new HubDB(':memory:');
+  try {
+    db.ensureChannel('art');
+    db.ensureChannel('general');
+    const note = db.saveMemory({ scope: 'room', channel: 'art', content: 'Draft caption' });
+    db.saveMemory({ scope: 'room', channel: 'general', content: 'Draft layout' });
+    db.saveMemory({ scope: 'shared', content: 'Draft schedule' });
+    for (const query of ['', 'Draft']) {
+      const results = db.recallMemory({ all: true, channel: 'art', scope: 'room', query, limit: 1 });
+      assert.deepEqual(results.map((n) => n.id), [note.id]);
+    }
+  } finally {
+    db.close();
+  }
+});
+
 test('config layering respects preset, config file, and opt-in bridge defaults', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-cfg-'));
   try {
