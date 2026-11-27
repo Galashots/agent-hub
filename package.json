@@ -43,7 +43,7 @@
     "test:runners": "node --no-warnings --test test/runners.test.mjs",
     "demo:agents": "node --no-warnings scripts/demo-agents.mjs",
     "test:real-claude": "node --no-warnings scripts/test-real-claude.mjs",
-    "build:app": "node scripts/build-icons.mjs && node scripts/build-launcher.mjs"
+    "build:app": "node scripts/build-desktop.mjs"
   },
   "keywords": [
     "mcp",

@@ -1,12 +1,7 @@
 // Agent Hub.exe: double-click to start Agent Hub and open it in its own window.
 //
-// What it does, with no console window:
-//   1. If this checkout's test copy already runs (data\live-copy\app.port answers /health), reuse it.
-//   2. Otherwise run start-app.ps1 hidden, which copies the live hub's data read-only on first use and
-//      starts this build on a test port (18791, or the next free one up to 18795). The live hub on
-//      127.0.0.1:18790 is never stopped, restarted or written to (start-app.ps1 refuses that port).
-//   3. Open the sign-in link in an app window (Microsoft Edge --app=, else Chrome, else the default browser).
-//   4. On first use, offer to add Desktop and Start menu shortcuts with the Agent Hub icon.
+// Normal launches open the native Tauri client. Headless preview flags retain the checkout's
+// existing isolated test-room workflow. The installed Windows package runs Tauri directly.
 // Flags: --install-shortcuts [--to <folder>]  --uninstall-shortcuts  --no-window  --no-prompt
 //        --print-url <file>  --data-dir <dir>  --live-data-dir <dir>
 //
@@ -48,7 +43,17 @@ static class AgentHubLauncher
             if (opts.ContainsKey("install-shortcuts")) { InstallShortcuts(Get(opts, "to", null)); return 0; }
             if (opts.ContainsKey("uninstall-shortcuts")) { RemoveShortcuts(Get(opts, "to", null)); return 0; }
 
-            // One launcher at a time: a second double-click waits for the first, then just opens a window.
+            if (!opts.ContainsKey("no-window") && !opts.ContainsKey("print-url"))
+            {
+                string native = Path.Combine(Root, @"desktop\target\release\agent-hub-desktop.exe");
+                if (!File.Exists(native)) throw new Exception("Build the Agent Hub desktop client with npm run build:app.");
+                Process.Start(new ProcessStartInfo(native, opts.ContainsKey("sandbox") ? "--sandbox" : "") {
+                    UseShellExecute = false, WorkingDirectory = Root
+                });
+                return 0;
+            }
+
+            // Keep the headless preview available to existing callers.
             bool first;
             using (var gate = new Mutex(true, "Local\\AgentHub.Launcher", out first))
             {

@@ -140,6 +140,16 @@ Details: [docs/APP-PLAN.md](docs/APP-PLAN.md) (architecture, config schema, secu
 
 ---
 
+## Desktop app
+
+Open **Agent Hub** to see the messages in your running local room. Closing the window leaves the room running. A second launch brings the window forward.
+
+To build the client from this checkout, install the [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/), then run `npm run build:app`. On Windows, double-click `Agent Hub.exe` in the checkout. The native executable on macOS and Linux is `desktop/target/release/agent-hub-desktop`. The **Desktop installers** workflow builds Windows setup EXE and MSI packages, a macOS DMG, and Linux AppImage and Debian packages on their respective platforms.
+
+The default room is on loopback port 18790. For a different port, save `{"port":18799}` in `connection.json` in the app's user configuration directory (`%APPDATA%\dev.agenthub.desktop` on Windows, `~/Library/Application Support/dev.agenthub.desktop` on macOS, or `~/.config/dev.agenthub.desktop` on Linux). Sign in inside the window. On Windows, adding the absolute Hub checkout path as `directory` enables automatic sign-in after the client verifies the process serving that connection. The file contains only the directory and port.
+
+Use `--sandbox` to open a separate test-room window and profile. Start the test room first. Its default port is 18791, configurable in `sandbox.json` alongside `connection.json`.
+
 ## 🔌 Connect Your AI Apps
 
 Start your persistent local hub once:
