@@ -8,6 +8,33 @@ import { extractMentions, loadConfig } from '../src/config.mjs';
 import { HubDB, buildSafeFtsQuery } from '../src/db.mjs';
 import { renderMarkdown } from '../src/public/assets/markdown.js';
 
+test('channel deletion exports the same messages it removes while another writer is active', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-channel-export-'));
+  const file = path.join(dir, 'room.sqlite');
+  const room = new HubDB(file);
+  const other = new HubDB(file);
+  t.after(() => {
+    other.close();
+    room.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  room.ensureChannel('art');
+  room.postMessage({ channel: 'art', sender: 'artist', body: 'Saved sketch' });
+  other.db.exec('PRAGMA busy_timeout = 0');
+  const exportChannel = room.exportChannel.bind(room);
+  room.exportChannel = (name) => {
+    const snapshot = exportChannel(name);
+    assert.throws(() => other.postMessage({ channel: name, sender: 'artist', body: 'Late sketch' }), /locked|busy/i);
+    return snapshot;
+  };
+  assert.throws(() => room.deleteChannel('art', { exportDir: file }));
+  assert.equal(room.readMessages({ channel: 'art' }).length, 1);
+  const result = room.deleteChannel('art', { exportDir: dir });
+  assert.equal(result.messages, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(result.exportPath, 'utf8')).messages.map(m => m.body), ['Saved sketch']);
+  assert.equal(room.deleteChannel('art', { exportDir: dir }), null);
+});
+
 test('owner memory filters the room and audience before limiting results', () => {
   const db = new HubDB(':memory:');
   try {

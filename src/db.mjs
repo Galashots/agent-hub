@@ -735,18 +735,21 @@ export class HubDB {
   deleteChannel(name, { exportDir = null } = {}) {
     const ch = normalizeChannel(name);
     if (ch === 'general') throw statusError(400, 'Cannot delete the default #general channel');
-    if (!this.getChannel(ch)) return null;
     let exportPath = null;
-    if (exportDir) {
-      const data = this.exportChannel(ch);
-      fs.mkdirSync(exportDir, { recursive: true });
-      exportPath = path.join(exportDir, `channel-${ch}-${nowIso().replace(/[:.]/g, '-')}.json`);
-      fs.writeFileSync(exportPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-    }
     const seqs = 'SELECT seq FROM messages WHERE channel = ?';
     let messages = 0;
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (!this.getChannel(ch)) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+      if (exportDir) {
+        const data = this.exportChannel(ch);
+        fs.mkdirSync(exportDir, { recursive: true });
+        exportPath = path.join(exportDir, `channel-${ch}-${nowIso().replace(/[:.]/g, '-')}-${crypto.randomUUID()}.json`);
+        fs.writeFileSync(exportPath, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      }
       for (const t of ['message_reactions', 'message_mentions', 'message_deliveries']) {
         this.db.prepare(`DELETE FROM ${t} WHERE seq IN (${seqs})`).run(ch);
       }
