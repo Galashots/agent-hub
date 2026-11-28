@@ -131,6 +131,7 @@ const statusText = (status) => status === 'awaiting_approval' ? 'needs approval'
 
 export function agentBadges(agent, config, human) {
   if (agent.id === human || agent.id === 'system') return '';
+  if (!config && agent.metadata?.removed_at) return '<span class="tag-pill sev-high">Removed</span>';
   if (!config && agent.metadata?.retired_at) return '<span class="tag-pill">Retired</span>';
   const provider = config?.provider || agent.metadata?.provider;
   let origin = config || agent.metadata?.managed ? 'Managed' : 'External';
@@ -170,6 +171,8 @@ export function renderRoomStage(state, managed, runs) {
   const members = [];
   for (const a of state.agents) {
     if (a.id === 'system') continue;
+    if (a.metadata?.removed_at) continue;
+    if (room !== 'all' && Array.isArray(a.metadata?.excluded_channels) && a.metadata.excluded_channels.includes(room)) continue;
     const m = managed[a.id];
     const c = m?.config;
     const configured = c?.enabled && !c.noChannels && (room === 'all' || !c.channels?.length || c.channels.includes(room));
@@ -208,16 +211,31 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
     return String(a.id).localeCompare(String(b.id));
   });
 
+  const isManaged = (a) => Boolean(managed[a.id]) || a.metadata?.managed === true;
+  const isRemoved = (a) => Boolean(a.metadata?.removed_at);
+  const isRetired = (a) => Boolean(a.metadata?.retired_at);
+
   const card = (a) => {
       const m = managed[a.id];
       const status = presence(a, m);
       const statusLabel = statusText(status);
       const hue = agentHueClass(a.id);
+      const removableExternal = !isManaged(a) && a.id !== defaultHuman && a.id !== 'system';
+      const removed = isRemoved(a);
+      const excludedChs = Array.isArray(a.metadata?.excluded_channels) ? a.metadata.excluded_channels : [];
+      const excludedBadge = !removed && excludedChs.length
+        ? `<span class="tag-pill" title="Removed from ${escHtml(excludedChs.map((ch) => '#' + ch).join(', '))}">-${excludedChs.length} ch</span>`
+        : '';
       const clientAndModel = !isManaged(a) && a.client && a.model && a.client !== a.model
         ? `${a.client} · ${a.model}`
         : a.model || a.client || 'agent';
       const configBtn = m
         ? `<button type="button" class="ghost-icon-btn agent-config-btn" data-config-agent="${escHtml(a.id)}" title="Configure @${escHtml(a.id)}" aria-label="Configure @${escHtml(a.id)}">${iconSvg('edit')}</button>`
+        : '';
+      const externalActionBtn = removableExternal
+        ? removed
+          ? `<button type="button" class="btn-secondary btn-xs agent-restore-btn" data-restore-agent="${escHtml(a.id)}" title="Restore @${escHtml(a.id)} to Hub">Restore</button>`
+          : `<button type="button" class="ghost-icon-btn agent-remove-btn" data-remove-agent="${escHtml(a.id)}" title="Remove @${escHtml(a.id)} from Hub" aria-label="Remove @${escHtml(a.id)} from Hub">${iconSvg('close')}</button>`
         : '';
       return `
         <article class="agent-card ${hue} ${status === 'offline' ? 'is-offline' : ''}" data-agent-id="${escHtml(a.id)}">
@@ -233,19 +251,19 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
           </div>
           ${a.focus || a.role ? `<div class="agent-focus" title="${escHtml(a.focus || a.role)}">${escHtml(a.focus || a.role)}</div>` : ''}
           <div class="agent-foot">
-            ${agentBadges(a, m?.config, defaultHuman)}
+            ${agentBadges(a, m?.config, defaultHuman)}${excludedBadge}
             <span class="agent-foot-id">@${escHtml(a.id)} · ${escHtml(clientAndModel)}</span>
             <span class="agent-foot-time">${escHtml(formatRelativeTime(a.last_seen))}</span>
             ${a.id !== defaultHuman ? `<button type="button" class="ghost-icon-btn agent-inspect-btn" data-inspect-agent="${escHtml(a.id)}" title="Inspect @${escHtml(a.id)} kitchen &amp; session" aria-label="Inspect @${escHtml(a.id)}">${iconSvg('sliders')}</button>` : ''}
-            ${a.id !== defaultHuman ? `<button type="button" class="ghost-icon-btn agent-mention-btn" data-insert-mention="${escHtml(a.id)}" title="Mention @${escHtml(a.id)}" aria-label="Mention @${escHtml(a.id)}">@</button>` : ''}
+            ${a.id !== defaultHuman && !removed ? `<button type="button" class="ghost-icon-btn agent-mention-btn" data-insert-mention="${escHtml(a.id)}" title="Mention @${escHtml(a.id)}" aria-label="Mention @${escHtml(a.id)}">@</button>` : ''}
+            ${externalActionBtn}
             ${configBtn}
           </div>
         </article>
       `;
   };
-  const isManaged = (a) => Boolean(managed[a.id]) || a.metadata?.managed === true;
   const inApp = sorted.filter(isManaged);
-  const external = sorted.filter((a) => !isManaged(a) && a.id !== defaultHuman && !a.metadata?.instance_uid);
+  const external = sorted.filter((a) => !isManaged(a) && a.id !== defaultHuman && !a.metadata?.instance_uid && !isRemoved(a) && !isRetired(a));
   const others = sorted.filter((a) => !inApp.includes(a) && !external.includes(a));
   const group = (title, list) => (list.length ? `<h3 class="roster-group">${title} <span class="mono-meta">${list.length}</span></h3>${list.map(card).join('')}` : '');
   const othersBlock = others.length

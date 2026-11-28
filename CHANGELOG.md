@@ -4,6 +4,17 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-11-28
+
+### Added
+- **Owner-Only External Participant Removal & Restore (`DELETE /api/agents/:id`, `POST /api/agents/:id/restore`)**:
+  - **Per-channel removal (`?channel=<name>`)**: Removes an external MCP participant from a specific channel (e.g. `#general`) without kicking it from the rest of the Hub — immediately aborts channel-scoped `hub_wait` waiters, blocks `hub_post` / `hub_read` / `hub_thread` / `hub_wait` / `hub_memory_*` for that channel, excludes the channel from cross-channel `hub_read(channel="all")` & `hub_overview`, skips message deliveries and file-bus wakeups in that channel, hides the participant from that channel's room stage and `@mention` quick-chips, and shows a `-N ch` indicator with 1-click **Restore in `#channel`** in the Kitchen Inspector and **⚙ Settings → Safety**.
+  - **Hub-wide removal (no channel)**: Marks the external participant offline + removed, revokes all of its active scoped bearer tokens immediately, aborts any active `hub_wait` waiters (`removed: true`), blocks silent re-registration (`hub_register` / `touchAgent` / `hub_post` / `hub_claim` / `hub_finding_log` / `hub_react`), moves it cleanly out of `Connected apps` into the collapsed `"You and retired agents"` section with a `Removed` pill, and provides 1-click **Restore to Hub** in the Roster, Kitchen Inspector, and **⚙ Settings → Safety**.
+  - Strictly owner-only (`requireOwner` — rejects unauthenticated `401` and API/scoped bearer `403`, and refuses reserved handles and built-in managed agents with `409`).
+
+### Fixed
+- **Per-Thread Unsent Reply Draft Isolation (`cc2a860`, Astra)**: Switching threads now keeps each unsent reply text scoped to its own thread in the current tab instead of leaking into another thread, prevents stale late refreshes from reopening a closed thread, and ensures a send finishing after switching threads cannot clear the next thread's draft.
+
 ## [1.5.0] - 2026-11-28
 
 ### Added

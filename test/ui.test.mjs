@@ -1177,3 +1177,76 @@ test('Phase 9 Settings modal, Calm UI declutter & live model picker render safel
   assert.doesNotMatch(html, /\sstyle=/i);
   assert.doesNotMatch(html, /\son[a-z]+=/i);
 });
+
+test('UI renders per-channel and Hub-wide external participant removal & restore controls safely', () => {
+  const activeExt = agent('v2astra', { display_name: 'Astra 2.0', client: 'codex', status: 'idle', metadata: {} });
+  const chBlockedExt = agent('v2astra', {
+    display_name: 'Astra 2.0',
+    client: 'codex',
+    status: 'idle',
+    metadata: { excluded_channels: ['general'] },
+  });
+  const removedExt = agent('v2astra', {
+    display_name: 'Astra 2.0',
+    client: 'codex',
+    status: 'offline',
+    metadata: { removed_at: '2026-11-28T15:00:00Z', retired_at: '2026-11-28T15:00:00Z' },
+  });
+
+  // Active external agent has remove button in roster, and inspector shows BOTH Remove from #general and Remove from Hub
+  const rosterActive = renderRosterList([agent('kurt'), activeExt], {}, 'kurt');
+  assert.ok(rosterActive.includes('data-remove-agent="v2astra"'));
+  assert.doesNotMatch(rosterActive, /\sstyle=/i);
+
+  const inspectorActive = renderKitchenInspector({
+    agent: activeExt,
+    defaultHuman: 'kurt',
+    currentChannel: 'general',
+  });
+  assert.ok(inspectorActive.includes('data-remove-agent-channel="v2astra"'));
+  assert.ok(inspectorActive.includes('data-channel="general"'));
+  assert.ok(inspectorActive.includes('Remove from #general'));
+  assert.ok(inspectorActive.includes('data-remove-agent="v2astra"'));
+  assert.ok(inspectorActive.includes('Remove from Hub'));
+  assert.doesNotMatch(inspectorActive, /\sstyle=/i);
+
+  // Channel-excluded agent shows -1 ch badge in roster, hidden from #general room stage, Restore in #general in inspector & Safety tab
+  const rosterChBlocked = renderRosterList([agent('kurt'), chBlockedExt], {}, 'kurt');
+  assert.ok(rosterChBlocked.includes('-1 ch'));
+
+  const stageGen = renderRoomStage(
+    {
+      channel: 'general',
+      agents: [agent('kurt'), chBlockedExt],
+      recentAuthors: new Map([['general', new Map([['v2astra', Date.now()]])]]),
+      publicConfig: { defaultHuman: 'kurt' },
+    },
+    {},
+    [],
+  );
+  assert.equal(stageGen.includes('@v2astra'), false);
+
+  const inspectorChBlocked = renderKitchenInspector({
+    agent: chBlockedExt,
+    defaultHuman: 'kurt',
+    currentChannel: 'general',
+  });
+  assert.ok(inspectorChBlocked.includes('data-restore-agent-channel="v2astra"'));
+  assert.ok(inspectorChBlocked.includes('Restore in #general'));
+
+  // Hub-removed agent moves into collapsed retired section with Removed badge + Restore button
+  const rosterRemoved = renderRosterList([agent('kurt'), removedExt], {}, 'kurt');
+  assert.ok(rosterRemoved.includes('Removed'));
+  assert.ok(rosterRemoved.includes('data-restore-agent="v2astra"'));
+  assert.equal(rosterRemoved.includes('Connected apps'), false);
+
+  const safetyHtml = renderSafetySettingsTab({
+    allAgents: [agent('kurt'), chBlockedExt, agent('old-ext', { metadata: { removed_at: '2026-11-28T15:00:00Z' } })],
+    runnersEnabled: false,
+  });
+  assert.ok(safetyHtml.includes('Removed &amp; Channel-Restricted External Agents (2)'));
+  assert.ok(safetyHtml.includes('data-settings-restore-agent="v2astra"'));
+  assert.ok(safetyHtml.includes('data-channel="general"'));
+  assert.ok(safetyHtml.includes('data-settings-restore-agent="old-ext"'));
+  assert.doesNotMatch(safetyHtml, /\sstyle=/i);
+});

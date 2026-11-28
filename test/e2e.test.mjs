@@ -1335,3 +1335,172 @@ test('Phase 9: Owner-only /api/settings persistence, online VACUUM INTO /api/bac
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
+
+test('E2E: owner-only per-channel & Hub-wide external participant removal and restore', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-remove-agent-'));
+  const token = 'ahub_remove_agent_test_token_0123456789abcdef0123';
+  const hub = createHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir,
+    token,
+    hubName: 'Removal Room',
+    defaultHuman: 'kurt',
+    seed: false,
+    bridgeEnabled: false,
+    runnersEnabled: false,
+  });
+
+  try {
+    const { url } = await hub.listen();
+    const bearerHeaders = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+    const loginRes = await fetch(`${url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    assert.equal(loginRes.status, 200);
+    const ownerCookie = loginRes.headers.get('set-cookie').split(';')[0];
+    const ownerHeaders = { Cookie: ownerCookie, 'Content-Type': 'application/json' };
+
+    // Register external participant v2astra and issue a scoped token
+    const regRes = await fetch(`${url}/api/agents`, {
+      method: 'POST',
+      headers: bearerHeaders,
+      body: JSON.stringify({ id: 'v2astra', display_name: 'Astra 2.0', client: 'codex', status: 'online' }),
+    });
+    assert.equal(regRes.status, 200);
+
+    const tokRes = await fetch(`${url}/api/tokens`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ agent_id: 'v2astra', label: 'v2astra-mcp' }),
+    });
+    assert.equal(tokRes.status, 201);
+    const { token: scopedToken } = await tokRes.json();
+    const scopedHeaders = { Authorization: `Bearer ${scopedToken}`, 'Content-Type': 'application/json' };
+
+    const mcpCall = async (headers, name, args = {}) => {
+      const r = await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name, arguments: args },
+        }),
+      });
+      return { status: r.status, body: await r.json().catch(() => null) };
+    };
+
+    // 1. Auth boundary: unauth 401, bearer/scoped 403
+    assert.equal((await fetch(`${url}/api/agents/v2astra`, { method: 'DELETE' })).status, 401);
+    assert.equal((await fetch(`${url}/api/agents/v2astra`, { method: 'DELETE', headers: bearerHeaders })).status, 403);
+    assert.equal((await fetch(`${url}/api/agents/v2astra`, { method: 'DELETE', headers: scopedHeaders })).status, 403);
+    assert.equal((await fetch(`${url}/api/agents/v2astra/restore`, { method: 'POST', headers: bearerHeaders, body: '{}' })).status, 403);
+
+    // Reserved handles cannot be removed (409)
+    assert.equal((await fetch(`${url}/api/agents/kurt`, { method: 'DELETE', headers: ownerHeaders })).status, 409);
+    assert.equal((await fetch(`${url}/api/agents/system`, { method: 'DELETE', headers: ownerHeaders })).status, 409);
+
+    // 2. Per-channel removal: remove @v2astra from #general ONLY
+    const postWorkBefore = await mcpCall(scopedHeaders, 'hub_post', { channel: 'work', body: 'hi work' });
+    assert.equal(postWorkBefore.body.result.isError, false);
+
+    // Start a #general waiter for v2astra before removing from #general
+    const chWaitPromise = mcpCall(scopedHeaders, 'hub_wait', { channel: 'general', timeout_seconds: 10 });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const rmChRes = await fetch(`${url}/api/agents/v2astra?channel=general`, { method: 'DELETE', headers: ownerHeaders });
+    assert.equal(rmChRes.status, 200);
+    const rmChData = await rmChRes.json();
+    assert.equal(rmChData.mode, 'channel');
+    assert.equal(rmChData.channel, 'general');
+    assert.deepEqual(rmChData.agent.metadata.excluded_channels, ['general']);
+
+    // Active #general waiter should be aborted immediately with removed: true
+    const chWaitOut = await chWaitPromise;
+    assert.equal(chWaitOut.body.result.isError, false);
+    assert.equal(chWaitOut.body.result.structuredContent.removed, true);
+    assert.equal(chWaitOut.body.result.structuredContent.channel, 'general');
+
+    // Posting & reading in #general is blocked for @v2astra
+    const postGenBlocked = await mcpCall(scopedHeaders, 'hub_post', { channel: 'general', body: 'should fail' });
+    assert.equal(postGenBlocked.body.result.isError, true);
+    assert.match(postGenBlocked.body.result.content[0].text, /removed from #general/i);
+
+    const readGenBlocked = await mcpCall(scopedHeaders, 'hub_read', { channel: 'general' });
+    assert.equal(readGenBlocked.body.result.isError, true);
+
+    // Posting in #work STILL works cleanly
+    const postWorkStillOk = await mcpCall(scopedHeaders, 'hub_post', { channel: 'work', body: 'still allowed in work' });
+    assert.equal(postWorkStillOk.body.result.isError, false);
+
+    // Mentioning @v2astra in #general does NOT create a delivery for v2astra, and hub_read(channel="all") filters #general out
+    const kurtGenPost = await fetch(`${url}/api/messages`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ channel: 'general', sender: 'kurt', body: 'ping @v2astra in general' }),
+    });
+    assert.equal(kurtGenPost.status, 201);
+    const kurtGenMsg = await kurtGenPost.json();
+    assert.equal((kurtGenMsg.message.delivered_to || []).some((d) => d.agent === 'v2astra'), false);
+
+    const readAllFiltered = await mcpCall(scopedHeaders, 'hub_read', { channel: 'all', limit: 20 });
+    assert.equal(readAllFiltered.body.result.isError, false);
+    assert.equal(readAllFiltered.body.result.structuredContent.messages.some((m) => m.channel === 'general'), false);
+    assert.equal(readAllFiltered.body.result.structuredContent.messages.some((m) => m.channel === 'work'), true);
+
+    // Restore #general only
+    const restChRes = await fetch(`${url}/api/agents/v2astra/restore`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ channel: 'general' }),
+    });
+    assert.equal(restChRes.status, 200);
+    const postGenRestored = await mcpCall(scopedHeaders, 'hub_post', { channel: 'general', body: 'back in general' });
+    assert.equal(postGenRestored.body.result.isError, false);
+
+    // 3. Hub-wide removal: revokes scoped tokens, aborts active hub_wait, blocks re-registration & posting
+    const hubWaitPromise = mcpCall(scopedHeaders, 'hub_wait', { timeout_seconds: 10 });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const rmHubRes = await fetch(`${url}/api/agents/v2astra`, { method: 'DELETE', headers: ownerHeaders });
+    assert.equal(rmHubRes.status, 200);
+    const rmHubData = await rmHubRes.json();
+    assert.equal(rmHubData.mode, 'hub');
+    assert.equal(rmHubData.revoked_tokens, 1);
+    assert.equal(rmHubData.agent.status, 'offline');
+    assert.ok(rmHubData.agent.metadata.removed_at);
+
+    const hubWaitOut = await hubWaitPromise;
+    assert.equal(hubWaitOut.body.result.structuredContent.removed, true);
+
+    // Scoped token is now immediately rejected (401)
+    const revokedScoped = await mcpCall(scopedHeaders, 'hub_overview', {});
+    assert.equal(revokedScoped.status, 401);
+
+    // Even with a hub-wide token, v2astra cannot re-register or post until restored
+    const reRegBlocked = await mcpCall(bearerHeaders, 'hub_register', { agent: 'v2astra', status: 'online' });
+    assert.equal(reRegBlocked.body.result.isError, true);
+    assert.match(reRegBlocked.body.result.content[0].text, /removed from this Hub/i);
+
+    const postBlocked = await mcpCall(bearerHeaders, 'hub_post', { from: 'v2astra', channel: 'work', body: 'nope' });
+    assert.equal(postBlocked.body.result.isError, true);
+
+    // 4. Restore to Hub allows re-registration & posting again
+    const restHubRes = await fetch(`${url}/api/agents/v2astra/restore`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: '{}',
+    });
+    assert.equal(restHubRes.status, 200);
+    const reRegOk = await mcpCall(bearerHeaders, 'hub_register', { agent: 'v2astra', status: 'online' });
+    assert.equal(reRegOk.body.result.isError, false);
+  } finally {
+    await hub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});

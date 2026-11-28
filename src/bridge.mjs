@@ -195,6 +195,8 @@ export class AgentBusBridge {
     for (const rawTarget of targets) {
       const target = normalizeAgent(rawTarget, this.aliases);
       if (!this.isWakeable(target)) continue;
+      if (this.db.isAgentRemoved?.(target)) continue;
+      if (this.db.getAgentExcludedChannels?.(target)?.has(message.channel)) continue;
       if (!forceWake && activeWaiters.has(target)) continue;
 
       const targetDir = path.join(inboxRoot, target);

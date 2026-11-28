@@ -300,6 +300,7 @@ export function renderKitchenInspector({
   memory = [],
   recentMessages = [],
   defaultHuman = 'human',
+  currentChannel = null,
   selectedDiffRunId = null,
   selectedDiff = null,
   selectedOutputRunId = null,
@@ -366,6 +367,10 @@ export function renderKitchenInspector({
     if (agent.model) specs.push(['Model', agent.model]);
     if (agent.role) specs.push(['Role', agent.role]);
     if (agent.focus) specs.push(['Focus', agent.focus]);
+    if (agent.metadata?.removed_at) specs.push(['Hub access', 'Removed by owner']);
+    if (Array.isArray(agent.metadata?.excluded_channels) && agent.metadata.excluded_channels.length) {
+      specs.push(['Removed from channels', agent.metadata.excluded_channels.map((ch) => `#${ch}`).join(', ')]);
+    }
     specs.push(['Last seen', `${formatRelativeTime(agent.last_seen)} (${formatTime(agent.last_seen)})`]);
   }
 
@@ -384,12 +389,37 @@ export function renderKitchenInspector({
       ? `<div class="kitchen-alert">${escHtml(s.terms.warnings[0])}</div>`
       : '';
 
+  const isExternalManageable = !c && agent.id !== defaultHuman && agent.id !== 'system';
+  const isRemoved = Boolean(agent.metadata?.removed_at);
+  const excludedChannels = Array.isArray(agent.metadata?.excluded_channels) ? agent.metadata.excluded_channels : [];
+  const activeChannel = currentChannel && currentChannel !== 'all' ? currentChannel : null;
+  const channelActionHtml = isExternalManageable && !isRemoved && activeChannel
+    ? excludedChannels.includes(activeChannel)
+      ? `<button type="button" class="btn-secondary btn-xs" data-restore-agent-channel="${escHtml(agent.id)}" data-channel="${escHtml(activeChannel)}">Restore in #${escHtml(activeChannel)}</button>`
+      : `<button type="button" class="btn-secondary btn-xs" data-remove-agent-channel="${escHtml(agent.id)}" data-channel="${escHtml(activeChannel)}" title="Remove @${escHtml(agent.id)} from #${escHtml(activeChannel)} only (keeps other channels working)">Remove from #${escHtml(activeChannel)}</button>`
+    : '';
+  const hubActionHtml = isExternalManageable
+    ? isRemoved
+      ? `<button type="button" class="btn-primary btn-xs" data-restore-agent="${escHtml(agent.id)}">Restore to Hub</button>`
+      : `<button type="button" class="btn-danger btn-xs" data-remove-agent="${escHtml(agent.id)}" title="Remove @${escHtml(agent.id)} from this Hub and revoke its scoped tokens">Remove from Hub</button>`
+    : '';
+  const excludedRestoreBar = isExternalManageable && !isRemoved && excludedChannels.length
+    ? `<div class="kitchen-excluded-bar"><span class="mono-meta">Channel blocks:</span>${excludedChannels
+        .map(
+          (ch) =>
+            `<button type="button" class="btn-secondary btn-xs" data-restore-agent-channel="${escHtml(agent.id)}" data-channel="${escHtml(ch)}" title="Restore @${escHtml(agent.id)} in #${escHtml(ch)}">Restore #${escHtml(ch)}</button>`,
+        )
+        .join('')}</div>`
+    : '';
+
   const actionsHtml = `<div class="kitchen-inspector-actions">
-    ${agent.id !== defaultHuman ? `<button type="button" class="btn-primary btn-xs" data-insert-mention="${escHtml(agent.id)}">@ Mention</button>` : ''}
+    ${agent.id !== defaultHuman && !isRemoved ? `<button type="button" class="btn-primary btn-xs" data-insert-mention="${escHtml(agent.id)}">@ Mention</button>` : ''}
     ${c && (liveRun || s?.status === 'running' || s?.status === 'awaiting_approval') ? `<button type="button" class="btn-danger btn-xs" data-kitchen-stop="${escHtml(agent.id)}">${iconSvg('stop')} Stop</button>` : ''}
     ${c ? `<button type="button" class="btn-secondary btn-xs" data-kitchen-reset="${escHtml(agent.id)}">New session</button>` : ''}
     ${c ? `<button type="button" class="btn-secondary btn-xs" data-config-agent="${escHtml(agent.id)}">${iconSvg('edit')} Full setup</button>` : ''}
-  </div>`;
+    ${channelActionHtml}
+    ${hubActionHtml}
+  </div>${excludedRestoreBar}`;
 
   // Active claims owned by this agent
   const activeClaims = claims.filter((cl) => cl.owner === agent.id && cl.status === 'active');

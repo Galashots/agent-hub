@@ -247,6 +247,8 @@ export function createHubServer(options = {}) {
     if (msg.seq <= w.since_seq) return false;
     if (msg.sender === w.agent) return false;
     if (w.channel && msg.channel !== w.channel) return false;
+    if (db.isAgentRemoved(w.agent)) return false;
+    if (db.getAgentExcludedChannels(w.agent).has(msg.channel)) return false;
     if (w.mentions_only) {
       return (
         msg.mentions.includes(w.agent) ||
@@ -257,6 +259,27 @@ export function createHubServer(options = {}) {
     return true;
   }
 
+  function abortWaitersForAgent(agentId, { channel = null } = {}) {
+    const norm = normalizeAgent(agentId, config.aliases);
+    const normCh = channel ? normalizeChannel(channel) : null;
+    let changed = false;
+    for (const w of [...waiters]) {
+      if (w.agent !== norm) continue;
+      if (normCh && w.channel !== normCh) continue;
+      changed = true;
+      w.resolve({
+        woke: false,
+        removed: true,
+        ...(normCh ? { channel: normCh } : {}),
+        latest_seq: db.getLatestSeq(),
+        messages: [],
+      });
+    }
+    if (changed) {
+      broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+    }
+  }
+
   function notifyWaiters(msg) {
     let wokeAny = false;
     for (const w of [...waiters]) {
@@ -265,6 +288,7 @@ export function createHubServer(options = {}) {
         if (w.onAbort && w.signal) w.signal.removeEventListener('abort', w.onAbort);
         waiters.delete(w);
         wokeAny = true;
+        const excluded = db.getAgentExcludedChannels(w.agent);
         const pending = db
           .readMessages({
             since_seq: w.since_seq,
@@ -272,7 +296,7 @@ export function createHubServer(options = {}) {
             delivered_for: w.mentions_only ? w.agent : null,
             limit: 50,
           })
-          .filter((m) => m.sender !== w.agent);
+          .filter((m) => m.sender !== w.agent && !excluded.has(m.channel));
         w.resolve({
           woke: true,
           latest_seq: db.getLatestSeq(),
@@ -287,9 +311,11 @@ export function createHubServer(options = {}) {
 
   function waitForMessages({ agent, since_seq, channel = null, mentions_only = true, timeoutMs = 60000, signal = null }) {
     const normAgent = normalizeAgent(agent, config.aliases);
+    db.assertAgentAllowed(normAgent, channel);
     db.touchAgent(normAgent, 'waiting');
     broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
 
+    const excluded = db.getAgentExcludedChannels(normAgent);
     const existing = db
       .readMessages({
         since_seq,
@@ -297,7 +323,7 @@ export function createHubServer(options = {}) {
         delivered_for: mentions_only ? normAgent : null,
         limit: 50,
       })
-      .filter((m) => m.sender !== normAgent);
+      .filter((m) => m.sender !== normAgent && !excluded.has(m.channel));
 
     if (existing.length > 0) {
       db.touchAgent(normAgent, 'online');
@@ -1110,6 +1136,38 @@ export function createHubServer(options = {}) {
         if (boundAgent) requireBoundMatch(body.agent || body.id, 'agent');
         const agent = await executeTool(runtime, 'hub_register', body, boundAgent || body.agent || body.id, null, authCtx);
         return sendJson(res, 200, { agent });
+      }
+
+      const removeAgentMatch = /^\/api\/agents\/([^/]+)$/.exec(pathname);
+      if (req.method === 'DELETE' && removeAgentMatch) {
+        requireOwner('Removing an agent is limited to the room owner in the web UI');
+        const targetId = normalizeAgent(decodeURIComponent(removeAgentMatch[1]), config.aliases);
+        if (!targetId) throw new HttpError(400, 'Invalid agent id');
+        if (runner?.agents?.has(targetId)) {
+          throw new HttpError(409, `Built-in managed agent @${targetId} must be configured or deleted in the Agents dialog`);
+        }
+        const body = await readJsonBody(req).catch(() => ({}));
+        const channel = urlObj.searchParams.get('channel') || body?.channel || null;
+        const result = db.removeAgent(targetId, { channel, removedBy: config.defaultHuman });
+        if (!result) throw new HttpError(404, `Agent @${targetId} not found`);
+        abortWaitersForAgent(targetId, { channel: result.channel });
+        const agents = db.listAgents(getActiveWaiters());
+        broadcastEvent('agents_updated', { agents });
+        return sendJson(res, 200, { ok: true, ...result, agents });
+      }
+
+      const restoreAgentMatch = /^\/api\/agents\/([^/]+)\/restore$/.exec(pathname);
+      if (req.method === 'POST' && restoreAgentMatch) {
+        requireOwner('Restoring an agent is limited to the room owner in the web UI');
+        const targetId = normalizeAgent(decodeURIComponent(restoreAgentMatch[1]), config.aliases);
+        if (!targetId) throw new HttpError(400, 'Invalid agent id');
+        const body = await readJsonBody(req).catch(() => ({}));
+        const channel = urlObj.searchParams.get('channel') || body?.channel || null;
+        const agent = db.restoreAgent(targetId, { channel });
+        if (!agent) throw new HttpError(404, `Agent @${targetId} not found`);
+        const agents = db.listAgents(getActiveWaiters());
+        broadcastEvent('agents_updated', { agents });
+        return sendJson(res, 200, { ok: true, agent, agents });
       }
 
       // ---------- Memory notes (APP-PLAN §12.5) ----------

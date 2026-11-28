@@ -169,7 +169,7 @@ function summarizeAgentPermission(entry) {
   return { writable, network, whenAsks, mode };
 }
 
-export function renderSafetySettingsTab({ settings = {}, paused = false, rules = [], protectedFolders = [], agents = [], runnersEnabled = true } = {}) {
+export function renderSafetySettingsTab({ settings = {}, paused = false, rules = [], protectedFolders = [], agents = [], allAgents = [], runnersEnabled = true } = {}) {
   const mode = settings.defaultApprovalMode || 'ask';
   const maxHops = settings.maxHops || 4;
   const agentList = Array.isArray(agents) ? agents : [];
@@ -220,6 +220,42 @@ export function renderSafetySettingsTab({ settings = {}, paused = false, rules =
     ? `<ul class="settings-path-list">${protectedFolders.map((f) => `<li class="mono-meta"><code>${escHtml(f)}</code></li>`).join('')}</ul>`
     : `<p class="mono-meta">No extra protected folders configured in <code>hub.config.json</code>.</p>`;
 
+  const restrictedExternal = (Array.isArray(allAgents) ? allAgents : []).filter(
+    (a) =>
+      a &&
+      a.id !== 'system' &&
+      (a.metadata?.removed_at || (Array.isArray(a.metadata?.excluded_channels) && a.metadata.excluded_channels.length > 0)),
+  );
+  const restrictedSection = restrictedExternal.length
+    ? `<section class="settings-card">
+         <h3>Removed &amp; Channel-Restricted External Agents (${restrictedExternal.length})</h3>
+         <p class="mono-meta">External participants removed from a channel or from the Hub stay blocked until you restore them here.</p>
+         <ul class="settings-rules-list">
+           ${restrictedExternal
+             .map((a) => {
+               const removed = Boolean(a.metadata?.removed_at);
+               const ex = Array.isArray(a.metadata?.excluded_channels) ? a.metadata.excluded_channels : [];
+               const detail = removed
+                 ? '<span class="tag-pill sev-high">Removed from Hub</span>'
+                 : ex.map((ch) => `<span class="tag-pill">Blocked in #${escHtml(ch)}</span>`).join(' ');
+               const btns = removed
+                 ? `<button type="button" class="btn-primary btn-xs" data-settings-restore-agent="${escHtml(a.id)}">Restore to Hub</button>`
+                 : ex
+                     .map(
+                       (ch) =>
+                         `<button type="button" class="btn-secondary btn-xs" data-settings-restore-agent="${escHtml(a.id)}" data-channel="${escHtml(ch)}">Restore #${escHtml(ch)}</button>`,
+                     )
+                     .join('');
+               return `<li>
+                 <span class="mono-meta"><strong>@${escHtml(a.id)}</strong>${a.display_name && a.display_name !== a.id ? ` (${escHtml(a.display_name)})` : ''} ${detail}</span>
+                 <span class="settings-restricted-actions">${btns}</span>
+               </li>`;
+             })
+             .join('')}
+         </ul>
+       </section>`
+    : '';
+
   return `
     ${
       runnersEnabled
@@ -235,6 +271,7 @@ export function renderSafetySettingsTab({ settings = {}, paused = false, rules =
            </section>`
         : ''
     }
+    ${restrictedSection}
     <form class="settings-card" data-settings-safety-form="1">
       <h3>Defaults &amp; Limits</h3>
       <div class="form-grid two-col">

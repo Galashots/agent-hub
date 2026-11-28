@@ -536,10 +536,13 @@ export class HubDB {
     };
   }
 
-  upsertAgent({ id, display_name, role, model, status, focus, color, client, metadata }) {
+  upsertAgent({ id, display_name, role, model, status, focus, color, client, metadata, allowRemoved = false }) {
     const agentId = normalizeAgent(id, this.aliases);
     if (!agentId) throw new Error('Invalid agent id');
     const existing = this.getAgent(agentId);
+    if (!allowRemoved && existing?.metadata?.removed_at && agentId !== this.defaultHuman && agentId !== 'system') {
+      throw statusError(403, `Agent @${agentId} was removed from this Hub by the owner. Ask the owner to restore it in Settings → Safety.`);
+    }
     const ts = nowIso();
     const row = {
       id: agentId,
@@ -585,6 +588,9 @@ export class HubDB {
     const agentId = normalizeAgent(id, this.aliases);
     if (!agentId || agentId === 'system') return null;
     const existing = this.getAgent(agentId);
+    if (existing?.metadata?.removed_at && agentId !== this.defaultHuman) {
+      return existing;
+    }
     if (!existing) {
       return this.upsertAgent({
         id: agentId,
@@ -600,6 +606,97 @@ export class HubDB {
           client = CASE WHEN ? IS NOT NULL AND ? != '' THEN ? ELSE client END
       WHERE id = ?
     `).run(ts, status || null, client, client, client, agentId);
+    return this.getAgent(agentId);
+  }
+
+  isAgentRemoved(id) {
+    const agentId = normalizeAgent(id, this.aliases);
+    if (!agentId || agentId === 'system' || agentId === this.defaultHuman) return false;
+    return Boolean(this.getAgent(agentId)?.metadata?.removed_at);
+  }
+
+  getAgentExcludedChannels(id) {
+    const agentId = normalizeAgent(id, this.aliases);
+    if (!agentId || agentId === 'system' || agentId === this.defaultHuman) return new Set();
+    const list = this.getAgent(agentId)?.metadata?.excluded_channels;
+    return new Set(Array.isArray(list) ? list.map((c) => normalizeChannel(c)).filter(Boolean) : []);
+  }
+
+  assertAgentAllowed(id, channel = null) {
+    const agentId = normalizeAgent(id, this.aliases);
+    if (!agentId || agentId === 'system' || agentId === this.defaultHuman) return;
+    const existing = this.getAgent(agentId);
+    if (existing?.metadata?.removed_at) {
+      throw statusError(403, `Agent @${agentId} was removed from this Hub by the owner. Ask the owner to restore it in Settings → Safety.`);
+    }
+    if (channel && channel !== 'all') {
+      const ch = normalizeChannel(channel);
+      const excluded = Array.isArray(existing?.metadata?.excluded_channels)
+        ? existing.metadata.excluded_channels.map((c) => normalizeChannel(c))
+        : [];
+      if (excluded.includes(ch)) {
+        throw statusError(403, `Agent @${agentId} was removed from #${ch} by the owner.`);
+      }
+    }
+  }
+
+  removeAgent(id, { channel = null, removedBy = this.defaultHuman } = {}) {
+    const agentId = normalizeAgent(id, this.aliases);
+    if (!agentId || agentId === 'system' || agentId === this.defaultHuman) {
+      throw statusError(409, `Cannot remove reserved handle @${agentId || id}`);
+    }
+    const existing = this.getAgent(agentId);
+    if (!existing) return null;
+    const ts = nowIso();
+    const meta = { ...(existing.metadata || {}) };
+
+    if (channel && String(channel).trim() && String(channel).trim().toLowerCase() !== 'all') {
+      const ch = normalizeChannel(channel);
+      const cur = Array.isArray(meta.excluded_channels) ? meta.excluded_channels.map((c) => normalizeChannel(c)).filter(Boolean) : [];
+      meta.excluded_channels = [...new Set([...cur, ch])].sort();
+      this.db.prepare('UPDATE agents SET metadata_json = ? WHERE id = ?').run(JSON.stringify(meta), agentId);
+      return { agent: this.getAgent(agentId), mode: 'channel', channel: ch, revoked_tokens: 0 };
+    }
+
+    meta.removed_at = ts;
+    meta.retired_at = ts;
+    meta.removed_by = normalizeAgent(removedBy, this.aliases) || this.defaultHuman;
+    const revInfo = this.db
+      .prepare('UPDATE participant_tokens SET revoked_at = ? WHERE agent_id = ? AND revoked_at IS NULL')
+      .run(ts, agentId);
+    this.db
+      .prepare('UPDATE agents SET status = ?, metadata_json = ? WHERE id = ?')
+      .run('offline', JSON.stringify(meta), agentId);
+    return {
+      agent: this.getAgent(agentId),
+      mode: 'hub',
+      channel: null,
+      revoked_tokens: Number(revInfo?.changes || 0),
+    };
+  }
+
+  restoreAgent(id, { channel = null } = {}) {
+    const agentId = normalizeAgent(id, this.aliases);
+    if (!agentId) return null;
+    const existing = this.getAgent(agentId);
+    if (!existing) return null;
+    const meta = { ...(existing.metadata || {}) };
+
+    if (channel && String(channel).trim() && String(channel).trim().toLowerCase() !== 'all') {
+      const ch = normalizeChannel(channel);
+      const cur = Array.isArray(meta.excluded_channels) ? meta.excluded_channels.map((c) => normalizeChannel(c)).filter(Boolean) : [];
+      const next = cur.filter((c) => c !== ch);
+      if (next.length) meta.excluded_channels = next;
+      else delete meta.excluded_channels;
+      this.db.prepare('UPDATE agents SET metadata_json = ? WHERE id = ?').run(JSON.stringify(meta), agentId);
+      return this.getAgent(agentId);
+    }
+
+    delete meta.removed_at;
+    delete meta.retired_at;
+    delete meta.removed_by;
+    delete meta.excluded_channels;
+    this.db.prepare('UPDATE agents SET metadata_json = ? WHERE id = ?').run(JSON.stringify(meta), agentId);
     return this.getAgent(agentId);
   }
 
@@ -1233,6 +1330,7 @@ export class HubDB {
     if (!allowArchived && this.getChannel(ch)?.archived) {
       throw statusError(409, `#${ch} is archived. Unarchive it to post there.`);
     }
+    this.assertAgentAllowed(from, ch);
 
     this.ensureChannel(ch, '', from);
     if (from !== 'system') {
@@ -1300,15 +1398,20 @@ export class HubDB {
     // Original audience, snapshotted now (an @all expands to the members known at send time; later signups
     // gain nothing). One row per recipient, deduplicated across text and To, with the instance identity.
     const uids = new Map();
+    const blockedRecipients = new Set();
     for (const a of ctx.knownAgents) {
-      const uid = safeJsonParse(a.metadata_json, {})?.instance_uid;
-      if (uid) uids.set(a.id, String(uid));
+      const ameta = safeJsonParse(a.metadata_json, {});
+      if (ameta?.instance_uid) uids.set(a.id, String(ameta.instance_uid));
+      const ex = Array.isArray(ameta?.excluded_channels) ? ameta.excluded_channels.map((c) => normalizeChannel(c)) : [];
+      if (ameta?.removed_at || ex.includes(ch)) blockedRecipients.add(a.id);
     }
     const deliver = this.db.prepare(
       "INSERT OR IGNORE INTO message_deliveries (seq, agent_id, instance_uid, delivered_at, origin) VALUES (?, ?, ?, ?, 'send')",
     );
     for (const target of new Set([...finalMentions, ...explicitTo])) {
-      if (target && target !== from && target !== '*') deliver.run(seq, target, uids.get(target) || '', ts);
+      if (target && target !== from && target !== '*' && !blockedRecipients.has(target)) {
+        deliver.run(seq, target, uids.get(target) || '', ts);
+      }
     }
       this.db.exec('COMMIT');
     } catch (err) {

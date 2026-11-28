@@ -352,12 +352,14 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     case 'hub_overview': {
       enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
       const me = boundAgent || normalizeAgent(args.agent || effectiveDefault || '', aliases);
+      if (me) db.assertAgentAllowed(me);
+      const excluded = me ? db.getAgentExcludedChannels(me) : new Set();
       const latestSeq = db.getLatestSeq();
       const cursor = me ? db.getCursor(me) : 0;
       const unreadMentions = me
-        ? db.readMessages({ since_seq: cursor, delivered_for: me, limit: 50 }).filter((m) => m.sender !== me)
+        ? db.readMessages({ since_seq: cursor, delivered_for: me, limit: 50 }).filter((m) => m.sender !== me && !excluded.has(m.channel))
         : [];
-      const recent = db.readMessages({ limit: Math.min(Number(args.recent_limit) || 15, 50) });
+      const recent = db.readMessages({ limit: Math.min(Number(args.recent_limit) || 15, 50) }).filter((m) => !excluded.has(m.channel));
       return {
         hub_name: config.hubName,
         preset: config.preset,
@@ -398,6 +400,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
 
     case 'hub_channels': {
       if (args.create) {
+        if (caller && caller !== 'system') db.assertAgentAllowed(caller);
         const ch = db.ensureChannel(args.create, args.topic || '', caller);
         const channels = db.listChannels({ includeArchived: Boolean(args.include_archived) });
         runtime.broadcastEvent('channels_updated', { channels });
@@ -426,7 +429,10 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     }
 
     case 'hub_read': {
-      const messages = db.readMessages({
+      const reader = boundAgent || normalizeAgent(effectiveDefault || '', aliases);
+      if (reader) db.assertAgentAllowed(reader, args.channel && args.channel !== 'all' ? args.channel : null);
+      const excluded = reader ? db.getAgentExcludedChannels(reader) : new Set();
+      const rawMessages = db.readMessages({
         channel: args.channel || null,
         workspace_id: args.workspace_id || null,
         since_seq: args.since_seq ?? null,
@@ -439,6 +445,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         query: args.query || null,
         limit: args.limit ?? 30,
       });
+      const messages = excluded.size ? rawMessages.filter((m) => !excluded.has(m.channel)) : rawMessages;
       const latestSeq = db.getLatestSeq();
       const me = boundAgent || normalizeAgent(args.mentions_for || effectiveDefault || '', aliases);
       if (me && args.mark_read !== false && messages.length > 0) {
@@ -447,20 +454,23 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       return {
         latest_seq: latestSeq,
         count: messages.length,
-        has_more: messages.length >= Math.max(1, Math.min(Number(args.limit) || 30, 200)),
+        has_more: rawMessages.length >= Math.max(1, Math.min(Number(args.limit) || 30, 200)),
         messages,
       };
     }
 
     case 'hub_thread': {
+      const reader = boundAgent || normalizeAgent(effectiveDefault || '', aliases);
       const thread = db.getThread(args.seq);
       if (!thread) throw new Error(`Message #${args.seq} not found`);
+      if (reader) db.assertAgentAllowed(reader, thread.root?.channel || null);
       return thread;
     }
 
     case 'hub_react': {
       enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
       const agent = boundAgent || normalizeAgent(args.agent || effectiveDefault || config.defaultHuman, aliases);
+      db.assertAgentAllowed(agent);
       const res = db.toggleReaction(args.seq, agent, args.reaction);
       if (!res) throw new Error(`Message #${args.seq} not found`);
       runtime.broadcastEvent('message_updated', res.message);
@@ -468,6 +478,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     }
 
     case 'hub_pin': {
+      if (boundAgent) db.assertAgentAllowed(boundAgent);
       const msg = db.pinMessage(args.seq, args.pinned !== false);
       if (!msg) throw new Error(`Message #${args.seq} not found`);
       runtime.broadcastEvent('message_updated', msg);
@@ -477,6 +488,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
 
     case 'hub_edit': {
       if (boundAgent) {
+        db.assertAgentAllowed(boundAgent);
         const existing = db.getMessage(args.seq);
         if (!existing) throw new Error(`Message #${args.seq} not found`);
         if (existing.sender !== boundAgent) {
@@ -514,6 +526,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     case 'hub_claim': {
       enforceBoundIdentity(boundAgent, args.owner, 'owner', aliases);
       const owner = boundAgent || normalizeAgent(args.owner || effectiveDefault || config.defaultHuman, aliases);
+      if (owner) db.assertAgentAllowed(owner);
       const res = db.claimTarget({
         scope_key: args.scope_key,
         contest: args.contest || '',
@@ -534,6 +547,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
 
     case 'hub_release': {
       if (boundAgent) {
+        db.assertAgentAllowed(boundAgent);
         const existing = db.getClaim(args.scope_key);
         if (existing && existing.owner !== boundAgent) {
           throw statusError(403, `Scoped token for @${boundAgent} cannot release claim owned by @${existing.owner}`);
@@ -561,6 +575,8 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
 
     case 'hub_finding_log': {
       enforceBoundIdentity(boundAgent, args.owner, 'owner', aliases);
+      const findingOwner = boundAgent || normalizeAgent(args.owner || effectiveDefault || '', aliases);
+      if (findingOwner) db.assertAgentAllowed(findingOwner);
       const finding = db.logFinding({
         dedupe_key: args.dedupe_key || null,
         contest: args.contest || '',
@@ -601,6 +617,9 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     case 'hub_memory_save':
     case 'hub_memory_recall': {
       enforceBoundIdentity(boundAgent, args.agent || args.from || args.owner, 'agent', aliases);
+      if (caller && caller !== 'system') {
+        db.assertAgentAllowed(caller, args.scope === 'room' ? args.channel || 'general' : null);
+      }
       // A managed instance owns notes by its immutable uid; an agent connected over MCP by its handle.
       const managedCfg = runtime.runner?.agents?.get(caller)?.config;
       const owner = managedCfg?.uid || `ext:${caller}`;
