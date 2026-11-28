@@ -12,21 +12,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, bundles: 'nsis,msi' }
-          - { os: macos-latest, bundles: 'app,dmg' }
-          - { os: ubuntu-22.04, bundles: 'deb,appimage' }
+          - { os: windows-latest, bundles: 'nsis,msi', target: '', artifact: 'Agent-Hub-Windows-X64' }
+          - { os: macos-latest, bundles: 'app,dmg', target: '--target universal-apple-darwin', artifact: 'Agent-Hub-macOS-Universal' }
+          - { os: ubuntu-22.04, bundles: 'deb,appimage', target: '', artifact: 'Agent-Hub-Linux-X64' }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
+      - if: runner.os == 'macOS'
+        name: Install Apple Silicon + Intel Rust targets for Universal DMG
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf
       - run: node scripts/prepare-desktop.mjs
-      - run: npx --yes @tauri-apps/cli@2.12.6 build --bundles ${{ matrix.bundles }}
+      - run: npx --yes @tauri-apps/cli@2.12.6 build --bundles ${{ matrix.bundles }} ${{ matrix.target }}
         working-directory: desktop
       - name: Generate SHA-256 checksums for built installers
         shell: bash
@@ -35,33 +38,38 @@ jobs:
             const fs = require('node:fs');
             const path = require('node:path');
             const crypto = require('node:crypto');
-            const root = path.resolve('desktop/target/release/bundle');
+            const targetRoot = path.resolve('desktop/target');
+            const outDir = path.resolve('desktop/dist-checksums');
+            fs.mkdirSync(outDir, { recursive: true });
             const exts = new Set(['.exe', '.msi', '.dmg', '.deb', '.AppImage']);
             const lines = [];
             function walk(dir) {
               if (!fs.existsSync(dir)) return;
               for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
                 const full = path.join(dir, ent.name);
-                if (ent.isDirectory()) walk(full);
-                else if (exts.has(path.extname(ent.name))) {
+                if (ent.isDirectory()) {
+                  if (ent.name === 'deps' || ent.name === 'build' || ent.name === 'incremental') continue;
+                  walk(full);
+                } else if (full.includes(path.sep + 'bundle' + path.sep) && exts.has(path.extname(ent.name))) {
                   const hash = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex');
                   lines.push(hash + '  ' + ent.name);
                 }
               }
             }
-            walk(root);
-            fs.writeFileSync(path.join(root, 'SHA256SUMS.txt'), lines.sort().join('\n') + '\n');
+            walk(targetRoot);
+            if (!lines.length) throw new Error('No installers found under desktop/target/**/bundle');
+            fs.writeFileSync(path.join(outDir, 'SHA256SUMS.txt'), lines.sort().join('\n') + '\n');
           "
       - uses: actions/upload-artifact@v7
         with:
-          name: Agent-Hub-${{ runner.os }}-${{ runner.arch }}
+          name: ${{ matrix.artifact }}
           path: |
-            desktop/target/release/bundle/**/*.exe
-            desktop/target/release/bundle/**/*.msi
-            desktop/target/release/bundle/**/*.dmg
-            desktop/target/release/bundle/**/*.deb
-            desktop/target/release/bundle/**/*.AppImage
-            desktop/target/release/bundle/SHA256SUMS.txt
+            desktop/target/**/release/bundle/**/*.exe
+            desktop/target/**/release/bundle/**/*.msi
+            desktop/target/**/release/bundle/**/*.dmg
+            desktop/target/**/release/bundle/**/*.deb
+            desktop/target/**/release/bundle/**/*.AppImage
+            desktop/dist-checksums/SHA256SUMS.txt
           if-no-files-found: error
 
   release:

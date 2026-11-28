@@ -5,6 +5,8 @@ All notable changes to Agent Hub are documented here.
 ## [Unreleased]
 
 ### Added
+- **Live Server Update Indicator (`ui_hash` over SSE `ready`, `#updateAvailableBtn`)**: Open Web UI and Desktop windows automatically detect server/UI upgrades on SSE reconnect and show a 1-click **Updated · Reload** pill in the topbar.
+- **macOS Universal `.dmg` & Fast Rust CI Caching (`desktop.yml`, `ci.yml`)**: macOS desktop workflow now builds a single `universal-apple-darwin` `.dmg` supporting both Apple Silicon and Intel Macs, and `ci.yml` caches Cargo registries & targets via `actions/cache@v6`.
 - **Opt-In Private Proxy / Tailscale `allowedOrigins` (`AGENT_HUB_ALLOWED_ORIGINS`, `hub.config.json`)**: Strict exact-origin allowlist (wildcards rejected) enabling private `tailscale serve` HTTPS mobile access while keeping `127.0.0.1` loopback binding, adding `Secure` cookie attributes on HTTPS proxy sessions, and rejecting unlisted `Host`/`Origin` headers with `403`.
 - **Zero-Dependency Repo Integrity Bot & Community Templates (`scripts/check-repo.mjs`, `.github/ISSUE_TEMPLATE/`, `PULL_REQUEST_TEMPLATE.md`)**: Automated CI check verifying local Markdown links/images, README heading anchors, strict-CSP zero inline styles/handlers in HTML shells, and version parity across Node, Desktop, and Mobile manifests.
 - **Native Mobile Companion Builds (`mobile/`, `.github/workflows/mobile.yml`)**: Tauri 2 Mobile wrapper with strict room-URL validation, dark/light Tailscale/LAN connect screen, and GitHub Actions artifacts for installable **Android ARM64 `.apk`** (`Agent-Hub-Android-ARM64`) and unsigned **iOS Simulator `.app`** (`Agent-Hub-iOS-Simulator`) with `SHA256SUMS.txt`.

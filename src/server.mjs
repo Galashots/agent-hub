@@ -176,6 +176,18 @@ export function createHubServer(options = {}) {
     presence: config.presence,
   });
   const token = options.token || loadOrCreateToken(config);
+  const uiBuildHash = (() => {
+    const h = crypto.createHash('sha256').update(String(VERSION));
+    for (const rel of ['index.html', 'assets/app.js', 'assets/app.css']) {
+      try {
+        h.update('\0');
+        h.update(fs.readFileSync(path.join(config.publicDir, rel)));
+      } catch {
+        /* ignore missing fixture asset */
+      }
+    }
+    return h.digest('hex').slice(0, 12);
+  })();
   const sessionSecret = crypto.createHash('sha256').update(`session:${token}`).digest('hex');
   // Browsers share cookies across ports. The data folder identifies this Hub even when its preview port changes.
   const folder = config.dataDir;
@@ -624,6 +636,7 @@ export function createHubServer(options = {}) {
           ok: true,
           service: 'agent-hub',
           version: VERSION,
+          ui_hash: uiBuildHash,
           preset: config.preset,
           started_at: startedAt,
           latest_seq: db.getLatestSeq(),
@@ -826,7 +839,7 @@ export function createHubServer(options = {}) {
         const sinceRaw = urlObj.searchParams.get('since_seq') ?? lastEventHeader;
         const sinceSeq = sinceRaw != null && /^\d+$/.test(String(sinceRaw).trim()) ? Number(sinceRaw) : null;
 
-        res.write(`retry: 3000\nevent: ready\ndata: ${JSON.stringify({ latest_seq: db.getLatestSeq(), ts: nowIso() })}\n\n`);
+        res.write(`retry: 3000\nevent: ready\ndata: ${JSON.stringify({ latest_seq: db.getLatestSeq(), version: VERSION, ui_hash: uiBuildHash, ts: nowIso() })}\n\n`);
 
         if (sinceSeq != null && sinceSeq < db.getLatestSeq()) {
           const missed = db.readMessages({ since_seq: sinceSeq, limit: 200 });
@@ -856,6 +869,7 @@ export function createHubServer(options = {}) {
         return sendJson(res, 200, {
           hubName: config.hubName,
           version: VERSION,
+          uiHash: uiBuildHash,
           preset: config.preset,
           labels: config.labels,
           baseUrl: `http://${host}:${serverPort}`,

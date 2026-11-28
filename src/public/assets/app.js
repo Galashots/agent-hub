@@ -818,6 +818,8 @@ async function loadPublicConfig() {
   try {
     const cfg = await api('/api/config/public');
     state.publicConfig = { ...state.publicConfig, ...cfg };
+    if (cfg.uiHash && !state.uiHash) state.uiHash = cfg.uiHash;
+    if (cfg.version && !state.serverVersion) state.serverVersion = cfg.version;
     document.title = cfg.hubName || 'Agent Hub';
     $('hubNameEl').textContent = cfg.hubName || 'Agent Hub';
     if (cfg.labels?.ledgerTab) {
@@ -1041,6 +1043,17 @@ function connectSSE() {
         state.latestSeq = Math.max(state.latestSeq, d.latest_seq);
         $('seqBadge').textContent = `seq ${state.latestSeq}`;
       }
+      if (d.ui_hash) {
+        if (!state.uiHash) {
+          state.uiHash = d.ui_hash;
+        } else if (d.ui_hash !== state.uiHash) {
+          const btn = $('updateAvailableBtn');
+          const txt = $('updateAvailableText');
+          if (txt) txt.textContent = d.version ? `Updated v${d.version} · Reload` : 'Update ready · Reload';
+          if (btn) btn.classList.remove('hidden');
+        }
+      }
+      if (d.version && !state.serverVersion) state.serverVersion = d.version;
     } catch {
       /* ignore */
     }
@@ -1757,6 +1770,7 @@ function bindEvents() {
   document.querySelectorAll('.view-tab').forEach((btn) => {
     btn.addEventListener('click', () => switchView(btn.dataset.view));
   });
+  $('updateAvailableBtn')?.addEventListener('click', () => window.location.reload());
 
   // Channel selection (delegated)
   $('channelList').addEventListener('toggle', (e) => {
