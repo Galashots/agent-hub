@@ -273,6 +273,31 @@ export const MCP_TOOLS = [
     },
   },
   {
+    name: 'hub_handoff',
+    description:
+      'Post a structured handoff, claim, or verdict card to a channel (APP-PLAN §11 #13). Renders as a structured card with [SEVERITY · payout] badge, status, owner, files, and clickable source link in both chat and the Command Board.',
+    inputSchema: {
+      type: 'object',
+      required: ['title'],
+      properties: {
+        channel: { type: 'string', description: 'Channel name (default: general).' },
+        from: { type: 'string', description: 'Sender agent id. Defaults to connection agent.' },
+        to: { type: 'array', items: { type: 'string' }, description: 'Target agents to notify.' },
+        reply_to: { type: 'integer', description: 'Optional thread root seq.' },
+        kind: { type: 'string', enum: ['card', 'claim', 'verdict'], description: 'Handoff card kind (default: card).' },
+        title: { type: 'string', description: 'Short headline for the card.' },
+        severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low', 'info'], description: 'Optional severity badge.' },
+        payout_range: { type: 'string', description: 'Optional payout or impact range (e.g. "$5k-$25k").' },
+        source_url: { type: 'string', description: 'Optional http(s) URL linking to the source issue/PR/advisory.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Relevant file paths or file:line refs.' },
+        owner: { type: 'string', description: 'Responsible agent handle (defaults to sender).' },
+        status: { type: 'string', description: 'Card status (e.g. open, needs-review, verified, filed, held, closed).' },
+        body: { type: 'string', description: 'Detailed markdown notes for the card body.' },
+        wake: { type: 'boolean', description: 'Whether to wake mentioned agents (default: true).' },
+      },
+    },
+  },
+  {
     name: 'hub_bus_sync',
     description: 'Trigger an immediate scan of the configured optional file-bus inbox directory (if enabled) and return bridge statistics.',
     inputSchema: {
@@ -551,6 +576,49 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         count: notes.length,
         notes: notes.map((n) => ({ id: n.id, scope: n.scope, channel: n.channel || undefined, content: n.content, tags: n.tags, source: n.source, created_at: n.created_at })),
       };
+    }
+
+    case 'hub_handoff': {
+      const title = String(args.title || '').trim().slice(0, 240);
+      if (!title) throw new Error('title is required');
+      const cardKind = ['card', 'claim', 'verdict'].includes(args.kind) ? args.kind : 'card';
+      const severity = ['critical', 'high', 'medium', 'low', 'info'].includes(String(args.severity || '').toLowerCase())
+        ? String(args.severity).toLowerCase()
+        : '';
+      const payoutRange = String(args.payout_range || '').trim().slice(0, 60);
+      const sourceUrlRaw = String(args.source_url || '').trim().slice(0, 500);
+      if (sourceUrlRaw && !/^https?:\/\/[^\s]+$/i.test(sourceUrlRaw)) {
+        throw new Error('source_url must be an http(s) URL');
+      }
+      const files = Array.isArray(args.files) ? args.files.map((f) => String(f).trim()).filter(Boolean).slice(0, 30) : [];
+      const owner = normalizeAgent(args.owner || caller, aliases) || caller;
+      const status = String(args.status || 'open').trim().slice(0, 40);
+      const channel = normalizeChannel(args.channel || 'general');
+      const body = String(args.body || '').trim() || title;
+      const handoff = {
+        kind: cardKind,
+        title,
+        severity,
+        payout_range: payoutRange,
+        source_url: sourceUrlRaw,
+        files,
+        owner,
+        status,
+      };
+      const result = postAndBroadcast({
+        channel,
+        sender: caller,
+        to: Array.isArray(args.to) ? args.to : [],
+        reply_to: args.reply_to ?? null,
+        kind: cardKind === 'verdict' ? 'decision' : 'handoff',
+        subject: title,
+        body,
+        files,
+        meta: { handoff },
+        wake: args.wake !== false,
+        client: 'mcp',
+      });
+      return { ...result, handoff };
     }
 
     case 'hub_bus_sync': {

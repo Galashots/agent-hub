@@ -21,6 +21,7 @@ const EFFORT_SHORT = {
   medium: 'Medium',
   high: 'High',
   xhigh: 'Extra high',
+  ultra: 'Ultra',
   max: 'Max',
 };
 

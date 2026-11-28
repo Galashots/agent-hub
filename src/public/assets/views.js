@@ -306,6 +306,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
           ${editedDetail(m)}
         </div>
         ${m.subject ? `<div class="msg-subject">${escHtml(m.subject)}</div>` : ''}
+        ${m.meta?.handoff ? renderHandoffCard(m.meta.handoff) : ''}
         <div class="msg-body">${renderMarkdown(m.body, knownAgents)}</div>
         ${screenshotHtml}${filesHtml}
       </article>
@@ -336,6 +337,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
                </div>`
         }
         ${m.subject ? `<div class="msg-subject">${escHtml(m.subject)}</div>` : ''}
+        ${m.meta?.handoff ? renderHandoffCard(m.meta.handoff) : ''}
         ${bodyBlock}
         ${runMetaHtml}
         ${screenshotHtml}${filesHtml}
@@ -360,11 +362,34 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
   `;
 }
 
+/** Render a structured handoff/claim/verdict card bar (APP-PLAN §11 #13). */
+export function renderHandoffCard(h) {
+  if (!h || typeof h !== 'object') return '';
+  const sev = ['critical', 'high', 'medium', 'low', 'info'].includes(String(h.severity || '').toLowerCase())
+    ? String(h.severity).toLowerCase()
+    : '';
+  const payout = String(h.payout_range || '').trim();
+  const sevLabel = [sev ? sev.toUpperCase() : '', payout].filter(Boolean).join(' · ');
+  const sevPill = sevLabel
+    ? `<span class="tag-pill ${sev ? `sev-${escHtml(sev)}` : ''}">[${escHtml(sevLabel)}]</span>`
+    : '';
+  const kindPill = h.kind ? `<span class="tag-pill">${escHtml(h.kind)}</span>` : '';
+  const statusPill = h.status ? `<span class="tag-pill st-${escHtml(h.status === 'verified' || h.status === 'filed' || h.status === 'done' ? 'active' : h.status === 'held' || h.status === 'blocked' ? 'blocked' : 'open')}">${escHtml(h.status)}</span>` : '';
+  const ownerPill = h.owner ? `<span class="mono-meta">owner @${escHtml(h.owner)}</span>` : '';
+  const safeUrl = /^https?:\/\/[^\s]+$/i.test(String(h.source_url || '').trim()) ? String(h.source_url).trim() : '';
+  const srcLink = safeUrl
+    ? `<a class="handoff-source-link" href="${escHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">Source ↗</a>`
+    : '';
+  return `<div class="handoff-card-bar">${sevPill}${kindPill}${statusPill}${ownerPill}${srcLink}</div>`;
+}
+
 function renderRunMeta(meta) {
   const parts = [meta.provider, meta.model || 'default model'];
   const tools = Array.isArray(meta.tools) ? meta.tools : [];
   if (tools.length) parts.push(`${tools.length} ${tools.length === 1 ? 'tool' : 'tools'}`);
   if (meta.approvals) parts.push(`${meta.approvals} ${meta.approvals === 1 ? 'approval' : 'approvals'}`);
+  if (meta.taint_guarded) parts.push('taint-guarded (ask)');
+  if (meta.diff_files) parts.push(`${meta.diff_files} ${meta.diff_files === 1 ? 'file' : 'files'} (+${Number(meta.diff_added || 0)} -${Number(meta.diff_deleted || 0)})`);
   if (meta.duration_ms) parts.push(`${(meta.duration_ms / 1000).toFixed(1)}s`);
   if (meta.cost_usd >= 0.0001) parts.push(`$${Number(meta.cost_usd).toFixed(meta.cost_usd < 0.01 ? 4 : 2)}`);
   if (meta.memory_used) parts.push(`${meta.memory_used} memory ${meta.memory_used === 1 ? 'note' : 'notes'}`);
@@ -398,7 +423,7 @@ function editedDetail(m) {
     </details>`;
 }
 
-const PROVIDER_LABEL = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', 'openai-compat': 'BYO' };
+const PROVIDER_LABEL = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', omp: 'OMP', acp: 'ACP', 'openai-compat': 'BYO' };
 
 /** Display name, @handle and whether the sender runs inside the hub (Managed) or connects from outside (External). */
 function senderIdentity(id, state) {

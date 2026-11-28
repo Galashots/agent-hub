@@ -37,7 +37,7 @@ test('normalizeAgentConfig applies defaults and validates per-provider options',
   assert.throws(() => normalizeAgentConfig({ id: 'x', provider: 'claude', effort: 'ludicrous' }), /invalid effort/);
   assert.throws(() => normalizeAgentConfig({ id: 'human' }), /reserved/);
   assert.throws(() => normalizeAgentConfig({ id: '9lives' }), /id must be/);
-  assert.equal(normalizeAgentConfig({ id: 'cx', provider: 'codex', approvalMode: 'ask' }).approvalMode, 'ask');
+  assert.equal(normalizeAgentConfig({ id: 'cx', provider: 'codex', approvalMode: 'ask', effort: 'ultra' }).effort, 'ultra');
   assert.throws(() => normalizeAgentConfig({ id: 'cx', provider: 'codex', approvalMode: 'yolo', confirmYolo: true }), /invalid approvalMode/);
   assert.throws(() => normalizeAgentConfig({ id: 'ag', provider: 'antigravity', approvalMode: 'auto' }), /invalid approvalMode/);
   assert.equal(normalizeAgentConfig({ id: 'ag', provider: 'antigravity', approvalMode: 'ask' }).approvalMode, 'ask');

@@ -431,3 +431,59 @@ test('Kitchen Inspector renders per-run diff toggle and escapes diff lines safel
   assert.match(insp, /Hide diff/);
   assert.match(insp, /kitchen-diff-code/);
 });
+
+test('structured hub_handoff cards render [SEVERITY · payout], safe source link, and taint/diff run meta safely', () => {
+  const handoff = {
+    kind: 'card',
+    title: 'Dust repayment drain',
+    severity: 'high',
+    payout_range: '$5k–$25k',
+    source_url: 'https://example.com/advisory/1',
+    files: ['src/Engine.sol:88'],
+    owner: 'claude',
+    status: 'verified',
+  };
+  const msgHtml = renderMessageHtml(
+    {
+      seq: 500,
+      channel: 'sherlock',
+      sender: 'neon',
+      kind: 'handoff',
+      subject: handoff.title,
+      body: 'Ready for filing',
+      files: handoff.files,
+      to: ['claude'],
+      mentions: ['claude'],
+      delivered_to: [{ agent: 'claude', at: '2026-11-28T04:10:00Z', origin: 'send' }],
+      reactions: {},
+      created_at: '2026-11-28T04:10:00Z',
+      meta: { handoff, managed: true, run_id: 'run_500', provider: 'codex', model: 'gpt-daybreak', taint_guarded: true, diff_files: 2, diff_added: 14, diff_deleted: 3 },
+    },
+    { agents: [agent('neon'), agent('claude')], channel: 'sherlock', publicConfig: { defaultHuman: 'kurt' }, messages: [] },
+  );
+  assert.match(msgHtml, /\[HIGH · \$5k–\$25k\]/);
+  assert.match(msgHtml, /sev-high/);
+  assert.match(msgHtml, /href="https:\/\/example\.com\/advisory\/1"/);
+  assert.match(msgHtml, /taint-guarded \(ask\)/);
+  assert.match(msgHtml, /2 files \(\+14 -3\)/);
+
+  // Defense-in-depth: javascript: URLs never become clickable hrefs even if injected into stored meta
+  const unsafeHtml = renderMessageHtml(
+    {
+      seq: 501,
+      channel: 'general',
+      sender: 'neon',
+      kind: 'handoff',
+      body: 'test',
+      files: [],
+      to: [],
+      mentions: [],
+      delivered_to: [],
+      reactions: {},
+      created_at: '2026-11-28T04:11:00Z',
+      meta: { handoff: { kind: 'verdict', severity: 'critical', source_url: 'javascript:alert(1)' } },
+    },
+    { agents: [agent('neon')], channel: 'general', publicConfig: { defaultHuman: 'kurt' }, messages: [] },
+  );
+  assert.doesNotMatch(unsafeHtml, /javascript:/);
+});

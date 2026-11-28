@@ -16,7 +16,7 @@ const MODE_LABELS = {
   'read-only': 'Read-only',
   yolo: 'Timed full auto',
 };
-const OPTION_LABELS = { '': "Tool's default", standard: 'Standard', fast: 'Fast', default: "Model's default", '1m': 'Extended (1M tokens)', xhigh: 'Extra high' };
+const OPTION_LABELS = { '': "Tool's default", standard: 'Standard', fast: 'Fast', default: "Model's default", '1m': 'Extended (1M tokens)', xhigh: 'Extra high', ultra: 'Ultra' };
 
 const rs = {
   enabled: false,

@@ -456,6 +456,56 @@ test('Full E2E: auth, security headers, REST CRUD, SSE replay, abortable wait, b
     assert.equal(stdioEvents.received[0].msg.id, 21, 'Concurrent ping must not be head-of-line blocked by hub_wait');
     assert.equal(stdioEvents.received[1].msg.id, 20);
     assert.equal(stdioEvents.received[1].msg.result.structuredContent.woke, true);
+
+    // 9. Structured handoff card via MCP hub_handoff (APP-PLAN §11 #13)
+    const handoffRes = await (
+      await fetch(`${url}/mcp?agent=neon`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 30,
+          method: 'tools/call',
+          params: {
+            name: 'hub_handoff',
+            arguments: {
+              channel: 'work',
+              to: ['claude'],
+              kind: 'card',
+              title: 'Rounding dust liquidation candidate',
+              severity: 'high',
+              payout_range: '$5k–$25k',
+              source_url: 'https://github.com/org/repo/blob/main/src/Vault.sol#L42',
+              files: ['src/Vault.sol:42'],
+              status: 'needs-review',
+              body: '@claude please verify PoC.',
+            },
+          },
+        }),
+      })
+    ).json();
+    assert.equal(handoffRes.result.isError, false);
+    assert.equal(handoffRes.result.structuredContent.handoff.severity, 'high');
+    assert.equal(handoffRes.result.structuredContent.message.meta.handoff.payout_range, '$5k–$25k');
+    assert.equal(handoffRes.result.structuredContent.message.kind, 'handoff');
+
+    // Unsafe non-http(s) source_url is refused
+    const badUrlRes = await (
+      await fetch(`${url}/mcp?agent=neon`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 31,
+          method: 'tools/call',
+          params: {
+            name: 'hub_handoff',
+            arguments: { title: 'Bad link', source_url: 'javascript:alert(1)' },
+          },
+        }),
+      })
+    ).json();
+    assert.equal(badUrlRes.result.isError, true);
   } finally {
     await hub.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

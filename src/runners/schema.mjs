@@ -24,7 +24,7 @@ export const PROVIDERS = {
     command: 'codex',
     status: 'experimental',
     models: [''],
-    efforts: ['', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+    efforts: ['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ultra'],
     speeds: ['standard'],
     contexts: ['default'],
     approvalModes: ['read-only', 'ask', 'auto-edits'],

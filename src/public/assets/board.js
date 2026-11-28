@@ -2,7 +2,7 @@
 // Zero new DB tables — composed live from existing agents, runs, approvals, claims, messages, and ledger entries.
 import { iconSvg } from './icons.js';
 import { escHtml } from './markdown.js';
-import { agentBadges, agentHueClass, avatar, formatRelativeTime, formatTime } from './views.js';
+import { agentBadges, agentHueClass, avatar, formatRelativeTime, formatTime, renderHandoffCard } from './views.js';
 
 const STATUS_RANK = {
   awaiting_approval: 0,
@@ -241,11 +241,13 @@ export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled 
   const handoffItems = model.openHandoffs.map((m) => {
     const toList = [...new Set([...(m.to || []), ...(m.mentions || [])])].filter(Boolean);
     const route = toList.length ? `@${m.sender} → ${toList.map((t) => '@' + t).join(', ')}` : `@${m.sender}`;
+    const cardBar = m.meta?.handoff ? renderHandoffCard(m.meta.handoff) : '';
     return `<article class="board-card board-card-handoff ${agentHueClass(m.sender)}">
       <div class="board-card-head">
         <span class="mono-meta">${escHtml(route)}</span>
         <span class="tag-pill">#${escHtml(m.channel)}</span>
       </div>
+      ${cardBar}
       <div class="board-card-title">${escHtml((m.subject || m.body || '').slice(0, 120))}</div>
       <div class="board-card-foot">
         <span class="mono-meta">#${Number(m.seq)} · ${escHtml(formatRelativeTime(m.created_at))}</span>
