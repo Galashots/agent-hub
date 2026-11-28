@@ -16,7 +16,7 @@ import { ClaudeSession } from './adapters/claude.mjs';
 import { CodexAppServerSession } from './adapters/codex-app-server.mjs';
 import { OpenAICompatSession } from './adapters/openai-compat.mjs';
 import { PerTurnSession } from './adapters/per-turn.mjs';
-import { captureGitDiff, summarizeUnifiedDiff } from './diff.mjs';
+import { captureGitDiff, revertUnifiedDiff, summarizeUnifiedDiff } from './diff.mjs';
 import { buildChildEnv, killTree, resolveAgentCommand, resolveCommand } from './env.mjs';
 import { handleStatus, newInstanceUid, parseRoleMentions, suggestHandle } from './identity.mjs';
 import { matchesApprovalRule, normalizeApprovalRule, protectedReason, readOnlyDirReason } from './protected.mjs';
@@ -29,6 +29,7 @@ import {
   ensureAgentWorktreeSync,
   inspectWorktree,
   inspectWorktreeSync,
+  isInsideDir,
   removeAgentWorktree,
   worktreePathFor,
 } from './workspace.mjs';
@@ -1567,6 +1568,15 @@ export class RunnerManager {
         if (output === undefined) throw new RunnerHttpError(404, `run '${runId}' not found`);
         return sendJson(res, 200, { run_id: runId, output }), true;
       }
+      const revertRoute = /^\/api\/runner\/runs\/([A-Za-z0-9_-]+)\/revert$/.exec(p);
+      if (revertRoute && m === 'POST') {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, await this.revertRun(revertRoute[1], { confirm: body.confirm === true })), true;
+      }
+      if (m === 'POST' && p === '/api/runner/compare') {
+        const body = await readJsonBody(req);
+        return sendJson(res, 201, this.dispatchCompare({ ...body, defaultHuman, actor })), true;
+      }
       const retry = /^\/api\/runner\/runs\/([A-Za-z0-9_-]+)\/retry$/.exec(p);
       if (retry && m === 'POST') {
         const body = await readJsonBody(req);
@@ -1665,6 +1675,97 @@ export class RunnerManager {
     this.store.updateRun(run.id, { status: 'retried' });
     this.#enqueue(st, msg, run.hop || 0);
     return { ok: true };
+  }
+
+  /**
+   * Safely dry-run check and reverse-apply a persisted run's unified diff patch (APP-PLAN §9 Phase 3).
+   * Requires explicit `{ confirm: true }`, refuses truncated diffs and pinned read-only folders.
+   */
+  async revertRun(runId, { confirm = false } = {}) {
+    if (!confirm) {
+      throw new RunnerHttpError(400, 'reverting a run modifies files on disk; inspect the diff and resend with confirm: true');
+    }
+    const run = this.store.getRun(runId);
+    if (!run) throw new RunnerHttpError(404, `run '${runId}' not found`);
+    const diff = this.store.getRunDiff(runId);
+    if (!diff || !diff.patch) {
+      throw new RunnerHttpError(409, 'no unified diff patch was stored for this run');
+    }
+    if (diff.reverted_at) {
+      throw new RunnerHttpError(409, `this run diff was already reverted at ${diff.reverted_at}`);
+    }
+    if (diff.truncated) {
+      throw new RunnerHttpError(409, 'stored diff was truncated at the size cap; revert manually with git');
+    }
+    const st = [...this.agents.values()].find((x) => x.config.uid === run.instance_uid) || this.agents.get(run.agent_id) || null;
+    if (st?.current) {
+      throw new RunnerHttpError(409, `agent @${st.config.id} is currently running; interrupt it before reverting`);
+    }
+    const wtDir = worktreePathFor(this.config.dataDir, run.agent_id);
+    const targetCwd =
+      st?.worktreePath || (st?.config?.worktree && fs.existsSync(wtDir) ? wtDir : st?.config?.cwd || this.config.rootDir);
+    const roDirs = this.#effectiveReadOnlyDirs(st?.config);
+    for (const d of roDirs) {
+      if (isInsideDir(targetCwd, d)) {
+        throw new RunnerHttpError(403, `cannot revert inside pinned read-only folder (${d})`);
+      }
+    }
+    const res = await revertUnifiedDiff(targetCwd, diff.patch, { env: this.baseEnv });
+    if (!res.ok) {
+      throw new RunnerHttpError(res.status || 409, res.error || 'revert failed');
+    }
+    const updated = { ...diff, reverted_at: res.reverted_at };
+    this.store.updateRun(runId, { diff_json: JSON.stringify(updated) });
+    this.#broadcast('run_diff_reverted', { run_id: runId, agent: run.agent_id, reverted_at: res.reverted_at });
+    return { ok: true, run_id: runId, reverted_at: res.reverted_at, diff: updated };
+  }
+
+  /**
+   * Dispatch the same prompt to 2..6 agents in one room thread for side-by-side comparison (APP-PLAN §9 Phase 3).
+   */
+  dispatchCompare({ channel = 'general', agents = [], prompt = '', sender = '', defaultHuman = 'human', actor = 'human' } = {}) {
+    const cleanPrompt = String(prompt || '').trim();
+    if (!cleanPrompt) throw new RunnerHttpError(400, 'prompt is required for /compare');
+    if (cleanPrompt.length > 16000) throw new RunnerHttpError(400, 'compare prompt exceeds 16000 characters');
+    const list = [...new Set((Array.isArray(agents) ? agents : []).map((a) => String(a || '').trim().toLowerCase().replace(/^@/, '')).filter(Boolean))];
+    if (list.length < 2 || list.length > 6) {
+      throw new RunnerHttpError(400, 'compare requires between 2 and 6 distinct agent handles');
+    }
+    const ch = this.db.getChannel(channel);
+    if (!ch) throw new RunnerHttpError(404, `channel '#${channel}' not found`);
+    if (ch.archived) throw new RunnerHttpError(409, `channel '#${ch.name}' is archived`);
+    for (const id of list) {
+      if (id === 'system' || id === defaultHuman) {
+        throw new RunnerHttpError(400, `@${id} cannot be a compare target`);
+      }
+      if (!this.agents.has(id) && !this.db.getAgent(id)) {
+        throw new RunnerHttpError(404, `agent '@${id}' not found`);
+      }
+    }
+    const compareId = `cmp_${crypto.randomUUID().slice(0, 10)}`;
+    const who = String(sender || defaultHuman).trim().toLowerCase().replace(/^@/, '') || defaultHuman;
+    const mentionLine = list.map((a) => `@${a}`).join(' ');
+    const posted = this.runtime.postAndBroadcast({
+      channel: ch.name,
+      sender: who,
+      to: list,
+      kind: 'chat',
+      subject: `Compare: ${list.map((a) => `@${a}`).join(' vs ')}`,
+      body: `${mentionLine}\n\n${cleanPrompt}`,
+      meta: {
+        actor: actor === 'human' && who === defaultHuman ? 'human' : actor === 'human' ? 'web' : 'api',
+        compare: { id: compareId, agents: list, prompt: cleanPrompt.slice(0, 2000) },
+      },
+      wake: true,
+      client: 'web',
+    });
+    return {
+      compare_id: compareId,
+      root_seq: posted.message.seq,
+      channel: ch.name,
+      agents: list,
+      message: posted.message,
+    };
   }
 
   /** Stop every agent process and wait (bounded) for them to exit. */

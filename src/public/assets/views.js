@@ -244,6 +244,8 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
       ? `<span class="tag-pill tag-kind-${escHtml(m.kind)}">${escHtml(m.kind)}</span>`
       : '';
   const pinnedBadge = m.pinned ? `<span class="tag-pill tag-kind-handoff">pinned</span>` : '';
+  const compareAgents = Array.isArray(m.meta?.compare?.agents) ? m.meta.compare.agents : [];
+  const compareBadge = compareAgents.length >= 2 ? `<span class="tag-pill tag-kind-handoff">Compare · ${compareAgents.length} agents</span>` : '';
 
   const replyQuote =
     !inThread && m.reply_to
@@ -274,8 +276,14 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
     .join('');
 
   const threadPill =
-    !inThread && (card || m.reply_count > 0)
-      ? `<button type="button" class="thread-pill" data-open-thread="${m.seq}">${m.reply_count ? `${m.reply_count} ${m.reply_count === 1 ? 'reply' : 'replies'}` : 'Open thread'}</button>`
+    !inThread && (card || compareAgents.length >= 2 || m.reply_count > 0)
+      ? `<button type="button" class="thread-pill" data-open-thread="${m.seq}">${
+          compareAgents.length >= 2
+            ? `Compare replies (${m.reply_count || 0}/${compareAgents.length})`
+            : m.reply_count
+              ? `${m.reply_count} ${m.reply_count === 1 ? 'reply' : 'replies'}`
+              : 'Open thread'
+        }</button>`
       : '';
 
   const footerHtml =
@@ -332,7 +340,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
             : `<div class="msg-head">
                  ${senderIdentity(m.sender, state)}
                  <span class="mobile-seq-meta">#${m.seq} · ${escHtml(formatTime(m.created_at))}</span>
-                 ${direction}${chBadge}${kindBadge}${severityBadge}${pinnedBadge}
+                 ${direction}${chBadge}${kindBadge}${severityBadge}${pinnedBadge}${compareBadge}
                  ${editedDetail(m)}
                </div>`
         }
@@ -381,6 +389,43 @@ export function renderHandoffCard(h) {
     ? `<a class="handoff-source-link" href="${escHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">Source ↗</a>`
     : '';
   return `<div class="handoff-card-bar">${sevPill}${kindPill}${statusPill}${ownerPill}${srcLink}</div>`;
+}
+
+/** Side-by-side Compare Deck for multi-agent /compare threads (APP-PLAN §9 Phase 3, strict CSP). */
+export function renderCompareGrid(root, replies = [], state = {}) {
+  const agents = Array.isArray(root?.meta?.compare?.agents) ? root.meta.compare.agents : [];
+  if (agents.length < 2) return '';
+  const knownAgents = (state.agents || []).map((a) => a.id);
+  const replyByAgent = new Map();
+  for (const r of replies || []) {
+    if (!r.deleted_at) replyByAgent.set(String(r.sender || '').toLowerCase(), r);
+  }
+  const cols = agents
+    .map((id) => {
+      const key = String(id).toLowerCase();
+      const rep = replyByAgent.get(key) || null;
+      const hue = agentHueClass(key);
+      if (!rep) {
+        return `<article class="compare-col ${hue}">
+          <div class="compare-col-head">
+            <strong>@${escHtml(key)}</strong>
+            <span class="tag-pill">Waiting…</span>
+          </div>
+          <div class="compare-col-body compare-pending">Waiting for @${escHtml(key)} to reply…</div>
+        </article>`;
+      }
+      const meta = rep.meta?.managed && rep.meta?.run_id ? renderRunMeta(rep.meta) : '';
+      return `<article class="compare-col ${hue}" data-seq="${Number(rep.seq)}">
+        <div class="compare-col-head">
+          <strong>@${escHtml(key)}</strong>
+          <span class="mono-meta">#${Number(rep.seq)} · ${escHtml(formatTime(rep.created_at))}</span>
+        </div>
+        <div class="compare-col-body msg-body">${renderMarkdown(rep.body, knownAgents)}</div>
+        ${meta}
+      </article>`;
+    })
+    .join('');
+  return `<div class="compare-grid" role="region" aria-label="Side-by-side agent comparison">${cols}</div>`;
 }
 
 function renderRunMeta(meta) {

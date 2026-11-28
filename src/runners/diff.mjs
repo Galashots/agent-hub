@@ -1,7 +1,7 @@
 // Bounded, read-only per-run diff capture and unified-diff summary helpers.
 // Used both for live diffs streamed by Codex app-server / ACP and for read-only git working-tree
 // diff snapshots after a managed agent completes a run. All patches pass through redactSecrets().
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { redactSecrets } from './schema.mjs';
 
@@ -122,4 +122,72 @@ export async function captureGitDiff(cwd, { maxBytes = DEFAULT_MAX_BYTES, env = 
     }
   }
   return summary;
+}
+
+function runGitStdin(args, input, cwd, env = process.env) {
+  return new Promise((resolve) => {
+    const child = spawn('git', args, { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let done = false;
+    const finish = (ok, code) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve({ ok, code, stdout: stdout.trim(), stderr: stderr.trim() });
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+      finish(false, -1);
+    }, 8000);
+    timer.unref?.();
+    child.stdout.on('data', (d) => (stdout += d));
+    child.stderr.on('data', (d) => (stderr += d));
+    child.on('error', (err) => {
+      stderr = err.message;
+      finish(false, -1);
+    });
+    child.on('close', (code) => finish(code === 0, code));
+    child.stdin.on('error', () => {});
+    child.stdin.end(String(input || '').endsWith('\n') ? String(input || '') : `${String(input || '')}\n`);
+  });
+}
+
+/**
+ * Dry-run check and reverse-apply a unified diff patch (`git apply --reverse --check` then `--reverse`).
+ * Never force-overwrites conflicting edits: returns `{ ok: false, status: 409, error }` on mismatch.
+ */
+export async function revertUnifiedDiff(cwd, patch, { env = process.env } = {}) {
+  if (!cwd || !fs.existsSync(cwd)) {
+    return { ok: false, status: 400, error: `working folder does not exist: ${cwd || '(empty)'}` };
+  }
+  const inside = await runGit(['rev-parse', '--is-inside-work-tree'], cwd, env);
+  if (!inside || inside.trim() !== 'true') {
+    return { ok: false, status: 400, error: 'revert requires a git working tree' };
+  }
+  const cleanPatch = String(patch || '').replace(/\r\n/g, '\n');
+  if (!cleanPatch.trim()) {
+    return { ok: false, status: 400, error: 'run diff has no unified patch to revert' };
+  }
+  const check = await runGitStdin(['apply', '--reverse', '--check', '-'], cleanPatch, cwd, env);
+  if (!check.ok) {
+    return {
+      ok: false,
+      status: 409,
+      error: `cannot revert cleanly (files may have changed since this run): ${check.stderr.slice(0, 400) || 'git apply --reverse --check failed'}`,
+    };
+  }
+  const applied = await runGitStdin(['apply', '--reverse', '-'], cleanPatch, cwd, env);
+  if (!applied.ok) {
+    return {
+      ok: false,
+      status: 500,
+      error: `git apply --reverse failed: ${applied.stderr.slice(0, 400) || 'unknown error'}`,
+    };
+  }
+  return { ok: true, reverted_at: new Date().toISOString() };
 }

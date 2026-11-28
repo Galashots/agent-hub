@@ -213,8 +213,8 @@ export function renderDetectedClients(scan) {
   return `<div class="detected-clients-head"><strong>Detected on this PC</strong><span class="mono-meta">${escHtml(when.replace(/^ · /, ''))}</span></div><div class="detected-clients-pills">${pills}</div>`;
 }
 
-/** Render a compact, CSP-safe unified diff preview for a managed agent run. */
-export function renderRunDiff(diff) {
+/** Render a compact, CSP-safe unified diff preview for a managed agent run (with safe Revert trigger). */
+export function renderRunDiff(diff, { runId = '' } = {}) {
   if (!diff || (!diff.patch && !(diff.files || []).length)) {
     return `<div class="kitchen-diff-box"><span class="mono-meta">No file changes captured for this run.</span></div>`;
   }
@@ -241,9 +241,15 @@ export function renderRunDiff(diff) {
       return `<div class="diff-line ${cls}">${escHtml(line || ' ')}</div>`;
     })
     .join('');
+  const revertControl = diff.reverted_at
+    ? `<span class="tag-pill">Reverted</span>`
+    : runId && diff.patch && !diff.truncated
+      ? `<button type="button" class="btn-danger btn-xs" data-revert-run-diff="${escHtml(runId)}" title="Dry-run check and reverse-apply this patch with git apply --reverse">Revert</button>`
+      : '';
   return `<div class="kitchen-diff-box">
     <div class="kitchen-diff-head">
       <span class="mono-meta">${escHtml(`${(diff.files || []).length} file${(diff.files || []).length === 1 ? '' : 's'} · +${Number(diff.added || 0)} -${Number(diff.deleted || 0)}${diff.truncated ? ' (truncated)' : ''}`)}</span>
+      ${revertControl}
     </div>
     ${filesHtml ? `<div class="kitchen-diff-files">${filesHtml}</div>` : ''}
     ${lines ? `<pre class="kitchen-diff-code">${lines}</pre>` : ''}
@@ -438,7 +444,7 @@ export function renderKitchenInspector({
       const outBtn = r.has_output
         ? `<button type="button" class="tag-pill clickable${selectedOutputRunId === r.id ? ' active' : ''}" data-view-run-output="${escHtml(r.id)}">${selectedOutputRunId === r.id ? 'Hide output' : 'Output'}</button>`
         : '';
-      const diffHtml = selectedDiffRunId === r.id && selectedDiff ? renderRunDiff(selectedDiff) : '';
+      const diffHtml = selectedDiffRunId === r.id && selectedDiff ? renderRunDiff(selectedDiff, { runId: r.id }) : '';
       const outHtml = selectedOutputRunId === r.id && selectedOutput ? renderRunOutput(selectedOutput) : '';
       return `<li class="kitchen-list-item">
         <div class="kitchen-item-main">

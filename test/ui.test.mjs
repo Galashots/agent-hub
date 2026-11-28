@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resolveRecipients } from '../src/public/assets/recipients.js';
-import { renderRoomStage, renderMessageHtml, renderRosterList, agentBadges } from '../src/public/assets/views.js';
+import { renderCompareGrid, renderRoomStage, renderMessageHtml, renderRosterList, agentBadges } from '../src/public/assets/views.js';
 import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
 import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
 import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, renderRunDiff, renderRunOutput, resolveActiveChef } from '../src/public/assets/kitchen.js';
@@ -581,4 +581,47 @@ test('Phase 3C: Kitchen Inspector lists saved hub approval rules with revoke con
   assert.match(insp, /data-delete-rule="rul_abc1"/);
   assert.match(insp, /data-delete-rule="rul_abc2"/);
   assert.doesNotMatch(insp, /style=/);
+});
+
+test('Phase 3D: /compare slash command, side-by-side Compare Deck, ultra effort, and run diff Revert button render cleanly', () => {
+  const ctx = { defaultAgentId: 'claude-1', managedIds: ['claude-1', 'codex-1'] };
+  assert.deepEqual(parseSlashCommand('/effort @codex-1 ultra', ctx).patch, { effort: 'ultra' });
+
+  const cmp = parseSlashCommand('/compare @claude-1 @codex-1 Check rounding edge case', ctx);
+  assert.equal(cmp.command, 'compare');
+  assert.deepEqual(cmp.agents, ['claude-1', 'codex-1']);
+  assert.equal(cmp.value, 'Check rounding edge case');
+  assert.match(parseSlashCommand('/compare @claude-1 only one agent', ctx).error, /Usage:/);
+
+  const root = {
+    seq: 800,
+    channel: 'general',
+    sender: 'kurt',
+    kind: 'chat',
+    body: '@claude-1 @codex-1\n\nCheck rounding',
+    meta: { compare: { id: 'cmp_1', agents: ['claude-1', 'codex-1'], prompt: 'Check rounding' } },
+    reply_count: 1,
+    reactions: {},
+    files: [],
+    created_at: '2026-11-28T05:25:00Z',
+  };
+  const state = { agents: [agent('kurt'), agent('claude-1'), agent('codex-1')], channel: 'general', publicConfig: { defaultHuman: 'kurt' }, messages: [] };
+  const rootHtml = renderMessageHtml(root, state);
+  assert.match(rootHtml, /Compare · 2 agents/);
+  assert.match(rootHtml, /Compare replies \(1\/2\)/);
+
+  const grid = renderCompareGrid(
+    root,
+    [{ seq: 801, sender: 'claude-1', body: 'Rounds down cleanly', created_at: '2026-11-28T05:25:10Z', meta: {} }],
+    state,
+  );
+  assert.match(grid, /compare-grid/);
+  assert.match(grid, /Rounds down cleanly/);
+  assert.match(grid, /Waiting for @codex-1 to reply/);
+  assert.doesNotMatch(grid, /style=/);
+
+  const diff = { files: [{ path: 'a.js', added: 1, deleted: 0 }], added: 1, deleted: 0, truncated: false, patch: '--- a/a.js\n+++ b/a.js\n@@ -1 +1,2 @@\n x\n+y' };
+  assert.match(renderRunDiff(diff, { runId: 'run_r1' }), /data-revert-run-diff="run_r1"/);
+  assert.match(renderRunDiff({ ...diff, reverted_at: '2026-11-28T05:26:00Z' }, { runId: 'run_r1' }), />Reverted</);
+  assert.doesNotMatch(renderRunDiff({ ...diff, truncated: true }, { runId: 'run_r1' }), /data-revert-run-diff/, 'never offer automated revert on truncated patches');
 });

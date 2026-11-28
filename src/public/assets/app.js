@@ -15,6 +15,7 @@ import {
   formatRelativeTime,
   renderChannelList,
   renderClaimsList,
+  renderCompareGrid,
   renderFindingsList,
   renderMessageFeed,
   renderMessageHtml,
@@ -742,8 +743,27 @@ function renderThreadDrawer() {
   $('threadTitle').textContent = `Thread #${root.seq}`;
   $('threadSub').textContent = `#${root.channel} · ${replies.length} ${replies.length === 1 ? 'reply' : 'replies'}`;
   $('threadReplyAs').textContent = `Replying as @${state.currentSender}`;
-  const items = [root, ...replies];
-  $('threadMessages').innerHTML = items.map((m) => renderMessageHtml(m, state, { inThread: true })).join('');
+  const isCompare = Array.isArray(root.meta?.compare?.agents) && root.meta.compare.agents.length >= 2;
+  if (isCompare && state.threadCompareMode !== 'linear') {
+    const toolbar = `<div class="compare-toolbar">
+      <span class="mono-meta">Comparing ${root.meta.compare.agents.length} agents side by side</span>
+      <button type="button" class="btn-secondary btn-xs" data-compare-mode="linear">Linear thread</button>
+    </div>`;
+    $('threadMessages').innerHTML =
+      renderMessageHtml(root, state, { inThread: true }) + toolbar + renderCompareGrid(root, replies, state);
+  } else {
+    const toolbar = isCompare
+      ? `<div class="compare-toolbar">
+          <span class="mono-meta">Linear thread view</span>
+          <button type="button" class="btn-secondary btn-xs" data-compare-mode="grid">Side-by-side compare</button>
+        </div>`
+      : '';
+    const items = [root, ...replies];
+    $('threadMessages').innerHTML =
+      renderMessageHtml(items[0], state, { inThread: true }) +
+      toolbar +
+      items.slice(1).map((m) => renderMessageHtml(m, state, { inThread: true })).join('');
+  }
   $('threadMessages').scrollTop = $('threadMessages').scrollHeight;
 }
 
@@ -1259,7 +1279,25 @@ async function executeSlashCommand(parsed) {
     return false;
   }
   if (parsed.command === 'help') {
-    showToast('Commands: /model, /effort, /speed, /context, /mode, /new, /stop, /inspect, /board, /claim, /memory', 'info', 6000);
+    showToast('Commands: /model, /effort, /speed, /context, /mode, /compare, /new, /stop, /inspect, /board, /claim, /memory', 'info', 6000);
+    return true;
+  }
+  if (parsed.command === 'compare') {
+    const ch = composerChannel();
+    const res = await api('/api/runner/compare', {
+      method: 'POST',
+      body: JSON.stringify({
+        channel: ch,
+        agents: parsed.agents,
+        prompt: parsed.value,
+        sender: $('senderSelect').value,
+      }),
+    });
+    showToast(`Compare dispatched to ${parsed.agents.map((a) => `@${a}`).join(', ')} (#${res.root_seq})`, 'success', 3500);
+    if (res.root_seq) {
+      state.threadCompareMode = 'grid';
+      openThread(res.root_seq);
+    }
     return true;
   }
   if (parsed.command === 'board') {
@@ -1935,7 +1973,13 @@ function bindEvents() {
     }
   });
 
-  // Thread reply form (with screenshot paste support)
+  // Thread reply form (with screenshot paste support & compare view toggle)
+  $('threadMessages').addEventListener('click', (e) => {
+    const modeBtn = e.target.closest('[data-compare-mode]');
+    if (!modeBtn) return;
+    state.threadCompareMode = modeBtn.dataset.compareMode;
+    renderThreadDrawer();
+  });
   $('threadReplyInput').addEventListener('paste', (e) => pasteScreenshot(e, 'thread'));
   $('removeThreadScreenshot').addEventListener('click', () => {
     clearScreenshot('thread');
@@ -2185,6 +2229,27 @@ function bindEvents() {
         renderKitchenInspectorUI();
       } catch (err) {
         showToast(err.message, 'error');
+      }
+      return;
+    }
+    const revertBtn = e.target.closest('[data-revert-run-diff]');
+    if (revertBtn) {
+      const runId = revertBtn.dataset.revertRunDiff;
+      if (!window.confirm('Dry-run check and reverse-apply this run’s patch with git apply --reverse? Conflicting edits will not be overwritten.')) {
+        return;
+      }
+      revertBtn.disabled = true;
+      try {
+        const res = await api(`/api/runner/runs/${encodeURIComponent(runId)}/revert`, {
+          method: 'POST',
+          body: JSON.stringify({ confirm: true }),
+        });
+        if (res.diff) state.inspectedData.diff = res.diff;
+        showToast('Run diff reverted cleanly', 'success', 2600);
+        renderKitchenInspectorUI();
+      } catch (err) {
+        showToast(err.message, 'error');
+        if (revertBtn.isConnected) revertBtn.disabled = false;
       }
       return;
     }

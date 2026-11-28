@@ -421,17 +421,20 @@ Phase 4: an optional desktop shell (Tauri or Electron) as a **separate package**
 - [ ] Review by Neon and Astra, then Kurt's go for push/PR (needs his OK).
 - [ ] Stack port R1–R3 (§0), after Kurt's go.
 
-**Phase 2 — parity on approvals and providers (1–2 weeks)**
-- Codex `app-server` adapter (interactive approvals, diffs via `turn/diff/updated`).
-- Generic ACP adapter: `agy acp`, `gemini --acp`, Grok, others.
-- `hub_memory_*` MCP tools; per-tool approval rules; approval from phone via web push.
-- Slash commands in the composer: `/model`, `/effort`, `/mode`, `/new`, `/stop` aimed at the @agent.
+**Phase 2 — parity on approvals and providers [Built on this branch]**
+- [x] Codex `app-server` adapter (interactive approvals, live diffs via `turn/diff/updated`, `ultra` effort, `transport="exec"` fallback).
+- [x] Generic ACP v1 stdio adapter: `omp acp` (isolated dir + BYO key terms guard), `agy acp`, and custom `acp` CLI agents.
+- [x] `hub_memory_*` and `hub_handoff` MCP tools; persistent owner-only per-tool hub approval rules (`GET/POST/DELETE /api/runner/rules`); prompt-injection taint guard (§11 #5); daily spend caps + global Pause All kill-switch (§11 #6).
+- [x] Slash commands in the composer: `/model`, `/effort`, `/speed`, `/context`, `/mode`, `/compare`, `/new`, `/stop`, `/inspect`, `/board`, `/claim`, `/memory`, `/help`.
+- [ ] Approval from phone via web push (moves to Phase 4 remote access).
 
-**Phase 3 — coding workflow (2–4 weeks)**
-- Diff pane per run (git diff of the agent's cwd before/after), revert per run.
-- Git worktree per agent or per task; "run the same prompt on 3 agents" compare view.
-- Terminal pane (read-only stream of the agent's commands first).
-- Cost/usage dashboard per agent and day.
+**Phase 3 — coding workflow [Built on this branch]**
+- [x] Diff pane per run (live adapter diffs + read-only git snapshots) with dry-run-verified revert per run (`POST /api/runner/runs/:id/revert`).
+- [x] Per-agent git worktree isolation (`worktree: true` + `GET/POST/DELETE /api/runner/agents/:id/worktree`), enforced read-only pinned folders (`readOnlyDirs` + `protectedFolders`), and `fs.statfs` disk-quota warnings (`GET /api/runner/system`, `cli doctor`, Command Board banner).
+- [x] Multi-agent compare dispatch (`/compare @a @b <prompt>` + `POST /api/runner/compare` + side-by-side Compare Deck view).
+- [x] Terminal pane (bounded, secret-redacted read-only command output stream via `run_output` SSE & `GET /api/runner/runs/:id/output`).
+- [x] 7-day Cost & Usage dashboard per agent and day (`GET /api/runner/usage` + Command Board & Kitchen Inspector meters).
+- [x] Cross-adapter conformance suite (`test/conformance.test.mjs` across Claude, Codex app-server, and ACP).
 
 **Phase 4 — app shell and reach**
 - Desktop shell package, tray, notifications, auto-start.

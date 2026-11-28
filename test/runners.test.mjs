@@ -2064,3 +2064,105 @@ test('Phase 3B E2E: Pinned readOnlyDirs auto-deny edits without prompting, per-a
     fs.rmSync(pinnedDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
+
+// ---------------- Phase 3D: Safe per-run diff revert & multi-agent /compare dispatch ----------------
+
+test('Phase 3D: Per-run diff revert dry-run verifies, reverts cleanly, blocks double-revert/conflicts, and /api/runner/compare dispatches parallel replies', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { revertUnifiedDiff } = await import('../src/runners/diff.mjs');
+  const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
+  const repoDir = fs.mkdtempSync(path.join(base, 'ahub-rev-repo-'));
+  const { url, call, owner, cleanup } = await startHub({ runnerApiAdmin: false });
+  const sse = sseCollector(url);
+  await sse.ready;
+  try {
+    // 1. Initialize a real git repo with a tracked file
+    execFileSync('git', ['init'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@agent-hub.local'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
+    const targetFile = path.join(repoDir, 'notes.txt');
+    fs.writeFileSync(targetFile, 'line1\n', 'utf8');
+    execFileSync('git', ['add', 'notes.txt'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+
+    // Create Codex agent pointing at repoDir; modify notes.txt right before run ends so captureGitDiff captures exact patch
+    assert.equal((await owner('POST', '/api/runner/agents', {
+      id: 'revbot',
+      provider: 'codex',
+      approvalMode: 'ask',
+      cwd: repoDir,
+      command: [process.execPath, FAKE_CODEX],
+      hubTools: false,
+      contextMessages: 0,
+    })).status, 201);
+
+    // Apply the edit on disk and run a turn so captureGitDiff snapshots the working-tree patch onto the run
+    fs.writeFileSync(targetFile, 'line1\nadded by run\n', 'utf8');
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@revbot hello' });
+    const diffEv = await sse.waitFor((e) => e.event === 'run_diff' && e.data.agent === 'revbot', 15000, 'revbot git diff');
+    const runId = diffEv.data.run_id;
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.run_id === runId, 15000, 'revbot finished');
+
+    // Revert safety gates: owner-only (403) and confirm:true required (400)
+    assert.equal((await call('POST', `/api/runner/runs/${runId}/revert`, { confirm: true })).status, 403);
+    assert.equal((await owner('POST', `/api/runner/runs/${runId}/revert`, {})).status, 400);
+
+    // Confirmed revert restores exact original file contents and records reverted_at
+    const revOk = await owner('POST', `/api/runner/runs/${runId}/revert`, { confirm: true });
+    assert.equal(revOk.status, 200, JSON.stringify(revOk.json));
+    assert.ok(revOk.json.reverted_at);
+    assert.equal(fs.readFileSync(targetFile, 'utf8').replace(/\r\n/g, '\n'), 'line1\n', 'file must be cleanly restored');
+    assert.equal(execFileSync('git', ['diff', '--no-color', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim(), '', 'git diff against HEAD must be empty after revert');
+
+    // Double-revert is refused with 409
+    assert.equal((await owner('POST', `/api/runner/runs/${runId}/revert`, { confirm: true })).status, 409);
+
+    // Direct conflict check: mismatched file content fails dry-run check with 409 without modifying file
+    fs.writeFileSync(targetFile, 'completely different\n', 'utf8');
+    const conflict = await revertUnifiedDiff(repoDir, revOk.json.diff.patch);
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.status, 409);
+    assert.equal(fs.readFileSync(targetFile, 'utf8'), 'completely different\n');
+
+    // 2. Multi-agent /api/runner/compare dispatches same prompt to two agents in one thread
+    assert.equal((await owner('POST', '/api/runner/agents', {
+      id: 'cmp-a',
+      provider: 'claude',
+      command: [process.execPath, FAKE_CLAUDE],
+      hubTools: false,
+      contextMessages: 0,
+    })).status, 201);
+    assert.equal((await owner('POST', '/api/runner/agents', {
+      id: 'cmp-b',
+      provider: 'claude',
+      command: [process.execPath, FAKE_CLAUDE],
+      hubTools: false,
+      contextMessages: 0,
+    })).status, 201);
+
+    assert.equal((await call('POST', '/api/runner/compare', { channel: 'general', agents: ['cmp-a', 'cmp-b'], prompt: 'check rounding' })).status, 403);
+    assert.equal((await owner('POST', '/api/runner/compare', { channel: 'general', agents: ['cmp-a'], prompt: 'too few' })).status, 400);
+
+    const cmp = await owner('POST', '/api/runner/compare', {
+      channel: 'general',
+      agents: ['cmp-a', 'cmp-b'],
+      prompt: 'Check rounding direction',
+    });
+    assert.equal(cmp.status, 201, JSON.stringify(cmp.json));
+    assert.deepEqual(cmp.json.agents, ['cmp-a', 'cmp-b']);
+    assert.ok(cmp.json.root_seq > 0);
+
+    await Promise.all([
+      sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'cmp-a', 15000, 'cmp-a done'),
+      sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'cmp-b', 15000, 'cmp-b done'),
+    ]);
+    const thread = (await call('GET', `/api/messages/${cmp.json.root_seq}/thread`)).json;
+    assert.deepEqual(thread.root.meta.compare.agents, ['cmp-a', 'cmp-b']);
+    const senders = thread.replies.map((r) => r.sender).sort();
+    assert.deepEqual(senders, ['cmp-a', 'cmp-b']);
+  } finally {
+    sse.close();
+    await cleanup();
+    fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});

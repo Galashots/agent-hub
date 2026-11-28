@@ -3,10 +3,11 @@
 
 export const SLASH_COMMANDS = [
   { name: 'model', usage: '/model [@agent] <model-id>', desc: 'Switch the active chef’s model (or "default")' },
-  { name: 'effort', usage: '/effort [@agent] <low|medium|high|xhigh|max>', desc: 'Change reasoning effort' },
+  { name: 'effort', usage: '/effort [@agent] <low|medium|high|xhigh|ultra|max>', desc: 'Change reasoning effort' },
   { name: 'speed', usage: '/speed [@agent] <standard|fast>', desc: 'Toggle standard vs fast speed' },
   { name: 'context', usage: '/context [@agent] <default|1m>', desc: 'Toggle default vs 1M context window' },
   { name: 'mode', usage: '/mode [@agent] <ask|auto-edits|auto|plan|read-only>', desc: 'Change approval mode' },
+  { name: 'compare', usage: '/compare @a @b [@c] <prompt>', desc: 'Run the same prompt on 2+ agents side by side' },
   { name: 'new', usage: '/new [@agent]', desc: 'Start a fresh native session for the chef' },
   { name: 'stop', usage: '/stop [@agent]', desc: 'Interrupt a running agent' },
   { name: 'inspect', usage: '/inspect [@agent]', desc: 'Open the Agent Kitchen Inspector drawer' },
@@ -17,13 +18,13 @@ export const SLASH_COMMANDS = [
 ];
 
 const VALUE_SUGGESTIONS = {
-  effort: ['low', 'medium', 'high', 'xhigh', 'max', 'minimal', 'default'],
+  effort: ['low', 'medium', 'high', 'xhigh', 'ultra', 'max', 'minimal', 'default'],
   speed: ['standard', 'fast'],
   context: ['default', '1m'],
   mode: ['ask', 'auto-edits', 'auto', 'plan', 'read-only'],
 };
 
-const VALID_EFFORTS = new Set(['', 'default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+const VALID_EFFORTS = new Set(['', 'default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ultra', 'max']);
 const VALID_SPEEDS = new Set(['standard', 'fast']);
 const VALID_CONTEXTS = new Set(['default', '1m']);
 const VALID_MODES = new Set(['ask', 'auto-edits', 'auto', 'plan', 'read-only', 'yolo']);
@@ -90,6 +91,23 @@ export function parseSlashCommand(rawInput, { defaultAgentId = null, managedIds 
   if (command === 'claim' || command === 'memory') {
     if (!rawArgs) return { command, error: `Usage: /${command} <text>` };
     return { command, agentId: null, value: rawArgs, args: rawArgs };
+  }
+  if (command === 'compare') {
+    const agents = [];
+    let i = 0;
+    while (i < tokens.length && tokens[i].startsWith('@')) {
+      const h = tokens[i].slice(1).toLowerCase().replace(/[^a-z0-9_-]/g, '');
+      if (h && !agents.includes(h)) agents.push(h);
+      i++;
+    }
+    const prompt = tokens.slice(i).join(' ').trim();
+    if (agents.length < 2 || !prompt) {
+      return { command, error: 'Usage: /compare @agent1 @agent2 [@agent3] <prompt>' };
+    }
+    if (agents.length > 6) {
+      return { command, error: 'Compare supports up to 6 agents at once.' };
+    }
+    return { command, agentId: null, agents, value: prompt, args: rawArgs };
   }
 
   // Remaining commands optionally accept `@agent` as first token.
