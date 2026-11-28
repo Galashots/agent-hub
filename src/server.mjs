@@ -71,7 +71,17 @@ function decodeScreenshot(base64) {
   if (image.length >= 4 && image[0] === 0xff && image[1] === 0xd8 && image[2] === 0xff && image.readUInt16BE(image.length - 2) === 0xffd9) {
     return { mime: 'image/jpeg', image };
   }
-  throw new HttpError(400, 'Paste a PNG or JPEG screenshot');
+  if (image.length >= 26 && ['GIF87a', 'GIF89a'].includes(image.toString('latin1', 0, 6)) &&
+      image.readUInt16LE(6) > 0 && image.readUInt16LE(8) > 0 && image.at(-1) === 0x3b) {
+    return { mime: 'image/gif', image };
+  }
+  if (image.length >= 24 && image.toString('latin1', 0, 4) === 'RIFF' &&
+      image.readUInt32LE(4) === image.length - 8 && image.toString('latin1', 8, 12) === 'WEBP' &&
+      ['VP8 ', 'VP8L', 'VP8X'].includes(image.toString('latin1', 12, 16)) &&
+      image.readUInt32LE(16) > 0 && image.readUInt32LE(16) <= image.length - 20) {
+    return { mime: 'image/webp', image };
+  }
+  throw new HttpError(400, 'Choose a PNG, JPEG, GIF or WebP image');
 }
 
 function parseCookies(header) {

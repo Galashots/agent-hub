@@ -12,7 +12,11 @@ const STDIO_SCRIPT = path.resolve(__dirname, '..', 'mcp-stdio.mjs');
 
 test('screenshots stay private, survive restarts, and are exported before deleting their channel', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-image-'));
-  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aS7sAAAAASUVORK5CYII=';
+  const fixtures = [
+    { mime: 'image/png', base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aS7sAAAAASUVORK5CYII=' },
+    { mime: 'image/gif', base64: 'R0lGODdhAgACAIEAAAAA/wAAAAAAAAAAACwAAAAAAgACAAAIBgABCAQQEAA7' },
+    { mime: 'image/webp', base64: 'UklGRjoAAABXRUJQVlA4IC4AAACQAQCdASoCAAIAAUAmJaACdLoAA5gA/vtV4/+lwf/S4P/pcH/pcH8bss4bpAAA' },
+  ];
   const options = { host: '127.0.0.1', port: 0, dataDir, token: 'fixture-token', seed: false, bridgeEnabled: false, runnersEnabled: false };
   const headers = { Authorization: 'Bearer fixture-token', 'Content-Type': 'application/json', 'X-Hub-Screenshot': '1' };
   let hub = createHubServer(options);
@@ -20,27 +24,35 @@ test('screenshots stay private, survive restarts, and are exported before deleti
     let { url } = await hub.listen();
     const submit = (image) => fetch(`${url}/api/messages`, { method: 'POST', headers, body: JSON.stringify({ channel: 'sketches', screenshot: image }) });
     assert.equal((await submit('YWJj')).status, 400);
-    const response = await submit(png);
-    assert.equal(response.status, 201);
-    const { message } = await response.json();
-    assert.equal(message.meta.screenshot, true);
-    assert.equal(message.body, 'Screenshot');
-    assert.ok(!JSON.stringify(message).includes(png));
-    const imagePath = `/api/messages/${message.seq}/screenshot`;
-    assert.equal((await fetch(url + imagePath)).status, 401);
+    const saved = [];
+    const imageUrl = (seq) => `${url}/api/messages/${seq}/screenshot`;
+    for (const fixture of fixtures) {
+      const truncated = Buffer.from(fixture.base64, 'base64').subarray(0, -1).toString('base64');
+      assert.equal((await submit(truncated)).status, 400);
+      const response = await submit(fixture.base64);
+      assert.equal(response.status, 201);
+      const { message } = await response.json();
+      assert.equal(message.meta.screenshot, true);
+      assert.equal(message.body, 'Screenshot');
+      assert.ok(!JSON.stringify(message).includes(fixture.base64));
+      assert.equal((await fetch(imageUrl(message.seq))).status, 401);
+      saved.push({ seq: message.seq, ...fixture });
+    }
     await hub.close();
     hub = createHubServer(options);
     ({ url } = await hub.listen());
-    const image = await fetch(url + imagePath, { headers });
-    assert.equal(image.headers.get('content-type'), 'image/png');
-    assert.deepEqual(Buffer.from(await image.arrayBuffer()), Buffer.from(png, 'base64'));
+    for (const { seq, mime, base64 } of saved) {
+      const image = await fetch(imageUrl(seq), { headers });
+      assert.equal(image.headers.get('content-type'), mime);
+      assert.deepEqual(Buffer.from(await image.arrayBuffer()), Buffer.from(base64, 'base64'));
+    }
     const login = await fetch(url + '/api/auth/login', { method: 'POST', headers, body: JSON.stringify({ token: options.token }) });
     const cookie = login.headers.get('set-cookie').split(';')[0];
     const deletion = await fetch(url + '/api/channels/sketches', { method: 'DELETE', headers: { Cookie: cookie } });
     assert.equal(deletion.status, 200);
     const { export_path } = await deletion.json();
-    assert.deepEqual(JSON.parse(fs.readFileSync(export_path, 'utf8')).screenshots, [{ seq: message.seq, mime: 'image/png', base64: png }]);
-    assert.equal((await fetch(url + imagePath, { headers })).status, 404);
+    assert.deepEqual(JSON.parse(fs.readFileSync(export_path, 'utf8')).screenshots, saved);
+    for (const { seq } of saved) assert.equal((await fetch(imageUrl(seq), { headers })).status, 404);
   } finally {
     await hub.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
