@@ -1414,10 +1414,13 @@ export class RunnerManager {
   // ---------------- HTTP (/api/runner/*) ----------------
 
   /** Returns true when the request was handled. `readJsonBody` and `sendJson` come from server.mjs. */
-  async handleHttp(req, res, urlObj, { readJsonBody, sendJson, defaultHuman, actor = 'api' }) {
+  async handleHttp(req, res, urlObj, { readJsonBody, sendJson, defaultHuman, actor = 'api', boundAgent = null }) {
     const p = urlObj.pathname;
     const m = req.method;
     try {
+      if (m !== 'GET' && boundAgent) {
+        throw new RunnerHttpError(403, 'scoped participant tokens cannot modify managed agents, rules, or approvals');
+      }
       // Every state change is the owner's: an agent holding the API token must not be able to create
       // agents, switch one to yolo, change its command, retry runs, edit memory, or approve its own tools.
       if (m !== 'GET' && actor !== 'human') {

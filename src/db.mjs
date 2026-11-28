@@ -10,6 +10,7 @@ import {
   normalizeAgent,
   normalizeChannel,
   nowIso,
+  timingSafeTokenEqual,
 } from './config.mjs';
 
 function safeJsonParse(str, fallback) {
@@ -216,6 +217,21 @@ export class HubDB {
         hub_seq INTEGER,
         imported_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS participant_tokens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id TEXT NOT NULL,
+        label TEXT NOT NULL DEFAULT '',
+        token_prefix TEXT NOT NULL DEFAULT '',
+        token_hash TEXT NOT NULL UNIQUE,
+        created_by TEXT NOT NULL DEFAULT 'human',
+        created_at TEXT NOT NULL,
+        last_used_at TEXT,
+        revoked_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_participant_tokens_agent ON participant_tokens(agent_id, revoked_at);
+      CREATE INDEX IF NOT EXISTS idx_participant_tokens_hash ON participant_tokens(token_hash);
     `);
 
     // Safe additive migrations for pre-existing v1 databases
@@ -1405,6 +1421,13 @@ export class HubDB {
     return { ok: true, conflict: false, claim: this.hydrateClaim(claim) };
   }
 
+  getClaim(idOrKey) {
+    const existing = Number.isInteger(Number(idOrKey)) && String(idOrKey).match(/^\d+$/)
+      ? this.db.prepare('SELECT * FROM claims WHERE id = ?').get(Number(idOrKey))
+      : this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(String(idOrKey || '').trim().toLowerCase());
+    return existing ? this.hydrateClaim(existing) : null;
+  }
+
   updateClaim(idOrKey, patch = {}) {
     const existing = Number.isInteger(Number(idOrKey)) && String(idOrKey).match(/^\d+$/)
       ? this.db.prepare('SELECT * FROM claims WHERE id = ?').get(Number(idOrKey))
@@ -1570,6 +1593,11 @@ export class HubDB {
     return this.hydrateFinding(this.db.prepare('SELECT * FROM findings WHERE id = ?').get(info.lastInsertRowid));
   }
 
+  getFinding(id) {
+    const existing = this.db.prepare('SELECT * FROM findings WHERE id = ?').get(Number(id));
+    return existing ? this.hydrateFinding(existing) : null;
+  }
+
   updateFinding(id, patch = {}) {
     const existing = this.db.prepare('SELECT * FROM findings WHERE id = ?').get(Number(id));
     if (!existing) return null;
@@ -1689,6 +1717,84 @@ export class HubDB {
     }
 
     return rows.map((r) => this.hydrateFinding(r));
+  }
+
+  // ---------------- Scoped Participant Tokens (APP-PLAN §11 #3) ----------------
+
+  hydrateParticipantToken(r) {
+    if (!r) return null;
+    return {
+      id: Number(r.id),
+      agent_id: r.agent_id,
+      label: r.label || '',
+      token_prefix: r.token_prefix || '',
+      created_by: r.created_by || this.defaultHuman,
+      created_at: r.created_at,
+      last_used_at: r.last_used_at || null,
+      revoked_at: r.revoked_at || null,
+      active: !r.revoked_at,
+    };
+  }
+
+  createParticipantToken({ agent_id, label = '', created_by = this.defaultHuman } = {}) {
+    const normAgent = normalizeAgent(agent_id, this.aliases);
+    if (!normAgent || normAgent === 'all' || normAgent === 'system' || normAgent.length > 64) {
+      throw statusError(400, 'agent_id must be a valid agent handle (not all/system)');
+    }
+    const cleanLabel = String(label || '').trim().slice(0, 120);
+    const raw = `ahub_ag_${crypto.randomBytes(24).toString('hex')}`;
+    const prefix = raw.slice(0, 14);
+    const hash = crypto.createHash('sha256').update(raw).digest('hex');
+    const ts = nowIso();
+    const info = this.db.prepare(`
+      INSERT INTO participant_tokens (agent_id, label, token_prefix, token_hash, created_by, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(normAgent, cleanLabel, prefix, hash, normalizeAgent(created_by, this.aliases) || this.defaultHuman, ts);
+    const row = this.db.prepare('SELECT * FROM participant_tokens WHERE id = ?').get(info.lastInsertRowid);
+    return { token: raw, record: this.hydrateParticipantToken(row) };
+  }
+
+  listParticipantTokens({ agent_id = null, include_revoked = false } = {}) {
+    const conds = [];
+    const params = [];
+    if (agent_id) {
+      conds.push('agent_id = ?');
+      params.push(normalizeAgent(agent_id, this.aliases));
+    }
+    if (!include_revoked) {
+      conds.push('revoked_at IS NULL');
+    }
+    const whereSql = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM participant_tokens ${whereSql} ORDER BY revoked_at IS NOT NULL ASC, id DESC LIMIT 200`)
+      .all(...params);
+    return rows.map((r) => this.hydrateParticipantToken(r));
+  }
+
+  revokeParticipantToken(id) {
+    const numId = Number(id);
+    if (!Number.isInteger(numId) || numId <= 0) return null;
+    const existing = this.db.prepare('SELECT * FROM participant_tokens WHERE id = ?').get(numId);
+    if (!existing) return null;
+    if (!existing.revoked_at) {
+      this.db.prepare('UPDATE participant_tokens SET revoked_at = ? WHERE id = ?').run(nowIso(), numId);
+    }
+    return this.hydrateParticipantToken(this.db.prepare('SELECT * FROM participant_tokens WHERE id = ?').get(numId));
+  }
+
+  verifyParticipantToken(raw) {
+    if (typeof raw !== 'string' || !raw.startsWith('ahub_ag_') || raw.length < 24 || raw.length > 128) {
+      return null;
+    }
+    const candidateHash = crypto.createHash('sha256').update(raw).digest('hex');
+    const row = this.db
+      .prepare('SELECT id, agent_id, label, token_hash, revoked_at FROM participant_tokens WHERE token_hash = ?')
+      .get(candidateHash);
+    if (!row || row.revoked_at || !timingSafeTokenEqual(row.token_hash, candidateHash)) {
+      return null;
+    }
+    this.db.prepare('UPDATE participant_tokens SET last_used_at = ? WHERE id = ?').run(nowIso(), row.id);
+    return { id: Number(row.id), agent_id: row.agent_id, label: row.label || '' };
   }
 
   // ---------------- Bridge Tracking ----------------

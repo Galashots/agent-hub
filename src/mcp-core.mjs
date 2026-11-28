@@ -1,4 +1,14 @@
 import { VERSION, normalizeAgent, normalizeChannel } from './config.mjs';
+import { statusError } from './db.mjs';
+
+function enforceBoundIdentity(boundAgent, claimed, fieldName, aliases) {
+  if (!boundAgent) return '';
+  const normClaimed = normalizeAgent(claimed || '', aliases);
+  if (normClaimed && normClaimed !== boundAgent) {
+    throw statusError(403, `Scoped token for @${boundAgent} cannot act as @${normClaimed} (${fieldName})`);
+  }
+  return boundAgent;
+}
 
 export const MCP_TOOLS = [
   {
@@ -329,14 +339,17 @@ export const MCP_PROMPTS = [
   },
 ];
 
-export async function executeTool(runtime, toolName, args = {}, defaultAgent = '', signal = null) {
+export async function executeTool(runtime, toolName, args = {}, defaultAgent = '', signal = null, authCtx = {}) {
   const { db, config, postAndBroadcast, waitForMessages, bridge, getActiveWaiters } = runtime;
   const aliases = config.aliases;
-  const caller = normalizeAgent(args.agent || args.from || args.owner || defaultAgent || 'system', aliases);
+  const boundAgent = authCtx?.boundAgent ? normalizeAgent(authCtx.boundAgent, aliases) : '';
+  const effectiveDefault = boundAgent || defaultAgent;
+  const caller = boundAgent || normalizeAgent(args.agent || args.from || args.owner || effectiveDefault || 'system', aliases);
 
   switch (toolName) {
     case 'hub_overview': {
-      const me = normalizeAgent(args.agent || defaultAgent || '', aliases);
+      enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
+      const me = boundAgent || normalizeAgent(args.agent || effectiveDefault || '', aliases);
       const latestSeq = db.getLatestSeq();
       const cursor = me ? db.getCursor(me) : 0;
       const unreadMentions = me
@@ -363,7 +376,8 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     }
 
     case 'hub_register': {
-      const id = normalizeAgent(args.agent || args.id || defaultAgent, aliases);
+      enforceBoundIdentity(boundAgent, args.agent || args.id, 'agent', aliases);
+      const id = boundAgent || normalizeAgent(args.agent || args.id || effectiveDefault, aliases);
       if (!id) throw new Error('agent is required');
       const agent = db.upsertAgent({
         id,
@@ -390,7 +404,8 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     }
 
     case 'hub_post': {
-      const sender = normalizeAgent(args.from || args.sender || defaultAgent || 'system', aliases);
+      enforceBoundIdentity(boundAgent, args.from || args.sender, 'from', aliases);
+      const sender = boundAgent || normalizeAgent(args.from || args.sender || effectiveDefault || 'system', aliases);
       return postAndBroadcast({
         channel: normalizeChannel(args.channel || 'general'),
         sender,
@@ -400,6 +415,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         subject: args.subject || '',
         body: args.body,
         files: args.files || [],
+        ...(boundAgent ? { meta: { scoped_token: true } } : {}),
         wake: args.wake !== false,
         forceWake: Boolean(args.force_wake),
         client: args.client || null,
@@ -420,7 +436,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         limit: args.limit ?? 30,
       });
       const latestSeq = db.getLatestSeq();
-      const me = normalizeAgent(args.mentions_for || defaultAgent || '', aliases);
+      const me = boundAgent || normalizeAgent(args.mentions_for || effectiveDefault || '', aliases);
       if (me && args.mark_read !== false && messages.length > 0) {
         db.setCursor(me, messages[messages.length - 1].seq);
       }
@@ -439,7 +455,8 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     }
 
     case 'hub_react': {
-      const agent = normalizeAgent(args.agent || defaultAgent || config.defaultHuman, aliases);
+      enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
+      const agent = boundAgent || normalizeAgent(args.agent || effectiveDefault || config.defaultHuman, aliases);
       const res = db.toggleReaction(args.seq, agent, args.reaction);
       if (!res) throw new Error(`Message #${args.seq} not found`);
       runtime.broadcastEvent('message_updated', res.message);
@@ -455,6 +472,13 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     }
 
     case 'hub_edit': {
+      if (boundAgent) {
+        const existing = db.getMessage(args.seq);
+        if (!existing) throw new Error(`Message #${args.seq} not found`);
+        if (existing.sender !== boundAgent) {
+          throw statusError(403, `Scoped token for @${boundAgent} cannot edit or delete @${existing.sender}'s message`);
+        }
+      }
       const msg = args.delete
         ? db.deleteMessage(args.seq)
         : db.editMessage(args.seq, { body: args.body, subject: args.subject });
@@ -464,7 +488,8 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     }
 
     case 'hub_wait': {
-      const me = normalizeAgent(args.agent || defaultAgent, aliases);
+      enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
+      const me = boundAgent || normalizeAgent(args.agent || effectiveDefault, aliases);
       if (!me) throw new Error('agent is required for hub_wait');
       const since = args.since_seq != null ? Number(args.since_seq) : db.getCursor(me);
       const timeoutSec = Math.max(1, Math.min(Number(args.timeout_seconds) || 60, 120));
@@ -483,7 +508,8 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     }
 
     case 'hub_claim': {
-      const owner = normalizeAgent(args.owner || defaultAgent || config.defaultHuman, aliases);
+      enforceBoundIdentity(boundAgent, args.owner, 'owner', aliases);
+      const owner = boundAgent || normalizeAgent(args.owner || effectiveDefault || config.defaultHuman, aliases);
       const res = db.claimTarget({
         scope_key: args.scope_key,
         contest: args.contest || '',
@@ -500,6 +526,12 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     }
 
     case 'hub_release': {
+      if (boundAgent) {
+        const existing = db.getClaim(args.scope_key);
+        if (existing && existing.owner !== boundAgent) {
+          throw statusError(403, `Scoped token for @${boundAgent} cannot release claim owned by @${existing.owner}`);
+        }
+      }
       const res = db.releaseClaim({
         scope_key: args.scope_key,
         status: args.status || 'done',
@@ -521,6 +553,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     }
 
     case 'hub_finding_log': {
+      enforceBoundIdentity(boundAgent, args.owner, 'owner', aliases);
       const finding = db.logFinding({
         dedupe_key: args.dedupe_key || null,
         contest: args.contest || '',
@@ -531,7 +564,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         severity: args.severity || 'info',
         priority: args.priority || null,
         status: args.status || 'draft',
-        owner: args.owner || defaultAgent || '',
+        owner: boundAgent || args.owner || effectiveDefault || '',
         root_cause: args.root_cause || '',
         summary: args.summary || '',
         files: args.files || [],
@@ -559,6 +592,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
 
     case 'hub_memory_save':
     case 'hub_memory_recall': {
+      enforceBoundIdentity(boundAgent, args.agent || args.from || args.owner, 'agent', aliases);
       // A managed instance owns notes by its immutable uid; an agent connected over MCP by its handle.
       const managedCfg = runtime.runner?.agents?.get(caller)?.config;
       const owner = managedCfg?.uid || `ext:${caller}`;
@@ -615,6 +649,8 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     }
 
     case 'hub_handoff': {
+      enforceBoundIdentity(boundAgent, args.from || args.sender, 'from', aliases);
+      const sender = boundAgent || normalizeAgent(args.from || args.sender || effectiveDefault || 'system', aliases);
       const title = String(args.title || '').trim().slice(0, 240);
       if (!title) throw new Error('title is required');
       const cardKind = ['card', 'claim', 'verdict'].includes(args.kind) ? args.kind : 'card';
@@ -627,7 +663,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         throw new Error('source_url must be an http(s) URL');
       }
       const files = Array.isArray(args.files) ? args.files.map((f) => String(f).trim()).filter(Boolean).slice(0, 30) : [];
-      const owner = normalizeAgent(args.owner || caller, aliases) || caller;
+      const owner = normalizeAgent(args.owner || sender, aliases) || sender;
       const status = String(args.status || 'open').trim().slice(0, 40);
       const channel = normalizeChannel(args.channel || 'general');
       const body = String(args.body || '').trim() || title;
@@ -643,14 +679,14 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       };
       const result = postAndBroadcast({
         channel,
-        sender: caller,
+        sender,
         to: Array.isArray(args.to) ? args.to : [],
         reply_to: args.reply_to ?? null,
         kind: cardKind === 'verdict' ? 'decision' : 'handoff',
         subject: title,
         body,
         files,
-        meta: { handoff },
+        meta: boundAgent ? { handoff, scoped_token: true } : { handoff },
         wake: args.wake !== false,
         client: 'mcp',
       });
@@ -667,7 +703,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
   }
 }
 
-export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = null) {
+export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = null, authCtx = {}) {
   if (!rpc || typeof rpc !== 'object' || rpc.jsonrpc !== '2.0') {
     return {
       jsonrpc: '2.0',
@@ -677,6 +713,7 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
   }
 
   const { id, method, params = {} } = rpc;
+  const effectiveDefault = authCtx?.boundAgent || defaultAgent;
 
   // JSON-RPC notifications require no response
   if (id === undefined && typeof method === 'string' && method.startsWith('notifications/')) {
@@ -686,8 +723,8 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
   try {
     if (method === 'initialize') {
       const clientVersion = params?.protocolVersion || '2025-03-26';
-      if (defaultAgent) {
-        runtime.db.touchAgent(defaultAgent, 'online', params?.clientInfo?.name || 'mcp');
+      if (effectiveDefault) {
+        runtime.db.touchAgent(effectiveDefault, 'online', params?.clientInfo?.name || 'mcp');
         runtime.broadcastEvent('agents_updated', { agents: runtime.db.listAgents(runtime.getActiveWaiters()) });
       }
       return {
@@ -725,7 +762,7 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
     if (method === 'tools/call') {
       const name = params?.name;
       const args = params?.arguments || {};
-      const data = await executeTool(runtime, name, args, defaultAgent, signal);
+      const data = await executeTool(runtime, name, args, effectiveDefault, signal, authCtx);
       return {
         jsonrpc: '2.0',
         id,
@@ -782,7 +819,7 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
       const uri = params?.uri;
       let payload;
       if (uri === 'hub://overview') {
-        payload = await executeTool(runtime, 'hub_overview', {}, defaultAgent);
+        payload = await executeTool(runtime, 'hub_overview', {}, effectiveDefault, null, authCtx);
       } else if (uri === 'hub://agents') {
         payload = { agents: runtime.db.listAgents(runtime.getActiveWaiters()) };
       } else if (uri === 'hub://channels') {

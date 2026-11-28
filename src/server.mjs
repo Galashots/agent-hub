@@ -454,25 +454,45 @@ export function createHubServer(options = {}) {
     }
   }
 
-  /** Returns how the caller authenticated ('bearer' | 'header' | 'query' | 'cookie'), or '' when not. */
-  function isAuthorized(req, urlObj) {
+  /**
+   * Authenticate an incoming request via master token, per-participant scoped token, or owner session cookie.
+   * Returns { method, actor, boundAgent, tokenId } or null.
+   */
+  function authenticateRequest(req, urlObj) {
+    const checkCandidate = (raw, method) => {
+      if (!raw) return null;
+      const candidate = String(raw).trim();
+      if (!candidate) return null;
+      if (timingSafeTokenEqual(candidate, token)) {
+        return { method, actor: 'api', boundAgent: null, tokenId: null };
+      }
+      const scoped = db.verifyParticipantToken(candidate);
+      if (scoped) {
+        return { method, actor: 'api', boundAgent: scoped.agent_id, tokenId: scoped.id };
+      }
+      return null;
+    };
+
     const auth = req.headers.authorization || '';
     if (auth.startsWith('Bearer ')) {
-      if (timingSafeTokenEqual(auth.slice(7).trim(), token)) return 'bearer';
+      const matched = checkCandidate(auth.slice(7), 'bearer');
+      if (matched) return matched;
     }
     const headerTok = req.headers['x-hub-token'];
-    if (typeof headerTok === 'string' && timingSafeTokenEqual(headerTok.trim(), token)) {
-      return 'header';
+    if (typeof headerTok === 'string') {
+      const matched = checkCandidate(headerTok, 'header');
+      if (matched) return matched;
     }
     const queryTok = urlObj.searchParams.get('token');
-    if (queryTok && timingSafeTokenEqual(queryTok.trim(), token)) {
-      return 'query';
+    if (queryTok) {
+      const matched = checkCandidate(queryTok, 'query');
+      if (matched) return matched;
     }
     const cookies = parseCookies(req.headers.cookie || '');
     if (cookies[cookieName] && timingSafeTokenEqual(cookies[cookieName], sessionSecret)) {
-      return 'cookie';
+      return { method: 'cookie', actor: 'human', boundAgent: null, tokenId: null };
     }
-    return '';
+    return null;
   }
 
   function serveStaticAsset(res, relPath) {
@@ -599,14 +619,29 @@ export function createHubServer(options = {}) {
         );
       }
 
-      // Everything below requires valid Bearer token or session cookie
-      const authMethod = isAuthorized(req, urlObj);
-      if (!authMethod) {
+      // Everything below requires valid Bearer token (master or scoped participant token) or session cookie
+      const auth = authenticateRequest(req, urlObj);
+      if (!auth) {
         return sendJson(res, 401, { error: 'Unauthorized — supply Bearer token or login cookie' });
       }
       // Server-established actor type: only the owner's browser session (cookie) counts as the human.
       // Token holders (CLI, scripts, MCP clients, agents) are 'api'. Used for approvals and human-only triggers.
-      const actor = authMethod === 'cookie' ? 'human' : 'api';
+      const actor = auth.actor;
+      const boundAgent = auth.boundAgent;
+      const authCtx = boundAgent ? { boundAgent } : {};
+      const requireOwner = (what) => {
+        if (boundAgent || (actor !== 'human' && !config.runners?.apiAdmin)) {
+          throw new HttpError(403, what);
+        }
+      };
+      const requireBoundMatch = (claimed, fieldName = 'agent') => {
+        if (!boundAgent) return '';
+        const norm = normalizeAgent(claimed || '', config.aliases);
+        if (norm && norm !== boundAgent) {
+          throw new HttpError(403, `Scoped token for @${boundAgent} cannot act as @${norm} (${fieldName})`);
+        }
+        return boundAgent;
+      };
 
       // ---------------- Streamable HTTP MCP Endpoint (/mcp) ----------------
       if (pathname === '/mcp') {
@@ -616,7 +651,13 @@ export function createHubServer(options = {}) {
           urlObj.searchParams.get('agent') || req.headers['x-hub-agent'] || '',
           config.aliases,
         );
-        const agentParam = explicitAgent || existingSession?.agent || '';
+        if (boundAgent) {
+          requireBoundMatch(explicitAgent, 'agent');
+          if (existingSession?.agent && existingSession.agent !== boundAgent) {
+            throw new HttpError(403, `Scoped token for @${boundAgent} cannot reuse MCP session for @${existingSession.agent}`);
+          }
+        }
+        const agentParam = boundAgent || explicitAgent || existingSession?.agent || '';
 
         if (req.method === 'DELETE') {
           if (reqSid) mcpSessions.delete(reqSid);
@@ -670,7 +711,7 @@ export function createHubServer(options = {}) {
           if (Array.isArray(payload)) {
             const responses = [];
             for (const item of payload) {
-              const r = await handleMcpRpc(runtime, item, agentParam, ac.signal);
+              const r = await handleMcpRpc(runtime, item, agentParam, ac.signal, authCtx);
               if (r !== null) responses.push(r);
             }
             if (responses.length === 0) {
@@ -680,7 +721,7 @@ export function createHubServer(options = {}) {
             return sendJson(res, 200, responses, { 'Mcp-Session-Id': String(sid) });
           }
 
-          const response = await handleMcpRpc(runtime, payload, agentParam, ac.signal);
+          const response = await handleMcpRpc(runtime, payload, agentParam, ac.signal, authCtx);
           if (response === null) {
             res.writeHead(202, { ...BASE_SECURITY_HEADERS, 'Mcp-Session-Id': String(sid) });
             return res.end();
@@ -749,6 +790,33 @@ export function createHubServer(options = {}) {
         });
       }
 
+      // ---------------- Scoped Participant Tokens (owner-only, APP-PLAN §11 #3) ----------------
+      if (pathname === '/api/tokens' && req.method === 'GET') {
+        requireOwner('Viewing scoped agent tokens is limited to the owner in the web UI');
+        const includeRevoked = urlObj.searchParams.get('include_revoked') === 'true';
+        const agentFilter = urlObj.searchParams.get('agent') || null;
+        return sendJson(res, 200, { tokens: db.listParticipantTokens({ agent_id: agentFilter, include_revoked: includeRevoked }) });
+      }
+      if (pathname === '/api/tokens' && req.method === 'POST') {
+        requireOwner('Creating scoped agent tokens is limited to the owner in the web UI');
+        const body = await readJsonBody(req);
+        const created = db.createParticipantToken({
+          agent_id: body.agent_id || body.agent || '',
+          label: body.label || '',
+          created_by: config.defaultHuman,
+        });
+        broadcastEvent('tokens_updated', { id: created.record.id, agent_id: created.record.agent_id }, null, true);
+        return sendJson(res, 201, created);
+      }
+      const tokenMatch = /^\/api\/tokens\/(\d+)$/.exec(pathname);
+      if (tokenMatch && req.method === 'DELETE') {
+        requireOwner('Revoking scoped agent tokens is limited to the owner in the web UI');
+        const record = db.revokeParticipantToken(Number(tokenMatch[1]));
+        if (!record) throw new HttpError(404, 'Scoped token not found');
+        broadcastEvent('tokens_updated', { id: record.id, revoked: true }, null, true);
+        return sendJson(res, 200, { ok: true, record });
+      }
+
       // ---------------- Managed agents (/api/runner/*) ----------------
       if (req.method === 'GET' && pathname === '/api/runner/detected-clients') {
         if (actor !== 'human') return sendJson(res, 403, { error: 'Sign in to view installed apps' });
@@ -761,14 +829,15 @@ export function createHubServer(options = {}) {
       }
       if (pathname.startsWith('/api/runner/')) {
         if (!runner) return sendJson(res, 404, { error: 'Managed agents are disabled (AGENT_HUB_RUNNERS=0)' });
-        const handled = await runner.handleHttp(req, res, urlObj, { readJsonBody, sendJson, defaultHuman: config.defaultHuman, actor });
+        const handled = await runner.handleHttp(req, res, urlObj, { readJsonBody, sendJson, defaultHuman: config.defaultHuman, actor, boundAgent });
         if (handled) return;
       }
 
       if (req.method === 'GET' && pathname === '/api/overview') {
-        const agent = urlObj.searchParams.get('agent') || '';
+        const requestedAgent = urlObj.searchParams.get('agent') || '';
+        const agent = boundAgent ? requireBoundMatch(requestedAgent, 'agent') : requestedAgent;
         const limit = Number(urlObj.searchParams.get('limit') || 30);
-        const data = await executeTool(runtime, 'hub_overview', { agent, recent_limit: limit }, agent);
+        const data = await executeTool(runtime, 'hub_overview', { agent, recent_limit: limit }, agent, null, authCtx);
         return sendJson(res, 200, data);
       }
 
@@ -778,7 +847,8 @@ export function createHubServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/agents') {
         const body = await readJsonBody(req);
-        const agent = await executeTool(runtime, 'hub_register', body, body.agent || body.id);
+        if (boundAgent) requireBoundMatch(body.agent || body.id, 'agent');
+        const agent = await executeTool(runtime, 'hub_register', body, boundAgent || body.agent || body.id, null, authCtx);
         return sendJson(res, 200, { agent });
       }
 
@@ -793,7 +863,8 @@ export function createHubServer(options = {}) {
           const scope = urlObj.searchParams.get('scope') || '';
           return sendJson(res, 200, { memory: db.recallMemory({ all: true, query, channel: ch, project_dir: projectDir, scope, include_archived: includeArchived, limit: 200 }) });
         }
-        const who = String(urlObj.searchParams.get('agent') || '').toLowerCase();
+        const rawWho = String(urlObj.searchParams.get('agent') || '').toLowerCase();
+        const who = boundAgent ? requireBoundMatch(rawWho, 'agent') : rawWho;
         if (!who) throw new HttpError(400, 'agent is required');
         const managedCfg = runner?.agents?.get(who)?.config;
         const uid = managedCfg?.uid || `ext:${who}`;
@@ -810,7 +881,7 @@ export function createHubServer(options = {}) {
         });
       }
       if (pathname === '/api/memory' && req.method === 'POST') {
-        if (actor !== 'human' && !config.runners?.apiAdmin) throw new HttpError(403, 'saving notes from the API is limited to the owner (agents use hub_memory_save)');
+        requireOwner('saving notes from the API is limited to the owner (agents use hub_memory_save)');
         const body = await readJsonBody(req);
         const scope = body.scope || 'room';
         let owner = '';
@@ -836,7 +907,7 @@ export function createHubServer(options = {}) {
       }
       const memoryArchiveMatch = /^\/api\/memory\/(\d+)\/archive$/.exec(pathname);
       if (memoryArchiveMatch && req.method === 'POST') {
-        if (actor !== 'human' && !config.runners?.apiAdmin) throw new HttpError(403, 'archiving notes is limited to the owner');
+        requireOwner('archiving notes is limited to the owner');
         const body = await readJsonBody(req);
         const note = db.archiveMemoryNote(Number(memoryArchiveMatch[1]), body.archived !== false);
         if (!note) throw new HttpError(404, 'note not found');
@@ -845,7 +916,7 @@ export function createHubServer(options = {}) {
       }
       const memoryMatch = /^\/api\/memory\/(\d+)$/.exec(pathname);
       if (memoryMatch && req.method === 'DELETE') {
-        if (actor !== 'human' && !config.runners?.apiAdmin) throw new HttpError(403, 'deleting notes is limited to the owner');
+        requireOwner('deleting notes is limited to the owner');
         if (!db.deleteMemoryNote(Number(memoryMatch[1]))) throw new HttpError(404, 'note not found');
         broadcastEvent('memory_updated', { id: Number(memoryMatch[1]), deleted: true });
         return sendJson(res, 200, { ok: true });
@@ -863,10 +934,10 @@ export function createHubServer(options = {}) {
         }
         const prior = db.getChannel(body.name);
         if (prior?.archived) throw new HttpError(409, `#${prior.name} exists and is archived. Unarchive it instead.`);
-        const ch = db.ensureChannel(body.name, body.topic || '', body.created_by || config.defaultHuman);
+        const ch = db.ensureChannel(body.name, body.topic || '', boundAgent || body.created_by || config.defaultHuman);
         // Optional: managed agents that should listen in the new channel (owner only).
         if (Array.isArray(body.agents) && body.agents.length && runner) {
-          if (actor !== 'human' && !config.runners?.apiAdmin) throw new HttpError(403, 'choosing listening agents is limited to the owner in the web UI');
+          requireOwner('choosing listening agents is limited to the owner in the web UI');
           for (const id of body.agents) {
             const a = runner.listAgents().find((x) => x.config.id === id);
             if (a && a.config.channels.length && !a.config.channels.includes(ch.name)) runner.updateAgent(id, { channels: [...a.config.channels, ch.name] });
@@ -882,7 +953,7 @@ export function createHubServer(options = {}) {
         const chName = decodeURIComponent(channelMatch[1]);
         // Rename, archive, unarchive and delete are the owner's (web UI session); topic edits stay open.
         const ownerOnly = (what) => {
-          if (actor !== 'human' && !config.runners?.apiAdmin) throw new HttpError(403, `${what} a channel is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)`);
+          requireOwner(`${what} a channel is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)`);
         };
         if (req.method === 'PATCH') {
           const body = await readJsonBody(req);
@@ -932,7 +1003,9 @@ export function createHubServer(options = {}) {
             limit: urlObj.searchParams.has('limit') ? Number(urlObj.searchParams.get('limit')) : 60,
             mark_read: urlObj.searchParams.get('mark_read') !== 'false',
           },
-          urlObj.searchParams.get('agent') || '',
+          boundAgent || urlObj.searchParams.get('agent') || '',
+          null,
+          authCtx,
         );
         return sendJson(res, 200, data);
       }
@@ -955,12 +1028,17 @@ export function createHubServer(options = {}) {
           delete body.screenshot;
           if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES) throw new HttpError(413, 'Message exceeds size limit');
         }
-        const sender = normalizeAgent(body.sender || body.from || config.defaultHuman, config.aliases);
+        const sender = boundAgent
+          ? requireBoundMatch(body.sender || body.from, 'sender')
+          : normalizeAgent(body.sender || body.from || config.defaultHuman, config.aliases);
         const result = postAndBroadcast({
           channel: normalizeChannel(body.channel || 'general'),
           sender,
           // Additive meta: who really posted (set by the server, never taken from the request body).
-          meta: { actor: actor === 'human' && sender === config.defaultHuman ? 'human' : actor === 'human' ? 'web' : 'api' },
+          meta: {
+            actor: actor === 'human' && sender === config.defaultHuman ? 'human' : actor === 'human' ? 'web' : 'api',
+            ...(boundAgent ? { scoped_token: true } : {}),
+          },
           to: body.to || [],
           reply_to: body.reply_to ?? null,
           kind: body.kind || 'chat',
@@ -995,9 +1073,12 @@ export function createHubServer(options = {}) {
       const msgReactMatch = /^\/api\/messages\/(\d+)\/reactions$/.exec(pathname);
       if (msgReactMatch && req.method === 'POST') {
         const body = await readJsonBody(req);
+        const reactor = boundAgent
+          ? requireBoundMatch(body.agent || body.sender, 'agent')
+          : body.agent || body.sender || config.defaultHuman;
         const resReact = db.toggleReaction(
           Number(msgReactMatch[1]),
-          body.agent || body.sender || config.defaultHuman,
+          reactor,
           body.reaction,
         );
         if (!resReact) throw new HttpError(404, `Message #${msgReactMatch[1]} not found`);
@@ -1014,6 +1095,13 @@ export function createHubServer(options = {}) {
           return sendJson(res, 200, { message: msg });
         }
         if (req.method === 'PATCH') {
+          if (boundAgent) {
+            const existing = db.getMessage(seq);
+            if (!existing) throw new HttpError(404, `Message #${seq} not found`);
+            if (existing.sender !== boundAgent) {
+              throw new HttpError(403, `Scoped token for @${boundAgent} cannot edit @${existing.sender}'s message`);
+            }
+          }
           const body = await readJsonBody(req);
           const msg = db.editMessage(seq, { body: body.body, subject: body.subject });
           if (!msg) throw new HttpError(404, `Message #${seq} not found`);
@@ -1021,6 +1109,13 @@ export function createHubServer(options = {}) {
           return sendJson(res, 200, { message: msg });
         }
         if (req.method === 'DELETE') {
+          if (boundAgent) {
+            const existing = db.getMessage(seq);
+            if (!existing) throw new HttpError(404, `Message #${seq} not found`);
+            if (existing.sender !== boundAgent) {
+              throw new HttpError(403, `Scoped token for @${boundAgent} cannot delete @${existing.sender}'s message`);
+            }
+          }
           const msg = db.deleteMessage(seq);
           if (!msg) throw new HttpError(404, `Message #${seq} not found`);
           broadcastEvent('message_deleted', msg);
@@ -1030,7 +1125,10 @@ export function createHubServer(options = {}) {
       }
 
       if (req.method === 'GET' && pathname === '/api/wait') {
-        const agent = normalizeAgent(urlObj.searchParams.get('agent') || '', config.aliases);
+        const rawWaitAgent = urlObj.searchParams.get('agent') || '';
+        const agent = boundAgent
+          ? requireBoundMatch(rawWaitAgent, 'agent')
+          : normalizeAgent(rawWaitAgent, config.aliases);
         if (!agent) throw new HttpError(400, 'agent query parameter is required');
         const since = urlObj.searchParams.has('since_seq')
           ? Number(urlObj.searchParams.get('since_seq'))
@@ -1070,13 +1168,14 @@ export function createHubServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/claims') {
         const body = await readJsonBody(req);
-        const result = await executeTool(runtime, 'hub_claim', body, body.owner || config.defaultHuman);
+        if (boundAgent) requireBoundMatch(body.owner, 'owner');
+        const result = await executeTool(runtime, 'hub_claim', body, boundAgent || body.owner || config.defaultHuman, null, authCtx);
         return sendJson(res, result.conflict ? 409 : 200, result);
       }
 
       if (req.method === 'POST' && pathname === '/api/claims/release') {
         const body = await readJsonBody(req);
-        const result = await executeTool(runtime, 'hub_release', body, config.defaultHuman);
+        const result = await executeTool(runtime, 'hub_release', body, boundAgent || config.defaultHuman, null, authCtx);
         return sendJson(res, result.ok ? 200 : 404, result);
       }
 
@@ -1085,12 +1184,27 @@ export function createHubServer(options = {}) {
         const idOrKey = decodeURIComponent(claimMatch[1]);
         if (req.method === 'PATCH') {
           const body = await readJsonBody(req);
+          if (boundAgent) {
+            const existing = db.getClaim(idOrKey);
+            if (!existing) throw new HttpError(404, `Claim '${idOrKey}' not found`);
+            if (existing.owner !== boundAgent) {
+              throw new HttpError(403, `Scoped token for @${boundAgent} cannot modify claim owned by @${existing.owner}`);
+            }
+            if (body.owner !== undefined) requireBoundMatch(body.owner, 'owner');
+          }
           const updated = db.updateClaim(idOrKey, body);
           if (!updated) throw new HttpError(404, `Claim '${idOrKey}' not found`);
           broadcastEvent('claims_updated', { claim: updated });
           return sendJson(res, 200, { claim: updated });
         }
         if (req.method === 'DELETE') {
+          if (boundAgent) {
+            const existing = db.getClaim(idOrKey);
+            if (!existing) throw new HttpError(404, `Claim '${idOrKey}' not found`);
+            if (existing.owner !== boundAgent) {
+              throw new HttpError(403, `Scoped token for @${boundAgent} cannot delete claim owned by @${existing.owner}`);
+            }
+          }
           const ok = db.deleteClaim(idOrKey);
           if (!ok) throw new HttpError(404, `Claim '${idOrKey}' not found`);
           broadcastEvent('claims_updated', { deleted: idOrKey });
@@ -1113,7 +1227,8 @@ export function createHubServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/findings') {
         const body = await readJsonBody(req);
-        const finding = await executeTool(runtime, 'hub_finding_log', body, body.owner || config.defaultHuman);
+        if (boundAgent) requireBoundMatch(body.owner, 'owner');
+        const finding = await executeTool(runtime, 'hub_finding_log', body, boundAgent || body.owner || config.defaultHuman, null, authCtx);
         return sendJson(res, 201, { finding, projects: db.listProjects() });
       }
 
@@ -1122,12 +1237,27 @@ export function createHubServer(options = {}) {
         const id = Number(findingMatch[1]);
         if (req.method === 'PATCH') {
           const body = await readJsonBody(req);
+          if (boundAgent) {
+            const existing = db.getFinding(id);
+            if (!existing) throw new HttpError(404, `Ledger entry #${id} not found`);
+            if (existing.owner && existing.owner !== boundAgent) {
+              throw new HttpError(403, `Scoped token for @${boundAgent} cannot modify ledger entry owned by @${existing.owner}`);
+            }
+            if (body.owner !== undefined) requireBoundMatch(body.owner, 'owner');
+          }
           const updated = db.updateFinding(id, body);
           if (!updated) throw new HttpError(404, `Ledger entry #${id} not found`);
           broadcastEvent('findings_updated', { finding: updated });
           return sendJson(res, 200, { finding: updated, projects: db.listProjects() });
         }
         if (req.method === 'DELETE') {
+          if (boundAgent) {
+            const existing = db.getFinding(id);
+            if (!existing) throw new HttpError(404, `Ledger entry #${id} not found`);
+            if (existing.owner && existing.owner !== boundAgent) {
+              throw new HttpError(403, `Scoped token for @${boundAgent} cannot delete ledger entry owned by @${existing.owner}`);
+            }
+          }
           const ok = db.deleteFinding(id);
           if (!ok) throw new HttpError(404, `Ledger entry #${id} not found`);
           broadcastEvent('findings_updated', { deleted: id });

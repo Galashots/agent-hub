@@ -511,3 +511,278 @@ test('Full E2E: auth, security headers, REST CRUD, SSE replay, abortable wait, b
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Phase 4B: Per-participant scoped MCP/API tokens bind identity, prevent spoofing, hash at rest, and revoke cleanly', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-scoped-tokens-'));
+  const masterToken = 'ahub_master_token_0123456789abcdef0123456789abcdef';
+  const hub = createHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir,
+    token: masterToken,
+    defaultHuman: 'kurt',
+    seed: false,
+    bridgeEnabled: false,
+    runnersEnabled: false,
+  });
+
+  try {
+    const { url } = await hub.listen();
+    const masterHeaders = { Authorization: `Bearer ${masterToken}`, 'Content-Type': 'application/json' };
+
+    // 1. Token management is strictly owner-only (unauth 401, master API bearer 403, owner cookie 200/201)
+    assert.equal((await fetch(`${url}/api/tokens`)).status, 401);
+    assert.equal((await fetch(`${url}/api/tokens`, { headers: masterHeaders })).status, 403);
+    assert.equal(
+      (await fetch(`${url}/api/tokens`, {
+        method: 'POST',
+        headers: masterHeaders,
+        body: JSON.stringify({ agent_id: 'codex', label: 'blocked' }),
+      })).status,
+      403,
+    );
+
+    const loginRes = await fetch(`${url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: masterToken }),
+    });
+    assert.equal(loginRes.status, 200);
+    const ownerCookie = loginRes.headers.get('set-cookie').split(';')[0];
+    const ownerHeaders = { Cookie: ownerCookie, 'Content-Type': 'application/json' };
+
+    // 2. Owner mints a scoped token for @codex
+    const mintRes = await fetch(`${url}/api/tokens`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ agent_id: 'codex', label: 'Laptop Codex' }),
+    });
+    assert.equal(mintRes.status, 201);
+    const minted = await mintRes.json();
+    assert.match(minted.token, /^ahub_ag_[a-f0-9]{48}$/);
+    assert.equal(minted.record.agent_id, 'codex');
+    assert.equal(minted.record.label, 'Laptop Codex');
+    assert.equal(minted.record.active, true);
+    assert.equal(minted.record.last_used_at, null);
+
+    // Plaintext is NEVER echoed in GET /api/tokens or stored in SQLite
+    const listRes = await (await fetch(`${url}/api/tokens`, { headers: ownerHeaders })).json();
+    assert.equal(listRes.tokens.length, 1);
+    assert.ok(!JSON.stringify(listRes).includes(minted.token), 'Plaintext token must never appear in GET /api/tokens');
+    const rawRow = hub.db.db.prepare('SELECT * FROM participant_tokens WHERE id = ?').get(minted.record.id);
+    assert.ok(rawRow.token_hash && rawRow.token_hash !== minted.token, 'DB must store SHA-256 hash only');
+    assert.ok(!JSON.stringify(rawRow).includes(minted.token), 'Plaintext token must never be stored in DB');
+
+    // Scoped token CANNOT be saved into memory (secret redaction / secret guard catches ahub_ag_*)
+    assert.equal(
+      (await fetch(`${url}/api/memory`, {
+        method: 'POST',
+        headers: ownerHeaders,
+        body: JSON.stringify({ scope: 'room', channel: 'general', content: `Leaked ${minted.token}` }),
+      })).status,
+      400,
+    );
+
+    // Scoped token CANNOT log into owner browser session
+    assert.equal(
+      (await fetch(`${url}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: minted.token }),
+      })).status,
+      401,
+    );
+    const qLogin = await fetch(`${url}/?token=${minted.token}`, { redirect: 'manual' });
+    assert.equal(qLogin.headers.get('set-cookie'), null, 'Scoped token must not grant browser cookie');
+
+    // Seed a message and claim owned by @claude via master token so we can test cross-agent tampering
+    const claudeMsg = await (
+      await fetch(`${url}/api/messages`, {
+        method: 'POST',
+        headers: masterHeaders,
+        body: JSON.stringify({ channel: 'general', sender: 'claude', body: 'Claude baseline message' }),
+      })
+    ).json();
+    const claudeClaim = await (
+      await fetch(`${url}/api/claims`, {
+        method: 'POST',
+        headers: masterHeaders,
+        body: JSON.stringify({ scope_key: 'repo:claude-file', target: 'src/claude.mjs', owner: 'claude' }),
+      })
+    ).json();
+    assert.equal(claudeClaim.ok, true);
+
+    const codexHeaders = { Authorization: `Bearer ${minted.token}`, 'Content-Type': 'application/json' };
+
+    // 3. Scoped token WORKS seamlessly for @codex over REST & MCP
+    const codexReg = await fetch(`${url}/api/agents`, {
+      method: 'POST',
+      headers: codexHeaders,
+      body: JSON.stringify({ status: 'working', focus: 'scoped token smoke' }),
+    });
+    assert.equal(codexReg.status, 200);
+    assert.equal((await codexReg.json()).agent.id, 'codex');
+
+    const codexPost = await fetch(`${url}/api/messages`, {
+      method: 'POST',
+      headers: codexHeaders,
+      body: JSON.stringify({ channel: 'general', body: 'Hello from scoped @codex' }),
+    });
+    assert.equal(codexPost.status, 201);
+    const codexMsg = (await codexPost.json()).message;
+    assert.equal(codexMsg.sender, 'codex');
+    assert.equal(codexMsg.meta.scoped_token, true);
+
+    // Can edit its own message
+    assert.equal(
+      (await fetch(`${url}/api/messages/${codexMsg.seq}`, {
+        method: 'PATCH',
+        headers: codexHeaders,
+        body: JSON.stringify({ body: 'Edited by @codex' }),
+      })).status,
+      200,
+    );
+
+    // Can claim & release its own scope
+    const ownClaim = await fetch(`${url}/api/claims`, {
+      method: 'POST',
+      headers: codexHeaders,
+      body: JSON.stringify({ scope_key: 'repo:codex-file', target: 'src/codex.mjs' }),
+    });
+    assert.equal(ownClaim.status, 200);
+    assert.equal((await ownClaim.json()).claim.owner, 'codex');
+
+    // Can read its own memory (defaulting agent to boundAgent)
+    assert.equal((await fetch(`${url}/api/memory`, { headers: codexHeaders })).status, 200);
+
+    // 4. Spoofing another handle over REST is strictly BLOCKED (403)
+    assert.equal(
+      (await fetch(`${url}/api/messages`, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({ channel: 'general', sender: 'claude', body: 'Spoofed!' }),
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await fetch(`${url}/api/agents`, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({ agent: 'claude', status: 'offline' }),
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await fetch(`${url}/api/claims`, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({ scope_key: 'repo:spoof', target: 'x', owner: 'claude' }),
+      })).status,
+      403,
+    );
+    assert.equal((await fetch(`${url}/api/wait?agent=claude&timeout=1`, { headers: codexHeaders })).status, 403);
+    assert.equal((await fetch(`${url}/api/memory?agent=claude`, { headers: codexHeaders })).status, 403);
+    assert.equal(
+      (await fetch(`${url}/api/messages/${claudeMsg.message.seq}`, {
+        method: 'PATCH',
+        headers: codexHeaders,
+        body: JSON.stringify({ body: 'Hijacked!' }),
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await fetch(`${url}/api/messages/${claudeMsg.message.seq}`, {
+        method: 'DELETE',
+        headers: codexHeaders,
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await fetch(`${url}/api/claims/release`, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({ scope_key: 'repo:claude-file', status: 'released' }),
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await fetch(`${url}/api/claims/repo:claude-file`, {
+        method: 'DELETE',
+        headers: codexHeaders,
+      })).status,
+      403,
+    );
+    assert.equal((await fetch(`${url}/api/tokens`, { headers: codexHeaders })).status, 403);
+
+    // 5. Streamable HTTP MCP enforces identity binding on query param AND tool arguments
+    assert.equal(
+      (await fetch(`${url}/mcp?agent=claude`, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: {} }),
+      })).status,
+      403,
+    );
+    const mcpPostOk = await (
+      await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'hub_post', arguments: { channel: 'general', body: 'MCP post as bound codex' } },
+        }),
+      })
+    ).json();
+    assert.equal(mcpPostOk.result.isError, false);
+    assert.equal(mcpPostOk.result.structuredContent.message.sender, 'codex');
+
+    const mcpPostSpoof = await (
+      await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'hub_post', arguments: { channel: 'general', from: 'claude', body: 'Spoof MCP' } },
+        }),
+      })
+    ).json();
+    assert.equal(mcpPostSpoof.result.isError, true);
+    assert.match(mcpPostSpoof.result.content[0].text, /Scoped token for @codex cannot act as @claude/);
+
+    const mcpEditSpoof = await (
+      await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: { name: 'hub_edit', arguments: { seq: claudeMsg.message.seq, body: 'Tamper' } },
+        }),
+      })
+    ).json();
+    assert.equal(mcpEditSpoof.result.isError, true);
+    assert.match(mcpEditSpoof.result.content[0].text, /cannot edit or delete @claude/);
+
+    // 6. last_used_at is stamped and revocation immediately invalidates the token while master token still works
+    const afterUse = await (await fetch(`${url}/api/tokens`, { headers: ownerHeaders })).json();
+    assert.ok(afterUse.tokens[0].last_used_at, 'last_used_at must be updated on token use');
+
+    const revokeRes = await fetch(`${url}/api/tokens/${minted.record.id}`, {
+      method: 'DELETE',
+      headers: ownerHeaders,
+    });
+    assert.equal(revokeRes.status, 200);
+    assert.equal((await revokeRes.json()).record.active, false);
+
+    assert.equal((await fetch(`${url}/api/overview`, { headers: codexHeaders })).status, 401);
+    assert.equal((await fetch(`${url}/api/overview`, { headers: masterHeaders })).status, 200);
+  } finally {
+    await hub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

@@ -20,6 +20,7 @@ import {
   renderMessageFeed,
   renderMessageHtml,
   renderRosterList,
+  renderScopedTokensList,
 } from './views.js';
 import {
   attachRunnerSSE,
@@ -78,6 +79,8 @@ const state = {
   threadData: null,
   currentSender: localStorage.getItem('ahub_sender') || '',
   connectClient: 'claude',
+  scopedTokens: [],
+  mintedToken: null,
   paletteIdx: 0,
   mentionIdx: 0,
   mentionMatches: [],
@@ -1598,11 +1601,44 @@ function insertMentionCompletion(agentId) {
 
 // ---------------- Connect Apps Modal ----------------
 
+function cleanConnectAgent() {
+  const raw = $('connectAgentName')?.value?.trim() || 'claude';
+  return raw.toLowerCase().replace(/^@/, '').replace(/[^a-z0-9_-]/g, '') || 'claude';
+}
+
+function clearMintedToken() {
+  state.mintedToken = null;
+  if ($('mintedTokenValue')) $('mintedTokenValue').textContent = '';
+  if ($('mintedTokenBox')) $('mintedTokenBox').classList.add('hidden');
+}
+
 function renderConnectSnippet() {
-  const agent = $('connectAgentName').value.trim() || 'claude';
-  const { meta, code } = buildConnectSnippet(state.connectClient, agent, state.publicConfig);
+  const agent = cleanConnectAgent();
+  const btn = $('mintTokenBtn');
+  if (btn) btn.textContent = `Generate token for @${agent}`;
+  const activeTok = state.mintedToken && state.mintedToken.agent_id === agent ? state.mintedToken.token : '';
+  const { meta, code } = buildConnectSnippet(state.connectClient, agent, state.publicConfig, activeTok);
   $('connectSnippetMeta').textContent = meta;
   $('connectSnippetCode').textContent = code;
+}
+
+function renderScopedTokensUI() {
+  const list = $('scopedTokenList');
+  if (!list) return;
+  list.innerHTML = renderScopedTokensList(state.scopedTokens);
+}
+
+async function loadScopedTokens() {
+  const sec = $('scopedTokensSection');
+  if (!sec) return;
+  try {
+    const data = await api('/api/tokens');
+    state.scopedTokens = Array.isArray(data.tokens) ? data.tokens : [];
+    sec.classList.remove('hidden');
+    renderScopedTokensUI();
+  } catch {
+    sec.classList.add('hidden');
+  }
 }
 
 async function loadDetectedClientsBar() {
@@ -1619,9 +1655,12 @@ async function loadDetectedClientsBar() {
 }
 
 function openConnectDialog() {
+  clearMintedToken();
+  if ($('tokenErr')) $('tokenErr').textContent = '';
   renderConnectSnippet();
   $('connectDialog').showModal();
   loadDetectedClientsBar();
+  loadScopedTokens();
 }
 
 // ---------------- Command Palette (Ctrl+K) ----------------
@@ -2744,6 +2783,7 @@ function bindEvents() {
   // Connect Apps Dialog
   $('connectAppsBtn').addEventListener('click', openConnectDialog);
   $('closeConnectBtn').addEventListener('click', () => $('connectDialog').close());
+  $('connectDialog').addEventListener('close', () => clearMintedToken());
   $('connectAgentName').addEventListener('input', renderConnectSnippet);
   $('detectedClientsBar').addEventListener('click', (e) => {
     const pill = e.target.closest('[data-detected-tab]');
@@ -2762,6 +2802,53 @@ function bindEvents() {
   });
   $('copyConnectBtn').addEventListener('click', () => {
     copyToClipboard($('connectSnippetCode').textContent, 'Config snippet copied');
+  });
+  $('tokenMintForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = $('tokenErr');
+    if (errEl) errEl.textContent = '';
+    const agent = cleanConnectAgent();
+    const label = $('tokenLabelInput')?.value?.trim() || '';
+    try {
+      const res = await api('/api/tokens', {
+        method: 'POST',
+        body: JSON.stringify({ agent_id: agent, label }),
+      });
+      state.mintedToken = { id: res.record.id, agent_id: res.record.agent_id, token: res.token };
+      if ($('mintedTokenBanner')) $('mintedTokenBanner').textContent = `Token for @${res.record.agent_id} — shown once, copy now`;
+      if ($('mintedTokenValue')) $('mintedTokenValue').textContent = res.token;
+      if ($('mintedTokenBox')) $('mintedTokenBox').classList.remove('hidden');
+      if ($('tokenLabelInput')) $('tokenLabelInput').value = '';
+      renderConnectSnippet();
+      await loadScopedTokens();
+      showToast(`Scoped token generated for @${res.record.agent_id}`, 'success');
+    } catch (err) {
+      if (errEl) errEl.textContent = err.message;
+    }
+  });
+  $('copyMintedTokenBtn')?.addEventListener('click', () => {
+    if (state.mintedToken?.token) copyToClipboard(state.mintedToken.token, 'Scoped token copied');
+  });
+  $('dismissMintedTokenBtn')?.addEventListener('click', () => {
+    clearMintedToken();
+    renderConnectSnippet();
+  });
+  $('scopedTokenList')?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-revoke-token]');
+    if (!btn) return;
+    const id = Number(btn.dataset.revokeToken);
+    if (!id) return;
+    try {
+      await api(`/api/tokens/${id}`, { method: 'DELETE' });
+      if (state.mintedToken?.id === id) {
+        clearMintedToken();
+        renderConnectSnippet();
+      }
+      await loadScopedTokens();
+      showToast('Scoped token revoked', 'info');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
   });
 
   // Command Palette

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resolveRecipients } from '../src/public/assets/recipients.js';
-import { renderCompareGrid, renderRoomStage, renderMessageHtml, renderRosterList, agentBadges } from '../src/public/assets/views.js';
+import { buildConnectSnippet, renderCompareGrid, renderRoomStage, renderMessageHtml, renderRosterList, renderScopedTokensList, agentBadges } from '../src/public/assets/views.js';
 import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
 import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
 import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, renderRunDiff, renderRunOutput, resolveActiveChef } from '../src/public/assets/kitchen.js';
@@ -624,4 +624,31 @@ test('Phase 3D: /compare slash command, side-by-side Compare Deck, ultra effort,
   assert.match(renderRunDiff(diff, { runId: 'run_r1' }), /data-revert-run-diff="run_r1"/);
   assert.match(renderRunDiff({ ...diff, reverted_at: '2026-11-28T05:26:00Z' }, { runId: 'run_r1' }), />Reverted</);
   assert.doesNotMatch(renderRunDiff({ ...diff, truncated: true }, { runId: 'run_r1' }), /data-revert-run-diff/, 'never offer automated revert on truncated patches');
+});
+
+test('Phase 4B: Connect Apps scoped token list escapes safely and buildConnectSnippet embeds scoped tokens cleanly', () => {
+  const emptyHtml = renderScopedTokensList([]);
+  assert.match(emptyHtml, /No scoped agent tokens/);
+
+  const listHtml = renderScopedTokensList([
+    { id: 7, agent_id: 'codex', label: 'Laptop <work>', token_prefix: 'ahub_ag_123456', created_at: '2026-11-28T05:00:00Z', last_used_at: '2026-11-28T05:30:00Z', active: true },
+    { id: 8, agent_id: 'claude', label: 'Old key', token_prefix: 'ahub_ag_abcdef', created_at: '2026-11-27T05:00:00Z', revoked_at: '2026-11-28T01:00:00Z', active: false },
+  ]);
+  assert.match(listHtml, /@codex/);
+  assert.match(listHtml, /Laptop &lt;work&gt;/);
+  assert.match(listHtml, /data-revoke-token="7"/);
+  assert.doesNotMatch(listHtml, /data-revoke-token="8"/, 'revoked tokens must not show Revoke button');
+  assert.match(listHtml, /Revoked/);
+  assert.doesNotMatch(listHtml, /style=/);
+
+  const cfg = { rootDir: 'E:\\agent-hub', baseUrl: 'http://127.0.0.1:18790' };
+  const plainClaude = buildConnectSnippet('claude', 'claude', cfg);
+  assert.doesNotMatch(plainClaude.code, /AGENT_HUB_TOKEN/);
+  const scopedClaude = buildConnectSnippet('claude', 'claude', cfg, 'ahub_ag_testtoken1234567890');
+  assert.match(scopedClaude.code, /"AGENT_HUB_TOKEN": "ahub_ag_testtoken1234567890"/);
+  const scopedCodex = buildConnectSnippet('codex', 'codex', cfg, 'ahub_ag_testtoken1234567890');
+  assert.match(scopedCodex.code, /\[mcp_servers\.agent-hub\.env\]/);
+  assert.match(scopedCodex.code, /AGENT_HUB_TOKEN = "ahub_ag_testtoken1234567890"/);
+  const scopedHttp = buildConnectSnippet('http', 'codex', cfg, 'ahub_ag_testtoken1234567890');
+  assert.match(scopedHttp.code, /Authorization: Bearer ahub_ag_testtoken1234567890/);
 });

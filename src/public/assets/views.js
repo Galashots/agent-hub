@@ -644,14 +644,43 @@ export function renderFindingsList(findings, presetLabels = {}) {
     .join('');
 }
 
-export function buildConnectSnippet(client, agentName, publicConfig) {
+export function renderScopedTokensList(tokens = []) {
+  if (!Array.isArray(tokens) || !tokens.length) {
+    return '<p class="empty-inline mono-meta">No scoped agent tokens minted yet. External apps fall back to <code>secret.token</code>.</p>';
+  }
+  return tokens
+    .map((t) => {
+      const active = t.active !== false && !t.revoked_at;
+      const meta = t.last_used_at
+        ? `used ${formatRelativeTime(t.last_used_at)}`
+        : `created ${formatRelativeTime(t.created_at)}`;
+      return `
+        <div class="scoped-token-row${active ? '' : ' is-revoked'}">
+          <div class="scoped-token-main">
+            <span class="scoped-token-agent">@${escHtml(t.agent_id)}</span>
+            ${t.label ? `<span class="scoped-token-label">${escHtml(t.label)}</span>` : ''}
+            <code class="scoped-token-prefix">${escHtml(t.token_prefix || 'ahub_ag_')}…</code>
+            ${active ? '' : '<span class="tag-pill">Revoked</span>'}
+          </div>
+          <div class="scoped-token-meta">
+            <span class="mono-meta">${escHtml(meta)}</span>
+            ${active ? `<button type="button" class="btn-secondary btn-xs" data-revoke-token="${Number(t.id)}">Revoke</button>` : ''}
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+export function buildConnectSnippet(client, agentName, publicConfig, scopedToken = '') {
   const cleanAgent = (agentName || 'claude').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'claude';
   const rootDir = publicConfig.rootDir || '/path/to/agent-hub';
   const isWin = /^[A-Za-z]:\\/.test(rootDir);
   const sep = isWin ? '\\' : '/';
   const stdioPath = `${rootDir}${sep}mcp-stdio.mjs`;
   const cliPath = `${rootDir}${sep}cli.mjs`;
-  const baseUrl = publicConfig.baseUrl || window.location.origin;
+  const baseUrl = publicConfig.baseUrl || (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:18790');
+  const tok = typeof scopedToken === 'string' && scopedToken.trim() ? scopedToken.trim() : '';
 
   if (client === 'claude') {
     return {
@@ -662,6 +691,7 @@ export function buildConnectSnippet(client, agentName, publicConfig) {
             type: 'stdio',
             command: 'node',
             args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
+            ...(tok ? { env: { AGENT_HUB_TOKEN: tok } } : {}),
           },
         },
         null,
@@ -671,9 +701,10 @@ export function buildConnectSnippet(client, agentName, publicConfig) {
   }
   if (client === 'codex') {
     const escapedPath = stdioPath.replace(/\\/g, '\\\\');
+    const envBlock = tok ? `\n\n[mcp_servers.agent-hub.env]\nAGENT_HUB_TOKEN = "${tok}"` : '';
     return {
       meta: '~/.codex/config.toml',
-      code: `[mcp_servers.agent-hub]\ncommand = "node"\nargs = ["--no-warnings", "${escapedPath}", "--agent", "${cleanAgent}"]`,
+      code: `[mcp_servers.agent-hub]\ncommand = "node"\nargs = ["--no-warnings", "${escapedPath}", "--agent", "${cleanAgent}"]${envBlock}`,
     };
   }
   if (client === 'antigravity') {
@@ -684,6 +715,7 @@ export function buildConnectSnippet(client, agentName, publicConfig) {
           'agent-hub': {
             command: 'node',
             args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
+            ...(tok ? { env: { AGENT_HUB_TOKEN: tok } } : {}),
           },
         },
         null,
@@ -700,6 +732,7 @@ export function buildConnectSnippet(client, agentName, publicConfig) {
             'agent-hub': {
               command: 'node',
               args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
+              ...(tok ? { env: { AGENT_HUB_TOKEN: tok } } : {}),
             },
           },
         },
@@ -709,13 +742,16 @@ export function buildConnectSnippet(client, agentName, publicConfig) {
     };
   }
   if (client === 'http') {
+    const headerTok = tok || '<contents of data/secret.token>';
+    const curlTok = tok || '$AGENT_HUB_TOKEN';
     return {
       meta: 'Streamable HTTP MCP (2025-03-26)',
-      code: `Endpoint: ${baseUrl}/mcp?agent=${cleanAgent}\nHeader:   Authorization: Bearer <contents of data/secret.token>\n\n# Example initialize check:\ncurl -X POST "${baseUrl}/mcp?agent=${cleanAgent}" \\\n  -H "Authorization: Bearer $AGENT_HUB_TOKEN" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'`,
+      code: `Endpoint: ${baseUrl}/mcp?agent=${cleanAgent}\nHeader:   Authorization: Bearer ${headerTok}\n\n# Example initialize check:\ncurl -X POST "${baseUrl}/mcp?agent=${cleanAgent}" \\\n  -H "Authorization: Bearer ${curlTok}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'`,
     };
   }
+  const envPrefix = tok ? `AGENT_HUB_TOKEN="${tok}" ` : '';
   return {
     meta: 'Zero-dependency CLI examples',
-    code: `# Post to #general and wake @codex:\nnode "${cliPath}" post general --from ${cleanAgent} "@codex ready for review"\n\n# Block until mentioned (zero polling):\nnode "${cliPath}" wait ${cleanAgent} --timeout 60\n\n# Claim a file/module scope:\nnode "${cliPath}" claim "src/auth.ts" --owner ${cleanAgent} --project app`,
+    code: `# Post to #general and wake @codex:\n${envPrefix}node "${cliPath}" post general --from ${cleanAgent} "@codex ready for review"\n\n# Block until mentioned (zero polling):\n${envPrefix}node "${cliPath}" wait ${cleanAgent} --timeout 60\n\n# Claim a file/module scope:\n${envPrefix}node "${cliPath}" claim "src/auth.ts" --owner ${cleanAgent} --project app`,
   };
 }

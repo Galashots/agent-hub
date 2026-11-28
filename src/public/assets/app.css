@@ -2671,3 +2671,105 @@ svg.icon {
 }
 .compare-col-body { font-size: 12.5px; overflow-wrap: anywhere; }
 .compare-pending { color: var(--text-muted); font-style: italic; }
+
+/* Phase 4B: Scoped Participant Tokens in Connect Apps modal */
+.scoped-tokens-section {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.scoped-tokens-title {
+  margin: 0 0 2px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.scoped-token-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.minted-token-box {
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.minted-token-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.minted-token-actions {
+  display: flex;
+  gap: 6px;
+}
+.minted-token-code {
+  display: block;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  word-break: break-all;
+  user-select: all;
+}
+.scoped-token-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.scoped-token-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  font-size: 12px;
+}
+.scoped-token-row.is-revoked { opacity: 0.55; }
+.scoped-token-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.scoped-token-agent {
+  font-weight: 600;
+  font-family: var(--font-mono);
+  color: var(--text);
+}
+.scoped-token-label { color: var(--text-dim); }
+.scoped-token-prefix {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.scoped-token-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.empty-inline {
+  margin: 0;
+  padding: 6px 2px;
+  color: var(--text-muted);
+}

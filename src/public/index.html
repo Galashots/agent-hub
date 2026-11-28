@@ -674,6 +674,32 @@
         </div>
         <pre id="connectSnippetCode" class="snippet-pre"></pre>
       </div>
+
+      <section id="scopedTokensSection" class="scoped-tokens-section" aria-label="Per-agent scoped tokens">
+        <div class="scoped-tokens-head">
+          <div>
+            <h3 class="scoped-tokens-title">Scoped Agent Tokens</h3>
+            <p class="modal-desc tight">Bind an external app to a single handle so it cannot post, claim, or read memory as another agent. Revoke any token without rotating <code>secret.token</code>.</p>
+          </div>
+        </div>
+        <form id="tokenMintForm" class="scoped-token-form">
+          <input id="tokenLabelInput" class="field-input compact flex-1" type="text" maxlength="120" placeholder="Optional label (e.g. Laptop Codex, Work Cursor)" autocomplete="off" />
+          <button type="submit" id="mintTokenBtn" class="btn-primary btn-xs">Generate token for @claude</button>
+        </form>
+        <div id="tokenErr" class="form-error" role="alert"></div>
+        <div id="mintedTokenBox" class="minted-token-box hidden" aria-live="polite">
+          <div class="minted-token-head">
+            <strong id="mintedTokenBanner">Shown once — copy now</strong>
+            <div class="minted-token-actions">
+              <button type="button" id="copyMintedTokenBtn" class="btn-secondary btn-xs">Copy token</button>
+              <button type="button" id="dismissMintedTokenBtn" class="btn-secondary btn-xs">Done</button>
+            </div>
+          </div>
+          <code id="mintedTokenValue" class="minted-token-code"></code>
+          <p class="field-hint">Agent Hub only stores a SHA-256 hash. The config snippet above now includes this token until you close this dialog.</p>
+        </div>
+        <div id="scopedTokenList" class="scoped-token-list"></div>
+      </section>
     </div>
   </dialog>
 

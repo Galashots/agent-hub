@@ -110,7 +110,7 @@ const RESERVED_IDS = new Set(['human', 'system', 'all', 'everyone', 'team', 'use
 const SECRET_PATTERNS = [
   /\bsk-[A-Za-z0-9_-]{16,}/, // OpenAI / Anthropic style
   /\bsk-ant-[A-Za-z0-9_-]{8,}/,
-  /\bahub_[a-f0-9]{24,}/, // Agent Hub tokens
+  /\bahub_(?:ag_)?[a-f0-9]{24,}/, // Agent Hub master & scoped participant tokens
   /\bgh[pousr]_[A-Za-z0-9]{20,}/, // GitHub tokens
   /\bAIza[0-9A-Za-z_-]{30,}/, // Google API keys
   /\bxai-[A-Za-z0-9]{20,}/,
