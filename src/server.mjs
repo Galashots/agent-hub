@@ -427,6 +427,27 @@ export function createHubServer(options = {}) {
     runtime.runner = runner;
   }
 
+  const allowedOriginSet = new Set();
+  const allowedHostPorts = new Set();
+  const allowedHttpsHosts = new Set();
+  for (const rawOrigin of config.allowedOrigins || []) {
+    try {
+      const u = new URL(rawOrigin);
+      allowedOriginSet.add(u.origin);
+      const normPort = u.port || (u.protocol === 'https:' ? '443' : '80');
+      const hostKey = `${u.hostname.toLowerCase()}:${normPort}`;
+      allowedHostPorts.add(hostKey);
+      // Reverse proxies like `tailscale serve` may send `Host: <name>.ts.net` without `:443`
+      if (!u.port) allowedHostPorts.add(u.hostname.toLowerCase());
+      if (u.protocol === 'https:') {
+        allowedHttpsHosts.add(hostKey);
+        if (!u.port) allowedHttpsHosts.add(u.hostname.toLowerCase());
+      }
+    } catch {
+      /* already validated in config */
+    }
+  }
+
   function isLoopbackHost(hostname) {
     return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]' || hostname === '::1';
   }
@@ -439,6 +460,11 @@ export function createHubServer(options = {}) {
       const hostname = parsed.hostname.toLowerCase();
       if (isLoopbackHost(hostname)) return true;
       if (host !== '127.0.0.1' && hostname === host.toLowerCase()) return true;
+      if (parsed.port) {
+        if (allowedHostPorts.has(`${hostname}:${parsed.port}`)) return true;
+      } else if (allowedHostPorts.has(hostname)) {
+        return true;
+      }
       return false;
     } catch {
       return false;
@@ -451,6 +477,7 @@ export function createHubServer(options = {}) {
     try {
       const u = new URL(origin);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+      if (allowedOriginSet.has(u.origin)) return true;
       const hostname = u.hostname.toLowerCase();
       const okHost = isLoopbackHost(hostname) || (host !== '127.0.0.1' && hostname === host.toLowerCase());
       const effectivePort = u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;
@@ -458,6 +485,28 @@ export function createHubServer(options = {}) {
     } catch {
       return false;
     }
+  }
+
+  function isHttpsProxyRequest(req) {
+    const origin = (req.headers.origin || '').trim();
+    if (origin && origin.startsWith('https://') && allowedOriginSet.has(origin)) return true;
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const h = (req.headers.host || '').trim();
+    if (!h) return false;
+    try {
+      const parsed = new URL(`http://${h}`);
+      const hostname = parsed.hostname.toLowerCase();
+      const key = parsed.port ? `${hostname}:${parsed.port}` : hostname;
+      if (allowedHttpsHosts.has(key)) return true;
+      return proto === 'https' && (allowedHostPorts.has(key) || (isLoopbackHost(hostname) && allowedHttpsHosts.size > 0));
+    } catch {
+      return false;
+    }
+  }
+
+  function sessionCookieHeader(req, value, maxAge = 2592000) {
+    const secure = isHttpsProxyRequest(req) ? '; Secure' : '';
+    return `${cookieName}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure}`;
   }
 
   /**
@@ -590,7 +639,7 @@ export function createHubServer(options = {}) {
           res.writeHead(302, {
             ...BASE_SECURITY_HEADERS,
             Location: '/',
-            ...(valid ? { 'Set-Cookie': `${cookieName}=${sessionSecret}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000` } : {}),
+            ...(valid ? { 'Set-Cookie': sessionCookieHeader(req, sessionSecret) } : {}),
             'Cache-Control': 'no-store',
           });
           return res.end();
@@ -633,7 +682,7 @@ export function createHubServer(options = {}) {
           200,
           { ok: true },
           {
-            'Set-Cookie': `${cookieName}=${sessionSecret}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`,
+            'Set-Cookie': sessionCookieHeader(req, sessionSecret),
           },
         );
       }
@@ -644,7 +693,7 @@ export function createHubServer(options = {}) {
           200,
           { ok: true },
           {
-            'Set-Cookie': `${cookieName}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+            'Set-Cookie': sessionCookieHeader(req, '', 0),
           },
         );
       }

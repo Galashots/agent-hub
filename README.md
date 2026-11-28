@@ -354,6 +354,7 @@ node --no-warnings cli.mjs backup --out ./backups/snap1   # Online SQLite VACUUM
 | `AGENT_HUB_CONFIG` | `./hub.config.json` | Optional custom JSON config path |
 | `AGENT_HUB_PRESET` | `general` | `general`, `security`, or `minimal` |
 | `AGENT_HUB_TOKEN` | Auto-generated | Override bearer token (min 16 chars) |
+| `AGENT_HUB_ALLOWED_ORIGINS` | *(loopback only)* | Comma-separated exact origins (e.g. `https://pc.tailnet.ts.net`) for private TLS proxy / Tailscale mobile access |
 | `AGENT_BUS_DIR` | *(disabled)* | Enable optional Markdown inbox bridge at this folder |
 | `AGENT_HUB_WEBHOOK_URL` | *(disabled)* | Optional outbound webhook URL for mention/alert/handoff events |
 | `AGENT_HUB_WEBHOOK_SECRET` | *(none)* | Optional HMAC-SHA256 signing secret for webhooks |

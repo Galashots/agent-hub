@@ -42,6 +42,7 @@
     "test:e2e": "node --no-warnings --test test/e2e.test.mjs",
     "test:runners": "node --no-warnings --test test/runners.test.mjs",
     "test:conformance": "node --no-warnings --test test/conformance.test.mjs",
+    "check:repo": "node scripts/check-repo.mjs",
     "demo:agents": "node --no-warnings scripts/demo-agents.mjs",
     "test:real-claude": "node --no-warnings scripts/test-real-claude.mjs",
     "build:app": "node scripts/build-desktop.mjs"

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -840,6 +841,113 @@ test('Phase 5C: Mobile PWA manifest, Service Worker (/sw.js) security contract, 
     assert.match(swBody, /\/api\//);
     assert.match(swBody, /\/events/);
     assert.match(swBody, /\/mcp/);
+  } finally {
+    await hub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 5E: Opt-in allowedOrigins enables private Tailscale HTTPS proxy with Secure cookies while blocking unlisted origins/wildcards', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-origins-'));
+  const token = 'ahub_origins_test_token_0123456789abcdef0123456789';
+  const hub = createHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir,
+    token,
+    defaultHuman: 'kurt',
+    allowedOrigins: [
+      'https://my-pc.tailnet.ts.net',
+      'http://192.168.1.50:18790',
+      'https://*.evil.example', // wildcard must be ignored
+      'javascript:alert(1)', // non-http must be ignored
+      'https://user:pass@bad.ts.net', // credentials must be ignored
+    ],
+    seed: false,
+    bridgeEnabled: false,
+    runnersEnabled: false,
+  });
+
+  try {
+    const { port } = await hub.listen();
+    assert.deepEqual(hub.config.allowedOrigins, [
+      'https://my-pc.tailnet.ts.net',
+      'http://192.168.1.50:18790',
+    ]);
+
+    const rawReq = (method, reqPath, headers = {}, body = null) =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          { host: '127.0.0.1', port, method, path: reqPath, headers },
+          (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () =>
+              resolve({
+                status: res.statusCode,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString('utf8'),
+              }),
+            );
+          },
+        );
+        req.on('error', reject);
+        if (body) req.write(body);
+        req.end();
+      });
+
+    // 1. Exact allowlisted Tailscale HTTPS proxy host + origin works and issues a Secure HttpOnly SameSite=Strict cookie
+    const loginRes = await rawReq(
+      'POST',
+      '/api/auth/login',
+      {
+        Host: 'my-pc.tailnet.ts.net',
+        Origin: 'https://my-pc.tailnet.ts.net',
+        'X-Forwarded-Proto': 'https',
+        'Content-Type': 'application/json',
+      },
+      JSON.stringify({ token }),
+    );
+    assert.equal(loginRes.status, 200);
+    const setCookie = String((loginRes.headers['set-cookie'] || [])[0] || '');
+    assert.match(setCookie, /HttpOnly/);
+    assert.match(setCookie, /SameSite=Strict/);
+    assert.match(setCookie, /;\s*Secure\b/);
+
+    // 2. Authenticated API call over the same allowlisted Tailscale origin succeeds (both preserved Host and loopback-rewritten Host)
+    const cookiePair = setCookie.split(';')[0];
+    const ovRes = await rawReq('GET', '/api/overview', {
+      Host: 'my-pc.tailnet.ts.net',
+      Origin: 'https://my-pc.tailnet.ts.net',
+      Cookie: cookiePair,
+    });
+    assert.equal(ovRes.status, 200);
+
+    const rewrittenLogin = await rawReq(
+      'POST',
+      '/api/auth/login',
+      {
+        Host: `127.0.0.1:${port}`,
+        Origin: 'https://my-pc.tailnet.ts.net',
+        'X-Forwarded-Proto': 'https',
+        'Content-Type': 'application/json',
+      },
+      JSON.stringify({ token }),
+    );
+    assert.equal(rewrittenLogin.status, 200);
+    assert.match(String((rewrittenLogin.headers['set-cookie'] || [])[0] || ''), /;\s*Secure\b/);
+
+    // 3. Scheme downgrade, wrong port, or unlisted host/origin are strictly rejected with 403
+    assert.equal(
+      (await rawReq('GET', '/health', { Host: 'my-pc.tailnet.ts.net', Origin: 'http://my-pc.tailnet.ts.net' })).status,
+      403,
+    );
+    assert.equal((await rawReq('GET', '/health', { Host: 'evil.tailnet.ts.net' })).status, 403);
+    assert.equal((await rawReq('GET', '/health', { Host: '192.168.1.50:9999' })).status, 403);
+    assert.equal(
+      (await rawReq('GET', '/health', { Host: '192.168.1.50:18790', Origin: 'http://192.168.1.50:18790' })).status,
+      200,
+    );
   } finally {
     await hub.close();
     fs.rmSync(dataDir, { recursive: true, force: true });

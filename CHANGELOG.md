@@ -5,6 +5,8 @@ All notable changes to Agent Hub are documented here.
 ## [Unreleased]
 
 ### Added
+- **Opt-In Private Proxy / Tailscale `allowedOrigins` (`AGENT_HUB_ALLOWED_ORIGINS`, `hub.config.json`)**: Strict exact-origin allowlist (wildcards rejected) enabling private `tailscale serve` HTTPS mobile access while keeping `127.0.0.1` loopback binding, adding `Secure` cookie attributes on HTTPS proxy sessions, and rejecting unlisted `Host`/`Origin` headers with `403`.
+- **Zero-Dependency Repo Integrity Bot & Community Templates (`scripts/check-repo.mjs`, `.github/ISSUE_TEMPLATE/`, `PULL_REQUEST_TEMPLATE.md`)**: Automated CI check verifying local Markdown links/images, README heading anchors, strict-CSP zero inline styles/handlers in HTML shells, and version parity across Node, Desktop, and Mobile manifests.
 - **Native Mobile Companion Builds (`mobile/`, `.github/workflows/mobile.yml`)**: Tauri 2 Mobile wrapper with strict room-URL validation, dark/light Tailscale/LAN connect screen, and GitHub Actions artifacts for installable **Android ARM64 `.apk`** (`Agent-Hub-Android-ARM64`) and unsigned **iOS Simulator `.app`** (`Agent-Hub-iOS-Simulator`) with `SHA256SUMS.txt`.
 - **Zero-Loss Online Backup & Safe Room Upgrader (`cli.mjs backup`, `scripts/upgrade-room.mjs`)**: Online SQLite `VACUUM INTO` snapshot with `PRAGMA integrity_check` + SHA-256 verification (excluding `secret.token` unless `--include-token`), plus a standalone upgrader that verifies migration against a disposable backup copy before syncing runtime files while preserving `data/` and custom scripts.
 
