@@ -38,6 +38,24 @@ const MAX_QUEUE = 10;
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_RUNS = 8;
 const MAX_ACTIVITY = 60;
+const MAX_OUTPUT_BYTES = 32 * 1024;
+const MAX_OUTPUT_CHUNKS = 200;
+const LIVE_OUTPUT_TAIL = 40;
+
+function extractTokenCounts(usage) {
+  if (!usage || typeof usage !== 'object') return { input_tokens: 0, output_tokens: 0 };
+  const inRaw =
+    Number(usage.input_tokens ?? usage.inputTokens ?? usage.prompt_tokens ?? usage.promptTokens ?? 0) +
+    Number(usage.cache_read_input_tokens ?? usage.cachedInputTokens ?? 0) +
+    Number(usage.cache_creation_input_tokens ?? 0);
+  const outRaw =
+    Number(usage.output_tokens ?? usage.outputTokens ?? usage.completion_tokens ?? usage.completionTokens ?? 0) +
+    Number(usage.reasoningOutputTokens ?? 0);
+  return {
+    input_tokens: Number.isFinite(inRaw) && inRaw > 0 ? Math.round(inRaw) : 0,
+    output_tokens: Number.isFinite(outRaw) && outRaw > 0 ? Math.round(outRaw) : 0,
+  };
+}
 
 function hash(obj) {
   return crypto.createHash('sha256').update(JSON.stringify(obj)).digest('hex').slice(0, 16);
@@ -426,6 +444,69 @@ export class RunnerManager {
     return { paused: this.paused, since, total_usd, by_agent };
   }
 
+  usageSummary({ days = 7 } = {}) {
+    const raw = this.store.usageSummary({ days });
+    const periodMap = new Map(raw.agentRows.map((r) => [r.agent_id, r]));
+    const todayMap = new Map(raw.todayRows.map((r) => [r.agent_id, r]));
+    const by_agent = [];
+    for (const st of this.agents.values()) {
+      const id = st.config.id;
+      const p = periodMap.get(id);
+      const t = todayMap.get(id);
+      const cap = st.config.dailyBudgetUsd ?? null;
+      const todayUsd = Number(Number(t?.spent_usd || 0).toFixed(6));
+      by_agent.push({
+        agent_id: id,
+        provider: st.config.provider,
+        model: st.config.model || '',
+        spent_usd: Number(Number(p?.spent_usd || 0).toFixed(6)),
+        runs: Number(p?.runs || 0),
+        input_tokens: Number(p?.input_tokens || 0),
+        output_tokens: Number(p?.output_tokens || 0),
+        today_usd: todayUsd,
+        today_runs: Number(t?.runs || 0),
+        daily_budget_usd: cap,
+        exceeded: cap != null && todayUsd >= cap,
+      });
+      periodMap.delete(id);
+      todayMap.delete(id);
+    }
+    for (const [id, p] of periodMap.entries()) {
+      const t = todayMap.get(id);
+      by_agent.push({
+        agent_id: id,
+        provider: '',
+        model: '',
+        spent_usd: Number(Number(p.spent_usd || 0).toFixed(6)),
+        runs: Number(p.runs || 0),
+        input_tokens: Number(p.input_tokens || 0),
+        output_tokens: Number(p.output_tokens || 0),
+        today_usd: Number(Number(t?.spent_usd || 0).toFixed(6)),
+        today_runs: Number(t?.runs || 0),
+        daily_budget_usd: null,
+        exceeded: false,
+      });
+    }
+    by_agent.sort((a, b) => b.spent_usd - a.spent_usd || b.runs - a.runs || a.agent_id.localeCompare(b.agent_id));
+    const totals = {
+      spent_usd: Number(by_agent.reduce((s, x) => s + x.spent_usd, 0).toFixed(6)),
+      runs: by_agent.reduce((s, x) => s + x.runs, 0),
+      input_tokens: by_agent.reduce((s, x) => s + x.input_tokens, 0),
+      output_tokens: by_agent.reduce((s, x) => s + x.output_tokens, 0),
+      today_usd: Number(by_agent.reduce((s, x) => s + x.today_usd, 0).toFixed(6)),
+      today_runs: by_agent.reduce((s, x) => s + x.today_runs, 0),
+    };
+    return {
+      paused: this.paused,
+      days: raw.days,
+      since: raw.since,
+      today: raw.today,
+      totals,
+      daily: raw.daily,
+      by_agent,
+    };
+  }
+
   decideApproval(approvalId, { decision, message = '', by = '' } = {}) {
     const pending = this.pendingApprovals.get(approvalId);
     const record = this.store.getApproval(approvalId);
@@ -617,6 +698,7 @@ export class RunnerManager {
     session.on('text', ({ delta }) => this.#onText(st, delta));
     session.on('tool', (t) => this.#onTool(st, t));
     session.on('tool_result', (r) => this.#onToolResult(st, r));
+    session.on('output', (o) => this.#onOutput(st, o));
     session.on('diff', (d) => this.#onDiff(st, d));
     session.on('permission', (p) => this.#onPermission(st, p));
     session.on('turn_end', (r) => this.#onTurnEnd(st, r));
@@ -888,6 +970,7 @@ export class RunnerManager {
       text: '',
       activity: [],
       approvals: [],
+      output: { chunks: [], bytes: 0, truncated: false },
       status: 'running',
       started: Date.now(),
       session_id: null,
@@ -909,6 +992,7 @@ export class RunnerManager {
       text: '',
       activity: ctx.activity,
       approvals: ctx.approvals,
+      output_tail: [],
       status: 'running',
       started_at: nowIso(),
     };
@@ -949,6 +1033,45 @@ export class RunnerManager {
     const item = ctx.activity.find((a) => a.id === r.id);
     if (item) item.status = r.ok ? 'ok' : 'error';
     this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
+  }
+
+  #onOutput(st, o) {
+    const ctx = st.current;
+    if (!ctx || !o?.text) return;
+    const raw = redactSecrets(String(o.text));
+    if (!raw) return;
+    const buf = ctx.output;
+    if (buf.truncated || buf.chunks.length >= MAX_OUTPUT_CHUNKS || buf.bytes >= MAX_OUTPUT_BYTES) {
+      buf.truncated = true;
+      return;
+    }
+    const remaining = MAX_OUTPUT_BYTES - buf.bytes;
+    let text = raw.length > 8192 ? raw.slice(0, 8192) : raw;
+    if (Buffer.byteLength(text, 'utf8') > remaining) {
+      text = Buffer.from(text, 'utf8').subarray(0, remaining).toString('utf8');
+      buf.truncated = true;
+    }
+    const chunk = {
+      at: nowIso(),
+      id: String(o.id || ''),
+      tool: String(o.tool || 'tool').slice(0, 60),
+      stream: o.stream === 'stderr' ? 'stderr' : 'stdout',
+      text,
+    };
+    buf.chunks.push(chunk);
+    buf.bytes += Buffer.byteLength(text, 'utf8');
+    if (buf.chunks.length >= MAX_OUTPUT_CHUNKS || buf.bytes >= MAX_OUTPUT_BYTES) buf.truncated = true;
+    const view = this.live.get(ctx.run_id);
+    if (view) {
+      view.output_tail = [...(view.output_tail || []), chunk].slice(-LIVE_OUTPUT_TAIL);
+      view.output_truncated = buf.truncated;
+    }
+    this.#broadcast('run_output', {
+      run_id: ctx.run_id,
+      agent: st.config.id,
+      chunk,
+      truncated: buf.truncated,
+    });
   }
 
   #onDiff(st, d) {
@@ -1113,14 +1236,21 @@ export class RunnerManager {
     } catch (err) {
       st.logs.push({ at: nowIso(), stream: 'post', text: err.message });
     }
+    const tokens = extractTokenCounts(r.usage);
+    const hasOutput = ctx.output && ctx.output.chunks.length > 0;
     this.store.updateRun(ctx.run_id, {
       status,
       reply_seq: posted?.seq ?? null,
       session_id: r.sessionId || ctx.session_id || '',
       cost_usd: r.costUsd || 0,
+      input_tokens: tokens.input_tokens,
+      output_tokens: tokens.output_tokens,
       error: r.ok ? '' : String(r.error || '').slice(0, 2000),
       ended_at: nowIso(),
       ...(finalDiff ? { diff_json: JSON.stringify(finalDiff) } : {}),
+      ...(hasOutput
+        ? { output_json: JSON.stringify({ chunks: ctx.output.chunks, total_bytes: ctx.output.bytes, truncated: ctx.output.truncated }) }
+        : {}),
     });
     if (!finalDiff && c.provider !== 'openai-compat' && c.cwd) {
       // Capture read-only git diff snapshot asynchronously so run_finished never blocks.
@@ -1230,6 +1360,7 @@ export class RunnerManager {
       }
       if (m === 'GET' && p === '/api/runner/agents') return sendJson(res, 200, { agents: this.listAgents(), paused: this.paused }), true;
       if (m === 'GET' && p === '/api/runner/budget') return sendJson(res, 200, this.budgetSummary()), true;
+      if (m === 'GET' && p === '/api/runner/usage') return sendJson(res, 200, this.usageSummary({ days: urlObj.searchParams.get('days') })), true;
       if (m === 'POST' && p === '/api/runner/pause') {
         const body = await readJsonBody(req);
         return sendJson(res, 200, this.pause({ interruptRunning: Boolean(body.interrupt) })), true;
@@ -1262,6 +1393,18 @@ export class RunnerManager {
         const diff = this.store.getRunDiff(runId);
         if (diff === undefined) throw new RunnerHttpError(404, `run '${runId}' not found`);
         return sendJson(res, 200, { run_id: runId, diff }), true;
+      }
+      const outRoute = /^\/api\/runner\/runs\/([A-Za-z0-9_-]+)\/output$/.exec(p);
+      if (outRoute && m === 'GET') {
+        const runId = outRoute[1];
+        const liveRun = [...this.agents.values()].find((st) => st.current?.run_id === runId);
+        if (liveRun?.current?.output) {
+          const b = liveRun.current.output;
+          return sendJson(res, 200, { run_id: runId, output: { chunks: b.chunks, total_bytes: b.bytes, truncated: b.truncated } }), true;
+        }
+        const output = this.store.getRunOutput(runId);
+        if (output === undefined) throw new RunnerHttpError(404, `run '${runId}' not found`);
+        return sendJson(res, 200, { run_id: runId, output }), true;
       }
       const retry = /^\/api\/runner\/runs\/([A-Za-z0-9_-]+)\/retry$/.exec(p);
       if (retry && m === 'POST') {

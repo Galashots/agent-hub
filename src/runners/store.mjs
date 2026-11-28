@@ -91,6 +91,9 @@ export class RunnerStore {
     `);
     this.hub.addColumnIfMissing('runner_runs', 'instance_uid', "TEXT NOT NULL DEFAULT ''");
     this.hub.addColumnIfMissing('runner_runs', 'diff_json', "TEXT NOT NULL DEFAULT ''");
+    this.hub.addColumnIfMissing('runner_runs', 'output_json', "TEXT NOT NULL DEFAULT ''");
+    this.hub.addColumnIfMissing('runner_runs', 'input_tokens', 'INTEGER NOT NULL DEFAULT 0');
+    this.hub.addColumnIfMissing('runner_runs', 'output_tokens', 'INTEGER NOT NULL DEFAULT 0');
     this.hub.addColumnIfMissing('runner_approvals', 'instance_uid', "TEXT NOT NULL DEFAULT ''");
     this.hub.addColumnIfMissing('runner_approvals', 'protected', 'INTEGER NOT NULL DEFAULT 0');
     this.hub.addColumnIfMissing('agent_memory', 'owner_uid', "TEXT NOT NULL DEFAULT ''");
@@ -193,7 +196,7 @@ export class RunnerStore {
   }
 
   updateRun(id, patch) {
-    const allowed = ['reply_seq', 'status', 'session_id', 'cost_usd', 'error', 'ended_at', 'diff_json'];
+    const allowed = ['reply_seq', 'status', 'session_id', 'cost_usd', 'error', 'ended_at', 'diff_json', 'output_json', 'input_tokens', 'output_tokens'];
     const sets = [];
     const vals = [];
     for (const k of allowed) {
@@ -207,7 +210,7 @@ export class RunnerStore {
   }
 
   getRun(id) {
-    return this.db.prepare('SELECT id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, cost_usd, error, started_at, ended_at, CASE WHEN diff_json != \'\' THEN 1 ELSE 0 END AS has_diff FROM runner_runs WHERE id = ?').get(id) || null;
+    return this.db.prepare("SELECT id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, cost_usd, input_tokens, output_tokens, error, started_at, ended_at, CASE WHEN diff_json != '' THEN 1 ELSE 0 END AS has_diff, CASE WHEN output_json != '' THEN 1 ELSE 0 END AS has_output FROM runner_runs WHERE id = ?").get(id) || null;
   }
 
   getRunDiff(id) {
@@ -216,9 +219,15 @@ export class RunnerStore {
     return parse(r.diff_json, null);
   }
 
+  getRunOutput(id) {
+    const r = this.db.prepare('SELECT output_json FROM runner_runs WHERE id = ?').get(id);
+    if (!r) return undefined;
+    return parse(r.output_json, null);
+  }
+
   listRuns({ agent = null, limit = 50 } = {}) {
     const lim = Math.max(1, Math.min(Number(limit) || 50, 200));
-    const cols = "id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, cost_usd, error, started_at, ended_at, CASE WHEN diff_json != '' THEN 1 ELSE 0 END AS has_diff";
+    const cols = "id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, cost_usd, input_tokens, output_tokens, error, started_at, ended_at, CASE WHEN diff_json != '' THEN 1 ELSE 0 END AS has_diff, CASE WHEN output_json != '' THEN 1 ELSE 0 END AS has_output";
     if (agent) return this.db.prepare(`SELECT ${cols} FROM runner_runs WHERE agent_id = ? ORDER BY started_at DESC LIMIT ?`).all(agent, lim);
     return this.db.prepare(`SELECT ${cols} FROM runner_runs ORDER BY started_at DESC LIMIT ?`).all(lim);
   }
@@ -241,6 +250,74 @@ export class RunnerStore {
       .prepare('SELECT COALESCE(SUM(cost_usd), 0) AS spent_usd, COUNT(*) AS runs FROM runner_runs WHERE agent_id = ? AND started_at >= ?')
       .get(agentId, sinceIso);
     return { spent_usd: Number(r?.spent_usd || 0), runs: Number(r?.runs || 0) };
+  }
+
+  usageSummary({ days = 7 } = {}) {
+    const span = Math.max(1, Math.min(Math.floor(Number(days) || 7), 30));
+    const now = new Date();
+    const todayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const sinceMs = todayStart - (span - 1) * 86400_000;
+    const sinceIso = new Date(sinceMs).toISOString();
+    const todayIso = new Date(todayStart).toISOString();
+
+    const dayRows = this.db
+      .prepare(`
+        SELECT substr(started_at, 1, 10) AS date,
+               COALESCE(SUM(cost_usd), 0) AS spent_usd,
+               COUNT(*) AS runs,
+               COALESCE(SUM(input_tokens), 0) AS input_tokens,
+               COALESCE(SUM(output_tokens), 0) AS output_tokens
+        FROM runner_runs
+        WHERE started_at >= ?
+        GROUP BY substr(started_at, 1, 10)
+        ORDER BY date ASC
+      `)
+      .all(sinceIso);
+    const byDate = new Map(dayRows.map((r) => [r.date, r]));
+    const daily = [];
+    for (let i = 0; i < span; i++) {
+      const date = new Date(sinceMs + i * 86400_000).toISOString().slice(0, 10);
+      const r = byDate.get(date);
+      daily.push({
+        date,
+        spent_usd: Number((Number(r?.spent_usd || 0)).toFixed(6)),
+        runs: Number(r?.runs || 0),
+        input_tokens: Number(r?.input_tokens || 0),
+        output_tokens: Number(r?.output_tokens || 0),
+      });
+    }
+
+    const agentRows = this.db
+      .prepare(`
+        SELECT agent_id,
+               COALESCE(SUM(cost_usd), 0) AS spent_usd,
+               COUNT(*) AS runs,
+               COALESCE(SUM(input_tokens), 0) AS input_tokens,
+               COALESCE(SUM(output_tokens), 0) AS output_tokens
+        FROM runner_runs
+        WHERE started_at >= ?
+        GROUP BY agent_id
+      `)
+      .all(sinceIso);
+    const todayRows = this.db
+      .prepare(`
+        SELECT agent_id,
+               COALESCE(SUM(cost_usd), 0) AS spent_usd,
+               COUNT(*) AS runs
+        FROM runner_runs
+        WHERE started_at >= ?
+        GROUP BY agent_id
+      `)
+      .all(todayIso);
+
+    return {
+      days: span,
+      since: sinceIso,
+      today: todayIso.slice(0, 10),
+      daily,
+      agentRows,
+      todayRows,
+    };
   }
 
   // ---------------- Approvals ----------------

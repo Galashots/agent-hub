@@ -1865,3 +1865,81 @@ test('Phase 2D: Global pause/resume kill-switch (owner-only) and per-agent daily
     await cleanup();
   }
 });
+
+// ---------------- Phase 3A: Live terminal output stream & 7-day cost/usage dashboard ----------------
+
+test('Phase 3A: Live terminal output streams via run_output SSE, redacts secrets, persists /runs/:id/output, and /api/runner/usage aggregates tokens and daily spend', async () => {
+  const { url, call, owner, cleanup } = await startHub({ runnerApiAdmin: false });
+  const sse = sseCollector(url);
+  await sse.ready;
+  try {
+    assert.equal((await owner('POST', '/api/runner/agents', {
+      id: 'cxterm',
+      provider: 'codex',
+      approvalMode: 'ask',
+      command: [process.execPath, FAKE_CODEX],
+      hubTools: false,
+      contextMessages: 0,
+    })).status, 201);
+    assert.equal((await owner('POST', '/api/runner/agents', {
+      id: 'clcost',
+      provider: 'claude',
+      command: [process.execPath, FAKE_CLAUDE],
+      dailyBudgetUsd: 0.05,
+      hubTools: false,
+      contextMessages: 0,
+    })).status, 201);
+
+    // 1. Trigger Codex app-server command output streaming with an embedded secret key
+    await owner('POST', '/api/messages', {
+      channel: 'general',
+      sender: 'human',
+      body: '@cxterm STREAM_OUTPUT: hello sk-ant-api03-secretvalue1234567890abcdef world',
+    });
+    const outEv = await sse.waitFor((e) => e.event === 'run_output' && e.data.agent === 'cxterm', 15000, 'run_output SSE');
+    assert.ok(!outEv.data.chunk.text.includes('sk-ant-api03'), 'live terminal SSE must redact secrets');
+    assert.match(outEv.data.chunk.text, /\[redacted/i);
+    const finCx = await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'cxterm', 15000, 'cxterm done');
+
+    // Persisted run output endpoint returns both chunks with secrets redacted
+    const outRes = await call('GET', `/api/runner/runs/${finCx.data.run_id}/output`);
+    assert.equal(outRes.status, 200);
+    assert.equal(outRes.json.output.chunks.length, 2);
+    const joined = outRes.json.output.chunks.map((c) => c.text).join('');
+    assert.match(joined, /line 1: hello/);
+    assert.match(joined, /line 2: done/);
+    assert.ok(!joined.includes('sk-ant-api03'), 'persisted terminal output must never keep secrets');
+
+    // Run list reports has_output=1 and token counts from thread/tokenUsage/updated
+    const cxRuns = (await call('GET', '/api/runner/runs?agent=cxterm')).json.runs;
+    assert.equal(cxRuns[0].has_output, 1);
+    assert.equal(cxRuns[0].input_tokens, 10);
+    assert.equal(cxRuns[0].output_tokens, 5);
+
+    // Unknown run id returns 404 on /output
+    assert.equal((await call('GET', '/api/runner/runs/run_does_not_exist/output')).status, 404);
+
+    // 2. Run Claude agent once so usage summary has spend + cap + tokens across both agents
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@clcost ping' });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'clcost', 15000, 'clcost done');
+
+    const usageRes = await call('GET', '/api/runner/usage?days=7');
+    assert.equal(usageRes.status, 200);
+    const u = usageRes.json;
+    assert.equal(u.days, 7);
+    assert.equal(u.daily.length, 7);
+    assert.ok(u.totals.runs >= 2);
+    assert.ok(u.totals.spent_usd > 0);
+    assert.ok(u.totals.input_tokens >= 10);
+    const cxRow = u.by_agent.find((a) => a.agent_id === 'cxterm');
+    const clRow = u.by_agent.find((a) => a.agent_id === 'clcost');
+    assert.equal(cxRow.input_tokens, 10);
+    assert.equal(cxRow.output_tokens, 5);
+    assert.equal(clRow.daily_budget_usd, 0.05);
+    assert.equal(clRow.exceeded, false);
+    assert.ok(clRow.today_usd > 0);
+  } finally {
+    sse.close();
+    await cleanup();
+  }
+});

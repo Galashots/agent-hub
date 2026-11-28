@@ -168,6 +168,14 @@ function fmtUsd(v) {
   return `$${n.toFixed(n < 0.01 ? 4 : 2)}`;
 }
 
+function fmtTokens(n) {
+  const v = Number(n || 0);
+  if (!(v > 0)) return '';
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
+  return String(Math.round(v));
+}
+
 function fmtDuration(startIso, endIso) {
   const s = Date.parse(startIso || '');
   const e = Date.parse(endIso || '');
@@ -242,6 +250,34 @@ export function renderRunDiff(diff) {
   </div>`;
 }
 
+/** Render a bounded, read-only terminal command output box (live or persisted) with strict CSP. */
+export function renderRunOutput(output, { live = false } = {}) {
+  const chunks = Array.isArray(output?.chunks) ? output.chunks : [];
+  if (!chunks.length) {
+    return `<div class="kitchen-term-box"><span class="mono-meta">No command output captured for this run.</span></div>`;
+  }
+  const fullText = chunks.map((c) => String(c.text || '')).join('');
+  let lastTool = '';
+  const body = chunks
+    .slice(-120)
+    .map((c) => {
+      const tool = String(c.tool || '');
+      const toolTag = tool && tool !== lastTool ? `<span class="term-tool-tag">${escHtml(tool)}</span>` : '';
+      lastTool = tool;
+      const streamCls = c.stream === 'stderr' ? 'term-stream-stderr' : 'term-stream-stdout';
+      return `<div class="term-chunk ${streamCls}">${toolTag}<span class="term-text">${escHtml(String(c.text || ''))}</span></div>`;
+    })
+    .join('');
+  const label = `${live ? 'Live terminal' : 'Command output'} · ${chunks.length} ${chunks.length === 1 ? 'chunk' : 'chunks'}${output.truncated ? ' (truncated)' : ''}`;
+  return `<div class="kitchen-term-box${live ? ' is-live' : ''}">
+    <div class="kitchen-term-head">
+      <span class="mono-meta">${live ? '<span class="term-live-dot" aria-hidden="true"></span>' : ''}${escHtml(label)}</span>
+      <button type="button" class="btn-secondary btn-xs" data-copy-text="${escHtml(fullText.slice(0, 16000))}">Copy</button>
+    </div>
+    <pre class="kitchen-term-code">${body}</pre>
+  </div>`;
+}
+
 /**
  * Render the Agent Kitchen Inspector drawer inside #rightPanel (#kitchenMode).
  * Works cleanly for BOTH managed native-harness chefs and external native-app sessions (Claude/Codex/Antigravity).
@@ -258,6 +294,9 @@ export function renderKitchenInspector({
   defaultHuman = 'human',
   selectedDiffRunId = null,
   selectedDiff = null,
+  selectedOutputRunId = null,
+  selectedOutput = null,
+  usage = null,
 } = {}) {
   if (!agent) {
     return `<div class="empty-state compact"><p>Select an agent to inspect its kitchen and session.</p></div>`;
@@ -294,6 +333,17 @@ export function renderKitchenInspector({
       specs.push(['MCP servers', loaded]);
     }
     if (totalCost >= 0.0001) specs.push(['Recent spend', `${fmtUsd(totalCost)} (${runs.length} runs)`]);
+    const agentUsage = Array.isArray(usage?.by_agent) ? usage.by_agent.find((u) => u.agent_id === agent.id) : null;
+    if (agentUsage) {
+      const capStr = agentUsage.daily_budget_usd != null ? ` / $${Number(agentUsage.daily_budget_usd).toFixed(2)} cap` : '';
+      const todayStr = `${fmtUsd(agentUsage.today_usd) || '$0.00'}${capStr} (${agentUsage.today_runs} today)`;
+      specs.push(['Daily budget', todayStr]);
+      const tokTotal = Number(agentUsage.input_tokens || 0) + Number(agentUsage.output_tokens || 0);
+      if (tokTotal > 0 || agentUsage.runs > 0) {
+        const tokPart = tokTotal > 0 ? ` · ${fmtTokens(tokTotal)} tok` : '';
+        specs.push([`${usage.days || 7}d usage`, `${agentUsage.runs} runs · ${fmtUsd(agentUsage.spent_usd) || '$0.00'}${tokPart}`]);
+      }
+    }
   } else {
     if (agent.model) specs.push(['Model', agent.model]);
     if (agent.role) specs.push(['Role', agent.role]);
@@ -352,6 +402,9 @@ export function renderKitchenInspector({
           ${(liveRun.activity || []).length
             ? `<ul class="kitchen-tool-list">${liveRun.activity.slice(-6).map((a) => `<li class="run-act-${escHtml(a.status)}"><strong>${escHtml(a.name)}</strong> <span>${escHtml(a.summary || '')}</span></li>`).join('')}</ul>`
             : '<p class="mono-meta">Thinking…</p>'}
+          ${(liveRun.output_tail || []).length
+            ? renderRunOutput({ chunks: liveRun.output_tail, truncated: liveRun.output_truncated }, { live: true })
+            : ''}
         </div>
       </section>`
     : '';
@@ -362,7 +415,8 @@ export function renderKitchenInspector({
     const runItems = runs.slice(0, 10).map((r) => {
       const dur = fmtDuration(r.started_at, r.ended_at);
       const cost = fmtUsd(r.cost_usd);
-      const meta = [r.channel ? `#${r.channel}` : '', dur, cost, formatRelativeTime(r.created_at)].filter(Boolean).join(' · ');
+      const toks = fmtTokens(Number(r.input_tokens || 0) + Number(r.output_tokens || 0));
+      const meta = [r.channel ? `#${r.channel}` : '', dur, cost, toks ? `${toks} tok` : '', formatRelativeTime(r.created_at)].filter(Boolean).join(' · ');
       const jump = r.reply_seq
         ? `<button type="button" class="tag-pill clickable" data-jump-seq="${Number(r.reply_seq)}">#${Number(r.reply_seq)}</button>`
         : r.trigger_seq
@@ -371,17 +425,23 @@ export function renderKitchenInspector({
       const diffBtn = r.has_diff
         ? `<button type="button" class="tag-pill clickable${selectedDiffRunId === r.id ? ' active' : ''}" data-view-run-diff="${escHtml(r.id)}">${selectedDiffRunId === r.id ? 'Hide diff' : 'Diff'}</button>`
         : '';
+      const outBtn = r.has_output
+        ? `<button type="button" class="tag-pill clickable${selectedOutputRunId === r.id ? ' active' : ''}" data-view-run-output="${escHtml(r.id)}">${selectedOutputRunId === r.id ? 'Hide output' : 'Output'}</button>`
+        : '';
       const diffHtml = selectedDiffRunId === r.id && selectedDiff ? renderRunDiff(selectedDiff) : '';
+      const outHtml = selectedOutputRunId === r.id && selectedOutput ? renderRunOutput(selectedOutput) : '';
       return `<li class="kitchen-list-item">
         <div class="kitchen-item-main">
           <div class="kitchen-run-top">
             <span class="tag-pill st-${escHtml(r.status === 'done' ? 'active' : r.status === 'error' ? 'blocked' : 'open')}">${escHtml(r.status)}</span>
             ${jump}
             ${diffBtn}
+            ${outBtn}
             <span class="mono-meta">${escHtml(meta)}</span>
           </div>
           ${r.error ? `<div class="kitchen-run-err">${escHtml(r.error.slice(0, 200))}</div>` : ''}
           ${diffHtml}
+          ${outHtml}
         </div>
       </li>`;
     });

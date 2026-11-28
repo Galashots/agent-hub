@@ -114,6 +114,7 @@ export class AcpSession extends EventEmitter {
     this.nextId = 1;
     this.pendingRpc = new Map();
     this.pendingPermissions = new Map();
+    this.toolTitles = new Map();
     this.emittedText = false;
     this.lastEmittedTool = false;
     this.turnText = '';
@@ -160,6 +161,7 @@ export class AcpSession extends EventEmitter {
     this.lastEmittedTool = false;
     this.turnText = '';
     this.turnDiffs = [];
+    this.toolTitles.clear();
 
     try {
       await this.#ensureSession();
@@ -450,8 +452,10 @@ export class AcpSession extends EventEmitter {
     if (kind === 'tool_call') {
       this.lastEmittedTool = true;
       const norm = normalizeAcpToolCall(update);
+      const id = update.toolCallId || update.id || '';
+      if (id) this.toolTitles.set(id, norm.toolName);
       this.emit('tool', {
-        id: update.toolCallId || update.id || '',
+        id,
         name: norm.toolName,
         input: norm.input,
         summary: norm.summary,
@@ -460,17 +464,30 @@ export class AcpSession extends EventEmitter {
     }
     if (kind === 'tool_call_update') {
       const content = Array.isArray(update.content) ? update.content : [];
+      const textBlocks = [];
       for (const block of content) {
         if (block && block.type === 'diff') {
           const patch = formatAcpDiffBlock(block);
           this.turnDiffs.push(patch);
           this.emit('diff', { diff: this.turnDiffs.join('\n'), source: 'acp' });
+        } else if (block) {
+          textBlocks.push(block);
         }
       }
+      const outText = extractTextBlock(textBlocks);
+      const id = update.toolCallId || update.id || '';
+      if (outText) {
+        this.emit('output', {
+          id,
+          tool: this.toolTitles.get(id) || update.title || 'tool',
+          stream: update.status === 'failed' ? 'stderr' : 'stdout',
+          text: outText,
+        });
+      }
       if (update.status === 'completed' || update.status === 'failed') {
-        const text = extractTextBlock(content).slice(0, 300);
+        const text = outText.slice(0, 300);
         this.emit('tool_result', {
-          id: update.toolCallId || update.id || '',
+          id,
           ok: update.status === 'completed',
           summary: text,
         });

@@ -93,7 +93,13 @@ function parseCodex(ev, emit, state) {
         state.wroteText = true;
       } else if (item.type === 'command_execution') {
         if (ev.type === 'item.started') emit('tool', { id: item.id, name: 'shell', summary: String(item.command || '').slice(0, 160) });
-        else emit('tool_result', { id: item.id, ok: item.exit_code === 0 || item.status === 'completed', summary: String(item.aggregated_output || '').slice(0, 300) });
+        else {
+          const ok = item.exit_code === 0 || item.status === 'completed';
+          if (item.aggregated_output) {
+            emit('output', { id: item.id || '', tool: 'shell', stream: ok ? 'stdout' : 'stderr', text: String(item.aggregated_output) });
+          }
+          emit('tool_result', { id: item.id, ok, summary: String(item.aggregated_output || '').slice(0, 300) });
+        }
       } else if (item.type === 'file_change' && ev.type === 'item.completed') {
         const files = (item.changes || []).map((c) => c.path).join(', ');
         emit('tool', { id: item.id, name: 'edit', summary: files.slice(0, 160) });

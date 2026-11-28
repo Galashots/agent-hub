@@ -5,8 +5,8 @@ import { resolveRecipients } from '../src/public/assets/recipients.js';
 import { renderRoomStage, renderMessageHtml, renderRosterList, agentBadges } from '../src/public/assets/views.js';
 import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
 import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
-import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, renderRunDiff, resolveActiveChef } from '../src/public/assets/kitchen.js';
-import { buildBoardModel, renderBoardView } from '../src/public/assets/board.js';
+import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, renderRunDiff, renderRunOutput, resolveActiveChef } from '../src/public/assets/kitchen.js';
+import { buildBoardModel, renderBoardView, renderUsagePanel } from '../src/public/assets/board.js';
 import { formatDesktopNotification, shouldNotifyDesktop } from '../src/public/assets/notifications.js';
 
 const agent = (id, extra = {}) => ({ id, display_name: id, client: '', metadata: {}, ...extra });
@@ -486,4 +486,57 @@ test('structured hub_handoff cards render [SEVERITY · payout], safe source link
     { agents: [agent('neon')], channel: 'general', publicConfig: { defaultHuman: 'kurt' }, messages: [] },
   );
   assert.doesNotMatch(unsafeHtml, /javascript:/);
+});
+
+test('Phase 3A: Kitchen Inspector renders read-only terminal output (live & persisted) and Command Board renders CSP-safe usage meters', () => {
+  const output = {
+    chunks: [
+      { tool: 'exec_command', stream: 'stdout', text: 'PASS 12/12 <ok>\n' },
+      { tool: 'exec_command', stream: 'stderr', text: 'warn: <script>x</script>\n' },
+    ],
+    truncated: true,
+  };
+  const termHtml = renderRunOutput(output, { live: true });
+  assert.match(termHtml, /Live terminal · 2 chunks \(truncated\)/);
+  assert.match(termHtml, /term-stream-stderr/);
+  assert.match(termHtml, /&lt;ok&gt;/);
+  assert.doesNotMatch(termHtml, /<script>/);
+  assert.doesNotMatch(termHtml, /style=/);
+
+  const usage = {
+    days: 7,
+    totals: { spent_usd: 1.45, runs: 14, input_tokens: 45200, output_tokens: 12300, today_usd: 0.85, today_runs: 6 },
+    daily: [
+      { date: '2026-11-22', spent_usd: 0, runs: 0 },
+      { date: '2026-11-28', spent_usd: 0.85, runs: 6 },
+    ],
+    by_agent: [
+      { agent_id: 'cx-1', spent_usd: 1.45, runs: 14, input_tokens: 45200, output_tokens: 12300, today_usd: 0.85, today_runs: 6, daily_budget_usd: 1.0, exceeded: false },
+      { agent_id: 'cl-2', spent_usd: 2.1, runs: 5, input_tokens: 5000, output_tokens: 2000, today_usd: 2.1, today_runs: 5, daily_budget_usd: 2.0, exceeded: true },
+    ],
+  };
+
+  const insp = renderKitchenInspector({
+    agent: managedAgent('cx-1', 'codex'),
+    managed: inst('cx-1', 'codex'),
+    liveRun: { run_id: 'run_live', channel: 'general', status: 'running', started_at: '2026-11-28T05:00:00Z', activity: [], output_tail: output.chunks, output_truncated: false },
+    runs: [{ id: 'run_o1', status: 'done', channel: 'general', reply_seq: 60, has_output: 1, input_tokens: 1500, output_tokens: 500, created_at: '2026-11-28T04:50:00Z' }],
+    selectedOutputRunId: 'run_o1',
+    selectedOutput: output,
+    usage,
+  });
+  assert.match(insp, /Live terminal/);
+  assert.match(insp, /data-view-run-output="run_o1"/);
+  assert.match(insp, /Hide output/);
+  assert.match(insp, /2\.0k tok/);
+  assert.match(insp, /\$0\.85 \/ \$1\.00 cap/);
+  assert.doesNotMatch(insp, /style=/);
+
+  const panel = renderUsagePanel(usage, { paused: false });
+  assert.match(panel, /Cost &amp; Usage \(7d\)/);
+  assert.match(panel, /57\.5k/);
+  assert.match(panel, /class="usage-meter is-warn"/);
+  assert.match(panel, /class="usage-meter is-exceeded"/);
+  assert.match(panel, /Cap hit/);
+  assert.doesNotMatch(panel, /style=/);
 });

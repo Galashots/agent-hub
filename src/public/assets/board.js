@@ -128,7 +128,78 @@ export function buildBoardModel({
   };
 }
 
-export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled = false, paused = false } = {}) {
+function fmtUsdVal(v) {
+  const n = Number(v || 0);
+  if (!(n >= 0.0001)) return '$0.00';
+  return `$${n.toFixed(n < 0.01 ? 4 : 2)}`;
+}
+
+function fmtTokCompact(n) {
+  const v = Number(n || 0);
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
+  return String(Math.round(v));
+}
+
+/**
+ * Render the Cost & Usage Dashboard panel for Command Board (strict CSP: uses native <progress>, zero inline styles).
+ */
+export function renderUsagePanel(usage, { paused = false } = {}) {
+  if (!usage || !usage.totals) return '';
+  const t = usage.totals;
+  const days = Number(usage.days || 7);
+  const agents = (usage.by_agent || []).filter((a) => a.daily_budget_usd != null || a.spent_usd > 0 || a.runs > 0);
+  const maxSpend = Math.max(0.0001, ...agents.map((a) => Number(a.spent_usd || 0)));
+
+  const agentRows = agents.length
+    ? agents
+        .slice(0, 8)
+        .map((a) => {
+          const cap = a.daily_budget_usd != null ? Number(a.daily_budget_usd) : null;
+          const pct = cap != null && cap > 0 ? Math.min(100, Math.round((Number(a.today_usd || 0) / cap) * 100)) : Math.min(100, Math.round((Number(a.spent_usd || 0) / maxSpend) * 100));
+          const meterCls = a.exceeded ? 'is-exceeded' : cap != null && pct >= 80 ? 'is-warn' : '';
+          const totalTok = Number(a.input_tokens || 0) + Number(a.output_tokens || 0);
+          const capText = cap != null ? `${fmtUsdVal(a.today_usd)} / $${cap.toFixed(2)} daily cap` : `${fmtUsdVal(a.spent_usd)} (${days}d)`;
+          return `<div class="usage-agent-row">
+            <div class="usage-agent-head">
+              <button type="button" class="usage-agent-name" data-inspect-agent="${escHtml(a.agent_id)}">@${escHtml(a.agent_id)}</button>
+              ${a.exceeded ? '<span class="tag-pill sev-high">Cap hit</span>' : ''}
+              <span class="mono-meta">${escHtml(capText)}</span>
+            </div>
+            <progress class="usage-meter ${meterCls}" value="${pct}" max="100" aria-label="Spend for @${escHtml(a.agent_id)}"></progress>
+            <div class="usage-agent-meta mono-meta">${a.runs} ${a.runs === 1 ? 'run' : 'runs'}${totalTok > 0 ? ` · ${fmtTokCompact(totalTok)} tokens` : ''}</div>
+          </div>`;
+        })
+        .join('')
+    : '<p class="mono-meta">No managed agent spend recorded in this window yet.</p>';
+
+  const dayPills = (usage.daily || [])
+    .map((d) => {
+      const active = d.runs > 0 || d.spent_usd > 0;
+      return `<div class="usage-day-pill${active ? ' has-activity' : ''}">
+        <span class="usage-day-date">${escHtml(String(d.date || '').slice(5))}</span>
+        <strong class="usage-day-val">${escHtml(fmtUsdVal(d.spent_usd))}</strong>
+        <span class="mono-meta">${d.runs}r</span>
+      </div>`;
+    })
+    .join('');
+
+  return `<section class="board-section board-usage" aria-label="Cost and usage dashboard">
+    <div class="board-section-head">
+      <h3>Cost &amp; Usage (${days}d)</h3>
+      <span class="mono-meta">${paused ? 'Chefs paused · ' : ''}Today ${escHtml(fmtUsdVal(t.today_usd))} (${t.today_runs} runs)</span>
+    </div>
+    <div class="usage-kpis">
+      <div class="usage-kpi"><span class="mono-meta">Today</span><strong>${escHtml(fmtUsdVal(t.today_usd))}</strong><span class="mono-meta">${t.today_runs} runs</span></div>
+      <div class="usage-kpi"><span class="mono-meta">Last ${days} days</span><strong>${escHtml(fmtUsdVal(t.spent_usd))}</strong><span class="mono-meta">${t.runs} runs</span></div>
+      <div class="usage-kpi"><span class="mono-meta">Tokens (${days}d)</span><strong>${escHtml(fmtTokCompact(Number(t.input_tokens || 0) + Number(t.output_tokens || 0)))}</strong><span class="mono-meta">${escHtml(fmtTokCompact(t.input_tokens || 0))} in · ${escHtml(fmtTokCompact(t.output_tokens || 0))} out</span></div>
+    </div>
+    <div class="usage-agents">${agentRows}</div>
+    ${dayPills ? `<div class="usage-days">${dayPills}</div>` : ''}
+  </section>`;
+}
+
+export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled = false, paused = false, usage = null } = {}) {
   const needsCount = model.pendingApprovals.length + model.recovery.length + model.humanMentions.length;
 
   const teamTiles = model.team.length
@@ -309,6 +380,8 @@ export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled 
       </div>
       <div class="board-team-grid">${teamTiles}</div>
     </section>
+
+    ${runnersEnabled && usage ? renderUsagePanel(usage, { paused }) : ''}
 
     <section class="board-columns" aria-label="Coordination board">
       <div class="board-col">

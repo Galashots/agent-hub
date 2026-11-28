@@ -336,6 +336,13 @@ export function attachRunnerSSE(es) {
     }
     notifyRunnerChange();
   });
+  on('run_output', ({ run_id, chunk, truncated }) => {
+    const run = rs.live.get(run_id);
+    if (!run || !chunk) return;
+    run.output_tail = [...(run.output_tail || []), chunk].slice(-120);
+    run.output_truncated = Boolean(truncated);
+    notifyRunnerChange();
+  });
   on('run_status', ({ run_id, status }) => {
     const run = rs.live.get(run_id);
     if (!run) return;

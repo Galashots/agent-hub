@@ -82,6 +82,7 @@ export class CodexAppServerSession extends EventEmitter {
     this.pendingPermissions = new Map(); // requestKey -> { id, kind, params }
     this.activeTurnId = null;
     this.streamedItems = new Set();
+    this.streamedOutputItems = new Set();
     this.itemFiles = new Map(); // itemId -> changes[]
     this.lastTurnDiff = '';
     this.lastUsage = null;
@@ -132,6 +133,7 @@ export class CodexAppServerSession extends EventEmitter {
     this.busy = true;
     this.activeTurnId = null;
     this.streamedItems.clear();
+    this.streamedOutputItems.clear();
     this.itemFiles.clear();
     this.lastTurnDiff = '';
     this.lastUsage = null;
@@ -464,6 +466,19 @@ export class CodexAppServerSession extends EventEmitter {
         if (params.itemId) this.streamedItems.add(params.itemId);
         if (params.delta) this.#emitText(params.delta);
         return;
+      case 'item/commandExecution/outputDelta': {
+        const text = String(params.delta || '');
+        if (text) {
+          if (params.itemId) this.streamedOutputItems.add(params.itemId);
+          this.emit('output', {
+            id: params.itemId || '',
+            tool: 'exec_command',
+            stream: 'stdout',
+            text,
+          });
+        }
+        return;
+      }
       case 'item/started': {
         const item = params.item || {};
         if (item.type === 'commandExecution') {
@@ -509,9 +524,18 @@ export class CodexAppServerSession extends EventEmitter {
         if (item.type === 'agentMessage') {
           if (!this.streamedItems.has(item.id) && item.text) this.#emitText(item.text);
         } else if (item.type === 'commandExecution') {
+          const ok = item.exitCode === 0 || item.status === 'completed';
+          if (item.aggregatedOutput && !this.streamedOutputItems.has(item.id)) {
+            this.emit('output', {
+              id: item.id || '',
+              tool: 'exec_command',
+              stream: ok ? 'stdout' : 'stderr',
+              text: String(item.aggregatedOutput),
+            });
+          }
           this.emit('tool_result', {
             id: item.id,
-            ok: item.exitCode === 0 || item.status === 'completed',
+            ok,
             summary: String(item.aggregatedOutput || '').slice(0, 300),
           });
         } else if (item.type === 'fileChange') {

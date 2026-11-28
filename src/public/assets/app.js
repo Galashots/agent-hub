@@ -629,6 +629,9 @@ function renderKitchenInspectorUI() {
     defaultHuman: state.publicConfig.defaultHuman || 'human',
     selectedDiffRunId: state.inspectedData.diffRunId || null,
     selectedDiff: state.inspectedData.diff || null,
+    selectedOutputRunId: state.inspectedData.outputRunId || null,
+    selectedOutput: state.inspectedData.output || null,
+    usage: state.inspectedData.usage || state.boardUsage || null,
   });
 }
 
@@ -658,6 +661,9 @@ async function openKitchenInspector(agentId) {
         .catch(() => {}),
       api(`/api/runner/agents/${encodeURIComponent(agentId)}/memory`)
         .then((d) => { if (state.inspectedAgentId === agentId) state.inspectedData.memory = d.memory || []; })
+        .catch(() => {}),
+      api('/api/runner/usage?days=7')
+        .then((d) => { if (state.inspectedAgentId === agentId) state.inspectedData.usage = d; })
         .catch(() => {}),
     );
   }
@@ -700,19 +706,23 @@ function renderBoard() {
     defaultHuman: state.publicConfig.defaultHuman || 'human',
     runnersEnabled: snap.enabled,
     paused: snap.paused,
+    usage: state.boardUsage || null,
   });
 }
 
 async function loadBoardData() {
   try {
-    const [claimsRes, msgsRes, findingsRes] = await Promise.all([
+    const snap = runnerSnapshot();
+    const [claimsRes, msgsRes, findingsRes, usageRes] = await Promise.all([
       api('/api/claims?status=all'),
       api('/api/messages?limit=60&mark_read=false'),
       api('/api/findings?limit=20'),
+      snap.enabled ? api('/api/runner/usage?days=7').catch(() => null) : Promise.resolve(null),
     ]);
     state.boardClaims = claimsRes.claims || [];
     state.boardMessages = msgsRes.messages || [];
     state.boardFindings = findingsRes.findings || [];
+    if (usageRes) state.boardUsage = usageRes;
   } catch {
     /* keep existing snapshot */
   }
@@ -2117,7 +2127,7 @@ function bindEvents() {
   // Agent Kitchen Inspector Drawer interactions
   $('kitchenBody').addEventListener('click', async (e) => {
     const copyBtn = e.target.closest('[data-copy-text]');
-    if (copyBtn) return copyToClipboard(copyBtn.dataset.copyText, 'Copied path');
+    if (copyBtn) return copyToClipboard(copyBtn.dataset.copyText, 'Copied');
     const mentionBtn = e.target.closest('[data-insert-mention]');
     if (mentionBtn) {
       switchView('chat');
@@ -2165,6 +2175,25 @@ function bindEvents() {
         const res = await api(`/api/runner/runs/${encodeURIComponent(runId)}/diff`);
         state.inspectedData.diffRunId = runId;
         state.inspectedData.diff = res.diff || { files: [], added: 0, deleted: 0, patch: '' };
+        renderKitchenInspectorUI();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const outBtn = e.target.closest('[data-view-run-output]');
+    if (outBtn) {
+      const runId = outBtn.dataset.viewRunOutput;
+      if (state.inspectedData.outputRunId === runId) {
+        state.inspectedData.outputRunId = null;
+        state.inspectedData.output = null;
+        renderKitchenInspectorUI();
+        return;
+      }
+      try {
+        const res = await api(`/api/runner/runs/${encodeURIComponent(runId)}/output`);
+        state.inspectedData.outputRunId = runId;
+        state.inspectedData.output = res.output || { chunks: [], truncated: false };
         renderKitchenInspectorUI();
       } catch (err) {
         showToast(err.message, 'error');

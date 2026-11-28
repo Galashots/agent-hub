@@ -155,6 +155,18 @@ if (argv[0] === 'app-server') {
 
       const needCmd = /NEED_APPROVAL:\s*(.+)/i.exec(inputText);
       const editFile = /EDIT_FILE:\s*(\S+)/i.exec(inputText);
+      const streamOut = /STREAM_OUTPUT:\s*(.+)/i.exec(inputText);
+
+      if (streamOut) {
+        const payload = streamOut[1].trim();
+        const itemId = `cmd_${turnId}`;
+        out({ method: 'item/started', params: { threadId, turnId, startedAtMs: Date.now(), item: { id: itemId, type: 'commandExecution', command: 'echo test', cwd: process.cwd(), status: 'inProgress' } } });
+        out({ method: 'item/commandExecution/outputDelta', params: { threadId, turnId, itemId, delta: `line 1: ${payload}\n` } });
+        out({ method: 'item/commandExecution/outputDelta', params: { threadId, turnId, itemId, delta: 'line 2: done\n' } });
+        out({ method: 'item/completed', params: { threadId, turnId, completedAtMs: Date.now(), item: { id: itemId, type: 'commandExecution', command: 'echo test', exitCode: 0, status: 'completed', aggregatedOutput: `line 1: ${payload}\nline 2: done\n` } } });
+        finish('completed', `Streamed command output for ${itemId}`);
+        return;
+      }
 
       if (needCmd) {
         const command = needCmd[1].trim();

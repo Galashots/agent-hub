@@ -104,6 +104,7 @@ export class ClaudeSession extends EventEmitter {
     this.busy = false;
     this.exited = false;
     this.pendingPermissions = new Map();
+    this.toolNames = new Map();
     this.textSeenForMessage = new Set();
     this.currentMessageId = null;
     this.emittedText = false;
@@ -275,6 +276,7 @@ export class ClaudeSession extends EventEmitter {
             this.#emitText(block.text);
           } else if (block.type === 'tool_use') {
             this.lastEmittedTool = true;
+            if (block.id && block.name) this.toolNames.set(block.id, block.name);
             this.emit('tool', { id: block.id, name: block.name, input: block.input, summary: summarizeToolInput(block.name, block.input) });
           }
         }
@@ -286,6 +288,14 @@ export class ClaudeSession extends EventEmitter {
             const content = Array.isArray(block.content)
               ? block.content.filter((c) => c.type === 'text').map((c) => c.text).join('\n')
               : String(block.content ?? '');
+            if (content) {
+              this.emit('output', {
+                id: block.tool_use_id || '',
+                tool: this.toolNames.get(block.tool_use_id) || 'tool',
+                stream: block.is_error ? 'stderr' : 'stdout',
+                text: content,
+              });
+            }
             this.emit('tool_result', { id: block.tool_use_id, ok: !block.is_error, summary: content.slice(0, 300) });
           }
         }
@@ -317,6 +327,7 @@ export class ClaudeSession extends EventEmitter {
         this.busy = false;
         this.sessionId = ev.session_id || this.sessionId;
         this.textSeenForMessage.clear();
+        this.toolNames.clear();
         this.emit('turn_end', {
           ok: !ev.is_error,
           resultText: typeof ev.result === 'string' ? ev.result : '',
