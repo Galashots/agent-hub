@@ -14,11 +14,21 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const errors = [];
 
+function stripAngleBrackets(text) {
+  let out = '';
+  let depth = 0;
+  for (const ch of text) {
+    if (ch === '<') depth += 1;
+    else if (ch === '>' && depth > 0) depth -= 1;
+    else if (depth === 0) out += ch;
+  }
+  return out;
+}
+
 function githubSlug(heading) {
-  return heading
+  return stripAngleBrackets(heading)
     .trim()
     .toLowerCase()
-    .replace(/<[^>]+>/g, '')
     .replace(/[^\p{L}\p{N}\s-]/gu, '')
     .replace(/\s/g, '-');
 }
