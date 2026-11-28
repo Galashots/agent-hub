@@ -1,0 +1,116 @@
+name: Mobile builds (Android & iOS)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: Android APK (arm64)
+    runs-on: ubuntu-latest
+    env:
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Rust Android ARM64 target
+        run: rustup target add aarch64-linux-android
+      - name: Resolve Android SDK & NDK paths
+        shell: bash
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
+            echo "ANDROID_HOME not found on runner"
+            exit 1
+          fi
+          NDK_DIR="$(ls -1d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            echo "Android NDK not found under $SDK/ndk"
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Resolved NDK_HOME=$NDK_DIR"
+      - name: Prepare mobile artwork
+        run: node scripts/prepare-mobile.mjs
+      - name: Initialize Tauri Android wrapper
+        working-directory: mobile
+        run: npx --yes @tauri-apps/cli@2.12.6 android init --ci
+      - name: Build installable Android ARM64 APK
+        working-directory: mobile
+        run: npx --yes @tauri-apps/cli@2.12.6 android build --ci --apk --target aarch64 --debug
+      - name: Collect APK and generate SHA-256 checksum
+        shell: bash
+        run: |
+          mkdir -p mobile-dist/android
+          find mobile/gen/android/app/build/outputs/apk -type f -name '*.apk' -exec cp -v {} mobile-dist/android/ \;
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const crypto = require('node:crypto');
+            const dir = path.resolve('mobile-dist/android');
+            const lines = fs.readdirSync(dir)
+              .filter((f) => f.endsWith('.apk'))
+              .sort()
+              .map((f) => crypto.createHash('sha256').update(fs.readFileSync(path.join(dir, f))).digest('hex') + '  ' + f);
+            if (!lines.length) throw new Error('No APK built');
+            fs.writeFileSync(path.join(dir, 'SHA256SUMS.txt'), lines.join('\n') + '\n');
+          "
+          cat mobile-dist/android/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Agent-Hub-Android-ARM64
+          path: mobile-dist/android/*
+          if-no-files-found: error
+
+  ios-simulator:
+    name: iOS Simulator App (unsigned)
+    runs-on: macos-latest
+    env:
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Install Rust iOS Simulator target
+        run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - name: Prepare mobile artwork
+        run: node scripts/prepare-mobile.mjs
+      - name: Initialize Tauri iOS wrapper
+        working-directory: mobile
+        run: npx --yes @tauri-apps/cli@2.12.6 ios init --ci
+      - name: Build unsigned iOS Simulator bundle
+        working-directory: mobile
+        run: |
+          npx --yes @tauri-apps/cli@2.12.6 ios build --ci --target aarch64-apple-ios-sim --debug
+      - name: Package iOS Simulator zip and SHA-256 checksum
+        shell: bash
+        run: |
+          mkdir -p mobile-dist/ios
+          APP_PATH="$(find mobile/gen/apple/build -maxdepth 4 -type d -name '*.app' | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "No .app bundle produced"
+            find mobile/gen/apple/build -maxdepth 4 || true
+            exit 1
+          fi
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" mobile-dist/ios/Agent-Hub-iOS-Simulator.app.zip
+          shasum -a 256 mobile-dist/ios/Agent-Hub-iOS-Simulator.app.zip | sed 's|mobile-dist/ios/||' > mobile-dist/ios/SHA256SUMS.txt
+          cat mobile-dist/ios/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Agent-Hub-iOS-Simulator
+          path: mobile-dist/ios/*
+          if-no-files-found: error

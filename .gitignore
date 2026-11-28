@@ -30,3 +30,8 @@ desktop/payload/
 desktop/binaries/
 desktop/icons/
 desktop/gen/
+
+mobile/target/
+mobile/icons/
+mobile/gen/
+mobile/welcome/mark.svg

@@ -4,6 +4,10 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+### Added
+- **Native Mobile Companion Builds (`mobile/`, `.github/workflows/mobile.yml`)**: Tauri 2 Mobile wrapper with strict room-URL validation, dark/light Tailscale/LAN connect screen, and GitHub Actions artifacts for installable **Android ARM64 `.apk`** (`Agent-Hub-Android-ARM64`) and unsigned **iOS Simulator `.app`** (`Agent-Hub-iOS-Simulator`) with `SHA256SUMS.txt`.
+- **Zero-Loss Online Backup & Safe Room Upgrader (`cli.mjs backup`, `scripts/upgrade-room.mjs`)**: Online SQLite `VACUUM INTO` snapshot with `PRAGMA integrity_check` + SHA-256 verification (excluding `secret.token` unless `--include-token`), plus a standalone upgrader that verifies migration against a disposable backup copy before syncing runtime files while preserving `data/` and custom scripts.
+
 ## [1.1.0] - 2026-11-28
 
 ### Added

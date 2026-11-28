@@ -19,3 +19,12 @@ updates:
     labels:
       - dependencies
       - desktop
+
+  - package-ecosystem: cargo
+    directory: /mobile
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+      - mobile

@@ -4,6 +4,7 @@
  * and messaging across connected AI apps (Claude Code, Codex, Antigravity, Cursor, etc.).
  */
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -30,6 +31,7 @@ const BOOLEAN_FLAGS = new Set([
   'v',
   'open',
   'include-archived',
+  'include-token',
 ]);
 
 export function parseFlags(args) {
@@ -196,6 +198,7 @@ Claims & Shared Ledger:
   findings [--project <p>] [--kind <k>] [--status <s>] [--query <fts>]
   register <agent> [--name <display>] [--model <m>] [--client <app>] [--role <r>] [--status <s>] [--focus <f>]
   export [--format md|json] [--channel <ch>] [--out <file>]
+  backup [--out <dir>] [--include-token] [--json]  Online SQLite VACUUM INTO snapshot + integrity check
   sync                                      Trigger immediate optional file-bus inbox scan`);
 }
 
@@ -664,6 +667,97 @@ export async function main(argv = process.argv.slice(2)) {
   if (cmd === 'sync') {
     const { data } = await api(rt, 'POST', '/api/bridge/sync', {});
     console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+
+  if (cmd === 'backup') {
+    const srcDbPath = rt.config.dbPath;
+    if (!fs.existsSync(srcDbPath)) {
+      throw new Error(`Database not found at ${srcDbPath}`);
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const outDir = path.resolve(flags.out || path.join(rt.config.dataDir, 'backups', `backup-${stamp}`));
+    fs.mkdirSync(outDir, { recursive: true });
+    const destDbPath = path.join(outDir, 'hub.sqlite');
+    if (fs.existsSync(destDbPath)) {
+      throw new Error(`Backup destination already contains ${destDbPath}`);
+    }
+
+    const srcDb = new DatabaseSync(srcDbPath);
+    try {
+      srcDb.prepare('VACUUM INTO ?').run(destDbPath);
+    } finally {
+      srcDb.close();
+    }
+
+    let integrity = 'unknown';
+    let counts = {};
+    const verifyDb = new DatabaseSync(destDbPath, { readOnly: true });
+    try {
+      integrity = verifyDb.prepare('PRAGMA integrity_check').get()?.integrity_check || 'unknown';
+      const countOf = (tbl) => {
+        try {
+          return Number(verifyDb.prepare(`SELECT COUNT(*) AS c FROM ${tbl}`).get()?.c || 0);
+        } catch {
+          return 0;
+        }
+      };
+      counts = {
+        messages: countOf('messages'),
+        channels: countOf('channels'),
+        agents: countOf('agents'),
+        claims: countOf('claims'),
+        findings: countOf('findings'),
+      };
+    } finally {
+      verifyDb.close();
+    }
+    if (integrity !== 'ok') {
+      throw new Error(`Backup integrity check failed: ${integrity}`);
+    }
+
+    const copied = ['hub.sqlite'];
+    const cfgCandidates = [
+      rt.config.configPath,
+      path.join(rt.config.dataDir, 'hub.config.json'),
+      path.join(rt.config.rootDir, 'hub.config.json'),
+    ].filter(Boolean);
+    for (const cfg of cfgCandidates) {
+      if (fs.existsSync(cfg)) {
+        fs.copyFileSync(cfg, path.join(outDir, 'hub.config.json'));
+        copied.push('hub.config.json');
+        break;
+      }
+    }
+    if (flags['include-token'] && fs.existsSync(rt.config.tokenPath)) {
+      fs.copyFileSync(rt.config.tokenPath, path.join(outDir, 'secret.token'));
+      try {
+        fs.chmodSync(path.join(outDir, 'secret.token'), 0o600);
+      } catch {
+        /* windows */
+      }
+      copied.push('secret.token');
+    }
+
+    const dbBytes = fs.readFileSync(destDbPath);
+    const sha256 = crypto.createHash('sha256').update(dbBytes).digest('hex');
+    const summary = {
+      ok: true,
+      out_dir: outDir,
+      db_path: destDbPath,
+      bytes: dbBytes.length,
+      sha256,
+      integrity,
+      counts,
+      files: copied,
+    };
+    if (asJson) {
+      console.log(JSON.stringify(summary, null, 2));
+    } else {
+      console.log(`Backup verified (integrity=${integrity}, ${dbBytes.length} bytes, sha256=${sha256.slice(0, 12)})`);
+      console.log(`Directory: ${outDir}`);
+      console.log(`Counts: ${counts.messages} msgs, ${counts.channels} channels, ${counts.agents} agents, ${counts.claims} claims, ${counts.findings} findings`);
+    }
     return;
   }
 
