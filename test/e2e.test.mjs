@@ -792,3 +792,56 @@ test('Phase 4B: Per-participant scoped MCP/API tokens bind identity, prevent spo
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('Phase 5C: Mobile PWA manifest, Service Worker (/sw.js) security contract, and strict CSP headers', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-pwa-'));
+  const token = 'ahub_pwa_test_token_0123456789abcdef0123456789abcdef';
+  const hub = createHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir,
+    token,
+    defaultHuman: 'kurt',
+    seed: false,
+    bridgeEnabled: false,
+    runnersEnabled: false,
+  });
+
+  try {
+    const { url } = await hub.listen();
+
+    // 1. Root HTML exposes strict CSP including manifest-src and worker-src
+    const rootRes = await fetch(`${url}/`);
+    assert.equal(rootRes.status, 200);
+    const csp = rootRes.headers.get('content-security-policy') || '';
+    assert.match(csp, /manifest-src 'self'/);
+    assert.match(csp, /worker-src 'self'/);
+    assert.doesNotMatch(csp, /unsafe-inline/);
+
+    // 2. Web App Manifest serves with application/manifest+json and standalone metadata
+    const manRes = await fetch(`${url}/manifest.webmanifest`);
+    assert.equal(manRes.status, 200);
+    assert.match(manRes.headers.get('content-type') || '', /application\/manifest\+json/);
+    const manifest = await manRes.json();
+    assert.equal(manifest.display, 'standalone');
+    assert.equal(manifest.start_url, '/');
+    assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 2);
+    for (const ic of manifest.icons) {
+      const icRes = await fetch(`${url}${ic.src}`);
+      assert.equal(icRes.status, 200, `manifest icon ${ic.src} must exist`);
+    }
+
+    // 3. Service worker serves with Service-Worker-Allowed: / and excludes dynamic endpoints
+    const swRes = await fetch(`${url}/sw.js`);
+    assert.equal(swRes.status, 200);
+    assert.match(swRes.headers.get('content-type') || '', /javascript/);
+    assert.equal(swRes.headers.get('service-worker-allowed'), '/');
+    const swBody = await swRes.text();
+    assert.match(swBody, /\/api\//);
+    assert.match(swBody, /\/events/);
+    assert.match(swBody, /\/mcp/);
+  } finally {
+    await hub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

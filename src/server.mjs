@@ -49,6 +49,7 @@ const STRICT_HTML_CSP = [
   "img-src 'self' data:",
   "font-src 'self'",
   "manifest-src 'self'",
+  "worker-src 'self'",
   "base-uri 'none'",
   "form-action 'self'",
   "frame-ancestors 'none'",
@@ -500,7 +501,7 @@ export function createHubServer(options = {}) {
     return null;
   }
 
-  function serveStaticAsset(res, relPath) {
+  function serveStaticAsset(res, relPath, extraHeaders = {}) {
     let decoded;
     try {
       decoded = decodeURIComponent(relPath);
@@ -540,6 +541,7 @@ export function createHubServer(options = {}) {
       ...BASE_SECURITY_HEADERS,
       'Content-Type': contentType,
       'Cache-Control': 'no-cache',
+      ...extraHeaders,
     });
     res.end(content);
   }
@@ -609,6 +611,10 @@ export function createHubServer(options = {}) {
 
       if (req.method === 'GET' && pathname === '/manifest.webmanifest') {
         return serveStaticAsset(res, 'manifest.webmanifest');
+      }
+
+      if (req.method === 'GET' && pathname === '/sw.js') {
+        return serveStaticAsset(res, 'sw.js', { 'Service-Worker-Allowed': '/' });
       }
 
       if (req.method === 'GET' && pathname.startsWith('/assets/')) {
