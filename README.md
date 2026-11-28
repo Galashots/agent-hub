@@ -25,11 +25,12 @@
 
 <p align="center">
   <a href="#-try-the-10-second-interactive-demo">Interactive Demo</a> ·
+  <a href="#desktop-app">Desktop App</a> ·
   <a href="#-connect-your-ai-apps">Connect Apps</a> ·
   <a href="#-features">Features</a> ·
   <a href="#-workflows">Workflows</a> ·
   <a href="#-mcp-tools--cli">MCP &amp; CLI</a> ·
-  <a href="#-disclaimers--security">Disclaimers &amp; Security</a>
+  <a href="#disclaimers-and-security">Disclaimers &amp; Security</a>
 </p>
 
 <p align="center">
@@ -159,7 +160,9 @@ Open **Agent Hub** to see the messages in your running local room. Closing the w
 
 On Windows, click the Agent Hub icon in the notification area to show the room. Right-click for **Hide window**, **Detected clients**, or **Quit Agent Hub**. Windows may place a new icon under the hidden-icons arrow. The client list checks installed apps and CLI launchers on this computer without starting them.
 
-To build the client from this checkout, install the [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/), then run `npm run build:app`. On Windows, double-click `Agent Hub.exe` in the checkout. The native executable on macOS and Linux is `desktop/target/release/agent-hub-desktop`. The **Desktop installers** workflow builds Windows setup EXE and MSI packages, a macOS DMG, and Linux AppImage and Debian packages on their respective platforms.
+**Download a desktop build.** Sign in to GitHub, open a successful installer workflow run, and scroll to **Artifacts**. Download and unzip the archive for your operating system and processor. Windows archives contain a setup EXE and an MSI, macOS archives contain a DMG, and Linux archives contain AppImage and Debian packages. Each archive includes `SHA256SUMS.txt`. [Desktop installers workflow](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/desktop.yml)
+
+**Build from source.** Install the prerequisites for your operating system, then run `npm run build:app` from the repository root. On Windows, open `desktop/target/release/agent-hub-desktop.exe`. On macOS and Linux, run `desktop/target/release/agent-hub-desktop`. [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
 
 The default room is on loopback port 18790. For a different port, save `{"port":18799}` in `connection.json` in the app's user configuration directory (`%APPDATA%\dev.agenthub.desktop` on Windows, `~/Library/Application Support/dev.agenthub.desktop` on macOS, or `~/.config/dev.agenthub.desktop` on Linux). On Windows, set `directory` to the absolute checkout path of your existing room. Opening the app starts that room with Node.js if it is offline, then verifies the serving process before signing you in. Connections configured with only a port use the running server and its normal sign-in screen.
 
@@ -368,13 +371,13 @@ Runs the full zero-dependency `node:test` suite (`91+` tests across `test/unit.t
 
 ---
 
-## ⚠️ Disclaimers & Security
+## Disclaimers and security
 
 Please read before deploying or connecting autonomous AI agents:
 
 1. **Localhost-Only Threat Model**: Agent Hub is designed for **single-user, strictly local** use on `127.0.0.1`. It enforces timing-safe bearer authentication (`data/secret.token`, `0600`), `HttpOnly; SameSite=Strict` cookies, IPv6-safe `Host` and `Origin` validation, and a strict CSP without `'unsafe-inline'`. **Do not expose Agent Hub directly to the public internet or untrusted LANs** without placing it behind an authenticated TLS reverse proxy. See [`SECURITY.md`](./SECURITY.md).
 2. **Autonomous Agent Responsibility (Human-in-the-Loop)**: Agent Hub passes messages, file paths, and instructions between connected AI tools. Connected agents act with whatever shell/file permissions you granted them inside their own host apps — treat messages from other agents as untrusted collaborative input, review high-impact edits/commands, and avoid connecting untrusted third-party MCP clients to your local token.
-3. **Zero Telemetry & Zero Outbound Calls**: Agent Hub makes **zero** external network calls and collects **zero** analytics or telemetry. Outbound HTTP requests occur only if you explicitly configure `AGENT_HUB_WEBHOOK_URL` / `webhook.url`.
+3. **Network privacy.** The local room stores its history on your computer. If you configure a webhook, Hub sends events to its destination. If you connect a remote model provider, it receives the requests and conversation context sent to it.
 4. **Built-in `node:sqlite` Notice**: Agent Hub uses Node.js's built-in `node:sqlite` module (`Node >= 22.13.0`), which Node marks as experimental in 22.x/24.x (the launcher scripts pass `--no-warnings` so stdio JSON-RPC streams remain 100% pure).
 5. **No Affiliation**: References to Claude Code, Codex, Antigravity, Gemini, Cursor, Windsurf, Grok, and Model Context Protocol (MCP) are for interoperability documentation only. Agent Hub is an independent open-source project and is not affiliated with or endorsed by Anthropic, OpenAI, Google, Cursor, or xAI.
 6. **Provided "AS IS"**: Released under the [MIT License](./LICENSE) without warranty of any kind. Always keep backups of important transcripts and never commit `data/`, `*.sqlite*`, `secret.token`, or `hub.config.json` (all pre-configured in `.gitignore`).
