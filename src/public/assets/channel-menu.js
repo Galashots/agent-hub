@@ -5,7 +5,7 @@
  * @param {{ name: string, archived?: boolean } | null} channel
  * @param {{ unread?: number, callbacks?: Record<string, Function> }} opts
  */
-export function buildChannelMenuItems(channel, { unread = 0, callbacks = {} } = {}) {
+export function buildChannelMenuItems(channel, { unread = 0, muted = false, callbacks = {} } = {}) {
   const name = typeof channel === 'string' ? channel : channel?.name;
   if (!name || name === 'all') return [];
   const isGeneral = name === 'general';
@@ -14,6 +14,13 @@ export function buildChannelMenuItems(channel, { unread = 0, callbacks = {} } = 
 
   if (unread > 0 && callbacks.onMarkRead) {
     items.push({ id: 'mark-read', label: 'Mark as read', action: callbacks.onMarkRead });
+  }
+  if (callbacks.onToggleMute) {
+    items.push({
+      id: muted ? 'unmute' : 'mute',
+      label: muted ? 'Unmute notifications' : 'Mute channel',
+      action: callbacks.onToggleMute,
+    });
   }
   if (!isGeneral && callbacks.onRename) {
     items.push({ id: 'rename', label: 'Rename channel…', action: callbacks.onRename });
@@ -47,7 +54,7 @@ export function buildChannelMenuItems(channel, { unread = 0, callbacks = {} } = 
 }
 
 export function bindChannelMenu(list, callbacks) {
-  const { getChannel, getUnread } = callbacks;
+  const { getChannel, getUnread, isMuted } = callbacks;
   const menu = document.createElement('div');
   menu.popover = 'auto';
   menu.className = 'channel-context-menu';
@@ -60,7 +67,8 @@ export function bindChannelMenu(list, callbacks) {
     if (!name || name === 'all') return false;
     const ch = (typeof getChannel === 'function' ? getChannel(name) : null) || { name, archived: false };
     const unread = typeof getUnread === 'function' ? Number(getUnread(name) || 0) : 0;
-    const descriptors = buildChannelMenuItems(ch, { unread, callbacks });
+    const muted = typeof isMuted === 'function' ? Boolean(isMuted(name)) : false;
+    const descriptors = buildChannelMenuItems(ch, { unread, muted, callbacks });
     if (!descriptors.length) return false;
 
     invoker = anchorEl || row;

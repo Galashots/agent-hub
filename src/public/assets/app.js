@@ -39,13 +39,19 @@ import {
 import { describeParticipant, renderNotifyBar, resolveRecipients } from './recipients.js';
 import {
   computeTextareaRows,
+  countUnmutedUnread,
+  findFirstUnreadSeq,
   findLastEditableSeq,
   formatWindowTitle,
   isEditableTarget,
   loadDrafts,
+  loadLastRead,
+  loadMutedChannels,
   messageMentionsActor,
   parseSeqJumpQuery,
   saveChannelDraft,
+  saveLastRead,
+  toggleMutedChannel,
 } from './ux.js';
 
 const $ = (id) => document.getElementById(id);
@@ -58,6 +64,9 @@ const state = {
   mentionsOnly: false,
   search: '',
   drafts: loadDrafts(window.localStorage),
+  lastReadByChannel: loadLastRead(window.localStorage),
+  mutedChannels: loadMutedChannels(window.localStorage),
+  unreadDividerSeq: null,
   publicConfig: {
     hubName: 'Agent Hub',
     preset: 'general',
@@ -572,7 +581,7 @@ function openNewChannelForm() {
 }
 
 function updateDocumentTitle() {
-  const unreadChannels = Object.values(state.unreadByChannel).reduce((a, b) => a + b, 0);
+  const unreadChannels = countUnmutedUnread(state.unreadByChannel, state.mutedChannels);
   const unread = unreadChannels + (state.unreadBelow || 0);
   const approvals = runnerSnapshot().approvals.length;
   document.title = formatWindowTitle({
@@ -629,8 +638,15 @@ function selectChannel(nextChannel, { resetPinned = true } = {}) {
 function markAllChannelsRead() {
   state.unreadByChannel = {};
   state.unreadBelow = 0;
+  state.unreadDividerSeq = null;
+  if (state.latestSeq > 0) {
+    for (const c of state.channels) {
+      if (c?.name) state.lastReadByChannel = saveLastRead(window.localStorage, c.name, state.latestSeq);
+    }
+  }
   $('jumpBottomBtn').classList.add('hidden');
   renderChannels();
+  if (state.view === 'chat') renderMessages({ stickToBottom: false });
   updateDocumentTitle();
   showToast('All channels marked read', 'info', 1800);
 }
@@ -1086,6 +1102,23 @@ async function loadMessages({ beforeSeq = null, appendOlder = false } = {}) {
     pane.scrollTop = pane.scrollHeight - prevHeight;
   } else {
     state.messages = data.messages || [];
+    const actor = state.currentSender || state.publicConfig.defaultHuman || 'human';
+    const isUnfilteredChannel =
+      state.channel !== 'all' &&
+      !state.search.trim() &&
+      !state.pinnedOnly &&
+      !state.mentionsOnly &&
+      state.kindFilter === 'all';
+    if (isUnfilteredChannel) {
+      const prevRead = state.lastReadByChannel[state.channel] || 0;
+      state.unreadDividerSeq = findFirstUnreadSeq(state.messages, prevRead, actor);
+      const maxChannelSeq = state.messages.length ? Number(state.messages[state.messages.length - 1].seq) : 0;
+      if (maxChannelSeq > 0) {
+        state.lastReadByChannel = saveLastRead(window.localStorage, state.channel, maxChannelSeq);
+      }
+    } else {
+      state.unreadDividerSeq = null;
+    }
     if (state.channel === 'all') {
       state.unreadByChannel = {};
     } else {
@@ -1287,6 +1320,9 @@ function connectSSE() {
       const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 120;
       state.messages.push(msg);
       renderMessages({ stickToBottom: nearBottom });
+      if (nearBottom && state.channel !== 'all' && msg.channel === state.channel) {
+        state.lastReadByChannel = saveLastRead(window.localStorage, state.channel, msg.seq);
+      }
       if (!nearBottom) {
         state.unreadBelow += 1;
         $('jumpBottomText').textContent = `${state.unreadBelow} new ${state.unreadBelow === 1 ? 'message' : 'messages'}`;
@@ -2008,10 +2044,27 @@ function bindEvents() {
   bindChannelMenu($('channelList'), {
     getChannel: (name) => state.channels.find((c) => c.name === name),
     getUnread: (name) => state.unreadByChannel[name] || 0,
+    isMuted: (name) => state.mutedChannels.has(name),
     onMarkRead(name) {
       delete state.unreadByChannel[name];
+      if (state.latestSeq > 0) state.lastReadByChannel = saveLastRead(window.localStorage, name, state.latestSeq);
+      if (state.channel === name) {
+        state.unreadDividerSeq = null;
+        renderMessages({ stickToBottom: false });
+      }
       renderChannels();
       showToast(`Marked #${name} as read`, 'info', 1800);
+    },
+    onToggleMute(name) {
+      state.mutedChannels = toggleMutedChannel(window.localStorage, name);
+      const muted = state.mutedChannels.has(name);
+      renderChannels();
+      updateDocumentTitle();
+      showToast(
+        muted ? `Muted #${name} (direct @mentions still notify)` : `Unmuted #${name}`,
+        'info',
+        2400,
+      );
     },
     onRename(name) {
       openChannelDialog(name, 'name');

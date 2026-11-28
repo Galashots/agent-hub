@@ -2,8 +2,11 @@
 // ArrowUp last-message lookup, safe 2-step delete arming) — unit-testable under Node.
 
 export const DRAFTS_STORAGE_KEY = 'ahub_drafts_v1';
+export const LAST_READ_STORAGE_KEY = 'ahub_last_read_v1';
+export const MUTED_STORAGE_KEY = 'ahub_muted_v1';
 const MAX_SAVED_CHANNELS = 40;
 const MAX_DRAFT_LENGTH = 12000;
+const MAX_TRACKED_READ_CHANNELS = 80;
 
 /**
  * Format browser/desktop window title with live approval and unread counters.
@@ -135,4 +138,126 @@ export function isEditableTarget(el) {
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
   if (el.isContentEditable) return true;
   return false;
+}
+
+/**
+ * Load per-channel last-read seq map from Web Storage.
+ */
+export function loadLastRead(storage) {
+  if (!storage || typeof storage.getItem !== 'function') return {};
+  try {
+    const raw = storage.getItem(LAST_READ_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const n = Number(v);
+      if (typeof k === 'string' && k && Number.isFinite(n) && n > 0) {
+        out[k] = Math.floor(n);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Advance a channel's last-read seq cursor monotonically in Web Storage.
+ */
+export function saveLastRead(storage, channel, seq) {
+  const ch = String(channel || '').trim();
+  const n = Math.floor(Number(seq) || 0);
+  const map = loadLastRead(storage);
+  if (!ch || ch === 'all' || n <= 0) return map;
+  if ((map[ch] || 0) >= n) return map;
+  delete map[ch];
+  map[ch] = n;
+  const keys = Object.keys(map);
+  while (keys.length > MAX_TRACKED_READ_CHANNELS) {
+    delete map[keys.shift()];
+  }
+  if (storage && typeof storage.setItem === 'function') {
+    try {
+      storage.setItem(LAST_READ_STORAGE_KEY, JSON.stringify(map));
+    } catch {
+      /* ignore storage errors */
+    }
+  }
+  return map;
+}
+
+/**
+ * Return the seq of the first unread message in `messages` after `lastReadSeq`
+ * authored by someone other than `currentActor`, or null if none.
+ */
+export function findFirstUnreadSeq(messages = [], lastReadSeq = 0, currentActor = '') {
+  const cursor = Math.floor(Number(lastReadSeq) || 0);
+  if (cursor <= 0 || !Array.isArray(messages) || !messages.length) return null;
+  const me = String(currentActor || '').trim().toLowerCase();
+  for (const m of messages) {
+    if (!m || m.deleted_at) continue;
+    if (Number(m.seq) <= cursor) continue;
+    if (me && String(m.sender || '').toLowerCase() === me) continue;
+    return Number(m.seq);
+  }
+  return null;
+}
+
+/**
+ * Load the set of muted channel names from Web Storage.
+ */
+export function loadMutedChannels(storage) {
+  if (!storage || typeof storage.getItem !== 'function') return new Set();
+  try {
+    const raw = storage.getItem(MUTED_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()));
+  } catch {
+    return new Set();
+  }
+}
+
+/**
+ * Toggle mute state for a single channel and persist cleanly.
+ */
+export function toggleMutedChannel(storage, channel) {
+  const ch = String(channel || '').trim();
+  const muted = loadMutedChannels(storage);
+  if (!ch || ch === 'all') return muted;
+  if (muted.has(ch)) muted.delete(ch);
+  else muted.add(ch);
+  if (storage && typeof storage.setItem === 'function') {
+    try {
+      if (muted.size === 0 && typeof storage.removeItem === 'function') {
+        storage.removeItem(MUTED_STORAGE_KEY);
+      } else {
+        storage.setItem(MUTED_STORAGE_KEY, JSON.stringify([...muted].sort()));
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+  }
+  return muted;
+}
+
+/**
+ * Sum unread counts across unmuted channels only (muted rooms stay quiet in tab/all-channels badges).
+ */
+export function countUnmutedUnread(unreadByChannel = {}, mutedChannels = new Set()) {
+  let total = 0;
+  const isMuted = (ch) =>
+    mutedChannels instanceof Set
+      ? mutedChannels.has(ch)
+      : Array.isArray(mutedChannels)
+        ? mutedChannels.includes(ch)
+        : false;
+  for (const [ch, count] of Object.entries(unreadByChannel || {})) {
+    if (isMuted(ch)) continue;
+    total += Math.max(0, Number(count) || 0);
+  }
+  return total;
 }

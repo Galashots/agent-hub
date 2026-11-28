@@ -40,7 +40,11 @@ export function formatDateLabel(iso) {
 }
 
 export function renderChannelList(state) {
-  const totalUnreadAll = Object.values(state.unreadByChannel).reduce((a, b) => a + b, 0);
+  const mutedSet = state.mutedChannels instanceof Set ? state.mutedChannels : new Set(state.mutedChannels || []);
+  const totalUnreadAll = Object.entries(state.unreadByChannel || {}).reduce(
+    (sum, [ch, n]) => (mutedSet.has(ch) ? sum : sum + (Number(n) || 0)),
+    0,
+  );
   const allActive = state.view === 'chat' && state.channel === 'all';
   const totalCount = state.totalMessages || state.channels.reduce((sum, c) => sum + (c.message_count || 0), 0);
 
@@ -61,13 +65,15 @@ export function renderChannelList(state) {
     const isActive = state.view === 'chat' && state.channel === c.name;
     const unread = state.unreadByChannel[c.name] || 0;
     const hasDraft = Boolean(state.drafts?.[c.name] && String(state.drafts[c.name]).trim());
+    const isMuted = mutedSet.has(c.name);
     return `
-      <div class="channel-row${c.archived ? ' archived' : ''}">
-        <button type="button" class="channel-btn ${isActive ? 'active' : ''}" data-ch="${escHtml(c.name)}" title="${escHtml(c.topic || c.name)}">
+      <div class="channel-row${c.archived ? ' archived' : ''}${isMuted ? ' is-muted' : ''}">
+        <button type="button" class="channel-btn ${isActive ? 'active' : ''}" data-ch="${escHtml(c.name)}" title="${escHtml(c.topic || c.name)}${isMuted ? ' (muted)' : ''}">
           <span class="channel-name-wrap">
             <span class="channel-prefix">#</span>
             <span class="channel-label">${escHtml(c.name)}</span>
             ${hasDraft ? '<span class="channel-draft-dot" title="Unsent draft" aria-label="Unsent draft"></span>' : ''}
+            ${isMuted ? '<span class="channel-muted-tag" title="Channel muted (direct @mentions still notify)" aria-label="Muted">muted</span>' : ''}
           </span>
           <span class="channel-meta">
             ${unread > 0 && !isActive ? `<span class="channel-unread">${unread}</span>` : ''}
@@ -518,12 +524,26 @@ export function renderMessageFeed(messages, state) {
   let html = '';
   let lastDate = '';
   let prev = null;
+  const unreadDividerSeq =
+    state.channel !== 'all' &&
+    !state.search?.trim() &&
+    !state.pinnedOnly &&
+    !state.mentionsOnly &&
+    (!state.kindFilter || state.kindFilter === 'all') &&
+    state.unreadDividerSeq
+      ? Number(state.unreadDividerSeq)
+      : null;
 
   for (const m of messages) {
     const dateLabel = formatDateLabel(m.created_at);
     if (dateLabel && dateLabel !== lastDate) {
       html += `<div class="date-divider"><span>${escHtml(dateLabel)}</span></div>`;
       lastDate = dateLabel;
+      prev = null;
+    }
+
+    if (unreadDividerSeq != null && Number(m.seq) === unreadDividerSeq) {
+      html += `<div class="unread-divider" role="separator" aria-label="New messages"><span>New messages</span></div>`;
       prev = null;
     }
 

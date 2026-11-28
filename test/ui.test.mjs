@@ -7,13 +7,19 @@ import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
 import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
 import {
   computeTextareaRows,
+  countUnmutedUnread,
+  findFirstUnreadSeq,
   findLastEditableSeq,
   formatWindowTitle,
   isEditableTarget,
   loadDrafts,
+  loadLastRead,
+  loadMutedChannels,
   messageMentionsActor,
   parseSeqJumpQuery,
   saveChannelDraft,
+  saveLastRead,
+  toggleMutedChannel,
 } from '../src/public/assets/ux.js';
 import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, renderRunDiff, renderRunOutput, resolveActiveChef } from '../src/public/assets/kitchen.js';
 import { buildBoardModel, renderBoardView, renderDiskAlert, renderJobsPanel, renderUsagePanel } from '../src/public/assets/board.js';
@@ -845,4 +851,75 @@ test('Phase 6B: Views render draft dot, copy msg, interactive thread actions, re
   assert.match(html, /id="findingEditIdInput"/);
   assert.doesNotMatch(html, /\sstyle=/i);
   assert.doesNotMatch(html, /\son[a-z]+=/i);
+});
+
+test('Phase 6C: Unread "New messages" divider and per-channel Mute work cleanly across storage, menu, and views', () => {
+  const backing = new Map();
+  const storage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => backing.set(k, String(v)),
+    removeItem: (k) => backing.delete(k),
+  };
+
+  assert.deepEqual(loadLastRead(storage), {});
+  saveLastRead(storage, 'general', 100);
+  saveLastRead(storage, 'general', 90); // monotonic: never goes backward
+  assert.equal(loadLastRead(storage).general, 100);
+  saveLastRead(storage, 'general', 105);
+  assert.equal(loadLastRead(storage).general, 105);
+
+  const feedMsgs = [
+    { seq: 100, channel: 'general', sender: 'claude', kind: 'chat', body: 'old', created_at: '2026-11-28T08:00:00Z' },
+    { seq: 101, channel: 'general', sender: 'kurt', kind: 'chat', body: 'mine', created_at: '2026-11-28T08:01:00Z' },
+    { seq: 102, channel: 'general', sender: 'codex', kind: 'chat', body: 'first unread from peer', created_at: '2026-11-28T08:02:00Z' },
+    { seq: 103, channel: 'general', sender: 'astra', kind: 'chat', body: 'second unread', created_at: '2026-11-28T08:03:00Z' },
+  ];
+  assert.equal(findFirstUnreadSeq(feedMsgs, 100, 'kurt'), 102, 'skips own messages after cursor');
+  assert.equal(findFirstUnreadSeq(feedMsgs, 103, 'kurt'), null);
+  assert.equal(findFirstUnreadSeq(feedMsgs, 0, 'kurt'), null, 'no divider on first-ever visit');
+
+  assert.equal(loadMutedChannels(storage).size, 0);
+  let muted = toggleMutedChannel(storage, 'morpho');
+  assert.equal(muted.has('morpho'), true);
+  assert.equal(countUnmutedUnread({ general: 2, morpho: 9 }, muted), 2, 'muted room excluded from total unread');
+  muted = toggleMutedChannel(storage, 'morpho');
+  assert.equal(muted.has('morpho'), false);
+  assert.equal(countUnmutedUnread({ general: 2, morpho: 9 }, muted), 11);
+
+  const noop = () => {};
+  const muteItems = buildChannelMenuItems({ name: 'morpho' }, { muted: false, callbacks: { onToggleMute: noop } });
+  assert.deepEqual(muteItems.map((i) => [i.id, i.label]), [['mute', 'Mute channel']]);
+  const unmuteItems = buildChannelMenuItems({ name: 'morpho' }, { muted: true, callbacks: { onToggleMute: noop } });
+  assert.deepEqual(unmuteItems.map((i) => [i.id, i.label]), [['unmute', 'Unmute notifications']]);
+
+  const state = {
+    view: 'chat',
+    channel: 'general',
+    kindFilter: 'all',
+    pinnedOnly: false,
+    mentionsOnly: false,
+    search: '',
+    currentSender: 'kurt',
+    publicConfig: { defaultHuman: 'kurt' },
+    channels: [
+      { name: 'general', message_count: 10, archived: false },
+      { name: 'morpho', message_count: 50, archived: false },
+    ],
+    unreadByChannel: { general: 0, morpho: 7 },
+    mutedChannels: new Set(['morpho']),
+    unreadDividerSeq: 102,
+    agents: [agent('kurt'), agent('claude'), agent('codex'), agent('astra')],
+  };
+
+  const chHtml = renderChannelList(state);
+  assert.match(chHtml, /channel-row is-muted/);
+  assert.match(chHtml, /channel-muted-tag/);
+  assert.doesNotMatch(chHtml.split('data-ch="general"')[0], /channel-unread/, 'all-channels badge excludes muted unread');
+
+  const feedHtml = renderMessageFeed(feedMsgs, state);
+  assert.match(feedHtml, /class="unread-divider"[^>]*><span>New messages<\/span>/);
+  const idxDivider = feedHtml.indexOf('class="unread-divider"');
+  const idx101 = feedHtml.indexOf('data-seq="101"');
+  const idx102 = feedHtml.indexOf('data-seq="102"');
+  assert.ok(idx101 < idxDivider && idxDivider < idx102, 'divider renders immediately before first unread message');
 });

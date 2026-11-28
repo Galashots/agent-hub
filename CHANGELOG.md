@@ -4,7 +4,17 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-28
+
 ### Added
+- **Human Daily-Driver UX Upgrades (Phase 6B + 6C)**:
+  - **`@Mentions` 1-click filter pill & live window title badges**: Filter any channel stream to messages mentioning you (`mentions_for`, synced live over SSE), plus dynamic `document.title` counters (`(!2 · 4) Agent Hub`).
+  - **Unread "New messages" divider line & per-channel Mute**: Channels track per-channel read cursors (`ahub_last_read_v1`) and insert a crisp `"New messages"` divider right before the first unread peer message; right-click / `⋯` menu adds **Mute channel** (`ahub_muted_v1`) to silence noisy rooms from tab badges while preserving approvals & direct `@mentions`.
+  - **Per-channel composer draft persistence, auto-growing textareas & `ArrowUp` quick-edit**: Drafts save per channel across switches and reloads with sidebar draft dots, textareas grow cleanly via `rows` (zero inline styles), `ArrowUp` in an empty composer edits your last message, and `Ctrl+Enter` / `Esc` save or cancel inline edits.
+  - **1-click Copy Message & interactive Thread Drawer**: Added Copy to `.msg-actions` and full interactive controls inside Thread Drawers (Copy, Ack, Jump-to-channel, reactions, code-block Copy, file chips, and `#seq` jumps).
+  - **Markdown daily-driver polish**: Bare URLs preserve balanced parentheses while trimming trailing sentence punctuation, plus `~~strikethrough~~`, `---` horizontal rules, `- [x]` / `- [ ]` task checkboxes, and clickable `@mention` tags.
+  - **2-step inline delete guard & full Ledger editing**: Destructive Message, Claim, and Ledger deletes require a second click (`Sure?`, auto-resets in 3.5s); Ledger entries now support full inline editing (`PATCH /api/findings/:id`).
+  - **Faster navigation & discoverability**: Sidebar **Mark read** button, **Reset filters** CTA on filtered empty states, `#seq` direct jump in `Ctrl+K`, `/` search focus shortcut, and `?` / `/keys` Keyboard Shortcuts cheatsheet dialog.
 - **Live Server Update Indicator (`ui_hash` over SSE `ready`, `#updateAvailableBtn`)**: Open Web UI and Desktop windows automatically detect server/UI upgrades on SSE reconnect and show a 1-click **Updated · Reload** pill in the topbar.
 - **macOS Universal `.dmg` & Fast Rust CI Caching (`desktop.yml`, `ci.yml`)**: macOS desktop workflow now builds a single `universal-apple-darwin` `.dmg` supporting both Apple Silicon and Intel Macs, and `ci.yml` caches Cargo registries & targets via `actions/cache@v6`.
 - **Opt-In Private Proxy / Tailscale `allowedOrigins` (`AGENT_HUB_ALLOWED_ORIGINS`, `hub.config.json`)**: Strict exact-origin allowlist (wildcards rejected) enabling private `tailscale serve` HTTPS mobile access while keeping `127.0.0.1` loopback binding, adding `Secure` cookie attributes on HTTPS proxy sessions, and rejecting unlisted `Host`/`Origin` headers with `403`.

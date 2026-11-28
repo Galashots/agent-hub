@@ -2926,6 +2926,52 @@ svg.icon {
   flex-shrink: 0;
   margin-left: 4px;
 }
+.channel-row.is-muted .channel-btn {
+  opacity: 0.62;
+}
+.channel-row.is-muted .channel-btn.active {
+  opacity: 0.92;
+}
+.channel-row.is-muted .channel-unread {
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+.channel-muted-tag {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0 5px;
+  margin-left: 4px;
+  line-height: 1.4;
+}
+.unread-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 14px 0 8px;
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.unread-divider::before,
+.unread-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--accent-border);
+}
+.unread-divider span {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  padding: 1px 8px;
+}
 .pill-mentions.active {
   background: var(--accent-soft);
   border-color: var(--accent-border);
