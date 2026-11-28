@@ -20,7 +20,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -45,12 +45,14 @@ jobs:
           echo "Resolved NDK_HOME=$NDK_DIR"
       - name: Prepare mobile artwork
         run: node scripts/prepare-mobile.mjs
+      - name: Install Tauri CLI
+        run: npm install -g @tauri-apps/cli@2.12.6
       - name: Initialize Tauri Android wrapper
         working-directory: mobile
-        run: npx --yes @tauri-apps/cli@2.12.6 android init --ci
+        run: npm run tauri -- android init --ci
       - name: Build installable Android ARM64 APK
         working-directory: mobile
-        run: npx --yes @tauri-apps/cli@2.12.6 android build --ci --apk --target aarch64 --debug
+        run: npm run tauri -- android build --ci --apk --target aarch64 --debug
       - name: Collect APK and generate SHA-256 checksum
         shell: bash
         run: |
@@ -89,13 +91,14 @@ jobs:
         run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
       - name: Prepare mobile artwork
         run: node scripts/prepare-mobile.mjs
+      - name: Install Tauri CLI
+        run: npm install -g @tauri-apps/cli@2.12.6
       - name: Initialize Tauri iOS wrapper
         working-directory: mobile
-        run: npx --yes @tauri-apps/cli@2.12.6 ios init --ci
+        run: npm run tauri -- ios init --ci
       - name: Build unsigned iOS Simulator bundle
         working-directory: mobile
-        run: |
-          npx --yes @tauri-apps/cli@2.12.6 ios build --ci --target aarch64-apple-ios-sim --debug
+        run: npm run tauri -- ios build --ci --target aarch64-sim --debug
       - name: Package iOS Simulator zip and SHA-256 checksum
         shell: bash
         run: |
@@ -114,3 +117,33 @@ jobs:
           name: Agent-Hub-iOS-Simulator
           path: mobile-dist/ios/*
           if-no-files-found: error
+
+  release:
+    needs: [android, ios-simulator]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: mobile-artifacts
+      - name: Collect mobile packages and merge mobile checksums
+        shell: bash
+        run: |
+          mkdir -p mobile-release
+          find mobile-artifacts -type f \( -name '*.apk' -o -name '*.zip' \) -exec cp -v {} mobile-release/ \;
+          find mobile-artifacts -type f -name 'SHA256SUMS.txt' -exec cat {} + | sort -u > mobile-release/SHA256SUMS-mobile.txt
+          ls -lh mobile-release
+          cat mobile-release/SHA256SUMS-mobile.txt
+      - name: Attach mobile packages to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" mobile-release/* --clobber
+          else
+            gh release create "$TAG" mobile-release/* --title "Agent Hub $TAG" --generate-notes
+          fi
