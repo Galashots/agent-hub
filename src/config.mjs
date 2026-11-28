@@ -57,6 +57,34 @@ function readJsonFileIfExists(filePath) {
 }
 
 /**
+ * Parse and strictly validate opt-in allowed origins (e.g. Tailscale Serve HTTPS URLs).
+ * Rejects wildcards, embedded credentials, non-http(s) schemes, and paths/queries.
+ */
+export function parseAllowedOrigins(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[,\s]+/)
+      : [];
+  const seen = new Set();
+  for (const item of list) {
+    const trimmed = String(item || '').trim();
+    if (!trimmed || trimmed.includes('*')) continue;
+    try {
+      const u = new URL(trimmed);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+      if (u.username || u.password || u.search || u.hash) continue;
+      if (u.pathname && u.pathname !== '/') continue;
+      if (!u.hostname) continue;
+      seen.add(u.origin);
+    } catch {
+      /* ignore malformed entry */
+    }
+  }
+  return [...seen];
+}
+
+/**
  * Resolve runtime configuration cleanly with explicit layering:
  *   defaults -> preset -> hub.config.json -> environment variables -> programmatic options
  */
@@ -165,6 +193,14 @@ export function loadConfig(options = {}) {
     fileConfig.webhook?.secret ||
     '';
 
+  const allowedOrigins = parseAllowedOrigins(
+    options.allowedOrigins !== undefined
+      ? options.allowedOrigins
+      : process.env.AGENT_HUB_ALLOWED_ORIGINS !== undefined
+        ? process.env.AGENT_HUB_ALLOWED_ORIGINS
+        : fileConfig.allowedOrigins,
+  );
+
   const dbPath = options.dbPath || path.join(dataDir, 'hub.sqlite');
   const tokenPath = options.tokenPath || path.join(dataDir, 'secret.token');
   const pidPath = options.pidPath || path.join(dataDir, 'hub.pid');
@@ -184,6 +220,7 @@ export function loadConfig(options = {}) {
     },
     host,
     port,
+    allowedOrigins,
     baseUrl: `http://${host}:${port}`,
     dbPath,
     tokenPath,

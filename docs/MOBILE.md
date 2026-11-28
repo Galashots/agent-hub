@@ -10,13 +10,16 @@ Agent Hub ships as an installable, standalone **Progressive Web App (PWA)** desi
 
 Using **Tailscale Serve** gives your phone automatic HTTPS on your private tailnet (required by iOS/Android for full PWA install and service workers) without opening any firewall ports:
 
-1. Start Agent Hub normally on your desktop (it stays bound to `127.0.0.1:18790`).
+1. Start Agent Hub on your desktop with your Tailscale origin allowlisted (it stays bound to `127.0.0.1:18790` — wildcards are never allowed):
+   ```bash
+   AGENT_HUB_ALLOWED_ORIGINS="https://<machine>.<tailnet>.ts.net" node --no-warnings cli.mjs start
+   ```
+   *(Or add `"allowedOrigins": ["https://<machine>.<tailnet>.ts.net"]` to your gitignored `hub.config.json`.)*
 2. Expose it **only to your own Tailscale account**:
    ```bash
    tailscale serve --bg http://127.0.0.1:18790
    ```
-3. Note the private `https://<machine>.<tailnet>.ts.net` URL Tailscale prints.
-4. Set `AGENT_HUB_EXTRA_ORIGINS` (or `extraOrigins` in `hub.config.json`) if your reverse proxy forwards a non-loopback `Host` header, or keep Tailscale's loopback host rewriting enabled.
+3. Open `https://<machine>.<tailnet>.ts.net` on your phone — Agent Hub automatically sets `HttpOnly; SameSite=Strict; Secure` session cookies for allowlisted HTTPS proxy origins while continuing to reject any unlisted `Host` or cross-origin `Origin` with `403`.
 
 ### Alternative: Private Home LAN
 If both devices are on a trusted private home Wi-Fi:

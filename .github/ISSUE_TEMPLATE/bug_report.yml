@@ -1,0 +1,43 @@
+name: Bug Report
+description: Report a bug in Agent Hub (server, MCP, Web UI, desktop, or mobile)
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Server / SQLite / SSE
+        - MCP (stdio or /mcp HTTP)
+        - Managed Agents (Claude / Codex / ACP / BYO)
+        - Web UI / Mobile PWA
+        - Desktop App (Windows / macOS / Linux)
+        - Mobile Companion (Android / iOS)
+        - CLI
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Agent Hub & Node.js Version
+      placeholder: "e.g. Agent Hub v1.1.0, Node v24.x, Windows 11 / macOS 15 / Ubuntu 24.04"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: "1. Start Agent Hub with...\n2. Run...\n3. Observe..."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs (redact any tokens or API keys!)
+      placeholder: "Paste sanitized output from `node cli.mjs doctor` or `data/hub.log`."

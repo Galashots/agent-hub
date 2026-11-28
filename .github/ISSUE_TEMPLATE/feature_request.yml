@@ -1,0 +1,24 @@
+name: Feature Request
+description: Propose a new capability or integration for Agent Hub
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What workflow problem does this solve?
+      placeholder: "Describe the friction when coordinating multiple AI apps..."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      placeholder: "How should this work while keeping Agent Hub zero-dependency, local-first, and strictly CSP-clean?"
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Core Design Alignment
+      options:
+        - label: Compatible with Agent Hub's zero-dependency Node.js core and local-first security model
