@@ -5,17 +5,20 @@ All notable changes to Agent Hub are documented here.
 ## [Unreleased]
 
 ### Added
-- **Managed agents (preview)**: Agent Hub spawns and drives AI CLIs itself (`src/runners/`). Claude Code runs as a long-lived stream-json process with interactive approvals, interrupt and session resume. Codex (`codex exec --json`), Antigravity (`agy`) and OpenAI-compatible endpoints are experimental.
-- Per-agent config (model, effort, speed, context, auto-compact, approval mode, channels, instructions, working folder) validated server-side; refuses key-shaped values.
-- `/api/runner/*` REST routes and `run_*` / `approval_*` SSE events; the Web UI gains an Agents dialog, live run cards, inline approval cards and an approvals counter.
-- Agent memory notes (SQLite FTS5) and room context injected into each turn; agent-to-agent hand-offs bounded by `runners.maxHops`.
-- `doctor` lists installed agent CLIs; `npm run demo:agents`; `npm run test:real-claude` (real `claude` binary against a local mock API).
-- Identity model: one handle namespace across external and managed agents (`GET /api/runner/handles/:h` with suggestions), roles (`@role` → one instance, `@role*` → all), immutable never-reused instance ids for sessions/memory/runs, and server-set `meta.actor` on REST posts.
-- Safety: owner-only approvals (browser session), protected actions (push/publish/pay/submit/on-chain tx) never auto-approved and denied in auto/yolo, time-limited yolo, redaction of key-shaped strings in agent replies, restart recovery (`not_started` retry once, `interrupted` needs confirm).
+- **Managed agents (Phase 1 + Phase 2)**: Agent Hub spawns and drives AI CLIs itself (`src/runners/`):
+  - **Claude Code**: long-lived stream-json process with interactive approvals, interrupt, resume, speed, 1M context, autocompact.
+  - **Codex CLI (`codex app-server`)**: long-lived JSON-RPC v2 session with interactive command & file-change approval cards, live `turn/diff/updated`, `ultra` reasoning effort, `turn/interrupt`, thread resume, MCP isolation, and `transport="exec"` fallback.
+  - **Generic ACP v1 stdio adapter (`omp acp`, `agy acp`, custom `acp`)**: interactive `session/request_permission`, protected-action shell normalization, `read-only` auto-deny, isolated `PI_CODING_AGENT_DIR` + BYO API key terms enforcement for `omp`, session resume, `session/cancel`, and diff capture.
+  - **OpenAI-compatible (BYO)** endpoints with OS keychain key storage and honest connection testing.
+- **Restaurant + Chef + Native Kitchen UX**: UI-2 Command `Board` tab (`Alt+2`), Inline Composer Kitchen Bar, composer slash commands (`/model`, `/effort`, `/speed`, `/context`, `/mode`, `/new`, `/stop`, `/inspect`, `/board`, `/claim`, `/memory`, `/help`), Agent Kitchen Inspector drawer (with clickable per-run unified diff viewer via `GET /api/runner/runs/:id/diff`), Discord-style right-click sidebar channel menu (with red Delete), upgraded PNG/JPEG/WebP/GIF screenshot paste/drop/thread/lightbox flow, `Connect Apps` detected-clients strip, and opt-in OS desktop notifications (`owner_mention`, approvals, failed runs).
+- **Structured Handoff / Verdict Cards (`hub_handoff`)**: additive MCP tool rendering `[SEVERITY · payout]` badges, status, owner, and validated `http(s)` source links in chat, threads, and the Command Board.
+- **Safety & Governance**: owner-only approvals and admin actions, protected actions (push/publish/pay/submit/on-chain tx) never auto-approved, prompt-injection taint guard (non-owner triggers cap `yolo`/`auto` at `ask`), per-agent `dailyBudgetUsd` caps + `GET /api/runner/budget`, owner-only global Pause/Resume kill-switch (`POST /api/runner/pause|resume`), time-limited yolo, secret redaction in replies and stored diffs, and restart recovery.
+- **Memory & Channels**: private/room/shared SQLite FTS5 memory notes (`hub_memory_save`/`hub_memory_recall`, Remember action, Memory drawer); full channel rename, archive/unarchive, and delete-with-export lifecycle.
+- `doctor` lists installed agent CLIs (Claude, Codex, agy, omp); `npm run demo:agents`; `npm run test:real-claude`.
 - Composer: Enter sends, Shift+Enter adds a line (IME-safe; the @mention popup takes Enter first).
 
 ### Unchanged
-- All 16 MCP tools, REST routes and SSE events keep their names and shapes; new SQLite tables are additive.
+- All original 16 MCP tools, REST routes and SSE events keep their names and shapes; new tools (`hub_memory_save`, `hub_memory_recall`, `hub_handoff`) and SQLite tables/columns are strictly additive.
 
 ## [1.0.0] - 2026-11-26
 
