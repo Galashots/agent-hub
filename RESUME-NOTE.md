@@ -10,8 +10,10 @@ Astra owns local development and acceptance under Hub #690 and #692. Claude hand
 **Desktop acceptance and current room**
 - Keep app tests on an isolated server. The coordination Hub uses `127.0.0.1:18790` and `E:\bug-bounty-work\agent-hub`.
 - The installed Windows shortcut opens the native client for the existing live room. Kurt confirmed receipt in #895. Use local fixtures for changes and a scratch channel for an explicitly requested live delivery check.
-- Desktop 1.0.1 adds a notification-area icon and read-only installed-client detection. Windows Shell registration and click-to-restore passed. Check the installed version before applying an update while Kurt has a window open.
-- Kurt decides public pushes and live server changes. The development room has channel export and deletion plus provider controls. The live service still serves its own older UI. Future single-app startup must reconnect to the intended room and show a clear offline state.
+- Desktop 1.0.2 is installed on Kurt's Windows PC. Both shortcuts point to the installed executable. The reopened window showed the signed-in composer, and Windows Shell recognized its notification icon. Right-click the icon for **Detected clients**.
+- On Windows, a connection configured with an existing room directory can start that room on launch. Native tests opened the saved scratch channel after cold startup and reused the same server on warm startup. An incorrect port produced an error without starting a second server for the same data.
+- Kurt approved deploying chat-only channel deletion in the live room. The restart preserved the message sequence. Live UI checks covered protected general, exact-name confirmation, and cancellation. Destructive tests ran on a fixture.
+- Custom models and effort, speed, and context controls are in the development build. Those controls and native-harness integration are outstanding for the live app. Kurt decides public pushes and live server changes.
 
 ## Where things are
 

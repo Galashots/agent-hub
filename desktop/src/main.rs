@@ -38,6 +38,9 @@ fn main() {
         .setup(move |app| {
             let config = app.path().app_config_dir()?;
             let config = if sandbox || offscreen { config.with_file_name("dev.agenthub.desktop") } else { config };
+            let config = if sandbox && offscreen {
+                std::env::var_os("AGENT_HUB_QA_CONFIG_DIR").map(std::path::PathBuf::from).unwrap_or(config)
+            } else { config };
             let settings = room::Settings::load(&config, sandbox);
             let port = settings.as_ref().ok().map(|s| s.port);
             let starting = Arc::new(AtomicBool::new(false));

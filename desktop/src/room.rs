@@ -49,8 +49,22 @@ impl Settings {
 
     pub fn connect(&self) -> Result<Option<Cookie<'static>>> {
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.port);
-        let mut socket = TcpStream::connect_timeout(&address.into(), Duration::from_secs(3))
-            .map_err(|_| OFFLINE)?;
+        let dial = || TcpStream::connect_timeout(&address.into(), Duration::from_secs(3));
+        let mut socket = match dial() {
+            Ok(socket) => socket,
+            #[cfg(windows)]
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                let root = self.directory.as_deref().ok_or(OFFLINE)?;
+                match room_script(include_str!("start-room.ps1"), root, self.port, 0) {
+                    Some(0) => dial().map_err(|_| OFFLINE)?,
+                    Some(2) => return Err("The configured directory is missing its existing room or sign-in file. Check the room directory and try again."),
+                    Some(4) => return Err("Node.js is required to start this room. Install Node.js or start the room on this PC, then try again."),
+                    Some(5) => return Err("This room already has a server process. Check its port in connection.json and try again."),
+                    _ => return Err("Your room could not start. Check the room settings and try again."),
+                }
+            }
+            Err(_) => return Err(OFFLINE),
+        };
         socket
             .set_read_timeout(Some(Duration::from_secs(4)))
             .map_err(|_| OFFLINE)?;
@@ -130,19 +144,28 @@ fn session_cookie(response: &str) -> Result<Cookie<'static>> {
 
 #[cfg(windows)]
 fn verify_windows_owner(root: &Path, port: u16, client_port: u16) -> Result<()> {
+    if room_script(include_str!("verify-owner.ps1"), root, port, client_port) == Some(0) {
+        Ok(())
+    } else {
+        Err(UNEXPECTED)
+    }
+}
+
+#[cfg(windows)]
+fn room_script(script: &str, root: &Path, port: u16, client_port: u16) -> Option<i32> {
     use std::{
         os::windows::process::CommandExt,
         process::{Command, Stdio},
     };
-    let shell = PathBuf::from(std::env::var_os("SystemRoot").ok_or(UNEXPECTED)?)
+    let shell = PathBuf::from(std::env::var_os("SystemRoot")?)
         .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    let status = Command::new(shell)
+    Command::new(shell)
         .args([
             "-NoLogo",
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            include_str!("verify-owner.ps1"),
+            script,
         ])
         .env("AH_DESKTOP_ROOM", root)
         .env("AH_DESKTOP_PORT", port.to_string())
@@ -152,11 +175,8 @@ fn verify_windows_owner(root: &Path, port: u16, client_port: u16) -> Result<()> 
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|_| UNEXPECTED)?;
-    if !status.success() {
-        return Err(UNEXPECTED);
-    }
-    Ok(())
+        .ok()?
+        .code()
 }
 
 #[cfg(test)]
