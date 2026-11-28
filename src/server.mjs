@@ -180,7 +180,7 @@ export function createHubServer(options = {}) {
     db.seedWorkspace(config);
   }
 
-  const sseClients = new Set();
+  const sseClients = new Map();
   const mcpStreams = new Set();
   const waiters = new Set();
   const mcpSessions = new Map();
@@ -192,15 +192,25 @@ export function createHubServer(options = {}) {
     return set;
   }
 
-  function broadcastEvent(event, data, eventId = null) {
+  function broadcastEvent(event, data, eventId = null, ownerOnly = false) {
     const idPrefix = eventId != null ? `id: ${eventId}\n` : '';
     const chunk = `${idPrefix}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const res of [...sseClients]) {
+    for (const [res, actor] of sseClients) {
+      if (ownerOnly && actor !== 'human') continue;
       try {
         res.write(chunk);
       } catch {
         sseClients.delete(res);
       }
+    }
+  }
+
+  function broadcastNewMessage(message, wake) {
+    broadcastEvent('message', message, message.seq);
+    const owner = config.defaultHuman;
+    if (wake && message.sender !== owner && (message.mentions.includes(owner) || message.to.includes(owner))) {
+      const { seq, channel, sender } = message;
+      broadcastEvent('owner_mention', { seq, channel, sender }, null, true);
     }
   }
 
@@ -358,7 +368,7 @@ export function createHubServer(options = {}) {
         bridge.dispatchWebhook(message.kind, message);
       }
     }
-    broadcastEvent('message', message, message.seq);
+    broadcastNewMessage(message, wake);
     broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
     notifyWaiters(message);
     routeToRunners(message);
@@ -369,7 +379,7 @@ export function createHubServer(options = {}) {
     db,
     (importedMsg, { initial }) => {
       if (!initial) {
-        broadcastEvent('message', importedMsg, importedMsg.seq);
+        broadcastNewMessage(importedMsg, true);
         notifyWaiters(importedMsg);
         routeToRunners(importedMsg);
       }
@@ -690,7 +700,7 @@ export function createHubServer(options = {}) {
           Connection: 'keep-alive',
           'X-Accel-Buffering': 'no',
         });
-        sseClients.add(res);
+        sseClients.set(res, actor);
 
         const lastEventHeader = req.headers['last-event-id'];
         const sinceRaw = urlObj.searchParams.get('since_seq') ?? lastEventHeader;
@@ -1165,7 +1175,7 @@ export function createHubServer(options = {}) {
         w.resolve({ woke: false, closed: true, messages: [] });
       }
       waiters.clear();
-      for (const res of [...sseClients]) {
+      for (const res of sseClients.keys()) {
         try {
           res.end();
         } catch {

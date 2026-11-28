@@ -10,6 +10,54 @@ import { createHubServer } from '../src/server.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STDIO_SCRIPT = path.resolve(__dirname, '..', 'mcp-stdio.mjs');
 
+test('owner notifications only accompany new, direct, non-silent room messages', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-owner-mention-'));
+  const token = 'fixture-token';
+  const owner = 'fixtureowner';
+  const hub = createHubServer({ host: '127.0.0.1', port: 0, dataDir, token, defaultHuman: owner, aliases: { boss: owner }, seed: false, bridgeEnabled: false, runnersEnabled: false });
+  const stop = new AbortController();
+  try {
+    const { url } = await hub.listen();
+    const auth = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+    async function post(body, options = {}) {
+      const response = await fetch(url + '/api/messages', { method: 'POST', headers: auth, body: JSON.stringify({ body, sender: 'teammate', ...options }) });
+      assert.equal(response.status, 201);
+      return (await response.json()).message.seq;
+    }
+    await post('hello', { sender: owner });
+    await post('@boss older mention');
+    const login = await fetch(url + '/api/auth/login', { method: 'POST', headers: auth, body: JSON.stringify({ token }) });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(8000)]);
+    const streams = await Promise.all([{ Cookie: cookie }, auth].map(headers => fetch(url + '/events?since_seq=0', { headers, signal })));
+    const direct = await post('@boss private words');
+    const addressed = await post('separate private words', { to: [owner] });
+    await post('@all room announcement');
+    await post('@boss silent mention', { wake: false });
+    await post('@boss note to myself', { sender: owner });
+    const edit = await post('ordinary text');
+    const updated = await fetch(`${url}/api/messages/${edit}`, { method: 'PATCH', headers: auth, body: JSON.stringify({ body: '@boss edited words' }) });
+    assert.ok(updated.ok);
+    const end = await post('end of test');
+    const notifications = await Promise.all(streams.map(async stream => {
+      assert.ok(stream.ok);
+      const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
+      let text = '';
+      while (!text.includes(`id: ${end}\nevent: message\n`)) {
+        const { value, done } = await reader.read();
+        assert.equal(done, false);
+        text += value;
+      }
+      return [...text.matchAll(/^event: owner_mention\ndata: (.+)$/gm)].map(match => JSON.parse(match[1]));
+    }));
+    assert.deepEqual(notifications, [[direct, addressed].map(seq => ({ seq, channel: 'general', sender: 'teammate' })), []]);
+  } finally {
+    stop.abort();
+    await hub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test('signed-in users can see the desktop scan time and app names when managed agents are disabled', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-client-list-'));
   const desktopInventoryFile = path.join(dataDir, 'fixture-inventory.json');
