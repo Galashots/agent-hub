@@ -2166,3 +2166,88 @@ test('Phase 3D: Per-run diff revert dry-run verifies, reverts cleanly, blocks do
     fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
+
+// ---------------- Phase 4A: Memory decay (last_used_at), conflict superseding, archive & project_dir scope ----------------
+
+test('Phase 4A: Memory supports project_dir scoping, supersedes_id conflict archival, last_used_at decay tracking, and archive/restore', async () => {
+  const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
+  const projA = fs.mkdtempSync(path.join(base, 'ahub-mem-projA-'));
+  const projB = fs.mkdtempSync(path.join(base, 'ahub-mem-projB-'));
+  const promptsFile = path.join(projA, 'prompts.jsonl');
+  const { url, call, owner, cleanup } = await startHub({
+    runnerApiAdmin: false,
+    runnerEnv: { ...process.env, FAKE_CLAUDE_PROMPTS_FILE: promptsFile },
+  });
+  const sse = sseCollector(url);
+  await sse.ready;
+  try {
+    // 1. Save project-scoped notes for projA and projB (owner-only via REST)
+    const nA = await owner('POST', '/api/memory', { scope: 'project', project_dir: projA, content: 'ProjA uses Foundry 1.0' });
+    assert.equal(nA.status, 201, JSON.stringify(nA.json));
+    const nB = await owner('POST', '/api/memory', { scope: 'project', project_dir: projB, content: 'ProjB uses Cargo nightly' });
+    assert.equal(nB.status, 201, JSON.stringify(nB.json));
+
+    // 2. Save a newer note superseding nA -> nA is automatically archived and disappears from active recall
+    const nA2 = await owner('POST', '/api/memory', {
+      scope: 'project',
+      project_dir: projA,
+      supersedes_id: nA.json.note.id,
+      content: 'ProjA upgraded to Foundry 1.2',
+    });
+    assert.equal(nA2.status, 201, JSON.stringify(nA2.json));
+    assert.equal(nA2.json.note.supersedes_id, nA.json.note.id);
+
+    const active = (await owner('GET', '/api/memory?scope=project')).json.memory;
+    assert.ok(active.some((m) => m.id === nA2.json.note.id));
+    assert.ok(!active.some((m) => m.id === nA.json.note.id), 'superseded note must be archived out of active recall');
+
+    const withArch = (await owner('GET', '/api/memory?scope=project&include_archived=true')).json.memory;
+    const oldNote = withArch.find((m) => m.id === nA.json.note.id);
+    assert.equal(oldNote.archived, true);
+
+    // 3. Archive & restore via owner-only POST /api/memory/:id/archive
+    assert.equal((await call('POST', `/api/memory/${nB.json.note.id}/archive`, { archived: true })).status, 403);
+    assert.equal((await owner('POST', `/api/memory/${nB.json.note.id}/archive`, { archived: true })).status, 200);
+    assert.ok(!(await owner('GET', '/api/memory?scope=project')).json.memory.some((m) => m.id === nB.json.note.id));
+    assert.equal((await owner('POST', `/api/memory/${nB.json.note.id}/archive`, { archived: false })).status, 200);
+
+    // 4. Managed agent in projA receives ONLY projA's active note (not superseded nA, not projB), and last_used_at updates
+    assert.equal((await owner('POST', '/api/runner/agents', {
+      id: 'membot',
+      provider: 'claude',
+      cwd: projA,
+      command: [process.execPath, FAKE_CLAUDE],
+      hubTools: false,
+      contextMessages: 0,
+    })).status, 201);
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@membot check foundry' });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'membot', 15000, 'membot done');
+    const seenPrompt = fs.readFileSync(promptsFile, 'utf8');
+    assert.match(seenPrompt, /\[project\] ProjA upgraded to Foundry 1\.2/);
+    assert.doesNotMatch(seenPrompt, /Foundry 1\.0/, 'superseded note must never inject');
+    assert.doesNotMatch(seenPrompt, /Cargo nightly/, 'other project folder note must never inject');
+
+    // 5. MCP hub_memory_save with scope=project & supersedes_id + hub_memory_recall returns last_used_at
+    const mcpSave = await call('POST', '/mcp?agent=codex', {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'hub_memory_save', arguments: { scope: 'project', project_dir: projA, supersedes_id: nA2.json.note.id, content: 'ProjA pinned to Foundry 1.3' } },
+    });
+    assert.equal(mcpSave.status, 200);
+    const mcpRecall = await call('POST', '/mcp?agent=codex', {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'hub_memory_recall', arguments: { project_dir: projA } },
+    });
+    const parsedRecall = JSON.parse(mcpRecall.json.result.content[0].text);
+    assert.ok(parsedRecall.notes.some((n) => n.content.includes('Foundry 1.3') && Boolean(n.last_used_at)));
+    assert.ok(!parsedRecall.notes.some((n) => n.content.includes('Foundry 1.2')), 'superseded note hidden from MCP recall');
+  } finally {
+    sse.close();
+    await cleanup();
+    fs.rmSync(projA, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    fs.rmSync(projB, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});

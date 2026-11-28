@@ -609,10 +609,12 @@
         <div class="memory-form-row">
           <select id="memScope" class="field-select compact" aria-label="Who can recall it">
             <option value="room">This room</option>
+            <option value="project">Project folder</option>
             <option value="shared">All agents</option>
             <option value="private">One agent</option>
           </select>
           <select id="memAgent" class="field-select compact hidden" aria-label="Agent"></select>
+          <input id="memProjectDir" class="field-input compact mono-input hidden" type="text" maxlength="500" placeholder="Project folder path…" aria-label="Project folder" />
           <span class="ch-dlg-spacer"></span>
           <button type="submit" class="btn-primary btn-xs">Save note</button>
         </div>
@@ -622,8 +624,10 @@
         <legend class="sr-only">Show notes for</legend>
         <label><input type="radio" name="memFilter" value="all" checked />All notes</label>
         <label><input type="radio" name="memFilter" value="room" /><span id="memRoomFilterLabel">This room</span></label>
+        <label><input type="radio" name="memFilter" value="project" />Project</label>
         <label><input type="radio" name="memFilter" value="shared" />Shared</label>
         <label><input type="radio" name="memFilter" value="private" />Per agent</label>
+        <label class="mem-archived-toggle"><input id="memShowArchived" type="checkbox" />Show archived</label>
       </fieldset>
       <input id="memSearch" class="field-input" type="search" placeholder="Search notes…" aria-label="Search memory notes" />
       <div id="memoryList" class="memory-list"></div>

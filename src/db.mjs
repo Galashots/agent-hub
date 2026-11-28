@@ -591,8 +591,13 @@ export class HubDB {
     this.addColumnIfMissing('agent_memory', 'owner_uid', "TEXT NOT NULL DEFAULT ''");
     this.addColumnIfMissing('agent_memory', 'scope', "TEXT NOT NULL DEFAULT 'private'");
     this.addColumnIfMissing('agent_memory', 'channel', "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing('agent_memory', 'project_dir', "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing('agent_memory', 'last_used_at', "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing('agent_memory', 'archived_at', "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing('agent_memory', 'supersedes_id', 'INTEGER');
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_agent_memory_owner ON agent_memory(owner_uid, id);');
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_agent_memory_room ON agent_memory(scope, channel, id);');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_agent_memory_project ON agent_memory(scope, project_dir, id);');
     this.memoryFts = false;
     try {
       this.db.exec(`
@@ -610,23 +615,70 @@ export class HubDB {
     }
   }
 
-  saveMemory({ agent_id = '', owner_uid = '', scope = 'private', channel = '', content, tags = [], source = '' }) {
+  normalizeProjectDir(dir) {
+    const raw = String(dir || '').trim();
+    if (!raw) return '';
+    const resolved = path.resolve(raw).replace(/[\\/]+$/, (m) => (m.length > 1 && !/^[A-Za-z]:\\$/.test(raw) ? '' : m));
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  }
+
+  saveMemory({ agent_id = '', owner_uid = '', scope = 'private', channel = '', project_dir = '', content, tags = [], source = '', supersedes_id = null }) {
     const text = String(content || '').trim();
     if (!text) throw statusError(400, 'memory content cannot be empty');
-    if (!['private', 'room', 'shared'].includes(scope)) throw statusError(400, "scope must be 'private', 'room' or 'shared'");
+    if (!['private', 'room', 'project', 'shared'].includes(scope)) throw statusError(400, "scope must be 'private', 'room', 'project' or 'shared'");
     if (looksLikeSecret(text)) throw statusError(400, 'that note looks like it contains a key or token; memory never stores secrets');
     const ch = scope === 'room' ? normalizeChannel(channel) : '';
     if (scope === 'room' && !this.getChannel(ch)) throw statusError(400, `#${ch} does not exist`);
     if (scope === 'private' && !owner_uid) throw statusError(400, 'a private note needs an owner');
+    const normProject = scope === 'project' ? this.normalizeProjectDir(project_dir) : '';
+    if (scope === 'project' && !normProject) throw statusError(400, 'a project note needs project_dir');
+    const supId = supersedes_id != null && supersedes_id !== '' ? Number(supersedes_id) : null;
+    if (supId != null) {
+      if (!Number.isInteger(supId) || supId <= 0) throw statusError(400, 'supersedes_id must be a positive note id');
+      if (!this.getMemoryNote(supId)) throw statusError(404, `superseded memory note #${supId} not found`);
+    }
+    const ts = nowIso();
     const info = this.db
-      .prepare('INSERT INTO agent_memory (agent_id, owner_uid, scope, channel, content, tags_json, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(String(agent_id).slice(0, 64), scope === 'private' ? owner_uid : '', scope, ch, text.slice(0, 4000), JSON.stringify((tags || []).map(String).slice(0, 12)), String(source).slice(0, 120), nowIso());
+      .prepare('INSERT INTO agent_memory (agent_id, owner_uid, scope, channel, project_dir, content, tags_json, source, created_at, last_used_at, archived_at, supersedes_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(
+        String(agent_id).slice(0, 64),
+        scope === 'private' ? owner_uid : '',
+        scope,
+        ch,
+        normProject.slice(0, 500),
+        text.slice(0, 4000),
+        JSON.stringify((tags || []).map(String).slice(0, 12)),
+        String(source).slice(0, 120),
+        ts,
+        ts,
+        '',
+        supId,
+      );
+    if (supId != null) {
+      // Automatically archive the superseded note so conflicting facts are not injected together.
+      this.db.prepare("UPDATE agent_memory SET archived_at = ? WHERE id = ? AND archived_at = ''").run(ts, supId);
+    }
     return this.getMemoryNote(Number(info.lastInsertRowid));
   }
 
   getMemoryNote(id) {
     const r = this.db.prepare('SELECT * FROM agent_memory WHERE id = ?').get(Number(id));
-    return r ? { ...r, tags: safeJson(r.tags_json, []) } : null;
+    return r ? { ...r, tags: safeJson(r.tags_json, []), archived: Boolean(r.archived_at) } : null;
+  }
+
+  archiveMemoryNote(id, archived = true) {
+    const existing = this.getMemoryNote(id);
+    if (!existing) return null;
+    this.db.prepare('UPDATE agent_memory SET archived_at = ? WHERE id = ?').run(archived ? nowIso() : '', Number(id));
+    return this.getMemoryNote(id);
+  }
+
+  touchMemoryNotes(ids = []) {
+    const clean = [...new Set((ids || []).map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+    if (!clean.length) return;
+    const ts = nowIso();
+    const placeholders = clean.map(() => '?').join(',');
+    this.db.prepare(`UPDATE agent_memory SET last_used_at = ? WHERE id IN (${placeholders})`).run(ts, ...clean);
   }
 
   deleteMemoryNote(id) {
@@ -634,19 +686,28 @@ export class HubDB {
   }
 
   /**
-   * Notes one identity may read: its own private notes, room notes of `channel`, and shared notes.
-   * With `all: true` (the owner's memory drawer) every note, optionally limited to a channel's room notes.
+   * Notes one identity may read: its own private notes, room notes of `channel`, project notes of
+   * `project_dir`, and shared notes. Excludes archived/superseded notes unless `include_archived: true`.
+   * With `all: true` (the owner's memory drawer) every note, optionally limited by scope/channel/project.
    */
-  recallMemory({ owner_uid = '', channel = '', query = '', limit = 20, all = false, scope = '' } = {}) {
+  recallMemory({ owner_uid = '', channel = '', project_dir = '', query = '', limit = 20, all = false, scope = '', include_archived = false, touch = false } = {}) {
     const lim = Math.max(1, Math.min(Number(limit) || 20, 200));
     const ch = channel ? normalizeChannel(channel) : '';
+    const normProject = project_dir ? this.normalizeProjectDir(project_dir) : '';
     let where = all
       ? '1 = 1'
-      : "((m.scope = 'private' AND m.owner_uid = ? AND m.owner_uid != '') OR m.scope = 'shared' OR (m.scope = 'room' AND m.channel = ? AND m.channel != ''))";
-    const args = all ? [] : [owner_uid, ch];
+      : "((m.scope = 'private' AND m.owner_uid = ? AND m.owner_uid != '') OR m.scope = 'shared' OR (m.scope = 'room' AND m.channel = ? AND m.channel != '') OR (m.scope = 'project' AND m.project_dir = ? AND m.project_dir != ''))";
+    const args = all ? [] : [owner_uid, ch, normProject];
+    if (!include_archived) {
+      where += " AND (m.archived_at IS NULL OR m.archived_at = '')";
+    }
     if (all && ch) {
       where += " AND (m.scope != 'room' OR m.channel = ?)";
       args.push(ch);
+    }
+    if (all && normProject) {
+      where += " AND (m.scope != 'project' OR m.project_dir = ?)";
+      args.push(normProject);
     }
     if (all && scope) {
       where += ' AND m.scope = ?';
@@ -667,7 +728,12 @@ export class HubDB {
       }
     }
     if (!rows) rows = this.db.prepare(`SELECT m.* FROM agent_memory m WHERE ${where} ORDER BY m.id DESC LIMIT ?`).all(...args, lim);
-    return rows.map((r) => ({ ...r, tags: safeJson(r.tags_json, []) }));
+    if (touch && rows.length) {
+      const ts = nowIso();
+      this.touchMemoryNotes(rows.map((r) => r.id));
+      for (const r of rows) r.last_used_at = ts;
+    }
+    return rows.map((r) => ({ ...r, tags: safeJson(r.tags_json, []), archived: Boolean(r.archived_at) }));
   }
 
   getChannel(name) {

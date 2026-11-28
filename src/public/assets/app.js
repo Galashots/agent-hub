@@ -406,6 +406,9 @@ async function openMemoryDialog(prefill = null) {
   $('memFilters').querySelector(prefill ? '[value="room"]' : '[value="all"]').checked = true;
   $('memScope').value = 'room';
   $('memAgent').classList.add('hidden');
+  $('memProjectDir').classList.add('hidden');
+  $('memProjectDir').value = state.publicConfig.rootDir || '';
+  $('memShowArchived').checked = false;
   $('memContent').value = prefill?.content || '';
   rememberSeq = prefill?.seq || null;
   $('memErr').textContent = '';
@@ -429,16 +432,25 @@ async function loadMemoryList() {
   const request = ++memoryListRequest;
   try {
     const q = $('memSearch').value.trim();
-    const scope = $('memFilters').querySelector(':checked').value;
+    const scope = $('memFilters').querySelector('input[name="memFilter"]:checked').value;
+    const showArchived = $('memShowArchived')?.checked === true;
     const qs = new URLSearchParams();
     if (q) qs.set('query', q);
     if (scope !== 'all') qs.set('scope', scope);
     if (scope === 'room' && memoryRoom) qs.set('channel', memoryRoom);
+    if (showArchived) qs.set('include_archived', 'true');
     const { memory } = scope === 'room' && !memoryRoom ? { memory: [] } : await api(`/api/memory?${qs}`);
     if (request !== memoryListRequest) return;
     const groups = new Map();
     for (const n of memory) {
-      const key = n.scope === 'room' ? `Room #${n.channel}` : n.scope === 'shared' ? 'Shared with all agents' : `Only @${n.agent_id}`;
+      const key =
+        n.scope === 'room'
+          ? `Room #${n.channel}`
+          : n.scope === 'project'
+            ? `Project ${n.project_dir || '(folder)'}`
+            : n.scope === 'shared'
+              ? 'Shared with all agents'
+              : `Only @${n.agent_id}`;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(n);
     }
@@ -447,8 +459,10 @@ async function loadMemoryList() {
           .map(
             ([title, notes]) => `<section class="memory-group"><h3>${escHtml(title)}</h3><ul>${notes
               .map(
-                (n) => `<li class="memory-note"><span class="memory-text">${escHtml(n.content)}</span>
-                  <span class="mono-meta">${escHtml(formatRelativeTime(n.created_at))}${n.source ? ` · ${escHtml(n.source)}` : ''}</span>
+                (n) => `<li class="memory-note${n.archived ? ' is-archived' : ''}">
+                  <span class="memory-text">${n.supersedes_id ? `<span class="tag-pill">supersedes #${Number(n.supersedes_id)}</span> ` : ''}${n.archived ? '<span class="tag-pill">archived</span> ' : ''}${escHtml(n.content)}</span>
+                  <span class="mono-meta">#${Number(n.id)} · ${escHtml(formatRelativeTime(n.created_at))}${n.last_used_at && n.last_used_at !== n.created_at ? ` · used ${escHtml(formatRelativeTime(n.last_used_at))}` : ''}${n.source ? ` · ${escHtml(n.source)}` : ''}</span>
+                  <button type="button" class="btn-secondary btn-xs" data-archive-note="${n.id}" data-archived="${n.archived ? '1' : '0'}">${n.archived ? 'Restore' : 'Archive'}</button>
                   <button type="button" class="ghost-icon-btn" data-del-note="${n.id}" aria-label="Delete note">${iconSvg('trash')}</button></li>`,
               )
               .join('')}</ul></section>`,
@@ -465,7 +479,10 @@ function bindMemoryDialog() {
   $('memFilters').addEventListener('change', loadMemoryList);
   $('memoryBtn').addEventListener('click', () => openMemoryDialog());
   $('closeMemoryBtn').addEventListener('click', () => $('memoryDialog').close());
-  $('memScope').addEventListener('change', () => $('memAgent').classList.toggle('hidden', $('memScope').value !== 'private'));
+  $('memScope').addEventListener('change', () => {
+    $('memAgent').classList.toggle('hidden', $('memScope').value !== 'private');
+    $('memProjectDir').classList.toggle('hidden', $('memScope').value !== 'project');
+  });
   let searchTimer = null;
   $('memSearch').addEventListener('input', () => {
     ++memoryListRequest;
@@ -473,6 +490,20 @@ function bindMemoryDialog() {
     searchTimer = setTimeout(loadMemoryList, 200);
   });
   $('memoryList').addEventListener('click', async (e) => {
+    const arch = e.target.closest('[data-archive-note]');
+    if (arch) {
+      try {
+        const nextArchived = arch.dataset.archived !== '1';
+        await api(`/api/memory/${arch.dataset.archiveNote}/archive`, {
+          method: 'POST',
+          body: JSON.stringify({ archived: nextArchived }),
+        });
+        loadMemoryList();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
     const del = e.target.closest('[data-del-note]');
     if (!del) return;
     try {
@@ -497,6 +528,7 @@ function bindMemoryDialog() {
           scope,
           channel: memoryRoom || undefined,
           agent: scope === 'private' ? $('memAgent').value : undefined,
+          project_dir: scope === 'project' ? $('memProjectDir').value.trim() : undefined,
           from_seq: rememberSeq || undefined,
         }),
       });
