@@ -297,6 +297,7 @@ export function renderKitchenInspector({
   selectedOutputRunId = null,
   selectedOutput = null,
   usage = null,
+  rules = [],
 } = {}) {
   if (!agent) {
     return `<div class="empty-state compact"><p>Select an agent to inspect its kitchen and session.</p></div>`;
@@ -491,6 +492,29 @@ export function renderKitchenInspector({
       </section>`
     : '';
 
+  // Saved hub approval rules (managed agents)
+  const rulesSection = c
+    ? `<section class="kitchen-section">
+        <h3 class="kitchen-sec-title">Saved approval rules <span class="mono-meta">${rules.length}</span></h3>
+        <ul class="kitchen-list">${rules.length
+          ? rules
+              .slice(0, 12)
+              .map((r) => `<li class="kitchen-list-item">
+                <div class="kitchen-item-main">
+                  <div class="kitchen-run-top">
+                    <span class="tag-pill">${escHtml(r.tool_name)}</span>
+                    <span class="mono-meta">${escHtml(r.agent_id === '*' ? 'all chefs' : `@${r.agent_id}`)}</span>
+                  </div>
+                  <code class="kitchen-msg-preview">${escHtml(r.pattern)}</code>
+                  ${r.cwd_prefix ? `<span class="mono-meta">in ${escHtml(r.cwd_prefix)}</span>` : ''}
+                </div>
+                <button type="button" class="btn-secondary btn-xs" data-delete-rule="${escHtml(r.id)}">Revoke</button>
+              </li>`)
+              .join('')
+          : '<li class="mono-meta">No saved hub rules yet. Use Save rule on an approval card to auto-allow safe recurring commands.</li>'}</ul>
+      </section>`
+    : '';
+
   return `<div class="kitchen-inspector ${hue}" data-inspected-agent="${escHtml(agent.id)}">
     <div class="kitchen-hero">
       ${avatar(agent, c, status, defaultHuman)}
@@ -516,6 +540,7 @@ export function renderKitchenInspector({
       <h3 class="kitchen-sec-title">Active scopes <span class="mono-meta">${activeClaims.length}</span></h3>
       <ul class="kitchen-list">${claimsHtml}</ul>
     </section>
+    ${rulesSection}
     ${historySection}
     ${memorySection}
   </div>`;

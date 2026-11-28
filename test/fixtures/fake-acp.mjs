@@ -125,7 +125,50 @@ rl.on('line', (line) => {
     };
 
     const needCmd = /NEED_APPROVAL:\s*(.+)/i.exec(promptText);
+    const needEdit = /NEED_EDIT_APPROVAL:\s*(\S+)/i.exec(promptText);
     const editFile = /EDIT_FILE:\s*(\S+)/i.exec(promptText);
+
+    if (needEdit) {
+      const p = needEdit[1].trim();
+      const toolCallId = `tc_edit_apr_${Date.now()}`;
+      out({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: { sessionUpdate: 'tool_call', toolCallId, title: `Edit ${p}`, kind: 'edit', locations: [{ path: p }] },
+        },
+      });
+      const reqId = nextReqId++;
+      pendingPerm.set(reqId, (res) => {
+        const oc = res.outcome || {};
+        const selected = oc.outcome === 'selected' ? oc.optionId : null;
+        const ok = selected === 'opt_allow_once' || selected === 'opt_allow_always';
+        out({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId,
+            update: { sessionUpdate: 'tool_call_update', toolCallId, status: ok ? 'completed' : 'failed', content: [{ type: 'text', text: ok ? 'edited' : 'denied' }] },
+          },
+        });
+        done(ok ? `ACP edited ${p}` : `ACP edit denied ${p}`);
+      });
+      out({
+        jsonrpc: '2.0',
+        id: reqId,
+        method: 'session/request_permission',
+        params: {
+          sessionId,
+          toolCall: { toolCallId, title: `Edit ${p}`, kind: 'edit', locations: [{ path: p }] },
+          options: [
+            { optionId: 'opt_allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'opt_reject_once', name: 'Reject', kind: 'reject_once' },
+          ],
+        },
+      });
+      return;
+    }
 
     if (needCmd) {
       const command = needCmd[1].trim();

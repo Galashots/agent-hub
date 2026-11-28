@@ -137,3 +137,72 @@ export function readOnlyDirReason(toolName, input = {}, readOnlyDirs = [], cwd =
   }
   return '';
 }
+
+const RULE_AGENT_RE = /^(\*|[a-z][a-z0-9_-]{0,31})$/;
+const RULE_TOOL_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const RULE_FORBIDDEN_TOOLS = new Set(['ExitPlanMode', 'AskUserQuestion']);
+const SHELL_CHAIN_RE = /(?:&&|\|\||[;|`]|\$\()/;
+
+/**
+ * Validate and normalize an owner-saved per-tool hub approval rule (APP-PLAN §4).
+ * Refuses overly broad wildcards, interactive-only tools, and protected actions.
+ */
+export function normalizeApprovalRule(input = {}) {
+  const agent_id = String(input.agent_id ?? '*').trim().toLowerCase().replace(/^@/, '') || '*';
+  if (!RULE_AGENT_RE.test(agent_id)) {
+    throw new Error("rule agent_id must be '*' or a valid agent handle");
+  }
+  const tool_name = String(input.tool_name || '').trim();
+  if (!RULE_TOOL_RE.test(tool_name)) {
+    throw new Error('rule tool_name must be 1-64 characters (letters, digits, _, ., -)');
+  }
+  if (RULE_FORBIDDEN_TOOLS.has(tool_name)) {
+    throw new Error(`tool '${tool_name}' always requires interactive review and cannot have an auto-allow rule`);
+  }
+  const pattern = String(input.pattern || '').trim();
+  if (!pattern || pattern.length > 200) {
+    throw new Error('rule pattern must be 1-200 characters');
+  }
+  const literalChars = pattern.replace(/[\s*]/g, '');
+  if (literalChars.length < 2) {
+    throw new Error('rule pattern is too broad; include at least 2 literal characters');
+  }
+  const sampleCmd = pattern.replace(/\*/g, ' ');
+  if (protectedReason(tool_name, { command: sampleCmd })) {
+    throw new Error('cannot save an auto-approval rule for a protected action');
+  }
+  const cwd_prefix = String(input.cwd_prefix || '').trim().slice(0, 500);
+  return { agent_id, tool_name, pattern, cwd_prefix };
+}
+
+function globToRegex(pattern) {
+  const escaped = String(pattern || '').replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`, 'i');
+}
+
+/**
+ * Check whether an approval request matches a persisted hub approval rule.
+ * Defense-in-depth: never matches shell chaining (`&&`, `||`, `;`, `|`, backticks, `$()`)
+ * unless the saved pattern itself explicitly includes that operator.
+ */
+export function matchesApprovalRule(rule, { agentId = '', toolName = '', summary = '', input = {}, cwd = '' } = {}) {
+  if (!rule || !rule.tool_name || !rule.pattern) return false;
+  if (rule.agent_id !== '*' && rule.agent_id !== String(agentId || '').toLowerCase()) return false;
+  if (rule.tool_name !== String(toolName || '')) return false;
+
+  const effectiveCwd = String(input?.cwd || cwd || '');
+  if (rule.cwd_prefix) {
+    if (!effectiveCwd || !isInsideDir(effectiveCwd, rule.cwd_prefix)) return false;
+  }
+
+  const target = SHELL_TOOLS.has(rule.tool_name)
+    ? (commandText(input) || String(summary || '')).trim()
+    : String(summary || input?.file_path || input?.path || '').trim();
+  if (!target) return false;
+
+  if (SHELL_TOOLS.has(rule.tool_name) && SHELL_CHAIN_RE.test(target) && !SHELL_CHAIN_RE.test(rule.pattern)) {
+    return false;
+  }
+
+  return globToRegex(rule.pattern).test(target);
+}

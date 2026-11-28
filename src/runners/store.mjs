@@ -88,6 +88,16 @@ export class RunnerStore {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS runner_approval_rules (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL DEFAULT '*',
+        tool_name TEXT NOT NULL,
+        pattern TEXT NOT NULL,
+        cwd_prefix TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_runner_rules_agent ON runner_approval_rules(agent_id, tool_name);
     `);
     this.hub.addColumnIfMissing('runner_runs', 'instance_uid', "TEXT NOT NULL DEFAULT ''");
     this.hub.addColumnIfMissing('runner_runs', 'diff_json', "TEXT NOT NULL DEFAULT ''");
@@ -360,6 +370,37 @@ export class RunnerStore {
       .prepare("UPDATE runner_approvals SET status = ?, decided_by = ?, note = ?, decided_at = ? WHERE id = ? AND status = 'pending'")
       .run(status, decided_by, String(note || '').slice(0, 2000), nowIso(), id);
     return info.changes > 0 ? this.getApproval(id) : null;
+  }
+
+  // ---------------- Persistent hub approval rules ----------------
+
+  listApprovalRules({ agent = null } = {}) {
+    if (agent) {
+      return this.db
+        .prepare("SELECT * FROM runner_approval_rules WHERE agent_id = ? OR agent_id = '*' ORDER BY created_at DESC")
+        .all(String(agent).toLowerCase());
+    }
+    return this.db.prepare('SELECT * FROM runner_approval_rules ORDER BY created_at DESC').all();
+  }
+
+  getApprovalRule(id) {
+    return this.db.prepare('SELECT * FROM runner_approval_rules WHERE id = ?').get(id) || null;
+  }
+
+  createApprovalRule({ agent_id = '*', tool_name, pattern, cwd_prefix = '', created_by = '' }) {
+    const existing = this.db
+      .prepare('SELECT * FROM runner_approval_rules WHERE agent_id = ? AND tool_name = ? AND pattern = ? AND cwd_prefix = ?')
+      .get(agent_id, tool_name, pattern, cwd_prefix);
+    if (existing) return existing;
+    const id = `rul_${crypto.randomUUID().slice(0, 12)}`;
+    this.db
+      .prepare('INSERT INTO runner_approval_rules (id, agent_id, tool_name, pattern, cwd_prefix, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(id, agent_id, tool_name, pattern, cwd_prefix, String(created_by || '').slice(0, 80), nowIso());
+    return this.getApprovalRule(id);
+  }
+
+  deleteApprovalRule(id) {
+    return this.db.prepare('DELETE FROM runner_approval_rules WHERE id = ?').run(String(id)).changes > 0;
   }
 
   // ---------------- Agent memory ----------------

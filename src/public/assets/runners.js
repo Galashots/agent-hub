@@ -505,6 +505,7 @@ function approvalHtml(a) {
     <div class="approval-actions">
       ${isQuestion ? '' : `<button type="button" class="btn-primary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow">${isPlan ? 'Approve plan' : 'Allow once'}</button>`}
       ${a.can_always && !a.protected && !isPlan && !isQuestion ? `<button type="button" class="btn-secondary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow_always" title="Allow this exact rule for the rest of this agent session">Always allow (session)</button>` : ''}
+      ${!a.protected && !isPlan && !isQuestion ? `<button type="button" class="btn-secondary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow" data-save-rule="1" title="Allow and save a persistent Agent Hub rule for this exact command in this folder">Save rule</button>` : ''}
       <input type="text" class="field-input compact flex-1" data-deny-note="${escHtml(a.id)}" placeholder="${isQuestion ? 'Your answer…' : 'Optional: tell the agent what to do instead…'}" maxlength="2000" />
       <button type="button" class="btn-danger btn-xs" data-approve="${escHtml(a.id)}" data-decision="deny">${isQuestion ? 'Send answer' : 'Deny'}</button>
     </div>
@@ -571,12 +572,18 @@ function scheduleText(runId) {
   });
 }
 
-async function decide(id, decision, message = '') {
+async function decide(id, decision, message = '', { saveRule = false } = {}) {
   try {
-    await api(`/api/runner/approvals/${encodeURIComponent(id)}`, {
+    const res = await api(`/api/runner/approvals/${encodeURIComponent(id)}`, {
       method: 'POST',
-      body: JSON.stringify({ decision, message, by: rs.ctx.state.currentSender || rs.ctx.state.publicConfig.defaultHuman }),
+      body: JSON.stringify({
+        decision,
+        message,
+        by: rs.ctx.state.currentSender || rs.ctx.state.publicConfig.defaultHuman,
+        ...(saveRule ? { save_rule: true } : {}),
+      }),
     });
+    if (res?.saved_rule) showToast(`Allowed & saved hub rule (${res.saved_rule.pattern})`, 'success', 2600);
     return true;
   } catch (err) {
     showToast(err.message, 'error');
@@ -590,7 +597,9 @@ async function onLiveClick(e) {
     const id = approve.dataset.approve;
     const note = document.querySelector(`[data-deny-note="${CSS.escape(id)}"]`)?.value.trim() || '';
     approve.disabled = true;
-    const ok = await decide(id, approve.dataset.decision, approve.dataset.decision === 'deny' ? note : '');
+    const ok = await decide(id, approve.dataset.decision, approve.dataset.decision === 'deny' ? note : '', {
+      saveRule: approve.dataset.saveRule === '1',
+    });
     if (!ok && approve.isConnected) approve.disabled = false; // let the owner try again
     return;
   }

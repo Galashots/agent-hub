@@ -632,6 +632,7 @@ function renderKitchenInspectorUI() {
     selectedOutputRunId: state.inspectedData.outputRunId || null,
     selectedOutput: state.inspectedData.output || null,
     usage: state.inspectedData.usage || state.boardUsage || null,
+    rules: state.inspectedData.rules || [],
   });
 }
 
@@ -664,6 +665,9 @@ async function openKitchenInspector(agentId) {
         .catch(() => {}),
       api('/api/runner/usage?days=7')
         .then((d) => { if (state.inspectedAgentId === agentId) state.inspectedData.usage = d; })
+        .catch(() => {}),
+      api(`/api/runner/rules?agent=${encodeURIComponent(agentId)}`)
+        .then((d) => { if (state.inspectedAgentId === agentId) state.inspectedData.rules = d.rules || []; })
         .catch(() => {}),
     );
   }
@@ -2207,6 +2211,19 @@ function bindEvents() {
     if (jumpBtn) {
       switchView('chat');
       jumpToMessage(Number(jumpBtn.dataset.jumpSeq));
+      return;
+    }
+    const delRuleBtn = e.target.closest('[data-delete-rule]');
+    if (delRuleBtn) {
+      const ruleId = delRuleBtn.dataset.deleteRule;
+      try {
+        await api(`/api/runner/rules/${encodeURIComponent(ruleId)}`, { method: 'DELETE' });
+        state.inspectedData.rules = (state.inspectedData.rules || []).filter((r) => r.id !== ruleId);
+        showToast('Approval rule revoked', 'info', 2200);
+        renderKitchenInspectorUI();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
       return;
     }
     const claimBtn = e.target.closest('[data-board-claim-status]');

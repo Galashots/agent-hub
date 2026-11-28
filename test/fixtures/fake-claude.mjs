@@ -62,6 +62,39 @@ async function handleTurn(fullText) {
   init();
   interrupted = false;
   const lastLine = text.split(/\r?\n/).filter(Boolean).slice(-1)[0] || '';
+  const editFile = /EDIT_FILE:\s*(\S+)/i.exec(text);
+  if (editFile) {
+    n += 1;
+    const toolId = `toolu_edit_${n}`;
+    const filePath = editFile[1].trim();
+    const input = { file_path: filePath, old_string: 'a', new_string: 'b' };
+    out({ type: 'assistant', message: { id: `msg_fake_${n}`, role: 'assistant', content: [{ type: 'tool_use', id: toolId, name: 'Edit', input }] }, session_id: sessionId });
+    const requestId = crypto.randomUUID();
+    const decision = await new Promise((resolve) => {
+      pending = { requestId, resolve };
+      out({
+        type: 'control_request',
+        request_id: requestId,
+        request: {
+          subtype: 'can_use_tool',
+          tool_name: 'Edit',
+          display_name: 'Edit',
+          input,
+          permission_suggestions: [],
+          decision_reason: 'Approve file edit',
+          tool_use_id: toolId,
+        },
+      });
+    });
+    if (decision.behavior === 'allow') {
+      out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: `edited ${filePath}`, is_error: false }] }, session_id: sessionId });
+      await streamText(`Edited ${filePath}.`);
+      return result('ok');
+    }
+    out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: decision.message || 'denied', is_error: true }] }, session_id: sessionId });
+    await streamText(`Edit denied: ${decision.message || 'no reason'}`);
+    return result('ok');
+  }
   const approval = /NEED_APPROVAL:\s*(.+)$/m.exec(text);
   if (approval) {
     n += 1;

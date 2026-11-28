@@ -565,3 +565,20 @@ test('Phase 3B: Kitchen Inspector surfaces worktree and pinned read-only folders
   assert.match(insp, /E:\\pinned\\vault/);
   assert.doesNotMatch(insp, /style=/);
 });
+
+test('Phase 3C: Kitchen Inspector lists saved hub approval rules with revoke controls and escapes patterns safely', () => {
+  const insp = renderKitchenInspector({
+    agent: managedAgent('cl-1', 'claude'),
+    managed: inst('cl-1', 'claude'),
+    rules: [
+      { id: 'rul_abc1', agent_id: 'cl-1', tool_name: 'Bash', pattern: 'npm test <safe>*', cwd_prefix: 'E:\\repo' },
+      { id: 'rul_abc2', agent_id: '*', tool_name: 'exec_command', pattern: 'forge test', cwd_prefix: '' },
+    ],
+  });
+  assert.match(insp, /Saved approval rules/);
+  assert.match(insp, /npm test &lt;safe&gt;\*/);
+  assert.match(insp, /all chefs/);
+  assert.match(insp, /data-delete-rule="rul_abc1"/);
+  assert.match(insp, /data-delete-rule="rul_abc2"/);
+  assert.doesNotMatch(insp, /style=/);
+});

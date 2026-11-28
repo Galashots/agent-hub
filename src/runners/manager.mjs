@@ -19,7 +19,7 @@ import { PerTurnSession } from './adapters/per-turn.mjs';
 import { captureGitDiff, summarizeUnifiedDiff } from './diff.mjs';
 import { buildChildEnv, killTree, resolveAgentCommand, resolveCommand } from './env.mjs';
 import { handleStatus, newInstanceUid, parseRoleMentions, suggestHandle } from './identity.mjs';
-import { protectedReason, readOnlyDirReason } from './protected.mjs';
+import { matchesApprovalRule, normalizeApprovalRule, protectedReason, readOnlyDirReason } from './protected.mjs';
 import { eligibleRecentFolders } from './recent-folders.mjs';
 import { PROVIDERS, describeProviders, normalizeAgentConfig, redactSecrets } from './schema.mjs';
 import { RunnerStore } from './store.mjs';
@@ -99,6 +99,7 @@ export class RunnerManager {
     this.agents = new Map(); // id -> { config, session, sessionKey, queue, current, recentRuns, logs }
     this.live = new Map(); // run_id -> live view
     this.pendingApprovals = new Map(); // approval id -> { agentId, requestId, timer }
+    this.pendingDiffs = new Set(); // in-flight read-only git diff snapshots
     this.detectCache = null;
     this.paused = false;
     this.closed = false;
@@ -554,17 +555,37 @@ export class RunnerManager {
     };
   }
 
-  decideApproval(approvalId, { decision, message = '', by = '' } = {}) {
+  decideApproval(approvalId, { decision, message = '', by = '', saveRule = false, ruleScope = 'agent', rulePattern = '', ruleCwdPrefix = undefined } = {}) {
     const pending = this.pendingApprovals.get(approvalId);
     const record = this.store.getApproval(approvalId);
     if (!record) throw new RunnerHttpError(404, `approval '${approvalId}' not found`);
     if (!pending || record.status !== 'pending') throw new RunnerHttpError(409, `approval '${approvalId}' is already ${record.status}`);
     const allowed = ['allow', 'allow_always', 'deny'];
     if (!allowed.includes(decision)) throw new RunnerHttpError(400, `decision must be one of ${allowed.join(', ')}`);
-    if (decision === 'allow_always' && record.protected) {
+    if ((decision === 'allow_always' || saveRule) && record.protected) {
       throw new RunnerHttpError(400, 'protected actions can only be allowed once');
     }
     const st = this.agents.get(pending.agentId);
+    let saved_rule = null;
+    if (decision !== 'deny' && saveRule) {
+      const derivedPattern = String(
+        rulePattern ||
+          (Array.isArray(record.input?.command) ? record.input.command.join(' ') : record.input?.command) ||
+          record.summary ||
+          '',
+      ).trim();
+      const derivedCwd =
+        ruleCwdPrefix !== undefined
+          ? String(ruleCwdPrefix || '')
+          : String(record.input?.cwd || st?.worktreePath || st?.config?.cwd || '');
+      const norm = normalizeApprovalRule({
+        agent_id: ruleScope === 'all' ? '*' : record.agent_id,
+        tool_name: record.tool_name,
+        pattern: derivedPattern,
+        cwd_prefix: derivedCwd,
+      });
+      saved_rule = this.store.createApprovalRule({ ...norm, created_by: by });
+    }
     clearTimeout(pending.timer);
     this.pendingApprovals.delete(approvalId);
     const status = decision === 'deny' ? 'denied' : 'allowed';
@@ -575,7 +596,7 @@ export class RunnerManager {
       message: message ? `The human declined and said: ${message}` : undefined,
     });
     this.#afterApproval(st, resolved);
-    return { ok: Boolean(ok), approval: resolved };
+    return { ok: Boolean(ok), approval: resolved, ...(saved_rule ? { saved_rule } : {}) };
   }
 
   #afterApproval(st, approval) {
@@ -710,18 +731,15 @@ export class RunnerManager {
    * apiAdmin is off) runs capped at 'ask' for that turn so untrusted text never executes silently.
    */
   #effectiveApprovalMode(c, msg) {
-    if (c.approvalMode !== 'yolo' && c.approvalMode !== 'auto') {
-      return { approvalMode: c.approvalMode, taintGuarded: false };
-    }
     const untrustedTrigger =
       msg.sender !== this.config.defaultHuman ||
       msg.meta?.managed === true ||
       Boolean(msg.meta?.source) ||
       (msg.meta?.actor !== 'human' && !this.config.runners?.apiAdmin);
-    if (untrustedTrigger) {
-      return { approvalMode: 'ask', taintGuarded: true };
+    if ((c.approvalMode === 'yolo' || c.approvalMode === 'auto') && untrustedTrigger) {
+      return { approvalMode: 'ask', taintGuarded: true, untrustedTrigger: true };
     }
-    return { approvalMode: c.approvalMode, taintGuarded: false };
+    return { approvalMode: c.approvalMode, taintGuarded: false, untrustedTrigger };
   }
 
   #ensureSession(st, effectiveApprovalMode = st.config.approvalMode) {
@@ -1030,7 +1048,7 @@ export class RunnerManager {
       this.#notice(msg, `Yolo mode for \`${st.config.id}\` expired; it is back to asking for approvals.`, `${st.config.id}:yolo`);
     }
     const c = st.config;
-    const { approvalMode: effectiveMode, taintGuarded } = this.#effectiveApprovalMode(c, msg);
+    const { approvalMode: effectiveMode, taintGuarded, untrustedTrigger } = this.#effectiveApprovalMode(c, msg);
     const ctx = {
       run_id: run.id,
       hop,
@@ -1044,6 +1062,7 @@ export class RunnerManager {
       session_id: null,
       interrupted: false,
       taintGuarded,
+      untrustedTrigger,
       effectiveMode,
     };
     st.current = ctx;
@@ -1187,6 +1206,33 @@ export class RunnerManager {
       ctx.activity.push({ id: p.toolUseId || p.requestId, name: 'plan', summary: 'Plan auto-accepted', status: 'ok' });
       this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
       return;
+    }
+    // Persistent hub approval rules (APP-PLAN §4): evaluated AFTER readOnlyDirs and protectedReason,
+    // and NEVER active on runs triggered by untrusted non-owner text.
+    if (!guard && !ctx.taintGuarded && !ctx.untrustedTrigger && p.toolName !== 'ExitPlanMode' && p.toolName !== 'AskUserQuestion') {
+      const effectiveCwd = st.worktreePath || c.cwd || this.config.rootDir;
+      const rules = this.store.listApprovalRules({ agent: c.id });
+      const matched = rules.find((rule) =>
+        matchesApprovalRule(rule, {
+          agentId: c.id,
+          toolName: p.toolName,
+          summary: p.summary,
+          input: p.input,
+          cwd: effectiveCwd,
+        }),
+      );
+      if (matched) {
+        st.session.respondPermission(p.requestId, { behavior: 'allow' });
+        if (ctx.activity.length >= MAX_ACTIVITY) ctx.activity.shift();
+        ctx.activity.push({
+          id: p.toolUseId || p.requestId,
+          name: p.toolName,
+          summary: `Allowed by hub rule (${matched.pattern})`,
+          status: 'ok',
+        });
+        this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
+        return;
+      }
     }
     const id = `apr_${crypto.randomUUID().slice(0, 12)}`;
     const approval = this.store.createApproval({
@@ -1332,11 +1378,12 @@ export class RunnerManager {
         : {}),
     });
     const diffCwd = st.worktreePath || c.cwd;
-    if (!finalDiff && c.provider !== 'openai-compat' && diffCwd) {
-      // Capture read-only git diff snapshot asynchronously so run_finished never blocks.
+    if (!finalDiff && c.provider !== 'openai-compat' && diffCwd && !this.closed) {
+      // Capture read-only git diff snapshot asynchronously so run_finished never blocks;
+      // tracked in pendingDiffs so close() waits for git to release directory handles cleanly.
       const runId = ctx.run_id;
       const agentId = c.id;
-      captureGitDiff(diffCwd, { env: this.baseEnv })
+      const p = captureGitDiff(diffCwd, { env: this.baseEnv })
         .then((gitDiff) => {
           if (!gitDiff || this.closed) return;
           this.store.updateRun(runId, { diff_json: JSON.stringify(gitDiff) });
@@ -1350,7 +1397,9 @@ export class RunnerManager {
             source: gitDiff.source,
           });
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => this.pendingDiffs.delete(p));
+      this.pendingDiffs.add(p);
     }
     this.live.delete(ctx.run_id);
     this.db.touchAgent(c.id, 'online');
@@ -1455,11 +1504,43 @@ export class RunnerManager {
         const approvals = this.store.listApprovals({ status: urlObj.searchParams.get('status') || 'pending', agent: urlObj.searchParams.get('agent') });
         return sendJson(res, 200, { approvals }), true;
       }
+      if (m === 'GET' && p === '/api/runner/rules') {
+        const rules = this.store.listApprovalRules({ agent: urlObj.searchParams.get('agent') });
+        return sendJson(res, 200, { rules }), true;
+      }
+      if (m === 'POST' && p === '/api/runner/rules') {
+        const body = await readJsonBody(req);
+        const norm = normalizeApprovalRule(body);
+        const rule = this.store.createApprovalRule({ ...norm, created_by: actor === 'human' ? defaultHuman : `api:${body.by || 'unknown'}` });
+        this.#broadcastAgents();
+        return sendJson(res, 201, { rule }), true;
+      }
+      const ruleRoute = /^\/api\/runner\/rules\/([A-Za-z0-9_-]+)$/.exec(p);
+      if (ruleRoute && m === 'DELETE') {
+        if (!this.store.deleteApprovalRule(ruleRoute[1])) throw new RunnerHttpError(404, `rule '${ruleRoute[1]}' not found`);
+        this.#broadcastAgents();
+        return sendJson(res, 200, { ok: true }), true;
+      }
       const apr = /^\/api\/runner\/approvals\/([A-Za-z0-9_-]+)$/.exec(p);
       if (apr && m === 'POST') {
         // (owner-only: enforced by the gate at the top of handleHttp)
         const body = await readJsonBody(req);
-        return sendJson(res, 200, this.decideApproval(apr[1], { decision: body.decision, message: body.message, by: actor === 'human' ? defaultHuman : `api:${body.by || 'unknown'}` })), true;
+        return (
+          sendJson(
+            res,
+            200,
+            this.decideApproval(apr[1], {
+              decision: body.decision,
+              message: body.message,
+              by: actor === 'human' ? defaultHuman : `api:${body.by || 'unknown'}`,
+              saveRule: body.save_rule === true,
+              ruleScope: body.rule_scope === 'all' ? 'all' : 'agent',
+              rulePattern: body.rule_pattern || '',
+              ruleCwdPrefix: body.rule_cwd_prefix,
+            }),
+          ),
+          true
+        );
       }
       const hc = /^\/api\/runner\/handles\/([A-Za-z0-9_@-]{1,40})$/.exec(p);
       if (hc && m === 'GET') return sendJson(res, 200, this.checkHandle(hc[1].replace(/^@/, ''), urlObj.searchParams.get('base'))), true;
@@ -1602,6 +1683,12 @@ export class RunnerManager {
       }
     }
     await Promise.all(stops);
+    if (this.pendingDiffs.size) {
+      await Promise.race([
+        Promise.allSettled([...this.pendingDiffs]),
+        new Promise((r) => setTimeout(r, 3000).unref?.()),
+      ]);
+    }
   }
 }
 
