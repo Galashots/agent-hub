@@ -89,18 +89,18 @@ function decodeScreenshot(base64) {
 }
 
 function parseCookies(header) {
-  const out = Object.create(null);
+  const out = new Map();
   if (!header) return out;
   for (const part of header.split(';')) {
     const idx = part.indexOf('=');
     if (idx > 0) {
       const key = part.slice(0, idx).trim();
-      if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      if (!key) continue;
       const rawVal = part.slice(idx + 1).trim();
       try {
-        out[key] = decodeURIComponent(rawVal);
+        out.set(key, decodeURIComponent(rawVal));
       } catch {
-        out[key] = rawVal;
+        out.set(key, rawVal);
       }
     }
   }
@@ -495,7 +495,8 @@ export function createHubServer(options = {}) {
       if (matched) return matched;
     }
     const cookies = parseCookies(req.headers.cookie || '');
-    if (cookies[cookieName] && timingSafeTokenEqual(cookies[cookieName], sessionSecret)) {
+    const sessionCookie = cookies.get(cookieName);
+    if (sessionCookie && timingSafeTokenEqual(sessionCookie, sessionSecret)) {
       return { method: 'cookie', actor: 'human', boundAgent: null, tokenId: null };
     }
     return null;

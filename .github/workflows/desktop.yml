@@ -17,8 +17,8 @@ jobs:
           - { os: ubuntu-22.04, bundles: 'deb,appimage' }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
       - if: runner.os == 'Linux'
@@ -52,7 +52,7 @@ jobs:
             walk(root);
             fs.writeFileSync(path.join(root, 'SHA256SUMS.txt'), lines.sort().join('\n') + '\n');
           "
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Agent-Hub-${{ runner.os }}-${{ runner.arch }}
           path: |
@@ -71,8 +71,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist-artifacts
       - name: Collect installers and merge SHA-256 checksums

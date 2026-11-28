@@ -359,11 +359,15 @@ export function loadOrCreateToken(config) {
   if (process.env.AGENT_HUB_TOKEN && process.env.AGENT_HUB_TOKEN.trim().length >= 16) {
     return process.env.AGENT_HUB_TOKEN.trim();
   }
-  if (fs.existsSync(config.tokenPath)) {
-    const existing = fs.readFileSync(config.tokenPath, 'utf8').trim();
-    if (existing.length >= 16) return existing;
-  }
   const token = `ahub_${crypto.randomBytes(24).toString('hex')}`;
+  try {
+    fs.writeFileSync(config.tokenPath, `${token}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    return token;
+  } catch (err) {
+    if (err?.code !== 'EEXIST') throw err;
+  }
+  const existing = fs.readFileSync(config.tokenPath, 'utf8').trim();
+  if (existing.length >= 16) return existing;
   fs.writeFileSync(config.tokenPath, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
   return token;
 }
@@ -372,10 +376,13 @@ export function readExistingToken(config) {
   if (process.env.AGENT_HUB_TOKEN && process.env.AGENT_HUB_TOKEN.trim().length >= 16) {
     return process.env.AGENT_HUB_TOKEN.trim();
   }
-  if (config?.tokenPath && fs.existsSync(config.tokenPath)) {
+  if (!config?.tokenPath) return '';
+  try {
     return fs.readFileSync(config.tokenPath, 'utf8').trim();
+  } catch (err) {
+    if (err?.code === 'ENOENT') return '';
+    throw err;
   }
-  return '';
 }
 
 export function timingSafeTokenEqual(provided, expected) {
