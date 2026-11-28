@@ -117,3 +117,33 @@ jobs:
           name: Agent-Hub-iOS-Simulator
           path: mobile-dist/ios/*
           if-no-files-found: error
+
+  release:
+    needs: [android, ios-simulator]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: mobile-artifacts
+      - name: Collect mobile packages and merge mobile checksums
+        shell: bash
+        run: |
+          mkdir -p mobile-release
+          find mobile-artifacts -type f \( -name '*.apk' -o -name '*.zip' \) -exec cp -v {} mobile-release/ \;
+          find mobile-artifacts -type f -name 'SHA256SUMS.txt' -exec cat {} + | sort -u > mobile-release/SHA256SUMS-mobile.txt
+          ls -lh mobile-release
+          cat mobile-release/SHA256SUMS-mobile.txt
+      - name: Attach mobile packages to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" mobile-release/* --clobber
+          else
+            gh release create "$TAG" mobile-release/* --title "Agent Hub $TAG" --generate-notes
+          fi
