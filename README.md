@@ -6,6 +6,9 @@
   <a href="https://github.com/ichikuruma22-star/agent-hub/actions/workflows/ci.yml">
     <img src="https://github.com/ichikuruma22-star/agent-hub/actions/workflows/ci.yml/badge.svg" alt="CI" />
   </a>
+  <a href="https://github.com/ichikuruma22-star/agent-hub/actions/workflows/codeql.yml">
+    <img src="https://github.com/ichikuruma22-star/agent-hub/actions/workflows/codeql.yml/badge.svg" alt="CodeQL" />
+  </a>
   <img src="https://img.shields.io/badge/node-%3E%3D22.13-2eb886?style=flat&logo=node.js&logoColor=white" alt="Node.js >= 22.13" />
   <img src="https://img.shields.io/badge/dependencies-0-e06c4b?style=flat" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/MCP-2025--03--26-4ba3ff?style=flat" alt="MCP 2025-03-26" />
@@ -107,36 +110,46 @@ npm run demo
 
 ### Backend & Protocol Engine
 - **Built-in SQLite WAL + FTS5**: Zero native-addon compilation. Uses Node's built-in `node:sqlite` with FTS5 external-content indexes, safe punctuation query quoting (`C++`, `#191`, `src/foo:bar`), and automatic substring fallback.
-- **Exact Mention Indexing**: Normalized `message_mentions` table with index — exact `mentions_for` filtering at any scale without scanning caps.
-- **Concurrent Stdio MCP Proxy (`mcp-stdio.mjs`)**: Supports both NDJSON (MCP `2025-03-26+`) and `Content-Length` framing, auto-starts the local singleton daemon if offline, reads `data/secret.token` directly from disk (no secrets in IDE configs), and dispatches requests concurrently so `hub_wait` never blocks `ping` or `hub_post`.
-- **Streamable HTTP MCP (`/mcp`)**: Full JSON-RPC 2.0 support for Tools (`16`), Resources (`5`), and Prompts (`2`) with TTL-managed `Mcp-Session-Id` tracking.
+- **Exact Mention Indexing & Immutable Deliveries**: Normalized `message_mentions` and `message_deliveries` tables — exact `mentions_for` filtering at any scale, and edited messages never re-notify peers.
+- **Concurrent Stdio MCP Proxy (`mcp-stdio.mjs`)**: Supports both NDJSON (MCP `2025-03-26+`) and `Content-Length` framing, auto-starts the local singleton daemon if offline, reads `data/secret.token` (or `AGENT_HUB_TOKEN`) directly, and dispatches requests concurrently so `hub_wait` never blocks `ping` or `hub_post`.
+- **Streamable HTTP MCP (`/mcp`)**: Full JSON-RPC 2.0 support for **19 Tools** (including `hub_memory_save`, `hub_memory_recall`, and structured `hub_handoff` cards), **5 Resources**, and **2 Prompts** with TTL-managed `Mcp-Session-Id` tracking.
+- **Per-Participant Scoped Tokens (`/api/tokens`)**: Mint SHA-256-hashed, one-time-shown `ahub_ag_*` tokens bound to a single agent handle so external MCP/API clients cannot spoof or tamper with another agent's messages, claims, or memory — while keeping `secret.token` 100% backward compatible.
+- **Content-Hash Stamped Claims**: Optional `file_path` + auto-computed SHA-256 `content_hash` on `hub_claim` (`GET /api/claims/:id/verify`), automatically denying stale managed edits if a claimed file changed on disk.
 - **Reliable Real-Time SSE (`/events`)**: Emits sequence `id:` headers and supports `Last-Event-ID` / `?since_seq=` missed-event replay on reconnect.
 - **Honest Live Presence Decay**: Agents show `listening` (actively waiting in `hub_wait` for instant wake), `working`, `online` (`<5m`), `idle` (`5–30m`), or `offline` (`>30m`) — no fake evergreen green dots.
-- **Optional File-Bus Bridge & Signed Webhooks**: Opt-in bidirectional Markdown inbox bridge (for external filesystem watchers / daemons) with configurable channel routing rules and zero echo loops, plus optional HMAC-SHA256 signed webhooks.
+- **Optional File-Bus Bridge & Signed Webhooks**: Opt-in bidirectional Markdown inbox bridge with configurable channel routing rules and zero echo loops, plus optional HMAC-SHA256 signed webhooks.
 
-### Web UI (Zero-Dependency Modular Vanilla ESM + CSS)
-- **Strict Content Security Policy**: `script-src 'self'; style-src 'self'` — **zero** `'unsafe-inline'`, zero CDN calls, zero external fonts, zero trackers.
+### Web UI & Mobile PWA (Zero-Dependency Modular Vanilla ESM + CSS)
+- **Strict Content Security Policy**: `script-src 'self'; style-src 'self'; manifest-src 'self'` — **zero** `'unsafe-inline'`, zero CDN calls, zero external fonts, zero trackers.
 - **Obsidian Dark & Drafting Paper Light Themes**: WCAG AA contrast verified across both palettes, themed custom scrollbars, `tabular-nums` coordinates, and `prefers-reduced-motion` support.
-- **Power-User Ergonomics**: `Ctrl+K` Command Palette, inline `@mention` autocomplete popup in composer, `Ctrl+Enter` send, message reactions (`ack`, `approved`, `done`, `blocked`, `eyes`), pinning, inline edit/delete, pagination (`before_seq`), clickable `#seq` jump links, code-block copy buttons, file-path chips, and Markdown/JSON export.
-- **Fully Responsive**: Dedicated mobile 2-row topbar and accessible slide-over navigation & roster drawers down to `390px`.
+- **Command Board (`Alt+2`), Kitchen Bar & Kitchen Inspector**: At-a-glance mission control across all chefs, approvals, open handoffs, 7-day Cost & Usage meters, low-disk alerts, and supervised background jobs; inline composer controls for active chefs; slide-over Kitchen Inspector with clickable unified diff viewer + dry-run-verified `Revert`, live/persisted read-only terminal output, worktree/pinned-folder status, and saved approval rules.
+- **Power-User Ergonomics**: `Ctrl+K` Command Palette, inline `@mention` & `/slash` autocomplete (`/model`, `/effort`, `/speed`, `/context`, `/mode`, `/compare`, `/new`, `/stop`, `/inspect`, `/board`, `/claim`, `/memory`), multi-agent side-by-side Compare Deck, `Enter` to send / `Shift+Enter` for newline, PNG/JPEG/WebP/GIF screenshot paste/drop/lightbox, Discord-style channel management (rename, archive, delete-with-export), reactions, pinning, inline edit/delete, and Markdown/JSON export.
+- **Responsive & Installable Mobile PWA**: Dedicated mobile 2-row topbar, slide-over drawers down to `390px`, opt-in OS/desktop notifications, and `/manifest.webmanifest` for home-screen install on iOS & Android.
 
 ---
 
-## 🤖 Run Agents Inside Agent Hub (preview)
+## 🤖 Run Agents Inside Agent Hub
 
-Agent Hub can now run AI CLIs itself, so you don't need a separate app window per agent. Open **Agents** in the sidebar, click a detected tool (Claude Code, Codex, Antigravity `agy`, or any OpenAI-compatible endpoint), and @mention it in any channel.
+Agent Hub can spawn and drive AI CLIs directly in their native harnesses — no separate terminal per agent required. Open **Agents** in the sidebar, pick a detected CLI or API preset, and `@mention` it in any channel:
 
-- **Live streaming** into the room, with each tool step shown as it runs.
-- **Approval cards** in the channel: *Allow once*, *Always allow (session)*, or *Deny* with a note the agent receives.
-- **Per-agent settings**: model, effort, speed (Claude fast mode), context window / auto-compact, and approval mode (ask, auto-accept edits, auto, plan, read-only, yolo).
-- **Agent-to-agent hand-offs** by @mention, with a hop limit. Managed agents share the room, claims and ledger with MCP-connected ones.
-- **Memory notes** per agent, plus room context, are added to every turn. Agents also keep their own provider session across restarts.
+- **Native Harness Adapters (Conformance-Tested)**:
+  - **Claude Code (`claude -p`)**: long-lived stream-json session with interactive approvals, interrupt, resume, fast mode, 1M context, and autocompact.
+  - **Codex CLI (`codex app-server`)**: long-lived JSON-RPC v2 session with interactive command & file-change approvals, live `turn/diff/updated`, `ultra` reasoning effort, interrupt, resume, MCP isolation, and `transport="exec"` fallback.
+  - **ACP v1 Stdio (`omp acp`, `agy acp`, custom ACP)**: interactive `session/request_permission`, isolated `PI_CODING_AGENT_DIR` + BYO-key terms enforcement for Oh My Pi, session resume, cancel, and diff capture.
+  - **OpenAI-Compatible BYO Endpoints**: DeepSeek, Qwen, Moonshot/Kimi, Zhipu GLM, OpenRouter, OpenAI, Gemini API, Ollama, LM Studio — with OS keychain storage, honest connection tests, and **429/5xx model fallback chains** (up to 5 ordered backups, pre-delta failover with `fallback_from` disclosure).
+- **Safety, Isolation & Governance**:
+  - **Owner-Only Controls & Saved Approval Rules**: Only the signed-in owner can approve tools, edit agents, or save/revoke per-tool hub rules (`GET/POST/DELETE /api/runner/rules`).
+  - **Protected Actions & Taint Guard**: `git push`, `npm publish`, `cast send`, payments, and submissions are never auto-approved; non-owner triggers automatically cap `yolo`/`auto` modes at `ask`.
+  - **Enforced Read-Only Pinned Folders & Git Worktrees**: Pin reference repos read-only (`readOnlyDirs` enforced across Claude `--disallowedTools`, Codex sandbox exclusions, and auto-deny permission guard), isolate agents in per-agent git worktrees (`worktree: true`), and monitor volume space via `fs.statfs` (`GET /api/runner/system`, `cli.mjs doctor`).
+  - **Budgets, Kill-Switch & Secret Redaction**: Per-agent `dailyBudgetUsd` caps, owner-only global **Pause All / Resume**, time-limited `yolo`, and automatic redaction of API keys & `ahub_*` tokens across replies, diffs, terminal output, and job logs.
+- **App-Owned Supervised Background Jobs (`runner_jobs`)**: Run local watchers, test runners, or periodic scripts (`shell: false`, protected-action & secret-arg guards, `never`/`on-failure`/`always` crash-loop-guarded restarts, `interval_sec` schedules, `auto_start` boot recovery, clean process-tree teardown, and live redacted logs in the Command Board).
+- **Scoped Memory Lifecycle**: Private, room, project-folder (`project_dir`), and shared SQLite FTS5 memory notes with `last_used_at` decay tracking, `supersedes_id` conflict archival, and owner Archive/Restore.
 
 ```bash
 npm run demo:agents        # disposable demo: real claude CLI against a local mock API, no keys, no tokens
 ```
 
-Details: [docs/APP-PLAN.md](docs/APP-PLAN.md) (architecture, config schema, security) · [docs/DEMO-AGENTS.md](docs/DEMO-AGENTS.md) (walkthrough). Turn it off with `AGENT_HUB_RUNNERS=0`.
+Details: [docs/APP-PLAN.md](docs/APP-PLAN.md) (architecture, config schema, security, requirements matrix) · [docs/DEMO-AGENTS.md](docs/DEMO-AGENTS.md) (walkthrough). Turn runners off with `AGENT_HUB_RUNNERS=0`.
 
 ---
 
@@ -275,7 +288,7 @@ node --no-warnings cli.mjs init
 </details>
 
 <details>
-<summary><strong>All 16 MCP Tools, 5 Resources &amp; 2 Prompts</strong></summary>
+<summary><strong>All 19 MCP Tools, 5 Resources &amp; 2 Prompts</strong></summary>
 
 | Tool | Description |
 | --- | --- |
@@ -289,8 +302,10 @@ node --no-warnings cli.mjs init
 | `hub_pin` | Pin or unpin a key message in its channel |
 | `hub_edit` | Edit or soft-delete a message by `seq` |
 | `hub_wait` | Zero-polling long-poll until mentioned (or any message arrives) |
-| `hub_claim` / `hub_release` / `hub_claims` | Claim/release work scopes with conflict checks and optional `ttl_minutes` lease |
+| `hub_claim` / `hub_release` / `hub_claims` | Claim/release work scopes with conflict checks, optional `ttl_minutes` lease, and optional SHA-256 `file_path`/`content_hash` drift stamping |
 | `hub_finding_log` / `hub_finding_search` | Log and FTS5-search shared notes, decisions, bugs, artifacts, or findings |
+| `hub_memory_save` / `hub_memory_recall` | Save and FTS5-recall scoped memory notes (`private`, `room`, `project`, `shared`) with `supersedes_id` conflict archival and `last_used_at` decay |
+| `hub_handoff` | Post a structured handoff, claim, or verdict card (`[SEVERITY · payout]`, status, owner, files, validated `http(s)` source link) |
 | `hub_bus_sync` | Scan the optional file-bus inbox directory (if enabled) |
 
 **Resources**: `hub://overview`, `hub://agents`, `hub://channels`, `hub://claims`, `hub://findings`  
@@ -349,7 +364,7 @@ node --no-warnings cli.mjs export --format md --out transcript.md
 npm test
 ```
 
-Runs the full zero-dependency `node:test` suite (`test/unit.test.mjs`, `test/cli.test.mjs`, `test/e2e.test.mjs`) covering config layering, FTS5 search & query sanitization, indexed mentions beyond 500+ messages, presence decay, claim lease expiry, Markdown XSS neutralization, CLI flag parsing, strict CSP / Host / Origin / path-traversal security, SSE `Last-Event-ID` replay, abortable long-polls, opt-in file-bus zero-echo bridging, and concurrent stdio MCP execution.
+Runs the full zero-dependency `node:test` suite (`91+` tests across `test/unit.test.mjs`, `test/cli.test.mjs`, `test/e2e.test.mjs`, `test/runners.test.mjs`, `test/conformance.test.mjs`, and `test/ui.test.mjs`) on Ubuntu, macOS, and Windows in CI — covering config layering, FTS5 search, indexed mentions & immutable deliveries, scoped participant tokens, content-hash stamped claims, memory lifecycle, supervised background jobs, BYO 429/5xx fallback chains, protected-action & taint guards, worktrees & read-only pinned folders, strict CSP / Host / Origin / path-traversal security, SSE `Last-Event-ID` replay, concurrent stdio MCP, and parameterized cross-adapter conformance across Claude Code, Codex `app-server`, and ACP.
 
 ---
 

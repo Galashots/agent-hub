@@ -293,9 +293,19 @@ for (const spec of ADAPTERS) {
       assert.equal((await owner('DELETE', `/api/runner/rules/${dec1.json.saved_rule.id}`)).status, 200);
       assert.equal((await call('GET', `/api/runner/rules?agent=${id}`)).json.rules.length, 0);
 
-      // 7. Mid-turn interrupt cleanly stops a SLOW turn
+      // 7. Mid-turn interrupt cleanly stops a SLOW turn (wait strictly for THIS turn's run_id delta)
+      const slowIdx = sse.events.length;
       await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: `@${id} SLOW` });
-      await sse.waitFor((e) => e.event === 'run_delta' && sse.events.some((s) => s.event === 'run_started' && s.data.run.run_id === e.data.run_id && s.data.run.agent === id), 10000, 'slow delta');
+      const slowStart = await sse.waitFor(
+        (e) => e.event === 'run_started' && e.data.run.agent === id && sse.events.indexOf(e) >= slowIdx,
+        10000,
+        'slow run started',
+      );
+      await sse.waitFor(
+        (e) => e.event === 'run_delta' && e.data.run_id === slowStart.data.run.run_id,
+        10000,
+        'slow delta',
+      );
       assert.equal((await owner('POST', `/api/runner/agents/${id}/interrupt`, {})).status, 200);
       const finInt = await waitFin(6, 'turn 6 interrupted');
       assert.equal(finInt.data.status, 'interrupted');
