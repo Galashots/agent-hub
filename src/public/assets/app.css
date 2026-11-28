@@ -2926,11 +2926,12 @@ svg.icon {
   flex-shrink: 0;
   margin-left: 4px;
 }
-.channel-row.is-muted .channel-btn {
-  opacity: 0.62;
+.channel-row.is-muted .channel-btn:not(.active):not(:hover) {
+  color: var(--text-muted);
 }
-.channel-row.is-muted .channel-btn.active {
-  opacity: 0.92;
+.channel-row.is-muted .channel-btn.active .channel-muted-tag,
+.channel-row.is-muted .channel-btn.active .channel-count {
+  color: var(--text-secondary);
 }
 .channel-row.is-muted .channel-unread {
   background: var(--bg-inset);
