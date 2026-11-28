@@ -27,10 +27,10 @@ export const PROVIDERS = {
     efforts: ['', 'minimal', 'low', 'medium', 'high', 'xhigh'],
     speeds: ['standard'],
     contexts: ['default'],
-    approvalModes: ['read-only', 'auto-edits'],
-    interactiveApprovals: false,
+    approvalModes: ['read-only', 'ask', 'auto-edits'],
+    interactiveApprovals: true,
     defaultRole: 'codex',
-    notes: 'No yolo: exec cannot ask, so the hub could not stop a push or a transaction. Auto-edits = workspace-write sandbox with network off. One `codex exec --json` process per turn, resumed by thread id (`codex exec resume <id> -`). Interactive approvals need `codex app-server` (roadmap phase 2).',
+    notes: 'Long-lived `codex app-server` JSON-RPC v2 session with interactive approvals and live diffs (set transport="exec" for per-turn `codex exec`). No yolo; workspace-write sandbox keeps network off.',
   },
   antigravity: {
     id: 'antigravity',
@@ -41,11 +41,39 @@ export const PROVIDERS = {
     efforts: ['', 'low', 'medium', 'high', 'xhigh', 'max'],
     speeds: ['standard'],
     contexts: ['default'],
-    approvalModes: ['plan', 'auto-edits'],
-    interactiveApprovals: false,
+    approvalModes: ['plan', 'auto-edits', 'ask'],
+    interactiveApprovals: true,
     defaultRole: 'agy',
     notes:
-      'One `agy -p --output-format stream-json` process per turn, resumed with --conversation. Run `agy models` for model ids. Headless mode cannot ask for approvals. agy always starts the MCP servers listed in its home folder, so each agy agent gets its own home (in the hub data folder) with a filtered list: this hub only by default, or your own servers minus any Agent Hub entry. History and knowledge stay with that agent; sign-in is shared (OS keyring).',
+      'Uses `agy acp` (Agent Client Protocol v1 over stdio) for interactive approvals when approvalMode="ask" or transport="acp", or `agy -p --output-format stream-json` per turn otherwise. Run `agy models` for model ids. Each agy agent keeps an isolated home folder with filtered MCP config.',
+  },
+  omp: {
+    id: 'omp',
+    label: 'Oh My Pi (omp) — ACP',
+    command: 'omp',
+    status: 'experimental',
+    models: [''],
+    efforts: ['', 'low', 'medium', 'high', 'xhigh'],
+    speeds: ['standard'],
+    contexts: ['default'],
+    approvalModes: ['ask', 'auto-edits', 'plan', 'read-only'],
+    interactiveApprovals: true,
+    defaultRole: 'omp',
+    notes: 'Long-lived `omp acp` (Agent Client Protocol v1 over stdio) with interactive approvals. Uses an isolated agent directory and BYO API keys (or local model endpoint) only — never subscription OAuth.',
+  },
+  acp: {
+    id: 'acp',
+    label: 'ACP Agent (stdio)',
+    command: null,
+    status: 'experimental',
+    models: [''],
+    efforts: [''],
+    speeds: ['standard'],
+    contexts: ['default'],
+    approvalModes: ['ask', 'auto-edits', 'plan', 'read-only'],
+    interactiveApprovals: true,
+    defaultRole: 'acp',
+    notes: 'Generic Agent Client Protocol (ACP v1) stdio adapter for any compatible CLI (e.g. `gemini --acp`, `opencode acp`, `goose acp`). Set command to launch it.',
   },
   'openai-compat': {
     id: 'openai-compat',
@@ -221,6 +249,10 @@ export function normalizeAgentConfig(input = {}, existing = null) {
   } else {
     command = null;
   }
+  if (providerId === 'acp' && !command) {
+    throw new Error('command is required for generic acp agents');
+  }
+  const transport = pickEnum(merged.transport, ['', 'app-server', 'exec', 'acp', 'per-turn'], '', 'transport');
 
   const budget = merged.maxBudgetUsd;
   const maxBudgetUsd = budget === undefined || budget === null || budget === '' ? null : Number(budget);
@@ -254,6 +286,7 @@ export function normalizeAgentConfig(input = {}, existing = null) {
     role,
     display_name: cleanText(merged.display_name || merged.displayName || '', 80).trim() || id,
     provider: providerId,
+    transport,
     command,
     cwd,
     addDirs: cleanList(merged.addDirs, /^.{1,500}$/, 'addDirs', 10),

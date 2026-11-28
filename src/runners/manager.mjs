@@ -11,9 +11,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { nowIso } from '../config.mjs';
+import { AcpSession } from './adapters/acp.mjs';
 import { ClaudeSession } from './adapters/claude.mjs';
+import { CodexAppServerSession } from './adapters/codex-app-server.mjs';
 import { OpenAICompatSession } from './adapters/openai-compat.mjs';
 import { PerTurnSession } from './adapters/per-turn.mjs';
+import { captureGitDiff, summarizeUnifiedDiff } from './diff.mjs';
 import { buildChildEnv, killTree, resolveAgentCommand, resolveCommand } from './env.mjs';
 import { handleStatus, newInstanceUid, parseRoleMentions, suggestHandle } from './identity.mjs';
 import { protectedReason } from './protected.mjs';
@@ -162,7 +165,7 @@ export class RunnerManager {
         status: !st.config.enabled ? 'disabled' : st.current ? st.current.status : 'idle',
         queue: st.queue.length,
         run_id: st.current?.run_id || null,
-        process_alive: Boolean(st.session && st.session.alive && st.config.provider === 'claude'),
+        process_alive: Boolean(st.session && st.session.alive && st.session.persistent),
         session_id: session?.session_id || null,
         recent_logs: st.logs.slice(-8),
         // Harness inventory from the provider's own startup report (Claude: init event), null until first run.
@@ -543,6 +546,7 @@ export class RunnerManager {
     session.on('text', ({ delta }) => this.#onText(st, delta));
     session.on('tool', (t) => this.#onTool(st, t));
     session.on('tool_result', (r) => this.#onToolResult(st, r));
+    session.on('diff', (d) => this.#onDiff(st, d));
     session.on('permission', (p) => this.#onPermission(st, p));
     session.on('turn_end', (r) => this.#onTurnEnd(st, r));
     session.on('log', ({ stream, text }) => {
@@ -587,8 +591,24 @@ export class RunnerManager {
     // This hub's MCP server, bound to the managed agent's own id. No secrets: mcp-stdio reads the hub
     // token from the data dir (or, when there is no token file, from the child env set below).
     const hubMcp = { command: process.execPath, args: ['--no-warnings', MCP_STDIO_PATH, '--agent', c.id, '--url', this.getBaseUrl(), '--data-dir', dataDir] };
-    const wantsHubMcp = c.hubTools && ['claude', 'codex', 'antigravity'].includes(c.provider);
+    const wantsHubMcp = c.hubTools && ['claude', 'codex', 'antigravity', 'omp', 'acp'].includes(c.provider);
     if (wantsHubMcp && this.token && !fs.existsSync(this.config.tokenPath)) extraEnv.AGENT_HUB_TOKEN = this.token;
+    if (c.provider === 'omp') {
+      // Isolate omp state so subscription OAuth logins under ~/.omp are never reused from Agent Hub.
+      const ompDir = path.join(dataDir, 'runners', c.id, 'omp');
+      fs.mkdirSync(ompDir, { recursive: true });
+      extraEnv.PI_CODING_AGENT_DIR = ompDir;
+      if (c.apiKeyRef) {
+        const key = this.#requireKey(c);
+        extraEnv.OPENAI_API_KEY = key;
+      } else if (c.apiKeyEnv) {
+        this.#requireKey(c);
+      }
+      if (c.baseUrl) extraEnv.OPENAI_BASE_URL = c.baseUrl;
+    } else if (c.provider === 'acp' && (c.apiKeyEnv || c.apiKeyRef)) {
+      const key = this.#requireKey(c);
+      if (c.apiKeyRef) extraEnv.OPENAI_API_KEY = key;
+    }
     const cwd = c.cwd || this.config.rootDir;
     // The user's own MCP servers. Off by default (inheritUserMcp: false). Turned on, every server loads
     // except other Agent Hub entries: a managed agent connected to another hub would show up there under
@@ -656,6 +676,36 @@ export class RunnerManager {
     if (c.provider === 'claude') {
       return new ClaudeSession({ config: c, command, cwd, env, resumeSessionId: resumeId, systemPrompt, mcpConfigFile });
     }
+    if (c.provider === 'codex') {
+      if (c.transport === 'exec') {
+        return new PerTurnSession({ kind: 'codex', config: c, command, cwd, env, resumeSessionId: resumeId, codexMcp, systemPrompt });
+      }
+      return new CodexAppServerSession({ config: c, command, cwd, env, resumeSessionId: resumeId, codexMcp, systemPrompt });
+    }
+    if (c.provider === 'omp' || c.provider === 'acp') {
+      return new AcpSession({
+        provider: c.provider,
+        config: c,
+        command,
+        cwd,
+        env,
+        resumeSessionId: resumeId,
+        hubMcp: c.hubTools ? hubMcp : null,
+        systemPrompt,
+      });
+    }
+    if (c.provider === 'antigravity' && (c.transport === 'acp' || c.approvalMode === 'ask')) {
+      return new AcpSession({
+        provider: 'antigravity',
+        config: c,
+        command,
+        cwd,
+        env,
+        resumeSessionId: resumeId,
+        hubMcp: c.hubTools ? hubMcp : null,
+        systemPrompt,
+      });
+    }
     // Only when Agent Hub wrote the agent's home itself: then `agent-hub` there is this hub, never another one.
     const agyAllowHubMcp = agyOwnHome && Boolean(c.hubTools);
     return new PerTurnSession({ kind: c.provider, config: c, command, cwd, env, resumeSessionId: resumeId, codexMcp, agyAllowHubMcp, systemPrompt });
@@ -668,7 +718,7 @@ export class RunnerManager {
       'Your final reply to each turn is posted to the room as one message from you, so write it for the room: lead with the answer or result.',
       'To hand work to another agent, @mention it in your reply (for example "@codex please review"). Do not @mention agents without a reason.',
     ];
-    if (c.hubTools && ['claude', 'codex', 'antigravity'].includes(c.provider)) {
+    if (c.hubTools && ['claude', 'codex', 'antigravity', 'omp', 'acp'].includes(c.provider)) {
       lines.push(
         'You have Agent Hub MCP tools: use hub_finding_search before repeating an investigation, hub_finding_log for durable decisions and findings, hub_claim/hub_release before editing shared files, and hub_read for older room history.',
       );
@@ -813,6 +863,27 @@ export class RunnerManager {
     this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
   }
 
+  #onDiff(st, d) {
+    const ctx = st.current;
+    if (!ctx || !d?.diff) return;
+    const summary = summarizeUnifiedDiff(d.diff, { source: d.source || st.config.provider });
+    if (!summary) return;
+    ctx.diff = summary;
+    const view = this.live.get(ctx.run_id);
+    if (view) {
+      view.diff_summary = { files: summary.files, added: summary.added, deleted: summary.deleted, truncated: summary.truncated, source: summary.source };
+    }
+    this.#broadcast('run_diff', {
+      run_id: ctx.run_id,
+      agent: st.config.id,
+      files: summary.files,
+      added: summary.added,
+      deleted: summary.deleted,
+      truncated: summary.truncated,
+      source: summary.source,
+    });
+  }
+
   #onPermission(st, p) {
     const ctx = st.current;
     const c = st.config;
@@ -919,6 +990,7 @@ export class RunnerManager {
     else if (!r.ok) body = `${body ? `${body}\n\n` : ''}**Run failed:** ${String(r.error || 'unknown error').slice(0, 800)}`;
     if (!body) body = '_(no reply)_';
     body = redactSecrets(body); // transcripts never keep key-shaped strings
+    const finalDiff = (r.diff ? summarizeUnifiedDiff(r.diff, { source: c.provider }) : null) || ctx.diff || null;
     const meta = {
       managed: true,
       run_id: ctx.run_id,
@@ -932,6 +1004,7 @@ export class RunnerManager {
       tools: ctx.activity.slice(-20).map((a) => ({ name: a.name, summary: a.summary.slice(0, 120), status: a.status })),
       approvals: ctx.approvals.length,
       memory_used: ctx.memoryUsed || 0,
+      ...(finalDiff ? { diff_files: finalDiff.files.length, diff_added: finalDiff.added, diff_deleted: finalDiff.deleted } : {}),
     };
     let posted = null;
     try {
@@ -958,7 +1031,29 @@ export class RunnerManager {
       cost_usd: r.costUsd || 0,
       error: r.ok ? '' : String(r.error || '').slice(0, 2000),
       ended_at: nowIso(),
+      ...(finalDiff ? { diff_json: JSON.stringify(finalDiff) } : {}),
     });
+    if (!finalDiff && c.provider !== 'openai-compat' && c.cwd) {
+      // Capture read-only git diff snapshot asynchronously so run_finished never blocks.
+      const runId = ctx.run_id;
+      const agentId = c.id;
+      const cwd = c.cwd;
+      captureGitDiff(cwd, { env: this.baseEnv })
+        .then((gitDiff) => {
+          if (!gitDiff || this.closed) return;
+          this.store.updateRun(runId, { diff_json: JSON.stringify(gitDiff) });
+          this.#broadcast('run_diff', {
+            run_id: runId,
+            agent: agentId,
+            files: gitDiff.files,
+            added: gitDiff.added,
+            deleted: gitDiff.deleted,
+            truncated: gitDiff.truncated,
+            source: gitDiff.source,
+          });
+        })
+        .catch(() => {});
+    }
     this.live.delete(ctx.run_id);
     this.db.touchAgent(c.id, 'online');
     this.#broadcast('run_finished', { run_id: ctx.run_id, agent: c.id, status, message_seq: posted?.seq ?? null });
@@ -1062,6 +1157,17 @@ export class RunnerManager {
       }
       const hc = /^\/api\/runner\/handles\/([A-Za-z0-9_@-]{1,40})$/.exec(p);
       if (hc && m === 'GET') return sendJson(res, 200, this.checkHandle(hc[1].replace(/^@/, ''), urlObj.searchParams.get('base'))), true;
+      const diffRoute = /^\/api\/runner\/runs\/([A-Za-z0-9_-]+)\/diff$/.exec(p);
+      if (diffRoute && m === 'GET') {
+        const runId = diffRoute[1];
+        const liveRun = [...this.agents.values()].find((st) => st.current?.run_id === runId);
+        if (liveRun?.current?.diff) {
+          return sendJson(res, 200, { run_id: runId, diff: liveRun.current.diff }), true;
+        }
+        const diff = this.store.getRunDiff(runId);
+        if (diff === undefined) throw new RunnerHttpError(404, `run '${runId}' not found`);
+        return sendJson(res, 200, { run_id: runId, diff }), true;
+      }
       const retry = /^\/api\/runner\/runs\/([A-Za-z0-9_-]+)\/retry$/.exec(p);
       if (retry && m === 'POST') {
         const body = await readJsonBody(req);

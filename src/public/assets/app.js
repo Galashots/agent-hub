@@ -626,6 +626,8 @@ function renderKitchenInspectorUI() {
     memory: state.inspectedData.memory || [],
     recentMessages,
     defaultHuman: state.publicConfig.defaultHuman || 'human',
+    selectedDiffRunId: state.inspectedData.diffRunId || null,
+    selectedDiff: state.inspectedData.diff || null,
   });
 }
 
@@ -2143,6 +2145,25 @@ function bindEvents() {
       try {
         await interruptManagedAgent(stopBtn.dataset.kitchenStop);
         showToast(`Interrupting @${stopBtn.dataset.kitchenStop}…`, 'info');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const diffBtn = e.target.closest('[data-view-run-diff]');
+    if (diffBtn) {
+      const runId = diffBtn.dataset.viewRunDiff;
+      if (state.inspectedData.diffRunId === runId) {
+        state.inspectedData.diffRunId = null;
+        state.inspectedData.diff = null;
+        renderKitchenInspectorUI();
+        return;
+      }
+      try {
+        const res = await api(`/api/runner/runs/${encodeURIComponent(runId)}/diff`);
+        state.inspectedData.diffRunId = runId;
+        state.inspectedData.diff = res.diff || { files: [], added: 0, deleted: 0, patch: '' };
+        renderKitchenInspectorUI();
       } catch (err) {
         showToast(err.message, 'error');
       }

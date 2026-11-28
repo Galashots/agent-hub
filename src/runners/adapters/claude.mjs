@@ -92,6 +92,7 @@ export function buildClaudeArgs(config, { resumeSessionId = null, systemPrompt =
 export class ClaudeSession extends EventEmitter {
   constructor({ config, command, cwd, env, resumeSessionId = null, systemPrompt = '', mcpConfigFile = null }) {
     super();
+    this.persistent = true;
     this.config = config;
     this.command = command; // { file, prefixArgs }
     this.cwd = cwd || process.cwd();

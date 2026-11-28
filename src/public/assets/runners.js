@@ -317,6 +317,14 @@ export function attachRunnerSSE(es) {
     patchCard(run_id);
     notifyRunnerChange();
   });
+  on('run_diff', ({ run_id, files, added, deleted, truncated, source }) => {
+    const run = rs.live.get(run_id);
+    if (run) {
+      run.diff_summary = { files: files || [], added: Number(added || 0), deleted: Number(deleted || 0), truncated: Boolean(truncated), source };
+      patchCard(run_id);
+    }
+    notifyRunnerChange();
+  });
   on('run_status', ({ run_id, status }) => {
     const run = rs.live.get(run_id);
     if (!run) return;

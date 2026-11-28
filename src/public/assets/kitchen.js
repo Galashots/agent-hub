@@ -31,6 +31,8 @@ const PROVIDER_KITCHEN_LABEL = {
   claude: 'Claude Code CLI',
   codex: 'Codex CLI',
   antigravity: 'Antigravity CLI (agy)',
+  omp: 'Oh My Pi (omp) · ACP',
+  acp: 'ACP Agent (stdio)',
   'openai-compat': 'OpenAI-compatible API',
 };
 
@@ -202,6 +204,43 @@ export function renderDetectedClients(scan) {
   return `<div class="detected-clients-head"><strong>Detected on this PC</strong><span class="mono-meta">${escHtml(when.replace(/^ · /, ''))}</span></div><div class="detected-clients-pills">${pills}</div>`;
 }
 
+/** Render a compact, CSP-safe unified diff preview for a managed agent run. */
+export function renderRunDiff(diff) {
+  if (!diff || (!diff.patch && !(diff.files || []).length)) {
+    return `<div class="kitchen-diff-box"><span class="mono-meta">No file changes captured for this run.</span></div>`;
+  }
+  const filesHtml = (diff.files || [])
+    .slice(0, 20)
+    .map((f) => {
+      const stats = f.untracked ? 'new' : `+${Number(f.added || 0)} -${Number(f.deleted || 0)}`;
+      return `<span class="diff-file-pill"><span>${escHtml(f.path)}</span><span class="mono-meta">${escHtml(stats)}</span></span>`;
+    })
+    .join('');
+  const lines = String(diff.patch || '')
+    .split('\n')
+    .slice(0, 160)
+    .map((line) => {
+      const cls = line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ')
+        ? 'meta'
+        : line.startsWith('@@')
+          ? 'hunk'
+          : line.startsWith('+')
+            ? 'add'
+            : line.startsWith('-')
+              ? 'del'
+              : 'ctx';
+      return `<div class="diff-line ${cls}">${escHtml(line || ' ')}</div>`;
+    })
+    .join('');
+  return `<div class="kitchen-diff-box">
+    <div class="kitchen-diff-head">
+      <span class="mono-meta">${escHtml(`${(diff.files || []).length} file${(diff.files || []).length === 1 ? '' : 's'} · +${Number(diff.added || 0)} -${Number(diff.deleted || 0)}${diff.truncated ? ' (truncated)' : ''}`)}</span>
+    </div>
+    ${filesHtml ? `<div class="kitchen-diff-files">${filesHtml}</div>` : ''}
+    ${lines ? `<pre class="kitchen-diff-code">${lines}</pre>` : ''}
+  </div>`;
+}
+
 /**
  * Render the Agent Kitchen Inspector drawer inside #rightPanel (#kitchenMode).
  * Works cleanly for BOTH managed native-harness chefs and external native-app sessions (Claude/Codex/Antigravity).
@@ -216,6 +255,8 @@ export function renderKitchenInspector({
   memory = [],
   recentMessages = [],
   defaultHuman = 'human',
+  selectedDiffRunId = null,
+  selectedDiff = null,
 } = {}) {
   if (!agent) {
     return `<div class="empty-state compact"><p>Select an agent to inspect its kitchen and session.</p></div>`;
@@ -326,14 +367,20 @@ export function renderKitchenInspector({
         : r.trigger_seq
           ? `<button type="button" class="tag-pill clickable" data-jump-seq="${Number(r.trigger_seq)}">↳ #${Number(r.trigger_seq)}</button>`
           : '';
+      const diffBtn = r.has_diff
+        ? `<button type="button" class="tag-pill clickable${selectedDiffRunId === r.id ? ' active' : ''}" data-view-run-diff="${escHtml(r.id)}">${selectedDiffRunId === r.id ? 'Hide diff' : 'Diff'}</button>`
+        : '';
+      const diffHtml = selectedDiffRunId === r.id && selectedDiff ? renderRunDiff(selectedDiff) : '';
       return `<li class="kitchen-list-item">
         <div class="kitchen-item-main">
           <div class="kitchen-run-top">
             <span class="tag-pill st-${escHtml(r.status === 'done' ? 'active' : r.status === 'error' ? 'blocked' : 'open')}">${escHtml(r.status)}</span>
             ${jump}
+            ${diffBtn}
             <span class="mono-meta">${escHtml(meta)}</span>
           </div>
           ${r.error ? `<div class="kitchen-run-err">${escHtml(r.error.slice(0, 200))}</div>` : ''}
+          ${diffHtml}
         </div>
       </li>`;
     });

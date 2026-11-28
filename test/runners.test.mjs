@@ -4,8 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { buildAcpArgs, pickAcpPermissionOption } from '../src/runners/adapters/acp.mjs';
 import { buildClaudeArgs, claudePermissionMode } from '../src/runners/adapters/claude.mjs';
+import { buildCodexAppServerArgs, codexApprovalPolicy, codexSandboxPolicy } from '../src/runners/adapters/codex-app-server.mjs';
 import { buildAgyArgs, buildCodexArgs, codexUnisolatableServers, codexUserMcpServers } from '../src/runners/adapters/per-turn.mjs';
+import { summarizeUnifiedDiff } from '../src/runners/diff.mjs';
 import { extractMentions } from '../src/config.mjs';
 import { claudeProtectedDenyRules, protectedReason } from '../src/runners/protected.mjs';
 import { buildChildEnv, resolveCommand } from '../src/runners/env.mjs';
@@ -16,6 +19,7 @@ import { startMockAnthropic } from './fixtures/mock-anthropic.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_CLAUDE = path.join(__dirname, 'fixtures', 'fake-claude.mjs');
 const FAKE_CODEX = path.join(__dirname, 'fixtures', 'fake-codex.mjs');
+const FAKE_ACP = path.join(__dirname, 'fixtures', 'fake-acp.mjs');
 const TOKEN = 'ahub_test_token_runner_0123456789abcdef0123456789';
 
 // ---------------- Unit: schema ----------------
@@ -33,9 +37,12 @@ test('normalizeAgentConfig applies defaults and validates per-provider options',
   assert.throws(() => normalizeAgentConfig({ id: 'x', provider: 'claude', effort: 'ludicrous' }), /invalid effort/);
   assert.throws(() => normalizeAgentConfig({ id: 'human' }), /reserved/);
   assert.throws(() => normalizeAgentConfig({ id: '9lives' }), /id must be/);
-  assert.throws(() => normalizeAgentConfig({ id: 'cx', provider: 'codex', approvalMode: 'ask' }), /invalid approvalMode/);
+  assert.equal(normalizeAgentConfig({ id: 'cx', provider: 'codex', approvalMode: 'ask' }).approvalMode, 'ask');
   assert.throws(() => normalizeAgentConfig({ id: 'cx', provider: 'codex', approvalMode: 'yolo', confirmYolo: true }), /invalid approvalMode/);
   assert.throws(() => normalizeAgentConfig({ id: 'ag', provider: 'antigravity', approvalMode: 'auto' }), /invalid approvalMode/);
+  assert.equal(normalizeAgentConfig({ id: 'ag', provider: 'antigravity', approvalMode: 'ask' }).approvalMode, 'ask');
+  assert.throws(() => normalizeAgentConfig({ id: 'a1', provider: 'acp' }), /command is required/);
+  assert.equal(normalizeAgentConfig({ id: 'o1', provider: 'omp' }).approvalMode, 'ask');
   assert.equal(normalizeAgentConfig({ id: 'cx', provider: 'codex' }).role, 'codex');
   assert.equal(normalizeAgentConfig({ id: 'byo', provider: 'openai-compat', model: 'm', baseUrl: 'http://127.0.0.1:1/v1' }).role, 'byo');
   assert.equal(normalizeAgentConfig({ id: 'cx', uid: 'ins_attackerchosen1' }).uid, null, 'uid never comes from input');
@@ -1575,5 +1582,187 @@ test('Channels: deleting an agent\'s only room leaves it listening nowhere, acro
   } finally {
     await hub.close();
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
+// ---------------- Phase 2A/2B/2C: Codex app-server, ACP (omp / agy / generic), and per-run diffs ----------------
+
+test('Phase 2 unit: Codex app-server args & policies, ACP args & option matching, and secret-redacted diff summary', () => {
+  assert.equal(codexApprovalPolicy('read-only'), 'never');
+  assert.equal(codexApprovalPolicy('ask'), 'untrusted');
+  assert.equal(codexApprovalPolicy('auto-edits'), 'on-request');
+  assert.equal(codexSandboxPolicy('read-only', 'E:/repo').type, 'readOnly');
+  const wsPol = codexSandboxPolicy('ask', 'E:/repo', ['E:/extra']);
+  assert.equal(wsPol.type, 'workspaceWrite');
+  assert.equal(wsPol.networkAccess, false);
+  assert.deepEqual(wsPol.writableRoots, ['E:/repo', 'E:/extra']);
+
+  const cxArgs = buildCodexAppServerArgs(
+    normalizeAgentConfig({ id: 'cxapp', provider: 'codex', effort: 'high', approvalMode: 'ask' }),
+    { disableMcp: ['agent-hub', 'bad.name'], hubMcp: { command: 'C:\\node.exe', args: ['E:\\hub\\mcp-stdio.mjs', '--agent', 'cxapp'] } },
+  );
+  assert.deepEqual(cxArgs.slice(0, 2), ['app-server', '--stdio']);
+  assert.ok(cxArgs.includes('mcp_servers.agent-hub.enabled=false'));
+  assert.ok(!cxArgs.some((a) => a.includes('bad.name')));
+  assert.ok(cxArgs.includes('sandbox_workspace_write.network_access=false'));
+
+  assert.deepEqual(buildAcpArgs('omp', { addDirs: ['E:/a'] }), ['acp', '--add-dir', 'E:/a']);
+  assert.deepEqual(buildAcpArgs('antigravity', {}), ['acp']);
+  assert.deepEqual(buildAcpArgs('acp', { addDirs: ['E:/a'] }), []);
+
+  const opts = [
+    { optionId: 'o1', name: 'Allow once', kind: 'allow_once' },
+    { optionId: 'o2', name: 'Always allow', kind: 'allow_always' },
+    { optionId: 'o3', name: 'Reject', kind: 'reject_once' },
+  ];
+  assert.equal(pickAcpPermissionOption(opts, { behavior: 'allow' }).optionId, 'o1');
+  assert.equal(pickAcpPermissionOption(opts, { behavior: 'allow', always: true }).optionId, 'o2');
+  assert.equal(pickAcpPermissionOption(opts, { behavior: 'deny' }).optionId, 'o3');
+
+  const diff = summarizeUnifiedDiff(
+    'diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -1,2 +1,2 @@\n-const k = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz";\n+const k = process.env.KEY;\n',
+    { source: 'codex' },
+  );
+  assert.equal(diff.files.length, 1);
+  assert.equal(diff.files[0].path, 'src/a.js');
+  assert.equal(diff.added, 1);
+  assert.equal(diff.deleted, 1);
+  assert.ok(!diff.patch.includes('abcdefghijklmnopqrstuvwxyz'), 'secrets must be redacted from stored diffs');
+  assert.match(diff.patch, /\[redacted sk-a…\]/);
+});
+
+test('E2E: Codex app-server handles interactive command & file approvals, guards protected actions, captures diffs, interrupts, and supports exec fallback', async () => {
+  const { url, call, owner, cleanup } = await startHub();
+  const sse = sseCollector(url);
+  await sse.ready;
+  const fakeCodex = [process.execPath, FAKE_CODEX];
+  const lastFrom = async (sender) => (await call('GET', `/api/messages?channel=general&sender=${sender}&limit=1&mark_read=false`)).json.messages[0];
+  try {
+    const created = await owner('POST', '/api/runner/agents', {
+      id: 'cxapp',
+      provider: 'codex',
+      approvalMode: 'ask',
+      command: fakeCodex,
+      hubTools: false,
+      contextMessages: 0,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.json));
+
+    // 1. Command approval -> Allow always (session)
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@cxapp NEED_APPROVAL: npm test' });
+    const apr1 = await sse.waitFor((e) => e.event === 'approval_requested' && e.data.approval.agent_id === 'cxapp', 15000, 'codex approval');
+    assert.equal(apr1.data.approval.tool_name, 'exec_command');
+    assert.equal(apr1.data.approval.summary, 'npm test');
+    assert.equal(apr1.data.approval.can_always, true);
+    assert.equal(apr1.data.approval.protected, false);
+    assert.equal((await owner('POST', `/api/runner/approvals/${apr1.data.approval.id}`, { decision: 'allow_always' })).status, 200);
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.run_id === apr1.data.approval.run_id, 15000, 'codex cmd finished');
+    assert.match((await lastFrom('cxapp')).body, /Codex approved \(acceptForSession\) and ran `npm test`/);
+
+    // 2. Protected command (git push) -> protected=true, can_always=false, allow_always refused (400)
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@cxapp NEED_APPROVAL: git push origin main' });
+    const apr2 = await sse.waitFor((e) => e.event === 'approval_requested' && e.data.approval.summary === 'git push origin main', 15000, 'codex protected approval');
+    assert.equal(apr2.data.approval.protected, true);
+    assert.equal(apr2.data.approval.can_always, false);
+    assert.equal((await owner('POST', `/api/runner/approvals/${apr2.data.approval.id}`, { decision: 'allow_always' })).status, 400);
+    assert.equal((await owner('POST', `/api/runner/approvals/${apr2.data.approval.id}`, { decision: 'deny', message: 'no push' })).status, 200);
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.run_id === apr2.data.approval.run_id, 15000, 'codex protected finished');
+    assert.match((await lastFrom('cxapp')).body, /Codex declined `git push origin main`/);
+
+    // 3. File edit approval -> live turn/diff/updated -> persisted & fetchable via GET /api/runner/runs/:id/diff
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@cxapp EDIT_FILE: src/demo.mjs' });
+    const apr3 = await sse.waitFor((e) => e.event === 'approval_requested' && e.data.approval.tool_name === 'file_change', 15000, 'codex file approval');
+    assert.equal((await owner('POST', `/api/runner/approvals/${apr3.data.approval.id}`, { decision: 'allow' })).status, 200);
+    await sse.waitFor((e) => e.event === 'run_diff' && e.data.run_id === apr3.data.approval.run_id, 15000, 'codex run_diff');
+    const fin3 = await sse.waitFor((e) => e.event === 'run_finished' && e.data.run_id === apr3.data.approval.run_id, 15000, 'codex file finished');
+    assert.equal(fin3.data.status, 'done');
+    const diffRes = await call('GET', `/api/runner/runs/${apr3.data.approval.run_id}/diff`);
+    assert.equal(diffRes.status, 200);
+    assert.equal(diffRes.json.diff.files[0].path, 'src/demo.mjs');
+    assert.match(diffRes.json.diff.patch, /\+added by codex/);
+    const runs = (await call('GET', '/api/runner/runs?agent=cxapp')).json.runs;
+    assert.equal(runs.find((r) => r.id === apr3.data.approval.run_id).has_diff, 1);
+
+    // 4. Interrupt via turn/interrupt
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@cxapp SLOW turn' });
+    const slowStart = await sse.waitFor((e) => e.event === 'run_started' && e.data.run.agent === 'cxapp' && ![apr1.data.approval.run_id, apr2.data.approval.run_id, apr3.data.approval.run_id].includes(e.data.run.run_id), 15000, 'codex slow start');
+    await sse.waitFor((e) => e.event === 'run_delta' && e.data.run_id === slowStart.data.run.run_id, 15000, 'codex slow delta');
+    assert.equal((await owner('POST', '/api/runner/agents/cxapp/interrupt')).status, 200);
+    const slowFin = await sse.waitFor((e) => e.event === 'run_finished' && e.data.run_id === slowStart.data.run.run_id, 15000, 'codex slow interrupted');
+    assert.equal(slowFin.data.status, 'interrupted');
+
+    // 5. Explicit transport="exec" still uses PerTurnSession cleanly
+    assert.equal((await owner('POST', '/api/runner/agents', { id: 'cxexec', provider: 'codex', transport: 'exec', command: fakeCodex, hubTools: false, contextMessages: 0 })).status, 201);
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@cxexec hello legacy' });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'cxexec', 15000, 'cxexec finished');
+    assert.match((await lastFrom('cxexec')).body, /^codex-fake /);
+  } finally {
+    sse.close();
+    await cleanup();
+  }
+});
+
+test('E2E: ACP adapter (omp, agy acp, generic acp) enforces terms, isolates PI_CODING_AGENT_DIR, handles approvals, guards protected actions, and captures diffs', async () => {
+  const { url, call, owner, cleanup } = await startHub({ runnerEnv: { ...process.env, TEST_OMP_KEY: 'test-omp-api-key-val' } });
+  const sse = sseCollector(url);
+  await sse.ready;
+  const fakeAcp = [process.execPath, FAKE_ACP];
+  const lastFrom = async (sender) => (await call('GET', `/api/messages?channel=general&sender=${sender}&limit=1&mark_read=false`)).json.messages[0];
+  try {
+    // 1. omp without BYO API key or local baseUrl is blocked by terms.mjs
+    assert.equal((await owner('POST', '/api/runner/agents', { id: 'ompbad', provider: 'omp', command: fakeAcp, hubTools: false, contextMessages: 0 })).status, 201);
+    assert.match((await call('GET', '/api/runner/agents/ompbad')).json.agent.state.terms.block, /BYO API keys/);
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@ompbad hello' });
+    const badFin = await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'ompbad', 15000, 'ompbad blocked');
+    assert.equal(badFin.data.status, 'error');
+
+    // 2. omp with BYO apiKeyEnv runs in isolated PI_CODING_AGENT_DIR and supports interactive approvals + protected guard + diff
+    assert.equal((await owner('POST', '/api/runner/agents', { id: 'omp1', provider: 'omp', apiKeyEnv: 'TEST_OMP_KEY', approvalMode: 'ask', command: fakeAcp, hubTools: false, contextMessages: 0 })).status, 201);
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@omp1 hello' });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'omp1', 15000, 'omp1 turn 1');
+    assert.match((await lastFrom('omp1')).body, /acp-fake resumed=false .*ompDir=omp argv=acp/);
+
+    // Protected action over ACP execute tool -> normalized to shell -> protected=true, can_always=false
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@omp1 NEED_APPROVAL: git push origin main' });
+    const acpProt = await sse.waitFor((e) => e.event === 'approval_requested' && e.data.approval.agent_id === 'omp1', 15000, 'acp protected approval');
+    assert.equal(acpProt.data.approval.protected, true);
+    assert.equal(acpProt.data.approval.can_always, false);
+    assert.equal((await owner('POST', `/api/runner/approvals/${acpProt.data.approval.id}`, { decision: 'allow_always' })).status, 400);
+    assert.equal((await owner('POST', `/api/runner/approvals/${acpProt.data.approval.id}`, { decision: 'deny' })).status, 200);
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.run_id === acpProt.data.approval.run_id, 15000, 'acp protected done');
+    assert.match((await lastFrom('omp1')).body, /ACP rejected `git push origin main`/);
+
+    // Non-protected command -> Allow once
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@omp1 NEED_APPROVAL: npm run lint' });
+    const acpOk = await sse.waitFor((e) => e.event === 'approval_requested' && e.data.approval.summary === 'npm run lint', 15000, 'acp allow approval');
+    assert.equal(acpOk.data.approval.can_always, true);
+    assert.equal((await owner('POST', `/api/runner/approvals/${acpOk.data.approval.id}`, { decision: 'allow' })).status, 200);
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.run_id === acpOk.data.approval.run_id, 15000, 'acp allow done');
+    assert.match((await lastFrom('omp1')).body, /ACP approved \(opt_allow_once\) and ran `npm run lint`/);
+
+    // ACP diff block -> persisted & served via /api/runner/runs/:id/diff
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@omp1 EDIT_FILE: src/acp-edit.mjs' });
+    const diffEv = await sse.waitFor((e) => e.event === 'run_diff' && e.data.agent === 'omp1', 15000, 'acp diff event');
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.run_id === diffEv.data.run_id, 15000, 'acp diff run done');
+    const acpDiffRes = await call('GET', `/api/runner/runs/${diffEv.data.run_id}/diff`);
+    assert.equal(acpDiffRes.status, 200);
+    assert.match(acpDiffRes.json.diff.patch, /\+new line by acp/);
+
+    // 3. Generic ACP agent in read-only mode auto-denies without showing an approval card
+    assert.equal((await owner('POST', '/api/runner/agents', { id: 'acpro', provider: 'acp', approvalMode: 'read-only', command: fakeAcp, hubTools: false, contextMessages: 0 })).status, 201);
+    const aprCountBefore = sse.events.filter((e) => e.event === 'approval_requested').length;
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@acpro NEED_APPROVAL: rm -rf tmp' });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'acpro', 15000, 'acpro done');
+    assert.equal(sse.events.filter((e) => e.event === 'approval_requested').length, aprCountBefore, 'read-only ACP must never prompt');
+    assert.match((await lastFrom('acpro')).body, /ACP rejected `rm -rf tmp`/);
+
+    // 4. Antigravity in ask mode (with cloud-project terms declared) routes through ACP cleanly
+    assert.equal((await owner('POST', '/api/runner/agents', { id: 'agyacp', provider: 'antigravity', agyAccount: 'cloud-project', approvalMode: 'ask', command: fakeAcp, hubTools: false, contextMessages: 0 })).status, 201);
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@agyacp hello acp' });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'agyacp', 15000, 'agyacp done');
+    assert.match((await lastFrom('agyacp')).body, /acp-fake resumed=false .*argv=acp/);
+  } finally {
+    sse.close();
+    await cleanup();
   }
 });

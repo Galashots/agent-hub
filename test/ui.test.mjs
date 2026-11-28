@@ -5,7 +5,7 @@ import { resolveRecipients } from '../src/public/assets/recipients.js';
 import { renderRoomStage, renderMessageHtml, renderRosterList, agentBadges } from '../src/public/assets/views.js';
 import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
 import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
-import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, resolveActiveChef } from '../src/public/assets/kitchen.js';
+import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, renderRunDiff, resolveActiveChef } from '../src/public/assets/kitchen.js';
 import { buildBoardModel, renderBoardView } from '../src/public/assets/board.js';
 import { formatDesktopNotification, shouldNotifyDesktop } from '../src/public/assets/notifications.js';
 
@@ -396,4 +396,33 @@ test('detected desktop clients strip handles unavailable, empty, and clickable c
   assert.match(html, /data-detected-tab="antigravity"[^>]*>Antigravity</);
   assert.match(html, /data-detected-tab="cursor"[^>]*>Cursor</);
   assert.match(html, /data-detected-tab="cli"[^>]*>Oh My Pi &lt;CLI&gt;</);
+});
+
+test('Kitchen Inspector renders per-run diff toggle and escapes diff lines safely', () => {
+  const diff = {
+    source: 'codex',
+    files: [{ path: 'src/<xss>.mjs', added: 1, deleted: 1 }],
+    added: 1,
+    deleted: 1,
+    truncated: false,
+    patch: 'diff --git a/src/<xss>.mjs b/src/<xss>.mjs\n@@ -1 +1 @@\n-old <img onerror=x>\n+new <script>alert(1)</script>',
+  };
+  const diffHtml = renderRunDiff(diff);
+  assert.match(diffHtml, /1 file · \+1 -1/);
+  assert.match(diffHtml, /diff-line add/);
+  assert.match(diffHtml, /diff-line del/);
+  assert.doesNotMatch(diffHtml, /<script>/);
+  assert.doesNotMatch(diffHtml, /<img /);
+  assert.doesNotMatch(diffHtml, /style=/);
+
+  const insp = renderKitchenInspector({
+    agent: managedAgent('cx-1', 'codex'),
+    managed: inst('cx-1', 'codex'),
+    runs: [{ id: 'run_d1', status: 'done', channel: 'general', reply_seq: 55, has_diff: 1, created_at: '2026-11-28T03:50:00Z' }],
+    selectedDiffRunId: 'run_d1',
+    selectedDiff: diff,
+  });
+  assert.match(insp, /data-view-run-diff="run_d1"/);
+  assert.match(insp, /Hide diff/);
+  assert.match(insp, /kitchen-diff-code/);
 });

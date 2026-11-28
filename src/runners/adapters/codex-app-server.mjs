@@ -1,0 +1,601 @@
+// Codex app-server adapter: one long-lived `codex app-server --stdio` process per managed agent.
+// Speaks Codex app-server JSON-RPC v2 (verified against codex-cli 0.172.0 generated JSON schema):
+//   client -> initialize { clientInfo, capabilities }
+//   client -> initialized (notification)
+//   client -> thread/start | thread/resume { cwd, model, approvalPolicy, sandbox, developerInstructions }
+//   client -> turn/start { threadId, input: [{ type: 'text', text }], cwd, model, effort, approvalPolicy, sandboxPolicy }
+//   client -> turn/interrupt { threadId, turnId }
+//   server -> item/agentMessage/delta, item/started, item/completed, turn/diff/updated,
+//             thread/tokenUsage/updated, turn/completed
+//   server -> item/commandExecution/requestApproval, item/fileChange/requestApproval,
+//             item/permissions/requestApproval, item/tool/requestUserInput (reverse requests)
+//
+// Protected actions (git push, cast send, npm publish, ...) still go through RunnerManager's
+// protectedReason() check on 'exec_command' and are never auto-approved or always-allowed.
+import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import readline from 'node:readline';
+import { killTree } from '../env.mjs';
+import { summarizeToolInput } from './summaries.mjs';
+
+function tomlString(s) {
+  const str = String(s);
+  return str.includes("'") || /[\r\n]/.test(str) ? JSON.stringify(str) : `'${str}'`;
+}
+
+export function codexApprovalPolicy(approvalMode) {
+  if (approvalMode === 'read-only') return 'never';
+  if (approvalMode === 'auto-edits') return 'on-request';
+  return 'untrusted'; // 'ask': prompt on untrusted commands / mutations
+}
+
+export function codexSandboxMode(approvalMode) {
+  return approvalMode === 'read-only' ? 'read-only' : 'workspace-write';
+}
+
+export function codexSandboxPolicy(approvalMode, cwd, addDirs = []) {
+  if (approvalMode === 'read-only') {
+    return { type: 'readOnly', networkAccess: false };
+  }
+  const writableRoots = [...new Set([cwd, ...(addDirs || [])].filter(Boolean))];
+  return {
+    type: 'workspaceWrite',
+    writableRoots,
+    networkAccess: false,
+  };
+}
+
+export function buildCodexAppServerArgs(config, { disableMcp = [], hubMcp = null } = {}) {
+  const args = ['app-server', '--stdio'];
+  if (config.effort) args.push('-c', `model_reasoning_effort="${config.effort}"`);
+  for (const name of disableMcp) {
+    if (/^[A-Za-z0-9_-]+$/.test(name)) args.push('-c', `mcp_servers.${name}.enabled=false`);
+  }
+  if (hubMcp) {
+    args.push('-c', `mcp_servers.agent_hub_runner.command=${tomlString(hubMcp.command)}`);
+    args.push('-c', `mcp_servers.agent_hub_runner.args=[${hubMcp.args.map(tomlString).join(', ')}]`);
+  }
+  args.push('-c', `sandbox_mode="${codexSandboxMode(config.approvalMode)}"`);
+  // Network stays off inside workspace-write sandbox so pushes/publishes/txs cannot leave the machine.
+  args.push('-c', 'sandbox_workspace_write.network_access=false');
+  return args;
+}
+
+export class CodexAppServerSession extends EventEmitter {
+  constructor({ config, command, cwd, env, resumeSessionId = null, codexMcp = {}, systemPrompt = '' }) {
+    super();
+    this.persistent = true;
+    this.config = config;
+    this.command = command;
+    this.cwd = cwd || process.cwd();
+    this.env = env;
+    this.sessionId = resumeSessionId || null;
+    this.codexMcp = codexMcp;
+    this.systemPrompt = systemPrompt || '';
+    this.child = null;
+    this.exited = false;
+    this.busy = false;
+    this.initialized = false;
+    this.threadReady = false;
+    this.nextId = 1;
+    this.pendingRpc = new Map(); // id -> { resolve, reject, timer }
+    this.pendingPermissions = new Map(); // requestKey -> { id, kind, params }
+    this.activeTurnId = null;
+    this.streamedItems = new Set();
+    this.itemFiles = new Map(); // itemId -> changes[]
+    this.lastTurnDiff = '';
+    this.lastUsage = null;
+    this.emittedText = false;
+    this.lastEmittedTool = false;
+    this.turnText = '';
+    this.initInfo = null;
+    this.startPromise = null;
+  }
+
+  get alive() {
+    return Boolean(this.child) && !this.exited;
+  }
+
+  start() {
+    if (this.alive) return;
+    const args = [
+      ...this.command.prefixArgs,
+      ...buildCodexAppServerArgs(this.config, this.codexMcp),
+    ];
+    this.exited = false;
+    this.initialized = false;
+    this.threadReady = false;
+    const child = spawn(this.command.file, args, {
+      cwd: this.cwd,
+      env: this.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    this.child = child;
+    child.stdin.on('error', () => {});
+    const rl = readline.createInterface({ input: child.stdout });
+    rl.on('line', (line) => this.#onLine(line));
+    child.stderr.on('data', (d) => this.emit('log', { stream: 'stderr', text: String(d).slice(0, 4000) }));
+    child.on('error', (err) => {
+      this.emit('log', { stream: 'spawn', text: err.message });
+      this.#onExit(null, null, err.message);
+    });
+    child.on('close', (code, signal) => this.#onExit(code, signal));
+    child.on('exit', (code, signal) => {
+      const t = setTimeout(() => this.#onExit(code, signal), 2000);
+      t.unref?.();
+    });
+  }
+
+  async sendTurn(text) {
+    if (!this.alive) this.start();
+    this.busy = true;
+    this.activeTurnId = null;
+    this.streamedItems.clear();
+    this.itemFiles.clear();
+    this.lastTurnDiff = '';
+    this.lastUsage = null;
+    this.emittedText = false;
+    this.lastEmittedTool = false;
+    this.turnText = '';
+
+    try {
+      await this.#ensureThread();
+      const approvalPolicy = codexApprovalPolicy(this.config.approvalMode);
+      const sandboxPolicy = codexSandboxPolicy(this.config.approvalMode, this.cwd, this.config.addDirs);
+      const turnRes = await this.#request('turn/start', {
+        threadId: this.sessionId,
+        input: [{ type: 'text', text }],
+        cwd: this.cwd,
+        model: this.config.model || null,
+        effort: this.config.effort || null,
+        approvalPolicy,
+        sandboxPolicy,
+      });
+      if (turnRes?.turn?.id) this.activeTurnId = turnRes.turn.id;
+      // Some fast responses finish inline on turn/start; normally turn/completed notification ends the turn.
+      if (turnRes?.turn?.status && turnRes.turn.status !== 'inProgress') {
+        this.#finishTurn(turnRes.turn);
+      }
+    } catch (err) {
+      if (this.busy) {
+        this.busy = false;
+        this.emit('turn_end', {
+          ok: false,
+          resultText: this.turnText,
+          costUsd: 0,
+          usage: this.lastUsage,
+          sessionId: this.sessionId,
+          diff: this.lastTurnDiff,
+          error: err.message || 'codex app-server turn failed',
+          denials: [],
+        });
+      }
+    }
+  }
+
+  async #ensureThread() {
+    if (this.initialized && this.threadReady && this.sessionId) return;
+    if (this.startPromise) return this.startPromise;
+    this.startPromise = (async () => {
+      if (!this.initialized) {
+        this.initInfo = await this.#request('initialize', {
+          clientInfo: { name: 'agent-hub', title: 'Agent Hub', version: '1.0.0' },
+          capabilities: { experimentalApi: false },
+        });
+        this.#notify('initialized');
+        this.initialized = true;
+      }
+      if (!this.threadReady) {
+        const approvalPolicy = codexApprovalPolicy(this.config.approvalMode);
+        const sandbox = codexSandboxMode(this.config.approvalMode);
+        let res = null;
+        if (this.sessionId) {
+          try {
+            res = await this.#request('thread/resume', {
+              threadId: this.sessionId,
+              cwd: this.cwd,
+              model: this.config.model || null,
+              approvalPolicy,
+              sandbox,
+            });
+          } catch {
+            // Stale or unknown thread id: fall back to a fresh thread cleanly.
+            this.sessionId = null;
+          }
+        }
+        if (!res) {
+          res = await this.#request('thread/start', {
+            cwd: this.cwd,
+            model: this.config.model || null,
+            approvalPolicy,
+            sandbox,
+            developerInstructions: this.systemPrompt || null,
+          });
+        }
+        this.sessionId = res?.thread?.id || this.sessionId;
+        this.threadReady = true;
+        this.emit('session', {
+          sessionId: this.sessionId,
+          model: res?.model || this.config.model || '',
+          inventory: {
+            version: this.initInfo?.userAgent || res?.thread?.cliVersion || '',
+            model: res?.model || this.config.model || '',
+            cwd: res?.cwd || this.cwd,
+            permissionMode: typeof res?.approvalPolicy === 'string' ? res.approvalPolicy : approvalPolicy,
+            transport: 'codex-app-server',
+            at: new Date().toISOString(),
+          },
+        });
+      }
+    })();
+    try {
+      await this.startPromise;
+    } finally {
+      this.startPromise = null;
+    }
+  }
+
+  respondPermission(requestId, decision) {
+    const key = String(requestId);
+    const rec = this.pendingPermissions.get(key);
+    if (!rec) return false;
+    this.pendingPermissions.delete(key);
+    let result;
+    if (rec.kind === 'command' || rec.kind === 'file_change') {
+      const dec =
+        decision.behavior === 'allow'
+          ? decision.always
+            ? 'acceptForSession'
+            : 'accept'
+          : decision.interrupt
+            ? 'cancel'
+            : 'decline';
+      result = { decision: dec };
+    } else if (rec.kind === 'permissions') {
+      result = {
+        permissions: decision.behavior === 'allow' ? rec.params?.permissions || {} : {},
+        scope: decision.always ? 'session' : 'turn',
+      };
+    } else if (rec.kind === 'user_input') {
+      const answers = decision.updatedInput?.answers || {};
+      result = { answers };
+    } else {
+      result = { decision: decision.behavior === 'allow' ? 'accept' : 'decline' };
+    }
+    this.#write({ id: rec.id, result });
+    return true;
+  }
+
+  interrupt() {
+    if (!this.alive) return false;
+    for (const key of [...this.pendingPermissions.keys()]) {
+      this.respondPermission(key, { behavior: 'deny', message: 'Interrupted by the human.', interrupt: true });
+    }
+    if (this.sessionId && this.activeTurnId) {
+      this.#request('turn/interrupt', { threadId: this.sessionId, turnId: this.activeTurnId }, 5000).catch(() => {});
+    }
+    return true;
+  }
+
+  stop() {
+    if (!this.child || this.exited) return Promise.resolve();
+    const c = this.child;
+    const exited = new Promise((resolve) => c.once('close', resolve));
+    try {
+      c.stdin.end();
+    } catch {
+      /* ignore */
+    }
+    const t = setTimeout(() => {
+      if (!this.exited) killTree(c);
+    }, 1500);
+    t.unref?.();
+    return Promise.race([exited, new Promise((r) => setTimeout(r, 4000).unref?.())]).finally(() => clearTimeout(t));
+  }
+
+  #write(obj) {
+    if (!this.child || this.exited) return;
+    try {
+      this.child.stdin.write(`${JSON.stringify(obj)}\n`);
+    } catch (err) {
+      this.emit('log', { stream: 'stdin', text: err.message });
+    }
+  }
+
+  #notify(method, params) {
+    const msg = params === undefined ? { method } : { method, params };
+    this.#write(msg);
+  }
+
+  #request(method, params, timeoutMs = 30000) {
+    return new Promise((resolve, reject) => {
+      if (!this.alive) return reject(new Error('codex app-server is not running'));
+      const id = this.nextId++;
+      const timer = setTimeout(() => {
+        if (!this.pendingRpc.has(id)) return;
+        this.pendingRpc.delete(id);
+        reject(new Error(`codex app-server '${method}' timed out`));
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingRpc.set(id, { resolve, reject, timer });
+      this.#write(params === undefined ? { id, method } : { id, method, params });
+    });
+  }
+
+  #emitText(delta) {
+    if (!delta) return;
+    if (this.lastEmittedTool && this.emittedText) {
+      this.turnText += '\n\n';
+      this.emit('text', { delta: '\n\n' });
+    }
+    this.lastEmittedTool = false;
+    this.emittedText = true;
+    this.turnText += delta;
+    this.emit('text', { delta });
+  }
+
+  #onLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      this.emit('log', { stream: 'stdout', text: trimmed.slice(0, 2000) });
+      return;
+    }
+
+    // Response to one of our outgoing JSON-RPC requests
+    if (msg.id !== undefined && !msg.method) {
+      const pending = this.pendingRpc.get(msg.id);
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      this.pendingRpc.delete(msg.id);
+      if (msg.error) {
+        const errText = msg.error.message || JSON.stringify(msg.error);
+        pending.reject(new Error(errText));
+      } else {
+        pending.resolve(msg.result);
+      }
+      return;
+    }
+
+    // Reverse request from app-server (interactive approvals, user input, etc.)
+    if (msg.id !== undefined && msg.method) {
+      this.#onServerRequest(msg);
+      return;
+    }
+
+    // Notification from app-server
+    if (msg.method) {
+      this.#onNotification(msg.method, msg.params || {});
+    }
+  }
+
+  #onServerRequest(msg) {
+    const params = msg.params || {};
+    const key = String(msg.id);
+    switch (msg.method) {
+      case 'item/commandExecution/requestApproval':
+      case 'execCommandApproval': {
+        const command = Array.isArray(params.command) ? params.command.join(' ') : String(params.command || '');
+        const input = {
+          command,
+          cwd: params.cwd || this.cwd,
+          ...(params.commandActions ? { commandActions: params.commandActions } : {}),
+        };
+        this.pendingPermissions.set(key, { id: msg.id, kind: 'command', params });
+        this.emit('permission', {
+          requestId: key,
+          toolName: 'exec_command',
+          input,
+          summary: summarizeToolInput('exec_command', input),
+          reason: params.reason || '',
+          suggestions: [{ type: 'acceptForSession' }],
+          toolUseId: params.itemId || params.callId || null,
+        });
+        return;
+      }
+      case 'item/fileChange/requestApproval':
+      case 'applyPatchApproval': {
+        const changes = this.itemFiles.get(params.itemId) || params.fileChanges || [];
+        const paths = Array.isArray(changes) ? changes.map((c) => c.path).filter(Boolean) : Object.keys(changes || {});
+        const input = { grantRoot: params.grantRoot || '', itemId: params.itemId || '', paths };
+        this.pendingPermissions.set(key, { id: msg.id, kind: 'file_change', params });
+        this.emit('permission', {
+          requestId: key,
+          toolName: 'file_change',
+          input,
+          summary: summarizeToolInput('file_change', input),
+          reason: params.reason || '',
+          suggestions: [{ type: 'acceptForSession' }],
+          toolUseId: params.itemId || null,
+        });
+        return;
+      }
+      case 'item/permissions/requestApproval': {
+        const input = params.permissions || {};
+        this.pendingPermissions.set(key, { id: msg.id, kind: 'permissions', params });
+        this.emit('permission', {
+          requestId: key,
+          toolName: 'permissions',
+          input,
+          summary: params.reason || 'Additional sandbox permissions',
+          reason: params.reason || '',
+          suggestions: [{ type: 'session' }],
+          toolUseId: params.itemId || null,
+        });
+        return;
+      }
+      case 'item/tool/requestUserInput': {
+        const questions = Array.isArray(params.questions) ? params.questions : [];
+        const input = { questions };
+        this.pendingPermissions.set(key, { id: msg.id, kind: 'user_input', params });
+        this.emit('permission', {
+          requestId: key,
+          toolName: 'AskUserQuestion',
+          input,
+          summary: summarizeToolInput('AskUserQuestion', input),
+          reason: '',
+          suggestions: [],
+          toolUseId: params.itemId || null,
+        });
+        return;
+      }
+      default:
+        // Answer unknown host callbacks with MethodNotFound so the CLI never hangs.
+        this.#write({
+          id: msg.id,
+          error: { code: -32601, message: `Agent Hub does not handle '${msg.method}'` },
+        });
+    }
+  }
+
+  #onNotification(method, params) {
+    switch (method) {
+      case 'thread/started':
+        if (params.thread?.id) this.sessionId = params.thread.id;
+        return;
+      case 'turn/started':
+        if (params.turn?.id) this.activeTurnId = params.turn.id;
+        return;
+      case 'item/agentMessage/delta':
+        if (params.itemId) this.streamedItems.add(params.itemId);
+        if (params.delta) this.#emitText(params.delta);
+        return;
+      case 'item/started': {
+        const item = params.item || {};
+        if (item.type === 'commandExecution') {
+          this.lastEmittedTool = true;
+          this.emit('tool', {
+            id: item.id,
+            name: 'exec_command',
+            input: { command: item.command, cwd: item.cwd },
+            summary: summarizeToolInput('exec_command', { command: item.command }),
+          });
+        } else if (item.type === 'fileChange') {
+          this.lastEmittedTool = true;
+          if (Array.isArray(item.changes)) this.itemFiles.set(item.id, item.changes);
+          const paths = (item.changes || []).map((c) => c.path).filter(Boolean);
+          this.emit('tool', {
+            id: item.id,
+            name: 'file_change',
+            input: { paths },
+            summary: summarizeToolInput('file_change', { paths }),
+          });
+        } else if (item.type === 'mcpToolCall') {
+          this.lastEmittedTool = true;
+          const name = item.server ? `mcp__${item.server}__${item.tool}` : String(item.tool || 'mcp');
+          this.emit('tool', {
+            id: item.id,
+            name,
+            input: item.arguments || {},
+            summary: summarizeToolInput(name, item.arguments || {}),
+          });
+        } else if (item.type === 'webSearch') {
+          this.lastEmittedTool = true;
+          this.emit('tool', {
+            id: item.id,
+            name: 'WebSearch',
+            input: { query: item.query || '' },
+            summary: summarizeToolInput('WebSearch', { query: item.query || '' }),
+          });
+        }
+        return;
+      }
+      case 'item/completed': {
+        const item = params.item || {};
+        if (item.type === 'agentMessage') {
+          if (!this.streamedItems.has(item.id) && item.text) this.#emitText(item.text);
+        } else if (item.type === 'commandExecution') {
+          this.emit('tool_result', {
+            id: item.id,
+            ok: item.exitCode === 0 || item.status === 'completed',
+            summary: String(item.aggregatedOutput || '').slice(0, 300),
+          });
+        } else if (item.type === 'fileChange') {
+          if (Array.isArray(item.changes)) this.itemFiles.set(item.id, item.changes);
+          this.emit('tool_result', {
+            id: item.id,
+            ok: item.status === 'completed',
+            summary: (item.changes || []).map((c) => c.path).join(', ').slice(0, 300),
+          });
+        } else if (item.type === 'mcpToolCall') {
+          this.emit('tool_result', {
+            id: item.id,
+            ok: !item.error && item.status === 'completed',
+            summary: String(item.error?.message || '').slice(0, 300),
+          });
+        }
+        return;
+      }
+      case 'turn/diff/updated':
+        this.lastTurnDiff = String(params.diff || '');
+        if (this.lastTurnDiff) this.emit('diff', { diff: this.lastTurnDiff, source: 'codex-app-server' });
+        return;
+      case 'thread/tokenUsage/updated':
+        this.lastUsage = params.tokenUsage?.last || params.tokenUsage?.total || this.lastUsage;
+        return;
+      case 'turn/completed':
+        this.#finishTurn(params.turn || {});
+        return;
+      case 'warning':
+      case 'configWarning':
+      case 'error':
+        this.emit('log', { stream: method === 'error' ? 'stderr' : 'warning', text: String(params.message || params.error?.message || JSON.stringify(params)).slice(0, 1000) });
+        return;
+      default:
+        return;
+    }
+  }
+
+  #finishTurn(turn) {
+    if (!this.busy) return;
+    this.busy = false;
+    this.activeTurnId = null;
+    const status = turn.status || 'completed';
+    const ok = status === 'completed';
+    const errText = !ok
+      ? turn.error?.message || (status === 'interrupted' ? 'Interrupted by the human.' : `turn ${status}`)
+      : null;
+    this.emit('turn_end', {
+      ok,
+      resultText: this.turnText,
+      costUsd: 0,
+      usage: this.lastUsage,
+      sessionId: this.sessionId,
+      diff: this.lastTurnDiff,
+      error: errText,
+      denials: [],
+    });
+  }
+
+  #onExit(code, signal, errMessage = null) {
+    if (this.exited) return;
+    this.exited = true;
+    this.initialized = false;
+    this.threadReady = false;
+    this.pendingPermissions.clear();
+    const exitErr = new Error(errMessage || `codex app-server exited (code ${code ?? 'null'}${signal ? `, ${signal}` : ''})`);
+    for (const [id, p] of this.pendingRpc.entries()) {
+      clearTimeout(p.timer);
+      this.pendingRpc.delete(id);
+      p.reject(exitErr);
+    }
+    if (this.busy) {
+      this.busy = false;
+      this.emit('turn_end', {
+        ok: false,
+        resultText: this.turnText,
+        costUsd: 0,
+        usage: this.lastUsage,
+        sessionId: this.sessionId,
+        diff: this.lastTurnDiff,
+        error: exitErr.message,
+        denials: [],
+      });
+    }
+    this.emit('exit', { code, signal });
+  }
+}

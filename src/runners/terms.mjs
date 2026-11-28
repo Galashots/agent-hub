@@ -57,6 +57,22 @@ export const PROVIDER_TERMS = {
     warnings: ['Chat only: no file or shell tools. Use a CLI harness for tool work.'],
     sources: [],
   },
+  omp: {
+    label: 'Oh My Pi (omp) — ACP',
+    signIn: 'Bring-your-own API key (env var or OS keychain) or a local OpenAI-compatible endpoint. Agent Hub isolates PI_CODING_AGENT_DIR so subscription OAuth logins are never reused.',
+    allowed: ['Your own provider API key (env var or keychain) or a local model server (Ollama / LM Studio).'],
+    forbidden: ['Using Claude/Codex/coding-plan subscription OAuth tokens inside omp from Agent Hub.'],
+    warnings: ['Runs omp acp in an isolated agent directory with API keys only.'],
+    sources: ['https://omp.sh/docs/providers', 'https://code.claude.com/docs/en/legal-and-compliance'],
+  },
+  acp: {
+    label: 'ACP Agent (stdio)',
+    signIn: 'Uses the configured ACP binary and any BYO API key you supply.',
+    allowed: ['Any ACP v1 stdio agent using API keys or vendor-approved sign-in.'],
+    forbidden: ['Passing subscription OAuth or coding-plan tokens as API keys.'],
+    warnings: ['Custom ACP command runs locally under its configured approval mode.'],
+    sources: ['https://agentclientprotocol.com/'],
+  },
 };
 
 /** Account types an owner can declare for agy (Agent Hub cannot see which login agy holds). */
@@ -92,6 +108,31 @@ export function checkTerms(config, { resolveKey = () => '' } = {}) {
       return '';
     }
   })();
+  if (p === 'omp') {
+    if (!config.apiKeyEnv && !config.apiKeyRef && !config.baseUrl) {
+      return {
+        block:
+          'Oh My Pi (omp) in Agent Hub uses BYO API keys (or a local model baseUrl) only, never subscription OAuth logins. Set apiKeyEnv, apiKeyRef, or a local baseUrl.',
+        warnings,
+      };
+    }
+    const ep = config.baseUrl ? blockedEndpoint(config.baseUrl) : null;
+    if (ep) return { block: `${ep.why} (${ep.source}) Use a standard API endpoint with a pay-as-you-go key.`, warnings };
+    const kind = blockedKeyKind(key);
+    if (kind) return { block: `That key is ${kind}. Use a standard pay-as-you-go API key.`, warnings };
+    if (looksLikeClaudeOAuth(key)) {
+      return { block: 'That key is a Claude subscription (OAuth) token. Anthropic allows it only inside Claude Code itself, never inside omp (https://code.claude.com/docs/en/legal-and-compliance). Use a Console API key.', warnings };
+    }
+  }
+  if (p === 'acp') {
+    const ep = config.baseUrl ? blockedEndpoint(config.baseUrl) : null;
+    if (ep) return { block: `${ep.why} (${ep.source})`, warnings };
+    const kind = blockedKeyKind(key);
+    if (kind) return { block: `That key is ${kind}.`, warnings };
+    if (looksLikeClaudeOAuth(key)) {
+      return { block: 'That key is a Claude subscription (OAuth) token and may not be passed as an API key to an ACP agent.', warnings };
+    }
+  }
   if (p === 'openai-compat') {
     const ep = blockedEndpoint(config.baseUrl);
     if (ep) return { block: `${ep.why} (${ep.source}) Use the provider's normal API endpoint with a pay-as-you-go key.`, warnings };

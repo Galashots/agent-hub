@@ -34,6 +34,7 @@ function messageText(content) {
 export class OpenAICompatSession extends EventEmitter {
   constructor({ config, env = process.env, apiKey = '', systemPrompt = '', fetchImpl = globalThis.fetch }) {
     super();
+    this.persistent = false;
     this.config = config;
     this.env = env;
     this.apiKey = apiKey;

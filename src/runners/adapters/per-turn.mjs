@@ -145,6 +145,7 @@ function parseAgy(ev, emit, state) {
 export class PerTurnSession extends EventEmitter {
   constructor({ kind, config, command, cwd, env, resumeSessionId = null, codexMcp = {}, agyAllowHubMcp = false, systemPrompt = '' }) {
     super();
+    this.persistent = false;
     this.agyAllowHubMcp = agyAllowHubMcp; // pre-approve this hub's own MCP server (see buildAgyArgs)
     this.systemPrompt = systemPrompt;
     this.kind = kind; // 'codex' | 'antigravity'

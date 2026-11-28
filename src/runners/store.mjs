@@ -90,6 +90,7 @@ export class RunnerStore {
       );
     `);
     this.hub.addColumnIfMissing('runner_runs', 'instance_uid', "TEXT NOT NULL DEFAULT ''");
+    this.hub.addColumnIfMissing('runner_runs', 'diff_json', "TEXT NOT NULL DEFAULT ''");
     this.hub.addColumnIfMissing('runner_approvals', 'instance_uid', "TEXT NOT NULL DEFAULT ''");
     this.hub.addColumnIfMissing('runner_approvals', 'protected', 'INTEGER NOT NULL DEFAULT 0');
     this.hub.addColumnIfMissing('agent_memory', 'owner_uid', "TEXT NOT NULL DEFAULT ''");
@@ -192,7 +193,7 @@ export class RunnerStore {
   }
 
   updateRun(id, patch) {
-    const allowed = ['reply_seq', 'status', 'session_id', 'cost_usd', 'error', 'ended_at'];
+    const allowed = ['reply_seq', 'status', 'session_id', 'cost_usd', 'error', 'ended_at', 'diff_json'];
     const sets = [];
     const vals = [];
     for (const k of allowed) {
@@ -206,13 +207,20 @@ export class RunnerStore {
   }
 
   getRun(id) {
-    return this.db.prepare('SELECT * FROM runner_runs WHERE id = ?').get(id) || null;
+    return this.db.prepare('SELECT id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, cost_usd, error, started_at, ended_at, CASE WHEN diff_json != \'\' THEN 1 ELSE 0 END AS has_diff FROM runner_runs WHERE id = ?').get(id) || null;
+  }
+
+  getRunDiff(id) {
+    const r = this.db.prepare('SELECT diff_json FROM runner_runs WHERE id = ?').get(id);
+    if (!r) return undefined;
+    return parse(r.diff_json, null);
   }
 
   listRuns({ agent = null, limit = 50 } = {}) {
     const lim = Math.max(1, Math.min(Number(limit) || 50, 200));
-    if (agent) return this.db.prepare('SELECT * FROM runner_runs WHERE agent_id = ? ORDER BY started_at DESC LIMIT ?').all(agent, lim);
-    return this.db.prepare('SELECT * FROM runner_runs ORDER BY started_at DESC LIMIT ?').all(lim);
+    const cols = "id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, cost_usd, error, started_at, ended_at, CASE WHEN diff_json != '' THEN 1 ELSE 0 END AS has_diff";
+    if (agent) return this.db.prepare(`SELECT ${cols} FROM runner_runs WHERE agent_id = ? ORDER BY started_at DESC LIMIT ?`).all(agent, lim);
+    return this.db.prepare(`SELECT ${cols} FROM runner_runs ORDER BY started_at DESC LIMIT ?`).all(lim);
   }
 
   lastFinishedRunSeq(uid, channel) {

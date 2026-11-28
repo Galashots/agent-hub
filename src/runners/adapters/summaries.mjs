@@ -10,7 +10,18 @@ export function summarizeToolInput(name, input = {}) {
   switch (name) {
     case 'Bash':
     case 'PowerShell':
-      return clip(i.command || i.description);
+    case 'shell':
+    case 'local_shell':
+    case 'exec_command':
+    case 'shell_command':
+    case 'run_command': {
+      const cmd = i.command ?? i.cmd ?? i.description;
+      return clip(Array.isArray(cmd) ? cmd.join(' ') : cmd);
+    }
+    case 'file_change': {
+      const paths = Array.isArray(i.paths) ? i.paths.join(', ') : '';
+      return clip(paths || i.grantRoot || i.file_path || i.path || 'File changes');
+    }
     case 'Read':
     case 'Edit':
     case 'Write':
