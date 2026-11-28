@@ -2386,3 +2386,137 @@ test('Phase 4C: BYO OpenAI-compatible 429/5xx model fallback chains fail over pr
     await new Promise((r) => mockApi.close(r));
   }
 });
+
+test('Phase 4D: Hub-supervised background jobs enforce owner auth & protected guards, redact secret logs, restart on failure, run intervals, and resume auto_start on restart', async () => {
+  const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
+  const dataDir = fs.mkdtempSync(path.join(base, 'ahub-jobs-test-'));
+  const workDir = fs.mkdtempSync(path.join(base, 'ahub-jobs-work-'));
+  const token = 'ahub_jobs_token_0123456789abcdef0123456789abcdef';
+  let hub = null;
+
+  async function boot() {
+    hub = createHubServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      token,
+      defaultHuman: 'kurt',
+      seed: false,
+      bridgeEnabled: false,
+      runnersEnabled: true,
+      runnerApiAdmin: false,
+    });
+    const { url } = await hub.listen();
+    const login = await fetch(`${url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const req = async (method, p, body, useOwner = true) => {
+      const headers = useOwner ? { Cookie: cookie, 'Content-Type': 'application/json' } : { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+      const r = await fetch(`${url}${p}`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+      return { status: r.status, json: await r.json().catch(() => ({})) };
+    };
+    return { url, req };
+  }
+
+  try {
+    let { req } = await boot();
+
+    // 1. Owner-only write gate, protected action guard & secret-in-args refusal
+    assert.equal((await req('POST', '/api/runner/jobs', { name: 'unauth', command: process.execPath, args: ['-v'] }, false)).status, 403);
+    const blocked = await req('POST', '/api/runner/jobs', { name: 'bad-push', command: 'git', args: ['push', 'origin', 'main'], cwd: workDir });
+    assert.equal(blocked.status, 400);
+    assert.match(blocked.json.error, /protected actions/i);
+    const secretBlocked = await req('POST', '/api/runner/jobs', { name: 'secret-arg', command: process.execPath, args: ['-e', 'console.log("sk-supersecretkeyvalue1234567890")'], cwd: workDir });
+    assert.equal(secretBlocked.status, 400);
+    assert.match(secretBlocked.json.error, /looks like a secret|look like a secret/i);
+
+    // 2. Long-running daemon job: captures stdout, redacts secrets emitted at runtime, stops cleanly
+    const daemon = await req('POST', '/api/runner/jobs', {
+      name: 'Secret Redacting Watcher',
+      command: process.execPath,
+      args: ['-e', 'console.log("BOOT_OK " + "sk-" + "supersecretkeyvalue1234567890"); setInterval(() => {}, 10000);'],
+      cwd: workDir,
+      restart_policy: 'never',
+      start: true,
+    });
+    assert.equal(daemon.status, 201, JSON.stringify(daemon.json));
+    const daemonId = daemon.json.job.id;
+    assert.equal(daemon.json.job.status, 'running');
+    assert.ok(daemon.json.job.pid > 0);
+
+    // Wait briefly for stdout capture
+    let logText = '';
+    for (let i = 0; i < 30; i++) {
+      const l = await req('GET', `/api/runner/jobs/${daemonId}/logs`);
+      logText = (l.json.logs || []).map((x) => x.text).join('\n');
+      if (logText.includes('BOOT_OK')) break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.match(logText, /BOOT_OK/);
+    assert.doesNotMatch(logText, /sk-supersecretkeyvalue1234567890/, 'job logs must redact secrets');
+    assert.match(logText, /\[redacted sk-s…\]/);
+
+    const stopped = await req('POST', `/api/runner/jobs/${daemonId}/stop`);
+    assert.equal(stopped.status, 200);
+    assert.equal(stopped.json.job.status, 'stopped');
+    assert.equal(stopped.json.job.pid, null);
+
+    // 3. Restart-on-failure job increments restart_count automatically
+    const flaky = await req('POST', '/api/runner/jobs', {
+      name: 'Flaky Worker',
+      command: process.execPath,
+      args: ['-e', 'process.exit(1)'],
+      cwd: workDir,
+      restart_policy: 'on-failure',
+      start: true,
+    });
+    assert.equal(flaky.status, 201);
+    const flakyId = flaky.json.job.id;
+    let restartedJob = null;
+    for (let i = 0; i < 40; i++) {
+      const list = await req('GET', '/api/runner/jobs');
+      restartedJob = (list.json.jobs || []).find((j) => j.id === flakyId);
+      if (restartedJob && restartedJob.restart_count >= 1) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(restartedJob && restartedJob.restart_count >= 1, `expected restart_count >= 1, got ${JSON.stringify(restartedJob)}`);
+    assert.equal((await req('DELETE', `/api/runner/jobs/${flakyId}`)).status, 200);
+
+    // 4. Periodic interval_sec=1 scheduled job executes more than once + auto_start resumes across hub restart
+    const counterFile = path.join(workDir, 'ticks.txt');
+    const periodic = await req('POST', '/api/runner/jobs', {
+      name: 'Interval Ticker',
+      command: process.execPath,
+      args: ['-e', `require('node:fs').appendFileSync(${JSON.stringify(counterFile)}, 'x\\n');`],
+      cwd: workDir,
+      interval_sec: 1,
+      auto_start: true,
+      start: true,
+    });
+    assert.equal(periodic.status, 201);
+    const periodicId = periodic.json.job.id;
+    for (let i = 0; i < 35; i++) {
+      if (fs.existsSync(counterFile) && fs.readFileSync(counterFile, 'utf8').trim().split('\n').length >= 2) break;
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    const ticks = fs.existsSync(counterFile) ? fs.readFileSync(counterFile, 'utf8').trim().split('\n').length : 0;
+    assert.ok(ticks >= 2, `expected interval job to tick at least twice, got ${ticks}`);
+
+    // Restart hub: auto_start job resumes cleanly!
+    await hub.close();
+    hub = null;
+    ({ req } = await boot());
+    const afterBoot = (await req('GET', '/api/runner/jobs')).json.jobs;
+    const resumed = afterBoot.find((j) => j.id === periodicId);
+    assert.ok(resumed && (resumed.status === 'running' || resumed.status === 'scheduled'), `auto_start job should resume after hub restart: ${JSON.stringify(resumed)}`);
+    assert.equal((await req('DELETE', `/api/runner/jobs/${periodicId}`)).status, 200);
+    assert.equal((await req('DELETE', `/api/runner/jobs/${daemonId}`)).status, 200);
+  } finally {
+    if (hub) await hub.close().catch(() => {});
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});

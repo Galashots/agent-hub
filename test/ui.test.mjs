@@ -6,7 +6,7 @@ import { buildConnectSnippet, renderCompareGrid, renderRoomStage, renderMessageH
 import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
 import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
 import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, renderRunDiff, renderRunOutput, resolveActiveChef } from '../src/public/assets/kitchen.js';
-import { buildBoardModel, renderBoardView, renderDiskAlert, renderUsagePanel } from '../src/public/assets/board.js';
+import { buildBoardModel, renderBoardView, renderDiskAlert, renderJobsPanel, renderUsagePanel } from '../src/public/assets/board.js';
 import { formatDesktopNotification, shouldNotifyDesktop } from '../src/public/assets/notifications.js';
 
 const agent = (id, extra = {}) => ({ id, display_name: id, client: '', metadata: {}, ...extra });
@@ -666,4 +666,24 @@ test('Phase 4B: Connect Apps scoped token list escapes safely and buildConnectSn
   };
   const fbHtml = renderMessageHtml(fbMsg, { agents: [agent('byo-1')], channel: 'general', publicConfig: { defaultHuman: 'kurt' }, messages: [] });
   assert.match(fbHtml, /backup-m · fallback from primary-m/);
+});
+
+test('Phase 4D: Command Board renders supervised background jobs panel, status pills, logs, and escapes commands safely', () => {
+  const html = renderJobsPanel(
+    [
+      { id: 'job_1', name: 'Test Watcher <v2>', command: 'npm', args: ['test'], restart_policy: 'on-failure', interval_sec: 0, status: 'running', pid: 4321, restart_count: 1, auto_start: true },
+      { id: 'job_2', name: 'Daily Sync', command: 'node', args: ['sync.mjs'], restart_policy: 'never', interval_sec: 60, status: 'stopped', pid: null, last_exit_code: 0, restart_count: 0, auto_start: false },
+    ],
+    {
+      selectedJobId: 'job_1',
+      selectedJobLogs: [{ at: '2026-11-28T06:00:00Z', stream: 'stdout', text: 'Watching <files>...' }],
+    },
+  );
+  assert.match(html, /Background Jobs &amp; Watchers/);
+  assert.match(html, /Test Watcher &lt;v2&gt;/);
+  assert.match(html, /pid 4321/);
+  assert.match(html, /data-job-action="stop"/);
+  assert.match(html, /data-job-action="start"/);
+  assert.match(html, /Watching &lt;files&gt;\.\.\./);
+  assert.doesNotMatch(html, /style=/);
 });

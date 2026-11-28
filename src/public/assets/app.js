@@ -748,24 +748,30 @@ function renderBoard() {
     paused: snap.paused,
     usage: state.boardUsage || null,
     system: state.boardSystem || null,
+    jobs: state.boardJobs || null,
+    showJobForm: Boolean(state.boardJobFormOpen),
+    selectedJobId: state.boardJobLogsId || null,
+    selectedJobLogs: state.boardJobLogs || null,
   });
 }
 
 async function loadBoardData() {
   try {
     const snap = runnerSnapshot();
-    const [claimsRes, msgsRes, findingsRes, usageRes, sysRes] = await Promise.all([
+    const [claimsRes, msgsRes, findingsRes, usageRes, sysRes, jobsRes] = await Promise.all([
       api('/api/claims?status=all'),
       api('/api/messages?limit=60&mark_read=false'),
       api('/api/findings?limit=20'),
       snap.enabled ? api('/api/runner/usage?days=7').catch(() => null) : Promise.resolve(null),
       snap.enabled ? api('/api/runner/system').catch(() => null) : Promise.resolve(null),
+      snap.enabled ? api('/api/runner/jobs').catch(() => null) : Promise.resolve(null),
     ]);
     state.boardClaims = claimsRes.claims || [];
     state.boardMessages = msgsRes.messages || [];
     state.boardFindings = findingsRes.findings || [];
     if (usageRes) state.boardUsage = usageRes;
     if (sysRes) state.boardSystem = sysRes;
+    if (jobsRes) state.boardJobs = jobsRes.jobs || [];
   } catch {
     /* keep existing snapshot */
   }
@@ -1171,6 +1177,10 @@ function connectSSE() {
     if (state.view === 'board') loadBoardData();
   });
 
+  es.addEventListener('job_updated', () => {
+    if (state.view === 'board') loadBoardData();
+  });
+
   es.addEventListener('owner_mention', (ev) => {
     try {
       const payload = JSON.parse(ev.data);
@@ -1560,6 +1570,11 @@ function updateMentionAutocomplete() {
   if (!candidates.length) {
     hideMentionPopup();
     return;
+  }
+  const exactIndex = candidates.findIndex((candidate) => candidate.id.toLowerCase() === query);
+  if (exactIndex > 0) {
+    const [exact] = candidates.splice(exactIndex, 1);
+    candidates.unshift(exact);
   }
   state.popupMode = 'mention';
   state.slashMatches = [];
@@ -2179,6 +2194,7 @@ function bindEvents() {
   });
   $('postChannelSelect').addEventListener('change', clearScreenshotForOtherChannel);
   $('msgInput').addEventListener('input', () => {
+    state.mentionIdx = 0;
     updateMentionAutocomplete();
     updateNotifyBar();
     renderKitchenBarUI();
@@ -2497,6 +2513,53 @@ function bindEvents() {
       }
       return;
     }
+    const toggleJobForm = e.target.closest('[data-board-toggle-job-form]');
+    if (toggleJobForm) {
+      state.boardJobFormOpen = toggleJobForm.dataset.boardToggleJobForm === '1';
+      renderBoard();
+      return;
+    }
+    const jobLogsBtn = e.target.closest('[data-job-logs]');
+    if (jobLogsBtn) {
+      const jid = jobLogsBtn.dataset.jobLogs;
+      if (state.boardJobLogsId === jid) {
+        state.boardJobLogsId = null;
+        state.boardJobLogs = null;
+        renderBoard();
+      } else {
+        try {
+          const data = await api(`/api/runner/jobs/${encodeURIComponent(jid)}/logs`);
+          state.boardJobLogsId = jid;
+          state.boardJobLogs = data.logs || [];
+          renderBoard();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      }
+      return;
+    }
+    const jobActBtn = e.target.closest('[data-job-action]');
+    if (jobActBtn) {
+      const act = jobActBtn.dataset.jobAction;
+      const jid = jobActBtn.dataset.jobId;
+      try {
+        if (act === 'delete') {
+          await api(`/api/runner/jobs/${encodeURIComponent(jid)}`, { method: 'DELETE' });
+          if (state.boardJobLogsId === jid) {
+            state.boardJobLogsId = null;
+            state.boardJobLogs = null;
+          }
+          showToast('Background job deleted', 'info');
+        } else {
+          await api(`/api/runner/jobs/${encodeURIComponent(jid)}/${encodeURIComponent(act)}`, { method: 'POST', body: '{}' });
+          showToast(`Job ${act} requested`, 'success');
+        }
+        await loadBoardData();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
     const actionBtn = e.target.closest('[data-board-action]');
     if (actionBtn) {
       const act = actionBtn.dataset.boardAction;
@@ -2509,6 +2572,33 @@ function bindEvents() {
       } else if (act === 'refresh') {
         loadBoardData();
       }
+    }
+  });
+  $('viewBoard').addEventListener('submit', async (e) => {
+    const form = e.target.closest('#boardJobForm');
+    if (!form) return;
+    e.preventDefault();
+    const fd = new FormData(form);
+    const argsRaw = String(fd.get('args') || '').trim();
+    try {
+      await api('/api/runner/jobs', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: String(fd.get('name') || '').trim(),
+          command: String(fd.get('command') || '').trim(),
+          args: argsRaw ? argsRaw.split(/\s+/) : [],
+          cwd: String(fd.get('cwd') || '').trim(),
+          restart_policy: String(fd.get('restart_policy') || 'on-failure'),
+          interval_sec: Number(fd.get('interval_sec') || 0),
+          auto_start: form.querySelector('[name="auto_start"]')?.checked === true,
+          start: form.querySelector('[name="start"]')?.checked === true,
+        }),
+      });
+      state.boardJobFormOpen = false;
+      showToast('Supervised background job created', 'success');
+      await loadBoardData();
+    } catch (err) {
+      showToast(err.message, 'error');
     }
   });
   $('notifyBar').addEventListener('click', (e) => {

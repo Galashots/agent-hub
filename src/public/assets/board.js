@@ -213,7 +213,105 @@ export function renderDiskAlert(system) {
   </section>`;
 }
 
-export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled = false, paused = false, usage = null, system = null } = {}) {
+/** Render the supervised background jobs & watchers panel for Command Board (APP-PLAN §11 #7, strict CSP). */
+export function renderJobsPanel(jobs = [], { showForm = false, selectedJobId = null, selectedJobLogs = null } = {}) {
+  const list = Array.isArray(jobs) ? jobs : [];
+  const runningCount = list.filter((j) => j.status === 'running' || j.status === 'scheduled').length;
+
+  const formHtml = showForm
+    ? `<form id="boardJobForm" class="board-job-form">
+        <div class="board-job-grid">
+          <input name="name" class="field-input compact" type="text" required maxlength="80" placeholder="Job name (e.g. Test Watcher)" />
+          <input name="command" class="field-input compact mono-input" type="text" required maxlength="260" placeholder="Command (e.g. node, npm)" />
+          <input name="args" class="field-input compact mono-input" type="text" maxlength="500" placeholder="Args (space-separated, optional)" />
+          <input name="cwd" class="field-input compact mono-input" type="text" maxlength="500" placeholder="Working folder (defaults to Hub folder)" />
+          <select name="restart_policy" class="field-select compact" aria-label="Restart policy">
+            <option value="on-failure">Restart on failure</option>
+            <option value="always">Always restart</option>
+            <option value="never">Never restart</option>
+          </select>
+          <input name="interval_sec" class="field-input compact mono-input" type="number" min="0" max="86400" value="0" placeholder="Interval sec (0 = daemon)" title="0 for continuous daemon, or seconds between runs" />
+        </div>
+        <div class="board-job-form-foot">
+          <label class="check-row"><input name="auto_start" type="checkbox" /><span>Auto-start on Hub boot</span></label>
+          <label class="check-row"><input name="start" type="checkbox" checked /><span>Start immediately</span></label>
+          <span class="flex-1"></span>
+          <button type="button" class="btn-secondary btn-xs" data-board-toggle-job-form="0">Cancel</button>
+          <button type="submit" class="btn-primary btn-xs">Create Job</button>
+        </div>
+      </form>`
+    : '';
+
+  const rowsHtml = list.length
+    ? list
+        .map((j) => {
+          const isRunning = j.status === 'running';
+          const isScheduled = j.status === 'scheduled';
+          const active = isRunning || isScheduled;
+          const cmdText = [j.command, ...(j.args || [])].join(' ');
+          const metaParts = [
+            j.interval_sec > 0 ? `every ${j.interval_sec}s` : `policy: ${j.restart_policy}`,
+            j.pid ? `pid ${j.pid}` : '',
+            j.last_exit_code != null ? `exit ${j.last_exit_code}` : '',
+            j.restart_count > 0 ? `${j.restart_count} ${j.interval_sec > 0 ? 'runs' : 'restarts'}` : '',
+            j.auto_start ? 'auto-start' : '',
+          ].filter(Boolean);
+          const statusCls = isRunning
+            ? 'st-active'
+            : isScheduled
+              ? 'sev-info'
+              : j.status === 'failed' || j.status === 'crashed'
+                ? 'sev-high'
+                : j.status === 'interrupted'
+                  ? 'sev-medium'
+                  : '';
+          const logsOpen = selectedJobId === j.id;
+          const logsBlock = logsOpen
+            ? `<div class="job-logs-box">
+                ${selectedJobLogs && selectedJobLogs.length
+                  ? `<pre class="job-logs-pre">${selectedJobLogs
+                      .map((l) => `<span class="job-log-line is-${escHtml(l.stream || 'stdout')}">${escHtml(`[${formatTime(l.at)}] ${l.text}`)}</span>`)
+                      .join('\n')}</pre>`
+                  : '<p class="mono-meta">No output captured yet.</p>'}
+              </div>`
+            : '';
+          return `<article class="board-job-row" data-job-id="${escHtml(j.id)}">
+            <div class="board-job-main">
+              <div class="board-job-head">
+                <strong>${escHtml(j.name)}</strong>
+                <span class="tag-pill ${statusCls}">${escHtml(j.status)}</span>
+                <span class="mono-meta">${escHtml(metaParts.join(' · '))}</span>
+              </div>
+              <code class="board-job-cmd">${escHtml(cmdText.slice(0, 180))}</code>
+              ${logsBlock}
+            </div>
+            <div class="board-job-actions">
+              ${active
+                ? `<button type="button" class="btn-danger btn-xs" data-job-action="stop" data-job-id="${escHtml(j.id)}">Stop</button>
+                   <button type="button" class="btn-secondary btn-xs" data-job-action="restart" data-job-id="${escHtml(j.id)}">Restart</button>`
+                : `<button type="button" class="btn-primary btn-xs" data-job-action="start" data-job-id="${escHtml(j.id)}">Start</button>`}
+              <button type="button" class="btn-secondary btn-xs" data-job-logs="${escHtml(j.id)}">${logsOpen ? 'Hide logs' : 'Logs'}</button>
+              <button type="button" class="btn-secondary btn-xs" data-job-action="delete" data-job-id="${escHtml(j.id)}">Delete</button>
+            </div>
+          </article>`;
+        })
+        .join('')
+    : '<p class="mono-meta">No supervised background jobs configured yet. Add watchers, test runners, or periodic scripts managed directly by Agent Hub.</p>';
+
+  return `<section class="board-section board-jobs" aria-label="Supervised background jobs">
+    <div class="board-section-head">
+      <h3>Background Jobs &amp; Watchers</h3>
+      <div class="board-jobs-head-right">
+        <span class="mono-meta">${runningCount} active · ${list.length} total</span>
+        <button type="button" class="btn-secondary btn-xs" data-board-toggle-job-form="${showForm ? '0' : '1'}">${showForm ? 'Close' : '+ New Job'}</button>
+      </div>
+    </div>
+    ${formHtml}
+    <div class="board-jobs-list">${rowsHtml}</div>
+  </section>`;
+}
+
+export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled = false, paused = false, usage = null, system = null, jobs = null, showJobForm = false, selectedJobId = null, selectedJobLogs = null } = {}) {
   const needsCount = model.pendingApprovals.length + model.recovery.length + model.humanMentions.length;
 
   const teamTiles = model.team.length
@@ -397,6 +495,7 @@ export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled 
     </section>
 
     ${runnersEnabled && usage ? renderUsagePanel(usage, { paused }) : ''}
+    ${runnersEnabled && Array.isArray(jobs) ? renderJobsPanel(jobs, { showForm: showJobForm, selectedJobId, selectedJobLogs }) : ''}
 
     <section class="board-columns" aria-label="Coordination board">
       <div class="board-col">

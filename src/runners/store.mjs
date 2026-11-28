@@ -98,6 +98,26 @@ export class RunnerStore {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_runner_rules_agent ON runner_approval_rules(agent_id, tool_name);
+      CREATE TABLE IF NOT EXISTS runner_jobs (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        command TEXT NOT NULL,
+        args_json TEXT NOT NULL DEFAULT '[]',
+        cwd TEXT NOT NULL DEFAULT '',
+        restart_policy TEXT NOT NULL DEFAULT 'on-failure',
+        interval_sec INTEGER NOT NULL DEFAULT 0,
+        auto_start INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'stopped',
+        pid INTEGER,
+        last_exit_code INTEGER,
+        restart_count INTEGER NOT NULL DEFAULT 0,
+        logs_json TEXT NOT NULL DEFAULT '[]',
+        last_started_at TEXT,
+        last_stopped_at TEXT,
+        created_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
     this.hub.addColumnIfMissing('runner_runs', 'instance_uid', "TEXT NOT NULL DEFAULT ''");
     this.hub.addColumnIfMissing('runner_runs', 'diff_json', "TEXT NOT NULL DEFAULT ''");
@@ -130,6 +150,8 @@ export class RunnerStore {
     // A queued request never started: it can be retried once. A running one may have done work: inspect first.
     this.db.prepare("UPDATE runner_runs SET status = 'not_started', ended_at = ?, error = 'hub restarted before it started' WHERE status = 'queued'").run(nowIso());
     this.db.prepare("UPDATE runner_runs SET status = 'interrupted', ended_at = ?, error = 'hub restarted mid-run; check its work before retrying' WHERE status IN ('running','awaiting_approval')").run(nowIso());
+    // Supervised background jobs from a previous hub process are no longer running; clear stale pids.
+    this.db.prepare("UPDATE runner_jobs SET status = 'interrupted', pid = NULL, last_stopped_at = ? WHERE status IN ('running','scheduled')").run(nowIso());
   }
 
   // ---------------- Agent configs ----------------
@@ -403,6 +425,55 @@ export class RunnerStore {
     return this.db.prepare('DELETE FROM runner_approval_rules WHERE id = ?').run(String(id)).changes > 0;
   }
 
+  // ---------------- Supervised background jobs (APP-PLAN §11 #7) ----------------
+
+  createJob({ name, command, args = [], cwd = '', restart_policy = 'on-failure', interval_sec = 0, auto_start = false, created_by = '' }) {
+    const id = `job_${crypto.randomUUID().slice(0, 10)}`;
+    const ts = nowIso();
+    this.db
+      .prepare(`
+        INSERT INTO runner_jobs (id, name, command, args_json, cwd, restart_policy, interval_sec, auto_start, status, created_by, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'stopped', ?, ?, ?)
+      `)
+      .run(id, name, command, JSON.stringify(args || []), cwd, restart_policy, Number(interval_sec || 0), auto_start ? 1 : 0, String(created_by || '').slice(0, 80), ts, ts);
+    return this.getJob(id);
+  }
+
+  getJob(id) {
+    const r = this.db.prepare('SELECT id, name, command, args_json, cwd, restart_policy, interval_sec, auto_start, status, pid, last_exit_code, restart_count, last_started_at, last_stopped_at, created_by, created_at, updated_at FROM runner_jobs WHERE id = ?').get(String(id));
+    return r ? hydrateJob(r) : null;
+  }
+
+  getJobLogs(id) {
+    const r = this.db.prepare('SELECT logs_json FROM runner_jobs WHERE id = ?').get(String(id));
+    return r ? parse(r.logs_json, []) : [];
+  }
+
+  listJobs() {
+    const rows = this.db
+      .prepare('SELECT id, name, command, args_json, cwd, restart_policy, interval_sec, auto_start, status, pid, last_exit_code, restart_count, last_started_at, last_stopped_at, created_by, created_at, updated_at FROM runner_jobs ORDER BY created_at DESC')
+      .all();
+    return rows.map(hydrateJob);
+  }
+
+  updateJob(id, patch = {}) {
+    const allowed = ['name', 'command', 'args_json', 'cwd', 'restart_policy', 'interval_sec', 'auto_start', 'status', 'pid', 'last_exit_code', 'restart_count', 'logs_json', 'last_started_at', 'last_stopped_at'];
+    const sets = ['updated_at = ?'];
+    const vals = [nowIso()];
+    for (const k of allowed) {
+      if (patch[k] !== undefined) {
+        sets.push(`${k} = ?`);
+        vals.push(k === 'auto_start' ? (patch[k] ? 1 : 0) : patch[k]);
+      }
+    }
+    this.db.prepare(`UPDATE runner_jobs SET ${sets.join(', ')} WHERE id = ?`).run(...vals, String(id));
+    return this.getJob(id);
+  }
+
+  deleteJob(id) {
+    return this.db.prepare('DELETE FROM runner_jobs WHERE id = ?').run(String(id)).changes > 0;
+  }
+
   // ---------------- Agent memory ----------------
 
   /** scope 'private' = only this instance (by uid); 'shared' = every managed agent. source = provenance. */
@@ -449,6 +520,28 @@ export class RunnerStore {
     }
     return rows.map((r) => ({ ...r, tags: parse(r.tags_json, []) }));
   }
+}
+
+function hydrateJob(r) {
+  return {
+    id: r.id,
+    name: r.name,
+    command: r.command,
+    args: parse(r.args_json, []),
+    cwd: r.cwd || '',
+    restart_policy: r.restart_policy || 'on-failure',
+    interval_sec: Number(r.interval_sec || 0),
+    auto_start: Boolean(r.auto_start),
+    status: r.status || 'stopped',
+    pid: r.pid == null ? null : Number(r.pid),
+    last_exit_code: r.last_exit_code == null ? null : Number(r.last_exit_code),
+    restart_count: Number(r.restart_count || 0),
+    last_started_at: r.last_started_at || null,
+    last_stopped_at: r.last_stopped_at || null,
+    created_by: r.created_by || '',
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+  };
 }
 
 function hydrateApproval(r) {

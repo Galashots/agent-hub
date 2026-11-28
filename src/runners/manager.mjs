@@ -19,6 +19,7 @@ import { PerTurnSession } from './adapters/per-turn.mjs';
 import { captureGitDiff, revertUnifiedDiff, summarizeUnifiedDiff } from './diff.mjs';
 import { buildChildEnv, killTree, resolveAgentCommand, resolveCommand } from './env.mjs';
 import { handleStatus, newInstanceUid, parseRoleMentions, suggestHandle } from './identity.mjs';
+import { JobSupervisor } from './jobs.mjs';
 import { matchesApprovalRule, normalizeApprovalRule, protectedReason, readOnlyDirReason } from './protected.mjs';
 import { eligibleRecentFolders } from './recent-folders.mjs';
 import { PROVIDERS, describeProviders, normalizeAgentConfig, redactSecrets } from './schema.mjs';
@@ -92,6 +93,12 @@ export class RunnerManager {
     this.sessionFactory = options.sessionFactory || null;
     this.baseEnv = options.env || process.env;
     this.store = new RunnerStore(this.db);
+    this.jobs = new JobSupervisor(this.store, {
+      defaultCwd: this.config.rootDir,
+      baseEnv: this.baseEnv,
+      broadcast: (ev, data, ownerOnly = false) => this.runtime.broadcastEvent(ev, data, null, ownerOnly),
+      backoffBaseMs: options.jobBackoffMs,
+    });
     // BYO API keys live in the OS keychain (tests pass an in-memory one).
     this.keychain = options.keychain || new Keychain();
     // Codex on a ChatGPT login runs one turn at a time (OpenAI: one saved login, no concurrent jobs).
@@ -124,6 +131,7 @@ export class RunnerManager {
       }
     }, 60_000);
     this.heartbeat.unref?.();
+    this.jobs.startAutoJobs();
   }
 
   #newState(config) {
@@ -1578,6 +1586,35 @@ export class RunnerManager {
         const body = await readJsonBody(req);
         return sendJson(res, 200, await this.revertRun(revertRoute[1], { confirm: body.confirm === true })), true;
       }
+      if (m === 'GET' && p === '/api/runner/jobs') {
+        return sendJson(res, 200, { jobs: this.jobs.listJobs() }), true;
+      }
+      if (m === 'POST' && p === '/api/runner/jobs') {
+        const body = await readJsonBody(req);
+        const job = this.jobs.createJob(body, {
+          createdBy: actor === 'human' ? defaultHuman : 'api',
+          start: body.start === true,
+        });
+        return sendJson(res, 201, { job }), true;
+      }
+      const jobLogs = /^\/api\/runner\/jobs\/([A-Za-z0-9_-]+)\/logs$/.exec(p);
+      if (jobLogs && m === 'GET') {
+        const out = this.jobs.getJobLogs(jobLogs[1]);
+        if (!out) throw new RunnerHttpError(404, `job '${jobLogs[1]}' not found`);
+        return sendJson(res, 200, out), true;
+      }
+      const jobAct = /^\/api\/runner\/jobs\/([A-Za-z0-9_-]+)\/(start|stop|restart)$/.exec(p);
+      if (jobAct && m === 'POST') {
+        const [, jid, act] = jobAct;
+        const job = act === 'start' ? this.jobs.startJob(jid) : act === 'stop' ? await this.jobs.stopJob(jid) : await this.jobs.restartJob(jid);
+        if (!job) throw new RunnerHttpError(404, `job '${jid}' not found`);
+        return sendJson(res, 200, { job }), true;
+      }
+      const jobDel = /^\/api\/runner\/jobs\/([A-Za-z0-9_-]+)$/.exec(p);
+      if (jobDel && m === 'DELETE') {
+        if (!(await this.jobs.deleteJob(jobDel[1]))) throw new RunnerHttpError(404, `job '${jobDel[1]}' not found`);
+        return sendJson(res, 200, { ok: true }), true;
+      }
       if (m === 'POST' && p === '/api/runner/compare') {
         const body = await readJsonBody(req);
         return sendJson(res, 201, this.dispatchCompare({ ...body, defaultHuman, actor })), true;
@@ -1789,6 +1826,7 @@ export class RunnerManager {
       }
     }
     await Promise.all(stops);
+    await this.jobs.close();
     if (this.pendingDiffs.size) {
       await Promise.race([
         Promise.allSettled([...this.pendingDiffs]),
