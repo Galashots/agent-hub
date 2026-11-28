@@ -10,6 +10,32 @@ import { createHubServer } from '../src/server.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STDIO_SCRIPT = path.resolve(__dirname, '..', 'mcp-stdio.mjs');
 
+test('signed-in users can see the desktop scan time and app names when managed agents are disabled', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-client-list-'));
+  const desktopInventoryFile = path.join(dataDir, 'fixture-inventory.json');
+  const token = 'fixture-token';
+  const hub = createHubServer({ host: '127.0.0.1', port: 0, dataDir, desktopInventoryFile, token, seed: false, bridgeEnabled: false, runnersEnabled: false });
+  try {
+    const { url } = await hub.listen();
+    const endpoint = url + '/api/runner/detected-clients';
+    assert.equal((await fetch(endpoint)).status, 401);
+    assert.equal((await fetch(endpoint, { headers: { Authorization: `Bearer ${token}` } })).status, 403);
+    const login = await fetch(url + '/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
+    const headers = { Cookie: login.headers.get('set-cookie').split(';')[0] };
+    assert.deepEqual(await (await fetch(endpoint, { headers })).json(), { available: false, checked_at: null, clients: [] });
+    const now = Date.now();
+    for (const clients of [['Codex desktop', 'Oh My Pi CLI'], []]) {
+      fs.writeFileSync(desktopInventoryFile, JSON.stringify({ checked_at_ms: now, clients }));
+      assert.deepEqual(await (await fetch(endpoint, { headers })).json(), { available: true, checked_at: new Date(now).toISOString(), clients });
+    }
+    fs.writeFileSync(desktopInventoryFile, '{');
+    assert.equal((await fetch(endpoint, { headers })).status, 503);
+  } finally {
+    await hub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test('screenshots stay private, survive restarts, and are exported before deleting their channel', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-image-'));
   const fixtures = [

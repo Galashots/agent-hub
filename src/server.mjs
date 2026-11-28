@@ -15,6 +15,7 @@ import {
   timingSafeTokenEqual,
 } from './config.mjs';
 import { HubDB } from './db.mjs';
+import { desktopInventoryFile, readDesktopClients } from './desktop-clients.mjs';
 import { executeTool, handleMcpRpc } from './mcp-core.mjs';
 import { RunnerManager } from './runners/manager.mjs';
 
@@ -739,6 +740,15 @@ export function createHubServer(options = {}) {
       }
 
       // ---------------- Managed agents (/api/runner/*) ----------------
+      if (req.method === 'GET' && pathname === '/api/runner/detected-clients') {
+        if (actor !== 'human') return sendJson(res, 403, { error: 'Sign in to view installed apps' });
+        try {
+          const inventory = await readDesktopClients(options.desktopInventoryFile ?? desktopInventoryFile());
+          return sendJson(res, 200, inventory);
+        } catch {
+          return sendJson(res, 503, { error: 'The desktop client list could not be read' });
+        }
+      }
       if (pathname.startsWith('/api/runner/')) {
         if (!runner) return sendJson(res, 404, { error: 'Managed agents are disabled (AGENT_HUB_RUNNERS=0)' });
         const handled = await runner.handleHttp(req, res, urlObj, { readJsonBody, sendJson, defaultHuman: config.defaultHuman, actor });

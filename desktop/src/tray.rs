@@ -1,6 +1,7 @@
 use std::{
     env,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{
     menu::{Menu, MenuItem, Submenu},
@@ -59,6 +60,11 @@ pub fn install(app: &AppHandle, title: &str, offscreen: bool) -> tauri::Result<(
     let app = app.clone();
     std::thread::spawn(move || {
         let detected = detected_clients();
+        if let Ok(dir) = app.path().app_local_data_dir() {
+            if let Err(err) = save_inventory(&dir, &detected) {
+                eprintln!("Agent Hub could not save the detected client list: {err}");
+            }
+        }
         if detected.is_empty() {
             let _ = checking.set_text("No supported clients found");
             return;
@@ -70,6 +76,17 @@ pub fn install(app: &AppHandle, title: &str, offscreen: bool) -> tauri::Result<(
         }
         let _ = clients.remove(&checking);
     });
+    Ok(())
+}
+
+fn save_inventory(dir: &Path, names: &[&str]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let checked_at_ms = SystemTime::now().duration_since(UNIX_EPOCH)
+        .map_err(std::io::Error::other)?.as_millis() as u64;
+    let snapshot = serde_json::json!({ "checked_at_ms": checked_at_ms, "clients": names });
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(file.as_file_mut(), &snapshot)?;
+    file.persist(dir.join("detected-clients.json"))?;
     Ok(())
 }
 
@@ -188,6 +205,18 @@ fn detected_clients() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_replaces_previous_results_even_when_no_clients_remain() {
+        let dir = tempfile::tempdir().unwrap();
+        for names in [vec!["Codex desktop", "Oh My Pi CLI"], vec![]] {
+            save_inventory(dir.path(), &names).unwrap();
+            let bytes = std::fs::read(dir.path().join("detected-clients.json")).unwrap();
+            let snapshot: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(snapshot["clients"], serde_json::json!(names));
+            assert!(snapshot["checked_at_ms"].as_u64().unwrap() > 0);
+        }
+    }
 
     #[test]
     fn launcher_detection_checks_files_without_executing_them() {
