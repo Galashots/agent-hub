@@ -30,6 +30,7 @@ const MIME_TYPES = {
   '.mjs': 'text/javascript; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
 };
@@ -47,6 +48,7 @@ const STRICT_HTML_CSP = [
   "connect-src 'self'",
   "img-src 'self' data:",
   "font-src 'self'",
+  "manifest-src 'self'",
   "base-uri 'none'",
   "form-action 'self'",
   "frame-ancestors 'none'",
@@ -586,6 +588,10 @@ export function createHubServer(options = {}) {
 
       if (req.method === 'GET' && (pathname === '/favicon.svg' || pathname === '/favicon.ico')) {
         return serveStaticAsset(res, 'favicon.svg');
+      }
+
+      if (req.method === 'GET' && pathname === '/manifest.webmanifest') {
+        return serveStaticAsset(res, 'manifest.webmanifest');
       }
 
       if (req.method === 'GET' && pathname.startsWith('/assets/')) {

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/**']
   pull_request:
     branches: [main]
 
@@ -28,7 +28,7 @@ jobs:
             echo "Private runtime or config file should not be committed!"
             exit 1
           fi
-          if grep -RInE "(ahub_[0-9a-f]{32}|BEGIN [A-Z ]*PRIVATE KEY)" src/ cli.mjs mcp-stdio.mjs README.md hub.config.example.json; then
+          if grep -RInE "(ahub_(ag_)?[0-9a-f]{24,}|BEGIN [A-Z ]*PRIVATE KEY)" src/ cli.mjs mcp-stdio.mjs README.md hub.config.example.json; then
             echo "Potential hardcoded secret detected!"
             exit 1
           fi

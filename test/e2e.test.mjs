@@ -210,6 +210,12 @@ test('Full E2E: auth, security headers, REST CRUD, SSE replay, abortable wait, b
     assert.equal(jsRes.status, 200);
     const favRes = await fetch(`${url}/favicon.svg`);
     assert.equal(favRes.status, 200);
+    const manRes = await fetch(`${url}/manifest.webmanifest`);
+    assert.equal(manRes.status, 200);
+    assert.match(manRes.headers.get('content-type') || '', /application\/manifest\+json/i);
+    const manifest = await manRes.json();
+    assert.equal(manifest.display, 'standalone');
+    assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 2);
 
     // Path traversal blocked (both normalized and encoded)
     const travRes = await fetch(`${url}/assets/%2e%2e/server.mjs`, { headers });

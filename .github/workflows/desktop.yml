@@ -24,6 +24,30 @@ jobs:
       - run: node scripts/prepare-desktop.mjs
       - run: npx --yes @tauri-apps/cli@2.12.6 build --bundles ${{ matrix.bundles }}
         working-directory: desktop
+      - name: Generate SHA-256 checksums for built installers
+        shell: bash
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const crypto = require('node:crypto');
+            const root = path.resolve('desktop/target/release/bundle');
+            const exts = new Set(['.exe', '.msi', '.dmg', '.deb', '.AppImage']);
+            const lines = [];
+            function walk(dir) {
+              if (!fs.existsSync(dir)) return;
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, ent.name);
+                if (ent.isDirectory()) walk(full);
+                else if (exts.has(path.extname(ent.name))) {
+                  const hash = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+                  lines.push(hash + '  ' + ent.name);
+                }
+              }
+            }
+            walk(root);
+            fs.writeFileSync(path.join(root, 'SHA256SUMS.txt'), lines.sort().join('\n') + '\n');
+          "
       - uses: actions/upload-artifact@v4
         with:
           name: Agent-Hub-${{ runner.os }}-${{ runner.arch }}
@@ -33,4 +57,5 @@ jobs:
             desktop/target/release/bundle/**/*.dmg
             desktop/target/release/bundle/**/*.deb
             desktop/target/release/bundle/**/*.AppImage
+            desktop/target/release/bundle/SHA256SUMS.txt
           if-no-files-found: error

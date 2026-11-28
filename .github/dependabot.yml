@@ -1,0 +1,21 @@
+# Free GitHub Dependabot automation: keeps GitHub Actions and the optional Tauri desktop crate
+# up to date with security fixes while keeping the core Node server zero-dependency.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+      - ci
+
+  - package-ecosystem: cargo
+    directory: /desktop
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+      - desktop
