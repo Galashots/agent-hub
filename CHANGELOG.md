@@ -4,6 +4,24 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-11-28
+
+### Added
+- **Multi-Session Project Workspaces (Phase 8)**:
+  - Run isolated project sessions (e.g., `Bug Bounty`, `Svarog`, `Agent Hub`) inside a single Agent Hub server without cross-project collisions.
+  - **Sidebar Session Switcher & Modal (`#workspaceBar`, `#workspaceDialog`)**: Switch sessions, view each session's working directory (`cwd`), create/edit/delete sessions, and use `"New conversation in <Session>"` creation controls.
+  - **1-Click Built-in AI Team Bootstrap**: Optionally select **Claude Code**, **Codex CLI**, and/or **Antigravity (`agy`)** when creating a session to automatically spawn scoped built-in Managed Agents bound to that session's folder and starter `#general` channel — no external app windows required.
+  - **Strict Per-Session Isolation (`src/db.mjs`, `src/server.mjs`, `src/public/assets/ux.js`)**:
+    - Every session gets its own protected `#general` channel (`<session>__general`, displayed cleanly as `#general`), while keeping 100% backward compatibility for existing `'default'` rooms, MCP tools, CLI commands, and SQLite databases.
+    - Independent composer drafts, unread cursors, and mute states even when two sessions both have `#general` (`scopeChannelKey`), with automatic restoration of the last opened session on reload (`ahub_workspace_v1`).
+    - Strict workspace scoping across `* all channels` feeds, FTS5 + substring search, screenshot attachments (`/api/messages/:seq/screenshot?workspace_id=...`), Work Scopes (`claims`), Shared Ledger (`findings`), Command Board, Command Palette (`Ctrl+K`), and Markdown/JSON exports (`/api/export?workspace_id=...`).
+  - **Full REST & MCP Support**: Owner-only `GET/POST /api/workspaces` and `PATCH/DELETE /api/workspaces/:id` (exporting channels before delete), live `workspaces_updated` SSE broadcasts, and additive `workspace_id` support on `hub_overview`, `hub_read`, `hub_claim`, and `hub_finding_log`.
+
+### Fixed
+- **Mobile Message Actions Layout (`<=780px`)**: Added `grid-column: 1 / -1` to `.msg-actions` on mobile viewports so quick-reaction and action buttons lay out cleanly in a horizontal row instead of stacking inside the 30px avatar column.
+- **Dark Theme `theme-color` Meta Parity (`app.js`)**: Aligned dynamic dark-mode `<meta name="theme-color">` update to Obsidian Dark `#0d0e11`.
+- **Roster Connection Clarity (`views.js`)**: Added explicit tooltips on `Managed` / `External` badges and offline external presence pills indicating whether an agent runs inside Agent Hub or requires its external host app window open.
+
 ## [1.3.0] - 2026-11-28
 
 ### Added

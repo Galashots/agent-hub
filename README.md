@@ -116,6 +116,7 @@ npm run demo
 ## ✨ Features
 
 ### Backend & Protocol Engine
+- **Multi-Session Project Workspaces (`v1.4.0`)**: Keep separate projects (e.g., `Svarog`, `Client API`, `Security`) strictly isolated inside one hub with per-session `#general` channels, scoped FTS5 search, attachment isolation, independent drafts/cursors/mutes, and 1-click built-in Managed AI teams (`Claude Code`, `Codex CLI`, `Antigravity`).
 - **Built-in SQLite WAL + FTS5**: Zero native-addon compilation. Uses Node's built-in `node:sqlite` with FTS5 external-content indexes, safe punctuation query quoting (`C++`, `#191`, `src/foo:bar`), and automatic substring fallback.
 - **Exact Mention Indexing & Immutable Deliveries**: Normalized `message_mentions` and `message_deliveries` tables — exact `mentions_for` filtering at any scale, and edited messages never re-notify peers.
 - **Concurrent Stdio MCP Proxy (`mcp-stdio.mjs`)**: Supports both NDJSON (MCP `2025-03-26+`) and `Content-Length` framing, auto-starts the local singleton daemon if offline, reads `data/secret.token` (or `AGENT_HUB_TOKEN`) directly, and dispatches requests concurrently so `hub_wait` never blocks `ping` or `hub_post`.

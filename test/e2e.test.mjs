@@ -965,3 +965,234 @@ test('Phase 5E: Opt-in allowedOrigins enables private Tailscale HTTPS proxy with
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('Phase 8: Multi-session project workspaces strictly isolate channels, FTS5 search, attachments, scopes, ledger, exports, and 1-click starter agents', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-workspaces-'));
+  const token = 'ahub_workspaces_test_token_0123456789abcdef0123456';
+  const hub = createHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir,
+    token,
+    defaultHuman: 'kurt',
+    seed: false,
+    bridgeEnabled: false,
+    runnersEnabled: true,
+  });
+
+  // 1x1 valid PNG pixel for attachment isolation test
+  const TINY_PNG_B64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+  try {
+    const { url } = await hub.listen();
+    const bearerHeaders = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+    // 1. Workspace mutations are strictly owner-only
+    assert.equal((await fetch(`${url}/api/workspaces`)).status, 401);
+    assert.equal(
+      (
+        await fetch(`${url}/api/workspaces`, {
+          method: 'POST',
+          headers: bearerHeaders,
+          body: JSON.stringify({ name: 'Blocked' }),
+        })
+      ).status,
+      403,
+    );
+
+    const loginRes = await fetch(`${url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    assert.equal(loginRes.status, 200);
+    const ownerCookie = loginRes.headers.get('set-cookie').split(';')[0];
+    const ownerHeaders = { Cookie: ownerCookie, 'Content-Type': 'application/json' };
+
+    // 2. Create Svarog session with 1-click built-in starter team (Claude + Codex)
+    const createRes = await fetch(`${url}/api/workspaces`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({
+        name: 'Svarog',
+        cwd: dataDir,
+        description: 'Svarog mobile auth & API',
+        starter_providers: ['claude', 'codex'],
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+    assert.equal(created.workspace.id, 'svarog');
+    assert.equal(created.starter_channel.name, 'svarog__general');
+    assert.equal(created.starter_channel.display_name, 'general');
+    assert.equal(created.created_agents.length, 2);
+    assert.deepEqual(
+      created.created_agents.map((a) => a.config.id).sort(),
+      ['claude-svarog', 'codex-svarog'],
+    );
+    for (const a of created.created_agents) {
+      assert.deepEqual(a.config.channels, ['svarog__general']);
+      assert.equal(a.config.cwd, dataDir);
+    }
+
+    // 3. Create an extra channel inside Svarog
+    const chRes = await fetch(`${url}/api/channels`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ name: 'mobile-login', workspace_id: 'svarog', topic: 'Login redirect fix' }),
+    });
+    assert.equal(chRes.status, 201);
+    const chData = await chRes.json();
+    assert.equal(chData.channel.name, 'svarog__mobile-login');
+    assert.equal(chData.channel.display_name, 'mobile-login');
+    assert.equal(chData.channel.workspace_id, 'svarog');
+
+    // 4. Post messages + screenshots in both Default #general and Svarog #general + #mobile-login
+    const defMsgRes = await fetch(`${url}/api/messages`, {
+      method: 'POST',
+      headers: { ...ownerHeaders, 'X-Hub-Screenshot': '1' },
+      body: JSON.stringify({
+        channel: 'general',
+        sender: 'kurt',
+        body: 'Default room note ALPHA_DEFAULT_SECRET',
+        screenshot: TINY_PNG_B64,
+        wake: false,
+      }),
+    });
+    assert.equal(defMsgRes.status, 201);
+    const defSeq = (await defMsgRes.json()).message.seq;
+
+    const svMsgRes = await fetch(`${url}/api/messages`, {
+      method: 'POST',
+      headers: { ...ownerHeaders, 'X-Hub-Screenshot': '1' },
+      body: JSON.stringify({
+        channel: 'svarog__general',
+        sender: 'kurt',
+        body: 'Svarog room note BETA_SVAROG_SECRET',
+        screenshot: TINY_PNG_B64,
+        wake: false,
+      }),
+    });
+    assert.equal(svMsgRes.status, 201);
+    const svSeq = (await svMsgRes.json()).message.seq;
+
+    await fetch(`${url}/api/messages`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({
+        channel: 'svarog__mobile-login',
+        sender: 'kurt',
+        body: 'Mobile redirect trace GAMMA_SVAROG_TRACE',
+        wake: false,
+      }),
+    });
+
+    // 5. Verify strict message & FTS5 search isolation between sessions
+    const svAll = await (await fetch(`${url}/api/messages?workspace_id=svarog&mark_read=false`, { headers: ownerHeaders })).json();
+    assert.equal(svAll.messages.length, 2);
+    assert.ok(svAll.messages.every((m) => m.channel.startsWith('svarog__')));
+
+    const defAll = await (await fetch(`${url}/api/messages?workspace_id=default&mark_read=false`, { headers: ownerHeaders })).json();
+    assert.equal(defAll.messages.length, 1);
+    assert.equal(defAll.messages[0].seq, defSeq);
+
+    const crossSearch1 = await (await fetch(`${url}/api/messages?workspace_id=svarog&query=ALPHA_DEFAULT_SECRET&mark_read=false`, { headers: ownerHeaders })).json();
+    assert.equal(crossSearch1.messages.length, 0, 'Svarog search must never return Default messages');
+
+    const crossSearch2 = await (await fetch(`${url}/api/messages?workspace_id=default&query=BETA_SVAROG_SECRET&mark_read=false`, { headers: ownerHeaders })).json();
+    assert.equal(crossSearch2.messages.length, 0, 'Default search must never return Svarog messages');
+
+    const ownSearch = await (await fetch(`${url}/api/messages?workspace_id=svarog&query=GAMMA_SVAROG_TRACE&mark_read=false`, { headers: ownerHeaders })).json();
+    assert.equal(ownSearch.messages.length, 1);
+
+    // Legacy unfiltered call remains 100% backward compatible
+    const legacyAll = await (await fetch(`${url}/api/messages?mark_read=false`, { headers: ownerHeaders })).json();
+    assert.equal(legacyAll.messages.length, 3);
+
+    // 6. Verify strict attachment / screenshot isolation
+    assert.equal((await fetch(`${url}/api/messages/${defSeq}/screenshot?workspace_id=default`, { headers: ownerHeaders })).status, 200);
+    assert.equal((await fetch(`${url}/api/messages/${defSeq}/screenshot?workspace_id=svarog`, { headers: ownerHeaders })).status, 404);
+    assert.equal((await fetch(`${url}/api/messages/${svSeq}/screenshot?workspace_id=svarog`, { headers: ownerHeaders })).status, 200);
+    assert.equal((await fetch(`${url}/api/messages/${svSeq}/screenshot?workspace_id=default`, { headers: ownerHeaders })).status, 404);
+
+    // 7. Verify strict Claims & Ledger isolation
+    await fetch(`${url}/api/claims`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ scope_key: 'def:scope', target: 'default.mjs', owner: 'kurt', workspace_id: 'default' }),
+    });
+    await fetch(`${url}/api/claims`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ scope_key: 'sv:scope', target: 'svarog.tsx', owner: 'kurt', workspace_id: 'svarog' }),
+    });
+    const svClaims = await (await fetch(`${url}/api/claims?workspace_id=svarog`, { headers: ownerHeaders })).json();
+    assert.deepEqual(svClaims.claims.map((c) => c.scope_key), ['sv:scope']);
+    const defClaims = await (await fetch(`${url}/api/claims?workspace_id=default`, { headers: ownerHeaders })).json();
+    assert.deepEqual(defClaims.claims.map((c) => c.scope_key), ['def:scope']);
+
+    await fetch(`${url}/api/findings`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ title: 'Default ADR', project: 'core', workspace_id: 'default' }),
+    });
+    await fetch(`${url}/api/findings`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ title: 'Svarog Auth Bug', project: 'svarog', workspace_id: 'svarog' }),
+    });
+    const svFindings = await (await fetch(`${url}/api/findings?workspace_id=svarog`, { headers: ownerHeaders })).json();
+    assert.deepEqual(svFindings.findings.map((f) => f.title), ['Svarog Auth Bug']);
+    const defFindings = await (await fetch(`${url}/api/findings?workspace_id=default`, { headers: ownerHeaders })).json();
+    assert.deepEqual(defFindings.findings.map((f) => f.title), ['Default ADR']);
+
+    // 8. Verify export isolation
+    const svExport = await (await fetch(`${url}/api/export?format=json&workspace_id=svarog`, { headers: ownerHeaders })).json();
+    assert.equal(svExport.workspace_id, 'svarog');
+    assert.equal(svExport.messages.length, 2);
+    assert.equal(svExport.claims.length, 1);
+    assert.equal(svExport.findings.length, 1);
+
+    // 9. Session #general is protected from rename/archive/delete; custom channel renames cleanly within workspace
+    assert.equal(
+      (await fetch(`${url}/api/channels/svarog__general`, { method: 'PATCH', headers: ownerHeaders, body: JSON.stringify({ archived: true }) })).status,
+      400,
+    );
+    assert.equal(
+      (await fetch(`${url}/api/channels/svarog__general`, { method: 'DELETE', headers: ownerHeaders })).status,
+      400,
+    );
+    const renRes = await fetch(`${url}/api/channels/svarog__mobile-login`, {
+      method: 'PATCH',
+      headers: ownerHeaders,
+      body: JSON.stringify({ name: 'auth-fix' }),
+    });
+    assert.equal(renRes.status, 200);
+    const renamed = (await renRes.json()).channel;
+    assert.equal(renamed.name, 'svarog__auth-fix');
+    assert.equal(renamed.display_name, 'auth-fix');
+
+    // 10. PATCH workspace & DELETE workspace (with default protection)
+    const patchRes = await fetch(`${url}/api/workspaces/svarog`, {
+      method: 'PATCH',
+      headers: ownerHeaders,
+      body: JSON.stringify({ name: 'Svarog App' }),
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal((await patchRes.json()).workspace.name, 'Svarog App');
+
+    assert.equal((await fetch(`${url}/api/workspaces/default`, { method: 'DELETE', headers: ownerHeaders })).status, 400);
+    const delWsRes = await fetch(`${url}/api/workspaces/svarog`, { method: 'DELETE', headers: ownerHeaders });
+    assert.equal(delWsRes.status, 200);
+    const delWs = await delWsRes.json();
+    assert.equal(delWs.deleted_channels, 2);
+
+    // Default session stays 100% intact after deleting Svarog
+    const defAfter = await (await fetch(`${url}/api/messages?workspace_id=default&mark_read=false`, { headers: ownerHeaders })).json();
+    assert.equal(defAfter.messages.length, 1);
+  } finally {
+    await hub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});

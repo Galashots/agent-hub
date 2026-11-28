@@ -39,16 +39,20 @@ import {
 import { describeParticipant, renderNotifyBar, resolveRecipients } from './recipients.js';
 import {
   computeTextareaRows,
-  countUnmutedUnread,
   findFirstUnreadSeq,
   findLastEditableSeq,
   formatWindowTitle,
+  getChannelDraft,
+  getLastRead,
+  isChannelMuted,
   isEditableTarget,
+  loadActiveWorkspace,
   loadDrafts,
   loadLastRead,
   loadMutedChannels,
   messageMentionsActor,
   parseSeqJumpQuery,
+  saveActiveWorkspace,
   saveChannelDraft,
   saveLastRead,
   toggleMutedChannel,
@@ -58,6 +62,8 @@ const $ = (id) => document.getElementById(id);
 
 const state = {
   view: 'chat',
+  workspaceId: loadActiveWorkspace(window.localStorage, 'default'),
+  workspaces: [{ id: 'default', name: 'Default Workspace', cwd: '', description: '' }],
   channel: 'general',
   kindFilter: 'all',
   pinnedOnly: false,
@@ -120,7 +126,7 @@ function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', next);
   localStorage.setItem('ahub_theme', next);
   const metaTheme = document.querySelector('meta[name="theme-color"]');
-  if (metaTheme) metaTheme.setAttribute('content', next === 'light' ? '#f7f6f1' : '#0d1117');
+  if (metaTheme) metaTheme.setAttribute('content', next === 'light' ? '#f7f6f1' : '#0d0e11');
   const iconWrap = $('themeIcon');
   if (iconWrap) iconWrap.innerHTML = iconSvg(next === 'dark' ? 'sun' : 'moon');
 }
@@ -207,22 +213,242 @@ function populateAgentControls() {
   $('mentionChipBar').innerHTML = chips.join('');
 }
 
-/** Channels you can post to (archived ones are read-only and listed apart). */
+// ---------------- Workspaces / Project Sessions (Phase 8) ----------------
+
+function currentWorkspace() {
+  return (
+    state.workspaces.find((w) => w.id === state.workspaceId) ||
+    state.workspaces[0] || { id: 'default', name: 'Default Workspace', cwd: '', description: '' }
+  );
+}
+
+function workspaceChannels(wsId = state.workspaceId) {
+  const id = wsId || 'default';
+  return state.channels.filter((c) => (c.workspace_id || 'default') === id);
+}
+
+function defaultChannelForWorkspace(wsId = state.workspaceId) {
+  const id = wsId || 'default';
+  const wsChs = workspaceChannels(id).filter((c) => !c.archived);
+  const expectedGeneral = id === 'default' ? 'general' : `${id}__general`;
+  return wsChs.find((c) => c.name === expectedGeneral)?.name || wsChs[0]?.name || expectedGeneral;
+}
+
+function channelLabel(chOrName) {
+  if (!chOrName) return 'general';
+  if (typeof chOrName === 'object') return chOrName.display_name || chOrName.name;
+  const found = state.channels.find((c) => c.name === chOrName);
+  return found?.display_name || chOrName;
+}
+
+function isDefaultGeneral(ch) {
+  if (!ch) return false;
+  const wsId = ch.workspace_id || 'default';
+  return ch.name === 'general' || (wsId !== 'default' && ch.name === `${wsId}__general`);
+}
+
+function renderWorkspaceBar() {
+  const sel = $('workspaceSelect');
+  if (!sel) return;
+  const list = state.workspaces.filter((w) => !w.archived);
+  const items = list.length ? list : [{ id: 'default', name: state.publicConfig.hubName || 'Default Workspace', cwd: '', description: '' }];
+  if (!items.some((w) => w.id === state.workspaceId)) {
+    state.workspaceId = items[0].id;
+    saveActiveWorkspace(window.localStorage, state.workspaceId);
+  }
+  sel.innerHTML = items
+    .map((w) => `<option value="${escHtml(w.id)}">${escHtml(w.name)}</option>`)
+    .join('');
+  sel.value = state.workspaceId;
+
+  const ws = currentWorkspace();
+  const cwdEl = $('workspaceCwdLabel');
+  if (cwdEl) {
+    const cwd = (ws.cwd || '').trim();
+    cwdEl.textContent = cwd;
+    cwdEl.title = cwd ? `Session folder: ${cwd}` : '';
+    cwdEl.classList.toggle('hidden', !cwd);
+  }
+  const newChBtn = $('newChannelBtn');
+  if (newChBtn) {
+    const label = `New conversation in ${ws.name}`;
+    newChBtn.title = label;
+    newChBtn.setAttribute('aria-label', label);
+  }
+  const newChHeading = $('newChHeading');
+  if (newChHeading) newChHeading.textContent = `New conversation in ${ws.name}`;
+}
+
+async function selectWorkspace(nextWsId, { load = true } = {}) {
+  const targetId = String(nextWsId || 'default').trim().toLowerCase() || 'default';
+  const prevChannel = composerChannel();
+  if (prevChannel) persistCurrentDraft(prevChannel);
+
+  const valid = state.workspaces.some((w) => w.id === targetId && !w.archived) ? targetId : 'default';
+  state.workspaceId = saveActiveWorkspace(window.localStorage, valid);
+  state.channel = defaultChannelForWorkspace(state.workspaceId);
+  state.pinnedOnly = false;
+  state.unreadDividerSeq = null;
+  state.replyTo = null;
+  $('pinnedToggleBtn')?.setAttribute('aria-pressed', 'false');
+  $('replyBanner')?.classList.add('hidden');
+  clearScreenshot('room');
+  if ($('claimProjectFilter')) $('claimProjectFilter').value = 'all';
+  if ($('findingProjectFilter')) $('findingProjectFilter').value = 'all';
+
+  renderWorkspaceBar();
+  populateChannelAndProjectSelects();
+  renderChannels();
+  updateHeader();
+  restoreChannelDraft(composerChannel());
+
+  if (load) {
+    if (state.view === 'board') await loadBoardData();
+    else if (state.view === 'claims') await loadClaims();
+    else if (state.view === 'findings') await loadFindings();
+    else await loadMessages();
+    await loadOverview();
+  }
+}
+
+let wsDlgMode = 'create';
+
+function openWorkspaceDialog(mode = 'create') {
+  wsDlgMode = mode === 'edit' ? 'edit' : 'create';
+  const ws = currentWorkspace();
+  const isEdit = wsDlgMode === 'edit';
+  $('wsDlgTitle').textContent = isEdit ? `Session settings · ${ws.name}` : 'New Project Session';
+  $('wsSaveBtn').textContent = isEdit ? 'Save Changes' : 'Create Session';
+  $('wsNameInput').value = isEdit ? ws.name || '' : '';
+  $('wsCwdInput').value = isEdit ? ws.cwd || '' : '';
+  $('wsDescInput').value = isEdit ? ws.description || '' : '';
+  $('wsDlgErr').textContent = '';
+
+  const delBtn = $('wsDeleteBtn');
+  if (delBtn) {
+    delBtn.classList.toggle('hidden', !isEdit || ws.id === 'default');
+    delBtn.dataset.confirmArmed = '';
+    delBtn.classList.remove('is-armed');
+    delBtn.textContent = 'Delete session';
+  }
+
+  const starterSec = $('wsStarterSection');
+  const starterList = $('wsStarterProviders');
+  if (starterSec && starterList) {
+    const showStarters = !isEdit && Boolean(state.publicConfig.runnersEnabled);
+    starterSec.classList.toggle('hidden', !showStarters);
+    if (showStarters) {
+      const providers = [
+        { id: 'claude', label: 'Claude Code' },
+        { id: 'codex', label: 'Codex CLI' },
+        { id: 'antigravity', label: 'Antigravity (agy)' },
+      ];
+      starterList.innerHTML = providers
+        .map(
+          (p) => `<label class="ws-starter-chip"><input type="checkbox" value="${escHtml(p.id)}" /><span>${escHtml(p.label)}</span></label>`,
+        )
+        .join('');
+    }
+  }
+
+  $('workspaceDialog').showModal();
+  $('wsNameInput').focus();
+  if (isEdit) $('wsNameInput').select();
+}
+
+function bindWorkspaceDialog() {
+  $('workspaceSelect')?.addEventListener('change', (e) => {
+    selectWorkspace(e.target.value);
+  });
+  $('newWorkspaceBtn')?.addEventListener('click', () => openWorkspaceDialog('create'));
+  $('editWorkspaceBtn')?.addEventListener('click', () => openWorkspaceDialog('edit'));
+  $('closeWorkspaceBtn')?.addEventListener('click', () => $('workspaceDialog').close());
+  $('wsCancelBtn')?.addEventListener('click', () => $('workspaceDialog').close());
+  $('workspaceDialog')?.addEventListener('click', (e) => {
+    if (e.target === $('workspaceDialog')) $('workspaceDialog').close();
+  });
+  $('wsDeleteBtn')?.addEventListener('click', async () => {
+    const ws = currentWorkspace();
+    if (!ws || ws.id === 'default') return;
+    if (!armDestructiveButton($('wsDeleteBtn'))) return;
+    try {
+      const res = await api(`/api/workspaces/${encodeURIComponent(ws.id)}`, { method: 'DELETE' });
+      if (Array.isArray(res.workspaces)) state.workspaces = res.workspaces;
+      if (Array.isArray(res.channels)) state.channels = res.channels;
+      $('workspaceDialog').close();
+      await selectWorkspace('default');
+      showToast(`Session "${ws.name}" deleted (exports saved)`, 'info', 3000);
+    } catch (err) {
+      $('wsDlgErr').textContent = err.message;
+    }
+  });
+  $('workspaceForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    $('wsDlgErr').textContent = '';
+    const name = $('wsNameInput').value.trim();
+    const cwd = $('wsCwdInput').value.trim();
+    const description = $('wsDescInput').value.trim();
+    if (!name) {
+      $('wsDlgErr').textContent = 'Session name is required.';
+      return;
+    }
+    try {
+      if (wsDlgMode === 'edit') {
+        const res = await api(`/api/workspaces/${encodeURIComponent(state.workspaceId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ name, cwd, description }),
+        });
+        if (Array.isArray(res.workspaces)) state.workspaces = res.workspaces;
+        $('workspaceDialog').close();
+        renderWorkspaceBar();
+        updateHeader();
+        showToast(`Session "${res.workspace.name}" updated`, 'success');
+      } else {
+        const starter_providers = [...document.querySelectorAll('#wsStarterProviders input:checked')].map((i) => i.value);
+        const res = await api('/api/workspaces', {
+          method: 'POST',
+          body: JSON.stringify({ name, cwd, description, starter_providers }),
+        });
+        if (Array.isArray(res.workspaces)) state.workspaces = res.workspaces;
+        if (Array.isArray(res.channels)) state.channels = res.channels;
+        $('workspaceDialog').close();
+        await selectWorkspace(res.workspace.id);
+        const started = Array.isArray(res.created_agents) ? res.created_agents.length : 0;
+        const warnCount = Array.isArray(res.agent_warnings) ? res.agent_warnings.length : 0;
+        showToast(
+          started
+            ? `Session "${res.workspace.name}" ready (${started} built-in ${started === 1 ? 'agent' : 'agents'} added)`
+            : warnCount
+              ? `Session "${res.workspace.name}" ready (${warnCount} starter agent warning)`
+              : `Session "${res.workspace.name}" ready`,
+          'success',
+          3200,
+        );
+      }
+    } catch (err) {
+      $('wsDlgErr').textContent = err.message;
+    }
+  });
+}
+
+/** Channels you can post to in the active session (archived ones are read-only and listed apart). */
 function activeChannels() {
-  return state.channels.filter((c) => !c.archived);
+  return workspaceChannels().filter((c) => !c.archived);
 }
 
 function populateChannelAndProjectSelects() {
-  const chOpts = activeChannels()
-    .map((c) => `<option value="${escHtml(c.name)}">#${escHtml(c.name)}</option>`)
+  const active = activeChannels();
+  const chOpts = active
+    .map((c) => `<option value="${escHtml(c.name)}">#${escHtml(c.display_name || c.name)}</option>`)
     .join('');
   const prevTarget = $('postChannelSelect').value;
-  $('postChannelSelect').innerHTML = chOpts || '<option value="general">#general</option>';
-  if (activeChannels().some((c) => c.name === prevTarget)) {
+  const fallbackCh = defaultChannelForWorkspace();
+  $('postChannelSelect').innerHTML = chOpts || `<option value="${escHtml(fallbackCh)}">#general</option>`;
+  if (active.some((c) => c.name === prevTarget)) {
     $('postChannelSelect').value = prevTarget;
   }
 
-  const allProjects = [...new Set([...state.projects, ...state.channels.map((c) => c.name)])].sort();
+  const allProjects = [...new Set([...state.projects, ...workspaceChannels().map((c) => c.display_name || c.name)])].sort();
   const buildProjOpts = (curVal) =>
     `<option value="all">All projects</option>${allProjects
       .map((p) => `<option value="${escHtml(p)}" ${p === curVal ? 'selected' : ''}>${escHtml(p)}</option>`)
@@ -242,21 +468,30 @@ function updateHeader() {
   $('pinnedToggleBtn').classList.toggle('hidden', !isChat);
   $('postChannelSelect').classList.toggle('hidden', state.channel !== 'all');
 
+  const ws = currentWorkspace();
   if (state.view === 'board') {
     $('topTitle').textContent = 'Command Board';
-    $('topTopic').textContent = 'Live kitchen floor, approvals, active scopes, and handoffs';
+    $('topTopic').textContent = state.workspaceId !== 'default'
+      ? `Live kitchen floor, approvals, scopes & handoffs · ${ws.name}`
+      : 'Live kitchen floor, approvals, active scopes, and handoffs';
   } else if (state.view === 'claims') {
     $('topTitle').textContent = labels.claimsTitle || 'Work Scopes & Claims';
-    $('topTopic').textContent = labels.claimsSubtitle || 'Prevent duplicate work across parallel agents';
+    $('topTopic').textContent = state.workspaceId !== 'default'
+      ? `${ws.name} · Prevent duplicate work across parallel agents`
+      : labels.claimsSubtitle || 'Prevent duplicate work across parallel agents';
   } else if (state.view === 'findings') {
     $('topTitle').textContent = labels.ledgerTitle || 'Shared Knowledge & Notes Ledger';
-    $('topTopic').textContent = labels.ledgerSubtitle || 'Searchable notes, decisions, and findings across all agents';
+    $('topTopic').textContent = state.workspaceId !== 'default'
+      ? `${ws.name} · Searchable notes, decisions, and findings`
+      : labels.ledgerSubtitle || 'Searchable notes, decisions, and findings across all agents';
   } else if (state.channel === 'all') {
     $('topTitle').textContent = '* all channels';
-    $('topTopic').textContent = 'Unified live stream across every room';
+    $('topTopic').textContent = state.workspaceId !== 'default'
+      ? `Unified live stream across ${ws.name}`
+      : 'Unified live stream across every room';
   } else {
     const ch = state.channels.find((c) => c.name === state.channel);
-    $('topTitle').textContent = `#${state.channel}${ch?.archived ? ' (archived)' : ''}`;
+    $('topTitle').textContent = `#${channelLabel(ch || state.channel)}${ch?.archived ? ' (archived)' : ''}`;
     $('topTopic').textContent = ch?.topic || 'Shared agent channel';
     const pinCount = ch?.pinned_count || 0;
     $('pinnedBtnLabel').textContent = pinCount > 0 ? `Pinned (${pinCount})` : 'Pinned';
@@ -281,21 +516,22 @@ function syncArchivedComposer() {
   }
   if (note) {
     note.classList.toggle('hidden', !archived);
-    if (archived) note.textContent = `#${ch.name} is archived and read-only. Open its settings (⋯) and choose Unarchive to post here again.`;
+    if (archived) note.textContent = `#${channelLabel(ch)} is archived and read-only. Open its settings (⋯) and choose Unarchive to post here again.`;
   }
 }
 
 // ---------- Channel settings: rename, topic, archive / unarchive, delete ----------
-const chDlg = { name: '', mode: '' };
+const chDlg = { name: '', label: '', mode: '' };
 
 function openChannelDialog(name, focusField = null) {
   const ch = state.channels.find((c) => c.name === name);
   if (!ch) return;
   chDlg.name = ch.name;
+  chDlg.label = channelLabel(ch);
   chDlg.mode = '';
-  const isGeneral = ch.name === 'general';
-  $('chDlgTitle').textContent = `#${ch.name} settings`;
-  $('chDlgName').value = ch.name;
+  const isGeneral = isDefaultGeneral(ch);
+  $('chDlgTitle').textContent = `#${chDlg.label} settings`;
+  $('chDlgName').value = chDlg.label;
   $('chDlgName').disabled = isGeneral;
   $('chDlgTopic').value = ch.topic || '';
   $('chDlgInfo').textContent = `${ch.message_count || 0} messages${ch.archived ? ' · archived (read-only)' : ''}${isGeneral ? ' · #general cannot be renamed, archived or deleted' : ''}`;
@@ -315,19 +551,20 @@ function showChannelConfirm(mode) {
   const ch = state.channels.find((c) => c.name === chDlg.name);
   if (!ch) return;
   chDlg.mode = mode;
+  const label = channelLabel(ch);
   const n = ch.message_count || 0;
   if (mode === 'archive') {
-    $('chDlgConfirmText').textContent = `Archive #${ch.name}? It moves to Archived and becomes read-only: nobody can post there and agents stop answering in it. A reply that is already being written still lands there. Its ${n} messages stay searchable, and Unarchive brings it back.`;
+    $('chDlgConfirmText').textContent = `Archive #${label}? It moves to Archived and becomes read-only: nobody can post there and agents stop answering in it. A reply that is already being written still lands there. Its ${n} messages stay searchable, and Unarchive brings it back.`;
     $('chDlgConfirmBtn').textContent = 'Archive channel';
     $('chDlgConfirmBtn').className = 'btn-primary btn-xs';
     $('chDlgTypeWrap').classList.add('hidden');
     $('chDlgConfirmBtn').disabled = false;
   } else {
-    $('chDlgConfirmText').textContent = `Delete #${ch.name} and its ${n} messages from the hub? A JSON export is saved to the hub's data/exports folder first. After that the channel, its messages, reactions and search entries are gone from the hub. Archive instead to keep it searchable.`;
+    $('chDlgConfirmText').textContent = `Delete #${label} and its ${n} messages from the hub? A JSON export is saved to the hub's data/exports folder first. After that the channel, its messages, reactions and search entries are gone from the hub. Archive instead to keep it searchable.`;
     $('chDlgConfirmBtn').textContent = 'Delete channel';
     $('chDlgConfirmBtn').className = 'btn-danger btn-xs';
     $('chDlgTypeWrap').classList.remove('hidden');
-    $('chDlgTypeLabel').textContent = `Type ${ch.name} to confirm`;
+    $('chDlgTypeLabel').textContent = `Type ${label} to confirm`;
     $('chDlgTypeName').value = '';
     $('chDlgConfirmBtn').disabled = true;
   }
@@ -363,26 +600,28 @@ function bindChannelDialog() {
     try {
       await channelRequest('PATCH', { archived: false });
       $('channelDialog').close();
-      showToast(`#${ch.name} is active again`, 'success');
+      showToast(`#${channelLabel(ch)} is active again`, 'success');
     } catch (err) {
       $('chDlgErr').textContent = err.message;
     }
   });
   $('chDlgDelete').addEventListener('click', () => showChannelConfirm('delete'));
   $('chDlgTypeName').addEventListener('input', () => {
-    $('chDlgConfirmBtn').disabled = $('chDlgTypeName').value.trim() !== chDlg.name;
+    const typed = $('chDlgTypeName').value.trim();
+    $('chDlgConfirmBtn').disabled = typed !== chDlg.label && typed !== chDlg.name;
   });
   $('chDlgConfirmBtn').addEventListener('click', async () => {
     try {
       if (chDlg.mode === 'archive') {
         await channelRequest('PATCH', { archived: true });
-        showToast(`#${chDlg.name} archived`, 'success');
+        showToast(`#${chDlg.label} archived`, 'success');
       } else if (chDlg.mode === 'delete') {
-        if ($('chDlgTypeName').value.trim() !== chDlg.name) return;
+        const typed = $('chDlgTypeName').value.trim();
+        if (typed !== chDlg.label && typed !== chDlg.name) return;
         const res = await channelRequest('DELETE');
         const stranded = (res.agents_without_channels || []).map((a) => '@' + a).join(', ');
-        showToast(`#${chDlg.name} deleted (${res.deleted_messages} messages). Export saved.${stranded ? ` ${stranded} listened only there and now listen nowhere.` : ''}`, 'success');
-        if (state.channel === chDlg.name) state.channel = 'general';
+        showToast(`#${chDlg.label} deleted (${res.deleted_messages} messages). Export saved.${stranded ? ` ${stranded} listened only there and now listen nowhere.` : ''}`, 'success');
+        if (state.channel === chDlg.name) state.channel = defaultChannelForWorkspace();
       }
       $('channelDialog').close();
       await refreshChannels();
@@ -399,7 +638,7 @@ function bindChannelDialog() {
     if (!ch) return;
     const body = {};
     const newName = $('chDlgName').value.trim().replace(/^#/, '');
-    if (ch.name !== 'general' && newName && newName !== ch.name) {
+    if (!isDefaultGeneral(ch) && newName && newName !== chDlg.label && newName !== ch.name) {
       if (!/^[a-z0-9_-]{1,64}$/.test(newName)) {
         $('chDlgErr').textContent = 'Use lowercase letters, digits, - and _ (up to 64).';
         return;
@@ -415,7 +654,7 @@ function bindChannelDialog() {
       await refreshChannels();
       renderChannels();
       updateHeader();
-      showToast(body.name ? `#${ch.name} renamed to #${res.channel.name}` : 'Topic saved', 'success');
+      showToast(body.name ? `#${chDlg.label} renamed to #${channelLabel(res.channel)}` : 'Topic saved', 'success');
     } catch (err) {
       $('chDlgErr').textContent = err.message;
     }
@@ -570,6 +809,8 @@ function bindMemoryDialog() {
 
 /** New-channel form, with chips for managed agents that only listen in chosen channels. */
 function openNewChannelForm() {
+  const ws = currentWorkspace();
+  if ($('newChHeading')) $('newChHeading').textContent = `New conversation in ${ws.name}`;
   $('newChannelForm').classList.remove('hidden');
   const restricted = Object.values(managedAgentStates()).filter((a) => a.config.channels?.length);
   $('newChAgents').innerHTML = restricted.length
@@ -581,11 +822,15 @@ function openNewChannelForm() {
 }
 
 function updateDocumentTitle() {
-  const unreadChannels = countUnmutedUnread(state.unreadByChannel, state.mutedChannels);
+  const wsNames = new Set(workspaceChannels().map((c) => c.name));
+  const unreadChannels = Object.entries(state.unreadByChannel || {}).reduce(
+    (sum, [ch, n]) => (!wsNames.has(ch) || isChannelMuted(state.mutedChannels, ch, state.workspaceId) ? sum : sum + (Number(n) || 0)),
+    0,
+  );
   const unread = unreadChannels + (state.unreadBelow || 0);
   const approvals = runnerSnapshot().approvals.length;
   document.title = formatWindowTitle({
-    hubName: state.publicConfig.hubName || 'Agent Hub',
+    hubName: state.workspaceId !== 'default' ? `${currentWorkspace().name} · ${state.publicConfig.hubName || 'Agent Hub'}` : state.publicConfig.hubName || 'Agent Hub',
     approvals,
     unread,
   });
@@ -594,7 +839,11 @@ function updateDocumentTitle() {
 function syncMarkAllReadBtn() {
   const btn = $('markAllReadBtn');
   if (!btn) return;
-  const totalUnread = Object.values(state.unreadByChannel).reduce((a, b) => a + b, 0);
+  const wsNames = new Set(workspaceChannels().map((c) => c.name));
+  const totalUnread = Object.entries(state.unreadByChannel).reduce(
+    (sum, [ch, n]) => (wsNames.has(ch) ? sum + (Number(n) || 0) : sum),
+    0,
+  );
   btn.classList.toggle('hidden', totalUnread === 0);
 }
 
@@ -605,16 +854,16 @@ function syncComposerRows(el = $('msgInput'), minRows = 2, maxRows = 8) {
 
 function persistCurrentDraft(channel = composerChannel()) {
   if (!channel) return;
-  const hadDraft = Boolean(state.drafts?.[channel]);
-  state.drafts = saveChannelDraft(window.localStorage, channel, $('msgInput').value);
-  const hasDraft = Boolean(state.drafts?.[channel]);
+  const hadDraft = Boolean(getChannelDraft(state.drafts, channel, state.workspaceId));
+  state.drafts = saveChannelDraft(window.localStorage, channel, $('msgInput').value, state.workspaceId);
+  const hasDraft = Boolean(getChannelDraft(state.drafts, channel, state.workspaceId));
   if (hadDraft !== hasDraft) renderChannels();
 }
 
 function restoreChannelDraft(channel = composerChannel()) {
   const box = $('msgInput');
   if (!box) return;
-  box.value = state.drafts?.[channel] || '';
+  box.value = getChannelDraft(state.drafts, channel, state.workspaceId);
   syncComposerRows(box, 2, 8);
   updateNotifyBar();
   renderKitchenBarUI();
@@ -636,14 +885,17 @@ function selectChannel(nextChannel, { resetPinned = true } = {}) {
 }
 
 function markAllChannelsRead() {
-  state.unreadByChannel = {};
-  state.unreadBelow = 0;
-  state.unreadDividerSeq = null;
-  if (state.latestSeq > 0) {
-    for (const c of state.channels) {
-      if (c?.name) state.lastReadByChannel = saveLastRead(window.localStorage, c.name, state.latestSeq);
+  const wsChs = workspaceChannels();
+  for (const c of wsChs) {
+    if (c?.name) {
+      delete state.unreadByChannel[c.name];
+      if (state.latestSeq > 0) {
+        state.lastReadByChannel = saveLastRead(window.localStorage, c.name, state.latestSeq, state.workspaceId);
+      }
     }
   }
+  state.unreadBelow = 0;
+  state.unreadDividerSeq = null;
   $('jumpBottomBtn').classList.add('hidden');
   renderChannels();
   if (state.view === 'chat') renderMessages({ stickToBottom: false });
@@ -896,7 +1148,7 @@ async function openKitchenInspector(agentId) {
 
   const snap = runnerSnapshot();
   const isManaged = snap.agents.some((a) => a.config.id === agentId);
-  const tasks = [api('/api/claims?status=all').then((d) => { state.boardClaims = d.claims || []; }).catch(() => {})];
+  const tasks = [api(`/api/claims?status=all&workspace_id=${encodeURIComponent(state.workspaceId)}`).then((d) => { state.boardClaims = d.claims || []; }).catch(() => {})];
   if (isManaged) {
     tasks.push(
       api(`/api/runner/runs?agent=${encodeURIComponent(agentId)}&limit=15`)
@@ -967,10 +1219,11 @@ function renderBoard() {
 async function loadBoardData() {
   try {
     const snap = runnerSnapshot();
+    const wsQs = encodeURIComponent(state.workspaceId || 'default');
     const [claimsRes, msgsRes, findingsRes, usageRes, sysRes, jobsRes] = await Promise.all([
-      api('/api/claims?status=all'),
-      api('/api/messages?limit=60&mark_read=false'),
-      api('/api/findings?limit=20'),
+      api(`/api/claims?status=all&workspace_id=${wsQs}`),
+      api(`/api/messages?limit=60&mark_read=false&workspace_id=${wsQs}`),
+      api(`/api/findings?limit=20&workspace_id=${wsQs}`),
       snap.enabled ? api('/api/runner/usage?days=7').catch(() => null) : Promise.resolve(null),
       snap.enabled ? api('/api/runner/system').catch(() => null) : Promise.resolve(null),
       snap.enabled ? api('/api/runner/jobs').catch(() => null) : Promise.resolve(null),
@@ -1023,8 +1276,12 @@ async function loadPublicConfig() {
   try {
     const cfg = await api('/api/config/public');
     state.publicConfig = { ...state.publicConfig, ...cfg };
+    if (Array.isArray(cfg.workspaces) && cfg.workspaces.length) {
+      state.workspaces = cfg.workspaces;
+    }
     if (cfg.uiHash && !state.uiHash) state.uiHash = cfg.uiHash;
     if (cfg.version && !state.serverVersion) state.serverVersion = cfg.version;
+    renderWorkspaceBar();
     updateDocumentTitle();
     $('hubNameEl').textContent = cfg.hubName || 'Agent Hub';
     if (cfg.labels?.ledgerTab) {
@@ -1052,12 +1309,25 @@ async function loadOverview() {
   const data = await api('/api/overview?limit=15');
   rememberRoomAuthors(data.recent_messages || []);
   state.channels = data.channels || [];
+  if (Array.isArray(data.workspaces) && data.workspaces.length) {
+    state.workspaces = data.workspaces;
+  }
   state.agents = data.agents || [];
   state.projects = data.projects || [];
   state.latestSeq = data.latest_seq || 0;
   state.totalMessages = data.total_messages ?? state.channels.reduce((s, c) => s + (c.message_count || 0), 0);
 
-  const activeClaimCount = (data.active_claims || []).length;
+  if (!state.workspaces.some((w) => w.id === state.workspaceId && !w.archived)) {
+    state.workspaceId = saveActiveWorkspace(window.localStorage, 'default');
+  }
+  if (state.channel !== 'all') {
+    const curCh = state.channels.find((c) => c.name === state.channel);
+    if (!curCh || (curCh.workspace_id || 'default') !== state.workspaceId) {
+      state.channel = defaultChannelForWorkspace(state.workspaceId);
+    }
+  }
+
+  const activeClaimCount = (data.active_claims || []).filter((c) => (c.workspace_id || 'default') === state.workspaceId).length;
   for (const id of ['claimsBadge', 'mobileClaimsBadge']) {
     const el = $(id);
     if (!el) continue;
@@ -1071,6 +1341,7 @@ async function loadOverview() {
   }
 
   await refreshChannels();
+  renderWorkspaceBar();
   populateAgentControls();
   populateChannelAndProjectSelects();
   renderChannels();
@@ -1079,7 +1350,7 @@ async function loadOverview() {
 }
 
 async function loadMessages({ beforeSeq = null, appendOlder = false } = {}) {
-  const qs = new URLSearchParams({ limit: '60', mark_read: 'false' });
+  const qs = new URLSearchParams({ limit: '60', mark_read: 'false', workspace_id: state.workspaceId || 'default' });
   if (state.channel !== 'all') qs.set('channel', state.channel);
   if (state.kindFilter !== 'all') qs.set('kind', state.kindFilter);
   if (state.pinnedOnly) qs.set('pinned', 'true');
@@ -1110,17 +1381,17 @@ async function loadMessages({ beforeSeq = null, appendOlder = false } = {}) {
       !state.mentionsOnly &&
       state.kindFilter === 'all';
     if (isUnfilteredChannel) {
-      const prevRead = state.lastReadByChannel[state.channel] || 0;
+      const prevRead = getLastRead(state.lastReadByChannel, state.channel, state.workspaceId);
       state.unreadDividerSeq = findFirstUnreadSeq(state.messages, prevRead, actor);
       const maxChannelSeq = state.messages.length ? Number(state.messages[state.messages.length - 1].seq) : 0;
       if (maxChannelSeq > 0) {
-        state.lastReadByChannel = saveLastRead(window.localStorage, state.channel, maxChannelSeq);
+        state.lastReadByChannel = saveLastRead(window.localStorage, state.channel, maxChannelSeq, state.workspaceId);
       }
     } else {
       state.unreadDividerSeq = null;
     }
     if (state.channel === 'all') {
-      state.unreadByChannel = {};
+      for (const c of workspaceChannels()) delete state.unreadByChannel[c.name];
     } else {
       delete state.unreadByChannel[state.channel];
     }
@@ -1131,7 +1402,7 @@ async function loadMessages({ beforeSeq = null, appendOlder = false } = {}) {
 }
 
 async function loadClaims() {
-  const qs = new URLSearchParams({ status: $('claimStatusFilter').value });
+  const qs = new URLSearchParams({ status: $('claimStatusFilter').value, workspace_id: state.workspaceId || 'default' });
   const proj = $('claimProjectFilter').value;
   if (proj && proj !== 'all') qs.set('project', proj);
   const data = await api(`/api/claims?${qs.toString()}`);
@@ -1151,7 +1422,7 @@ async function loadClaims() {
 }
 
 async function loadFindings() {
-  const qs = new URLSearchParams();
+  const qs = new URLSearchParams({ workspace_id: state.workspaceId || 'default' });
   const proj = $('findingProjectFilter').value;
   const kind = $('findingKindFilter').value;
   const status = $('findingStatusFilter').value;
@@ -1230,6 +1501,9 @@ function switchView(view) {
 // ---------------- Realtime SSE with Last-Event-ID Replay ----------------
 
 function matchesCurrentFeedFilter(msg) {
+  const msgCh = state.channels.find((c) => c.name === msg.channel);
+  const msgWs = msgCh ? msgCh.workspace_id || 'default' : (msg.channel.includes('__') ? msg.channel.split('__')[0] : 'default');
+  if (msgWs !== (state.workspaceId || 'default')) return false;
   if (state.channel !== 'all' && msg.channel !== state.channel) return false;
   if (state.kindFilter !== 'all' && msg.kind !== state.kindFilter) return false;
   if (state.pinnedOnly && !msg.pinned) return false;
@@ -1321,7 +1595,7 @@ function connectSSE() {
       state.messages.push(msg);
       renderMessages({ stickToBottom: nearBottom });
       if (nearBottom && state.channel !== 'all' && msg.channel === state.channel) {
-        state.lastReadByChannel = saveLastRead(window.localStorage, state.channel, msg.seq);
+        state.lastReadByChannel = saveLastRead(window.localStorage, state.channel, msg.seq, state.workspaceId);
       }
       if (!nearBottom) {
         state.unreadBelow += 1;
@@ -1332,7 +1606,9 @@ function connectSSE() {
     } else if (state.view === 'chat' && (state.channel === 'all' || state.channel === msg.channel)) {
       renderRoomIndicators();
     }
-    if (state.boardMessages.length && !state.boardMessages.some((m) => m.seq === msg.seq)) {
+    const msgChObj = state.channels.find((c) => c.name === msg.channel);
+    const msgWsId = msgChObj ? msgChObj.workspace_id || 'default' : (msg.channel.includes('__') ? msg.channel.split('__')[0] : 'default');
+    if (msgWsId === (state.workspaceId || 'default') && state.boardMessages.length && !state.boardMessages.some((m) => m.seq === msg.seq)) {
       state.boardMessages.push(msg);
       if (state.boardMessages.length > 80) state.boardMessages.shift();
       if (state.view === 'board') renderBoard();
@@ -1402,10 +1678,25 @@ function connectSSE() {
     state.recentAuthors.delete(d.name);
     renderRoomIndicators();
     if (state.channel === d.name) {
-      state.channel = 'general';
+      state.channel = defaultChannelForWorkspace();
       loadMessages();
       // The owner who deleted it gets their own toast from the dialog.
-      if (!(chDlg.mode === 'delete' && chDlg.name === d.name)) showToast(`#${d.name} was deleted`, 'info');
+      if (!(chDlg.mode === 'delete' && chDlg.name === d.name)) showToast(`#${channelLabel(d.name)} was deleted`, 'info');
+    }
+  });
+
+  es.addEventListener('workspaces_updated', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (Array.isArray(d.workspaces) && d.workspaces.length) {
+      state.workspaces = d.workspaces;
+      const stillValid = state.workspaces.some((w) => w.id === state.workspaceId && !w.archived);
+      if (!stillValid) {
+        selectWorkspace('default');
+        return;
+      }
+      renderWorkspaceBar();
+      renderChannels();
+      updateHeader();
     }
   });
 
@@ -1688,7 +1979,7 @@ async function sendCurrentMessage() {
     }
   }
 
-  const channel = state.channel === 'all' ? $('postChannelSelect').value || 'general' : state.channel;
+  const channel = state.channel === 'all' ? $('postChannelSelect').value || defaultChannelForWorkspace() : state.channel;
   const files = $('filesInput')
     .value.split(',')
     .map((s) => s.trim())
@@ -1714,7 +2005,7 @@ async function sendCurrentMessage() {
     });
     if (draft && screenshotDrafts.room === draft) clearScreenshot('room');
     if (channel !== composerChannel() || $('msgInput').value.trim() !== body) {
-      state.drafts = saveChannelDraft(window.localStorage, channel, '');
+      state.drafts = saveChannelDraft(window.localStorage, channel, '', state.workspaceId);
       renderChannels();
       return;
     }
@@ -1739,7 +2030,7 @@ async function sendCurrentMessage() {
 }
 
 function composerChannel() {
-  return state.channel === 'all' ? $('postChannelSelect').value || 'general' : state.channel;
+  return state.channel === 'all' ? $('postChannelSelect').value || defaultChannelForWorkspace() : state.channel;
 }
 
 /** Who the current draft will reach, with one-click fixes for handles that reach nobody. */
@@ -1974,16 +2265,24 @@ function buildPaletteItems(query) {
       },
     },
     { label: 'Action: Mark All Channels Read', hint: 'unread', run: () => markAllChannelsRead() },
-    ...state.channels.map((c) => ({
-      label: `Channel: #${c.name}${c.archived ? ' (archived)' : ''}`,
+    ...state.workspaces
+      .filter((w) => !w.archived && w.id !== state.workspaceId)
+      .map((w) => ({
+        label: `Session: Switch to ${w.name}`,
+        hint: 'session',
+        run: () => selectWorkspace(w.id),
+      })),
+    { label: 'Action: New Project Session', hint: 'session', run: () => openWorkspaceDialog('create') },
+    ...workspaceChannels().map((c) => ({
+      label: `Channel: #${channelLabel(c)}${c.archived ? ' (archived)' : ''}`,
       hint: `${c.message_count || 0} msgs`,
       run: () => selectChannel(c.name),
     })),
     ...(state.publicConfig.runnersEnabled ? [{ label: 'Action: Add / Configure Managed Chefs (Agents)', hint: 'kitchen', run: () => openAgentsModal() }] : []),
     { label: 'Action: Connect AI Apps (MCP / CLI snippets)', hint: 'setup', run: () => openConnectDialog() },
-    { label: 'Action: Create New Channel', hint: 'channel', run: () => openNewChannelForm() },
+    { label: `Action: New conversation in ${currentWorkspace().name}`, hint: 'channel', run: () => openNewChannelForm() },
     { label: 'Action: Add Memory Note', hint: 'memory', run: () => openMemoryDialog() },
-    ...(state.channel !== 'all' ? [{ label: `Action: Rename / Archive / Delete #${state.channel}`, hint: 'channel', run: () => openChannelDialog(state.channel) }] : []),
+    ...(state.channel !== 'all' ? [{ label: `Action: Rename / Archive / Delete #${channelLabel(state.channel)}`, hint: 'channel', run: () => openChannelDialog(state.channel) }] : []),
     { label: 'Action: Switch Color Theme (Dark / Light)', hint: 'theme', run: () => applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark') },
     { label: 'Action: Export Current View as Markdown', hint: 'export', run: () => triggerExport('md') },
     { label: 'Action: Export Workspace as JSON', hint: 'export', run: () => triggerExport('json') },
@@ -2021,7 +2320,7 @@ function openPalette() {
 }
 
 function triggerExport(format = 'md') {
-  const qs = new URLSearchParams({ format });
+  const qs = new URLSearchParams({ format, workspace_id: state.workspaceId || 'default' });
   if (state.view === 'chat' && state.channel !== 'all') qs.set('channel', state.channel);
   window.open(`/api/export?${qs.toString()}`, '_blank', 'noopener');
 }
@@ -2044,24 +2343,24 @@ function bindEvents() {
   bindChannelMenu($('channelList'), {
     getChannel: (name) => state.channels.find((c) => c.name === name),
     getUnread: (name) => state.unreadByChannel[name] || 0,
-    isMuted: (name) => state.mutedChannels.has(name),
+    isMuted: (name) => isChannelMuted(state.mutedChannels, name, state.workspaceId),
     onMarkRead(name) {
       delete state.unreadByChannel[name];
-      if (state.latestSeq > 0) state.lastReadByChannel = saveLastRead(window.localStorage, name, state.latestSeq);
+      if (state.latestSeq > 0) state.lastReadByChannel = saveLastRead(window.localStorage, name, state.latestSeq, state.workspaceId);
       if (state.channel === name) {
         state.unreadDividerSeq = null;
         renderMessages({ stickToBottom: false });
       }
       renderChannels();
-      showToast(`Marked #${name} as read`, 'info', 1800);
+      showToast(`Marked #${channelLabel(name)} as read`, 'info', 1800);
     },
     onToggleMute(name) {
-      state.mutedChannels = toggleMutedChannel(window.localStorage, name);
-      const muted = state.mutedChannels.has(name);
+      state.mutedChannels = toggleMutedChannel(window.localStorage, name, state.workspaceId);
+      const muted = isChannelMuted(state.mutedChannels, name, state.workspaceId);
       renderChannels();
       updateDocumentTitle();
       showToast(
-        muted ? `Muted #${name} (direct @mentions still notify)` : `Unmuted #${name}`,
+        muted ? `Muted #${channelLabel(name)} (direct @mentions still notify)` : `Unmuted #${channelLabel(name)}`,
         'info',
         2400,
       );
@@ -2079,7 +2378,7 @@ function bindEvents() {
           await refreshChannels();
           renderChannels();
           updateHeader();
-          showToast(`#${name} is active again`, 'success');
+          showToast(`#${channelLabel(name)} is active again`, 'success');
         } catch (err) {
           showToast(err.message, 'error');
         }
@@ -2089,7 +2388,8 @@ function bindEvents() {
       }
     },
     onCopyName(name) {
-      copyToClipboard(`#${name}`, `Copied #${name}`);
+      const lbl = channelLabel(name);
+      copyToClipboard(`#${lbl}`, `Copied #${lbl}`);
     },
     onSettings: openChannelDialog,
     onDelete(name) {
@@ -2115,6 +2415,7 @@ function bindEvents() {
     if ($('newChannelForm').classList.contains('hidden')) openNewChannelForm();
     else $('newChannelForm').classList.add('hidden');
   });
+  bindWorkspaceDialog();
   bindChannelDialog();
   bindMemoryDialog();
   $('cancelChBtn').addEventListener('click', () => $('newChannelForm').classList.add('hidden'));
@@ -2127,6 +2428,7 @@ function bindEvents() {
         body: JSON.stringify({
           name,
           topic: $('newChTopic').value.trim(),
+          workspace_id: state.workspaceId || 'default',
           created_by: state.currentSender,
           agents: [...document.querySelectorAll('#newChAgents input:checked')].map((i) => i.value),
         }),
@@ -2138,7 +2440,7 @@ function bindEvents() {
       await loadOverview();
       switchView('chat');
       await loadMessages();
-      showToast(`Channel #${res.channel.name} ready`, 'success');
+      showToast(`Channel #${channelLabel(res.channel)} ready`, 'success');
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -2598,7 +2900,8 @@ function bindEvents() {
     const button = event.target.closest('[data-view-screenshot]');
     if (!button) return;
     const seq = button.dataset.viewScreenshot;
-    const src = `/api/messages/${seq}/screenshot`;
+    const wsQ = state.workspaceId && state.workspaceId !== 'default' ? `?workspace_id=${encodeURIComponent(state.workspaceId)}` : '';
+    const src = `/api/messages/${seq}/screenshot${wsQ}`;
     const image = new Image();
     image.alt = button.querySelector('img')?.alt || `Screenshot #${seq}`;
     image.src = src;
@@ -3137,6 +3440,7 @@ function bindEvents() {
       allowConflict: true,
       body: JSON.stringify({
         project: $('claimProjectInput').value.trim(),
+        workspace_id: state.workspaceId || 'default',
         target,
         owner: $('claimOwnerSelect').value,
         summary: $('claimSummaryInput').value.trim(),
@@ -3229,6 +3533,7 @@ function bindEvents() {
     const payload = {
       title: $('findingTitleInput').value.trim(),
       project: $('findingProjectInput').value.trim() || 'general',
+      workspace_id: state.workspaceId || 'default',
       ext_id: $('findingExtIdInput').value.trim(),
       kind: $('findingKindInput').value,
       severity: $('findingSeverityInput').value,

@@ -105,12 +105,24 @@ export class HubDB {
         metadata_json TEXT NOT NULL DEFAULT '{}'
       );
 
+      CREATE TABLE IF NOT EXISTS workspaces (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        cwd TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0
+      );
+
       CREATE TABLE IF NOT EXISTS channels (
         name TEXT PRIMARY KEY,
         topic TEXT NOT NULL DEFAULT '',
         created_by TEXT NOT NULL DEFAULT 'system',
         created_at TEXT NOT NULL,
-        archived INTEGER NOT NULL DEFAULT 0
+        archived INTEGER NOT NULL DEFAULT 0,
+        workspace_id TEXT NOT NULL DEFAULT 'default',
+        display_name TEXT NOT NULL DEFAULT ''
       );
 
       CREATE TABLE IF NOT EXISTS messages (
@@ -238,6 +250,9 @@ export class HubDB {
     this.addColumnIfMissing('agents', 'color', "TEXT NOT NULL DEFAULT ''");
     this.addColumnIfMissing('agents', 'client', "TEXT NOT NULL DEFAULT ''");
     this.addColumnIfMissing('channels', 'archived', 'INTEGER NOT NULL DEFAULT 0');
+    this.addColumnIfMissing('channels', 'workspace_id', "TEXT NOT NULL DEFAULT 'default'");
+    this.addColumnIfMissing('channels', 'display_name', "TEXT NOT NULL DEFAULT ''");
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_channels_workspace ON channels(workspace_id, name);');
     this.addColumnIfMissing('messages', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
     this.addColumnIfMissing('messages', 'edited_at', 'TEXT');
     this.addColumnIfMissing('messages', 'deleted_at', 'TEXT');
@@ -246,8 +261,15 @@ export class HubDB {
     this.addColumnIfMissing('claims', 'expires_at', 'TEXT');
     this.addColumnIfMissing('claims', 'file_path', "TEXT NOT NULL DEFAULT ''");
     this.addColumnIfMissing('claims', 'content_hash', "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing('claims', 'workspace_id', "TEXT NOT NULL DEFAULT 'default'");
     this.addColumnIfMissing('findings', 'kind', "TEXT NOT NULL DEFAULT 'note'");
     this.addColumnIfMissing('findings', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.addColumnIfMissing('findings', 'workspace_id', "TEXT NOT NULL DEFAULT 'default'");
+    const defaultTs = nowIso();
+    this.db.prepare(`
+      INSERT OR IGNORE INTO workspaces (id, name, cwd, description, created_at, updated_at, archived)
+      VALUES ('default', 'Default', '', 'Primary local room', ?, ?, 0)
+    `).run(defaultTs, defaultTs);
 
     // Backfill message_mentions if migrating an existing DB that has messages but no index rows
     const msgCount = Number(this.db.prepare('SELECT COUNT(*) AS cnt FROM messages').get()?.cnt || 0);
@@ -440,6 +462,15 @@ export class HubDB {
   }
 
   seedWorkspace(config) {
+    const defWs = this.getWorkspace('default');
+    if (defWs) {
+      const nextName = defWs.name === 'Default' && config.hubName ? String(config.hubName).slice(0, 64) : defWs.name;
+      const nextCwd = !defWs.cwd && config.rootDir ? String(config.rootDir).slice(0, 500) : defWs.cwd;
+      if (nextName !== defWs.name || nextCwd !== defWs.cwd) {
+        this.db.prepare('UPDATE workspaces SET name = ?, cwd = ?, updated_at = ? WHERE id = ?')
+          .run(nextName, nextCwd, nowIso(), 'default');
+      }
+    }
     for (const ch of config.channels || []) {
       if (typeof ch === 'string') {
         this.ensureChannel(ch, '', 'system');
@@ -574,19 +605,162 @@ export class HubDB {
     return rows.map((r) => this.hydrateAgent(r, activeWaiters));
   }
 
+  // ---------------- Workspaces (Multi-Session Projects) ----------------
+
+  normalizeWorkspaceId(raw) {
+    const slug = String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32);
+    if (!slug || slug === 'all' || slug === '*' || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(slug)) {
+      throw statusError(400, 'Session id must use lowercase letters, digits, - or _ (1-32 chars, not "all")');
+    }
+    return slug;
+  }
+
+  hydrateWorkspace(r) {
+    if (!r) return null;
+    const id = r.id;
+    return {
+      id,
+      name: r.name,
+      cwd: r.cwd || '',
+      description: r.description || '',
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+      archived: Boolean(r.archived),
+      default_channel: id === 'default' ? 'general' : `${id}__general`,
+      channel_count: Number(r.channel_count || 0),
+      message_count: Number(r.message_count || 0),
+    };
+  }
+
+  getWorkspace(id) {
+    const key = String(id || '').trim().toLowerCase();
+    if (!key) return null;
+    const row = this.db.prepare(`
+      SELECT w.*,
+             (SELECT COUNT(*) FROM channels c WHERE c.workspace_id = w.id AND c.archived = 0) AS channel_count,
+             (SELECT COUNT(*) FROM messages m JOIN channels c ON c.name = m.channel WHERE c.workspace_id = w.id AND m.deleted_at IS NULL) AS message_count
+      FROM workspaces w WHERE w.id = ?
+    `).get(key);
+    return this.hydrateWorkspace(row);
+  }
+
+  listWorkspaces({ includeArchived = false } = {}) {
+    const whereSql = includeArchived ? '' : 'WHERE w.archived = 0';
+    const rows = this.db.prepare(`
+      SELECT w.*,
+             (SELECT COUNT(*) FROM channels c WHERE c.workspace_id = w.id AND c.archived = 0) AS channel_count,
+             (SELECT COUNT(*) FROM messages m JOIN channels c ON c.name = m.channel WHERE c.workspace_id = w.id AND m.deleted_at IS NULL) AS message_count
+      FROM workspaces w
+      ${whereSql}
+      ORDER BY CASE WHEN w.id = 'default' THEN 0 ELSE 1 END, w.created_at ASC, w.name ASC
+    `).all();
+    return rows.map((r) => this.hydrateWorkspace(r));
+  }
+
+  createWorkspace({ name, id = '', cwd = '', description = '', createdBy = 'human' } = {}) {
+    const cleanName = String(name || '').trim().slice(0, 64);
+    if (!cleanName) throw statusError(400, 'Session name is required');
+    const slug = this.normalizeWorkspaceId(id || cleanName);
+    if (this.getWorkspace(slug)) throw statusError(409, `Session '${slug}' already exists`);
+    const cleanCwd = String(cwd || '').trim().slice(0, 500);
+    const cleanDesc = String(description || '').trim().slice(0, 240);
+    const ts = nowIso();
+    const starterName = `${slug}__general`;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(`
+        INSERT INTO workspaces (id, name, cwd, description, created_at, updated_at, archived)
+        VALUES (?, ?, ?, ?, ?, ?, 0)
+      `).run(slug, cleanName, cleanCwd, cleanDesc, ts, ts);
+      this.db.prepare(`
+        INSERT INTO channels (name, topic, created_by, created_at, archived, workspace_id, display_name)
+        VALUES (?, ?, ?, ?, 0, ?, 'general')
+      `).run(starterName, cleanDesc || `${cleanName} main conversation`, normalizeAgent(createdBy, this.aliases) || 'human', ts, slug);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return {
+      workspace: this.getWorkspace(slug),
+      starter_channel: this.getChannel(starterName),
+    };
+  }
+
+  updateWorkspace(id, { name, cwd, description, archived } = {}) {
+    const existing = this.getWorkspace(id);
+    if (!existing) return null;
+    if (existing.id === 'default' && archived === true) {
+      throw statusError(400, 'Cannot archive the default session');
+    }
+    const nextName = name !== undefined ? String(name).trim().slice(0, 64) : existing.name;
+    if (!nextName) throw statusError(400, 'Session name cannot be empty');
+    const nextCwd = cwd !== undefined ? String(cwd).trim().slice(0, 500) : existing.cwd;
+    const nextDesc = description !== undefined ? String(description).trim().slice(0, 240) : existing.description;
+    const nextArchived = archived !== undefined ? (archived ? 1 : 0) : existing.archived ? 1 : 0;
+    this.db.prepare(`
+      UPDATE workspaces SET name = ?, cwd = ?, description = ?, archived = ?, updated_at = ?
+      WHERE id = ?
+    `).run(nextName, nextCwd, nextDesc, nextArchived, nowIso(), existing.id);
+    return this.getWorkspace(existing.id);
+  }
+
+  deleteWorkspace(id, { exportDir = null } = {}) {
+    const existing = this.getWorkspace(id);
+    if (!existing) return null;
+    if (existing.id === 'default') throw statusError(400, 'Cannot delete the default session');
+    const channels = this.listChannels({ includeArchived: true, workspace_id: existing.id });
+    let totalMessages = 0;
+    const exports = [];
+    for (const ch of channels) {
+      const res = this.deleteChannel(ch.name, { exportDir, allowDefaultGeneral: true });
+      if (res) {
+        totalMessages += res.messages || 0;
+        if (res.exportPath) exports.push(res.exportPath);
+      }
+    }
+    this.db.prepare('DELETE FROM workspaces WHERE id = ?').run(existing.id);
+    return { ok: true, id: existing.id, deleted_channels: channels.length, deleted_messages: totalMessages, exports };
+  }
+
   // ---------------- Channels ----------------
 
-  ensureChannel(name, topic = '', createdBy = 'system') {
-    const ch = normalizeChannel(name);
+  isDefaultGeneralChannel(chRow) {
+    if (!chRow) return false;
+    const ws = chRow.workspace_id || 'default';
+    return chRow.name === 'general' || (ws !== 'default' && chRow.name === `${ws}__general`);
+  }
+
+  ensureChannel(name, topic = '', createdBy = 'system', options = {}) {
+    const rawWs = options?.workspace_id ? String(options.workspace_id).trim().toLowerCase() : '';
+    const wsId = rawWs && rawWs !== 'all' ? rawWs : 'default';
+    let ch = normalizeChannel(name);
+    let displayName = options?.display_name ? String(options.display_name).trim().slice(0, 64) : '';
+    if (wsId !== 'default') {
+      if (!this.getWorkspace(wsId)) throw statusError(404, `Session '${wsId}' not found`);
+      const prefix = `${wsId}__`;
+      if (ch.startsWith(prefix)) {
+        if (!displayName) displayName = ch.slice(prefix.length) || 'general';
+      } else {
+        if (!displayName) displayName = ch;
+        ch = `${prefix}${ch}`.slice(0, 64);
+      }
+    }
     const ts = nowIso();
     this.db.prepare(`
-      INSERT INTO channels (name, topic, created_by, created_at, archived)
-      VALUES (?, ?, ?, ?, 0)
+      INSERT INTO channels (name, topic, created_by, created_at, archived, workspace_id, display_name)
+      VALUES (?, ?, ?, ?, 0, ?, ?)
       ON CONFLICT(name) DO UPDATE SET
         topic = CASE WHEN excluded.topic != '' AND channels.topic = '' THEN excluded.topic ELSE channels.topic END
-    `).run(ch, String(topic || '').slice(0, 240), normalizeAgent(createdBy, this.aliases) || 'system', ts);
+    `).run(ch, String(topic || '').slice(0, 240), normalizeAgent(createdBy, this.aliases) || 'system', ts, wsId, displayName);
     // An archived channel stays archived here: posting or "creating" it again never un-archives it.
-    return this.db.prepare('SELECT * FROM channels WHERE name = ?').get(ch);
+    const row = this.db.prepare('SELECT * FROM channels WHERE name = ?').get(ch);
+    return row ? { ...row, archived: Boolean(row.archived), workspace_id: row.workspace_id || 'default', display_name: row.display_name || row.name } : null;
   }
 
   /**
@@ -755,7 +929,14 @@ export class HubDB {
   }
 
   getChannel(name) {
-    return this.db.prepare('SELECT * FROM channels WHERE name = ?').get(normalizeChannel(name)) || null;
+    const row = this.db.prepare('SELECT * FROM channels WHERE name = ?').get(normalizeChannel(name));
+    if (!row) return null;
+    return {
+      ...row,
+      archived: Boolean(row.archived),
+      workspace_id: row.workspace_id || 'default',
+      display_name: row.display_name || row.name,
+    };
   }
 
   /**
@@ -764,16 +945,19 @@ export class HubDB {
    */
   renameChannel(from, to) {
     const a = normalizeChannel(from);
+    const cur = this.getChannel(a);
+    if (!cur) return null;
     const raw = String(to || '').trim().replace(/^#/, '');
     if (!/^[a-z0-9_-]{1,64}$/.test(raw)) throw statusError(400, 'Channel names use a-z, 0-9, - and _ (up to 64)');
-    const b = raw;
-    if (a === 'general') throw statusError(400, 'Cannot rename the default #general channel');
-    if (a === b) return this.getChannel(a);
-    if (!this.getChannel(a)) return null;
-    if (this.getChannel(b)) throw statusError(409, `#${b} already exists`);
+    if (this.isDefaultGeneralChannel(cur)) throw statusError(400, 'Cannot rename the default #general channel');
+    const wsId = cur.workspace_id || 'default';
+    const b = wsId !== 'default' && !raw.startsWith(`${wsId}__`) ? `${wsId}__${raw}`.slice(0, 64) : raw;
+    const nextDisplay = wsId !== 'default' ? (raw.startsWith(`${wsId}__`) ? raw.slice(wsId.length + 2) : raw) : '';
+    if (a === b) return cur;
+    if (this.getChannel(b)) throw statusError(409, `#${nextDisplay || b} already exists`);
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db.prepare('INSERT INTO channels (name, topic, created_by, created_at, archived) SELECT ?, topic, created_by, created_at, archived FROM channels WHERE name = ?').run(b, a);
+      this.db.prepare('INSERT INTO channels (name, topic, created_by, created_at, archived, workspace_id, display_name) SELECT ?, topic, created_by, created_at, archived, workspace_id, ? FROM channels WHERE name = ?').run(b, nextDisplay, a);
       this.db.prepare('UPDATE messages SET channel = ? WHERE channel = ?').run(b, a);
       this.db.prepare('UPDATE channel_cursors SET channel = ? WHERE channel = ?').run(b, a);
       if (this.hasTable('runner_runs')) this.db.prepare('UPDATE runner_runs SET channel = ? WHERE channel = ?').run(b, a);
@@ -825,9 +1009,12 @@ export class HubDB {
    * With exportDir, a JSON export is written first; if that write fails nothing is deleted.
    * Returns null when the channel does not exist, else { messages, exportPath }.
    */
-  deleteChannel(name, { exportDir = null } = {}) {
+  deleteChannel(name, { exportDir = null, allowDefaultGeneral = false } = {}) {
     const ch = normalizeChannel(name);
-    if (ch === 'general') throw statusError(400, 'Cannot delete the default #general channel');
+    const cur = this.getChannel(ch);
+    if (!allowDefaultGeneral && (ch === 'general' || this.isDefaultGeneralChannel(cur))) {
+      throw statusError(400, 'Cannot delete the default #general channel');
+    }
     let exportPath = null;
     const seqs = 'SELECT seq FROM messages WHERE channel = ?';
     let messages = 0;
@@ -862,10 +1049,17 @@ export class HubDB {
     return { messages, exportPath };
   }
 
-  listChannels({ includeArchived = false } = {}) {
-    const whereSql = includeArchived ? '' : 'WHERE c.archived = 0';
+  listChannels({ includeArchived = false, workspace_id = null } = {}) {
+    const conds = [];
+    const params = [];
+    if (!includeArchived) conds.push('c.archived = 0');
+    if (workspace_id && workspace_id !== 'all') {
+      conds.push('c.workspace_id = ?');
+      params.push(String(workspace_id).trim().toLowerCase());
+    }
+    const whereSql = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
     const rows = this.db.prepare(`
-      SELECT c.name, c.topic, c.created_by, c.created_at, c.archived,
+      SELECT c.name, c.topic, c.created_by, c.created_at, c.archived, c.workspace_id, c.display_name,
              COUNT(CASE WHEN m.deleted_at IS NULL THEN m.seq END) AS message_count,
              COALESCE(MAX(CASE WHEN m.deleted_at IS NULL THEN m.seq END), 0) AS last_seq,
              MAX(CASE WHEN m.deleted_at IS NULL THEN m.created_at END) AS last_message_at,
@@ -874,10 +1068,13 @@ export class HubDB {
       LEFT JOIN messages m ON m.channel = c.name
       ${whereSql}
       GROUP BY c.name
-      ORDER BY CASE WHEN c.name = 'general' THEN 0 ELSE 1 END, c.name ASC
-    `).all();
+      ORDER BY CASE WHEN c.name = 'general' OR c.display_name = 'general' THEN 0 ELSE 1 END,
+               COALESCE(NULLIF(c.display_name, ''), c.name) ASC
+    `).all(...params);
     return rows.map((r) => ({
       ...r,
+      workspace_id: r.workspace_id || 'default',
+      display_name: r.display_name || r.name,
       archived: Boolean(r.archived),
       message_count: Number(r.message_count || 0),
       last_seq: Number(r.last_seq || 0),
@@ -1196,6 +1393,7 @@ export class HubDB {
 
   readMessages({
     channel = null,
+    workspace_id = null,
     since_seq = null,
     before_seq = null,
     mentions_for = null,
@@ -1211,9 +1409,15 @@ export class HubDB {
     const conds = [];
     const params = [];
     const joins = [];
+    const baseJoins = [];
 
     if (!include_deleted) {
       conds.push('m.deleted_at IS NULL');
+    }
+    if (workspace_id && workspace_id !== 'all') {
+      baseJoins.push('JOIN channels c_ws ON c_ws.name = m.channel');
+      conds.push('c_ws.workspace_id = ?');
+      params.push(String(workspace_id).trim().toLowerCase());
     }
     if (channel && channel !== 'all' && channel !== '*') {
       conds.push('m.channel = ?');
@@ -1285,7 +1489,8 @@ export class HubDB {
     }
 
     const cappedLimit = Math.max(1, Math.min(Number(limit) || 50, 200));
-    const joinSql = joins.join(' ');
+    const baseJoinSql = baseJoins.join(' ');
+    const joinSql = [...baseJoins, ...joins].join(' ');
     const whereSql = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
 
     const runQuery = (jSql, wSql, pList) => {
@@ -1310,7 +1515,7 @@ export class HubDB {
         const q = `%${qRaw}%`;
         fallbackConds.push('(m.body LIKE ? OR m.subject LIKE ? OR m.files_json LIKE ?)');
         fallbackParams.push(q, q, q);
-        rows = runQuery('', `WHERE ${fallbackConds.join(' AND ')}`, fallbackParams);
+        rows = runQuery(baseJoinSql, `WHERE ${fallbackConds.join(' AND ')}`, fallbackParams);
       }
     } catch {
       const fallbackConds = conds.filter((c) => c !== 'messages_fts MATCH ?');
@@ -1320,7 +1525,7 @@ export class HubDB {
         fallbackConds.push('(m.body LIKE ? OR m.subject LIKE ? OR m.files_json LIKE ?)');
         fallbackParams.push(q, q, q);
       }
-      rows = runQuery('', fallbackConds.length ? `WHERE ${fallbackConds.join(' AND ')}` : '', fallbackParams);
+      rows = runQuery(baseJoinSql, fallbackConds.length ? `WHERE ${fallbackConds.join(' AND ')}` : '', fallbackParams);
     }
 
     return this.hydrateMessages(rows);
@@ -1398,6 +1603,7 @@ export class HubDB {
     scope_key,
     contest = '',
     project = '',
+    workspace_id = 'default',
     target,
     owner,
     summary = '',
@@ -1412,6 +1618,7 @@ export class HubDB {
     const cleanTarget = String(target || scope_key || '').trim();
     if (!cleanTarget) throw new Error('target is required');
     const cleanProject = String(project || contest || '').trim();
+    const cleanWs = String(workspace_id || 'default').trim().toLowerCase() || 'default';
     const key = String(scope_key || `${cleanProject ? `${cleanProject}:` : ''}${cleanTarget}`)
       .trim()
       .toLowerCase()
@@ -1464,9 +1671,9 @@ export class HubDB {
       );
     } else {
       this.db.prepare(`
-        INSERT INTO claims (scope_key, contest, target, owner, status, summary, notes, file_path, content_hash, expires_at, created_at, updated_at)
-        VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)
-      `).run(key, cleanProject, cleanTarget, normOwner, String(summary || ''), String(notes || ''), cleanFilePath, cleanHash, expiresAt, ts, ts);
+        INSERT INTO claims (scope_key, contest, target, owner, status, summary, notes, file_path, content_hash, expires_at, workspace_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(key, cleanProject, cleanTarget, normOwner, String(summary || ''), String(notes || ''), cleanFilePath, cleanHash, expiresAt, cleanWs, ts, ts);
     }
 
     const claim = this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(key);
@@ -1569,7 +1776,7 @@ export class HubDB {
     return { ok: true, claim: this.hydrateClaim(this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(key)) };
   }
 
-  listClaims({ status = 'active', contest = null, project = null, owner = null } = {}) {
+  listClaims({ status = 'active', contest = null, project = null, workspace_id = null, owner = null } = {}) {
     const conds = [];
     const params = [];
     if (status && status !== 'all') {
@@ -1580,6 +1787,10 @@ export class HubDB {
     if (proj && proj !== 'all') {
       conds.push('contest = ?');
       params.push(proj);
+    }
+    if (workspace_id && workspace_id !== 'all') {
+      conds.push('workspace_id = ?');
+      params.push(String(workspace_id).trim().toLowerCase());
     }
     if (owner) {
       conds.push('owner = ?');
@@ -1608,6 +1819,7 @@ export class HubDB {
     dedupe_key = null,
     contest = '',
     project = '',
+    workspace_id = 'default',
     ext_id = '',
     kind = 'note',
     title,
@@ -1624,6 +1836,7 @@ export class HubDB {
     notes = '',
   }) {
     const cleanProject = String(project || contest || 'general').trim();
+    const cleanWs = String(workspace_id || 'default').trim().toLowerCase() || 'default';
     const cleanTitle = String(title || '').trim();
     if (!cleanProject || !cleanTitle) throw new Error('project/contest and title are required');
     const ts = nowIso();
@@ -1670,8 +1883,8 @@ export class HubDB {
     }
 
     const info = this.db.prepare(`
-      INSERT INTO findings (dedupe_key, contest, ext_id, kind, title, severity, status, owner, root_cause, files_json, tags_json, prior_art_checked, notes, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO findings (dedupe_key, contest, ext_id, kind, title, severity, status, owner, root_cause, files_json, tags_json, prior_art_checked, notes, workspace_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       key,
       cleanProject,
@@ -1686,6 +1899,7 @@ export class HubDB {
       JSON.stringify(cleanTags),
       cleanPriorArt,
       String(notes || ''),
+      cleanWs,
       ts,
       ts,
     );
@@ -1746,7 +1960,7 @@ export class HubDB {
     return [...set].sort();
   }
 
-  searchFindings({ contest = null, project = null, kind = null, status = null, severity = null, query = null, limit = 100 } = {}) {
+  searchFindings({ contest = null, project = null, workspace_id = null, kind = null, status = null, severity = null, query = null, limit = 100 } = {}) {
     const conds = [];
     const params = [];
     const joins = [];
@@ -1755,6 +1969,10 @@ export class HubDB {
     if (proj && proj !== 'all') {
       conds.push('f.contest = ?');
       params.push(proj);
+    }
+    if (workspace_id && workspace_id !== 'all') {
+      conds.push('f.workspace_id = ?');
+      params.push(String(workspace_id).trim().toLowerCase());
     }
     if (kind && kind !== 'all') {
       conds.push('f.kind = ?');
@@ -1919,17 +2137,25 @@ export class HubDB {
 
   // ---------------- Export ----------------
 
-  exportMarkdown({ channel = null, limit = 200, includeClaims = true, includeFindings = true } = {}) {
-    const messages = this.readMessages({ channel, limit });
+  exportMarkdown({ channel = null, workspace_id = null, limit = 200, includeClaims = true, includeFindings = true } = {}) {
+    const ws = workspace_id ? this.getWorkspace(workspace_id) : null;
+    const messages = this.readMessages({ channel, workspace_id, limit });
+    const chObj = channel && channel !== 'all' ? this.getChannel(channel) : null;
+    const scopeLabel = channel && channel !== 'all'
+      ? `#${chObj?.display_name || normalizeChannel(channel)}`
+      : ws && ws.id !== 'default'
+        ? `All channels in ${ws.name}`
+        : 'All channels';
     const lines = [
       `# Agent Hub Transcript Export`,
       `Exported: ${nowIso()}`,
-      `Scope: ${channel && channel !== 'all' ? `#${normalizeChannel(channel)}` : 'All channels'} (${messages.length} messages)`,
+      ...(ws && ws.id !== 'default' ? [`Session: ${ws.name} (${ws.id})`] : []),
+      `Scope: ${scopeLabel} (${messages.length} messages)`,
       '',
     ];
 
     if (includeClaims) {
-      const claims = this.listClaims({ status: 'active' });
+      const claims = this.listClaims({ status: 'active', workspace_id });
       if (claims.length) {
         lines.push('## Active Claims', '');
         for (const c of claims) {
@@ -1940,7 +2166,7 @@ export class HubDB {
     }
 
     if (includeFindings) {
-      const findings = this.searchFindings({ limit: 100 });
+      const findings = this.searchFindings({ workspace_id, limit: 100 });
       if (findings.length) {
         lines.push('## Shared Ledger', '');
         for (const f of findings) {

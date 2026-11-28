@@ -369,6 +369,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         unread_mentions: unreadMentions,
         agents: db.listAgents(getActiveWaiters()),
         channels: db.listChannels(),
+        workspaces: db.listWorkspaces(),
         projects: db.listProjects(),
         active_claims: db.listClaims({ status: 'active' }),
         recent_messages: recent,
@@ -427,6 +428,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     case 'hub_read': {
       const messages = db.readMessages({
         channel: args.channel || null,
+        workspace_id: args.workspace_id || null,
         since_seq: args.since_seq ?? null,
         before_seq: args.before_seq ?? null,
         mentions_for: args.mentions_for || null,
@@ -516,6 +518,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         scope_key: args.scope_key,
         contest: args.contest || '',
         project: args.project || '',
+        workspace_id: args.workspace_id || 'default',
         target: args.target,
         owner,
         summary: args.summary || '',
@@ -562,6 +565,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         dedupe_key: args.dedupe_key || null,
         contest: args.contest || '',
         project: args.project || '',
+        workspace_id: args.workspace_id || 'default',
         ext_id: args.ext_id || '',
         kind: args.kind || 'note',
         title: args.title,

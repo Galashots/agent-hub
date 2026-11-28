@@ -880,7 +880,95 @@ export function createHubServer(options = {}) {
           aliases: config.aliases, // lets the composer preview resolve @aliases exactly like the server
           ftsAvailable: db.ftsAvailable,
           projects: db.listProjects(),
+          workspaces: db.listWorkspaces(),
         });
+      }
+
+      // ---------------- Workspaces / Multi-Session Projects (Phase 8) ----------------
+      if (pathname === '/api/workspaces' && req.method === 'GET') {
+        const includeArchived = urlObj.searchParams.get('include_archived') === 'true';
+        return sendJson(res, 200, { workspaces: db.listWorkspaces({ includeArchived }) });
+      }
+      if (pathname === '/api/workspaces' && req.method === 'POST') {
+        requireOwner('Creating a session is limited to the owner in the web UI');
+        const body = await readJsonBody(req);
+        const created = db.createWorkspace({
+          name: body.name,
+          id: body.id || '',
+          cwd: body.cwd || '',
+          description: body.description || '',
+          createdBy: config.defaultHuman,
+        });
+        const createdAgents = [];
+        const agentWarnings = [];
+        if (Array.isArray(body.starter_providers) && body.starter_providers.length && runner) {
+          const LABEL = { claude: 'Claude', codex: 'Codex', omp: 'Oh My Pi', antigravity: 'Antigravity', acp: 'ACP' };
+          for (const rawProv of body.starter_providers.slice(0, 6)) {
+            const prov = String(rawProv || '').trim().toLowerCase();
+            if (!LABEL[prov]) continue;
+            const baseHandle = `${prov}-${created.workspace.id}`.slice(0, 32);
+            const check = runner.checkHandle(baseHandle);
+            const handle = check.free ? baseHandle : check.suggestion;
+            try {
+              const a = runner.createAgent({
+                id: handle,
+                display_name: `${LABEL[prov]} (${created.workspace.name})`,
+                provider: prov,
+                role: prov,
+                cwd: created.workspace.cwd || '',
+                channels: [created.starter_channel.name],
+                approvalMode: 'ask',
+                enabled: true,
+              });
+              createdAgents.push(a);
+            } catch (err) {
+              agentWarnings.push(`${prov}: ${err?.message || err}`);
+            }
+          }
+        }
+        const workspaces = db.listWorkspaces({ includeArchived: true });
+        const channels = db.listChannels({ includeArchived: true });
+        broadcastEvent('workspaces_updated', { workspaces });
+        broadcastEvent('channels_updated', { channels });
+        return sendJson(res, 201, {
+          ...created,
+          workspaces,
+          channels,
+          created_agents: createdAgents,
+          agent_warnings: agentWarnings,
+        });
+      }
+      const wsMatch = /^\/api\/workspaces\/([^/]+)$/.exec(pathname);
+      if (wsMatch) {
+        const wsId = decodeURIComponent(wsMatch[1]).toLowerCase();
+        if (req.method === 'PATCH') {
+          requireOwner('Updating a session is limited to the owner in the web UI');
+          const body = await readJsonBody(req);
+          const updated = db.updateWorkspace(wsId, {
+            name: body.name,
+            cwd: body.cwd,
+            description: body.description,
+            archived: body.archived,
+          });
+          if (!updated) throw new HttpError(404, `Session '${wsId}' not found`);
+          const workspaces = db.listWorkspaces({ includeArchived: true });
+          broadcastEvent('workspaces_updated', { workspaces });
+          return sendJson(res, 200, { workspace: updated, workspaces });
+        }
+        if (req.method === 'DELETE') {
+          requireOwner('Deleting a session is limited to the owner in the web UI');
+          const existingChannels = db.listChannels({ includeArchived: true, workspace_id: wsId });
+          const result = db.deleteWorkspace(wsId, { exportDir: path.join(config.dataDir, 'exports') });
+          if (!result) throw new HttpError(404, `Session '${wsId}' not found`);
+          if (runner) {
+            for (const ch of existingChannels) runner.onChannelDeleted(ch.name);
+          }
+          const workspaces = db.listWorkspaces({ includeArchived: true });
+          const channels = db.listChannels({ includeArchived: true });
+          broadcastEvent('workspaces_updated', { workspaces });
+          broadcastEvent('channels_updated', { channels });
+          return sendJson(res, 200, { ...result, workspaces, channels });
+        }
       }
 
       // ---------------- Scoped Participant Tokens (owner-only, APP-PLAN §11 #3) ----------------
@@ -1017,7 +1105,8 @@ export function createHubServer(options = {}) {
 
       if (req.method === 'GET' && pathname === '/api/channels') {
         const includeArchived = urlObj.searchParams.get('include_archived') === 'true';
-        return sendJson(res, 200, { channels: db.listChannels({ includeArchived }) });
+        const workspaceId = urlObj.searchParams.get('workspace_id') || null;
+        return sendJson(res, 200, { channels: db.listChannels({ includeArchived, workspace_id: workspaceId }) });
       }
 
       if (req.method === 'POST' && pathname === '/api/channels') {
@@ -1025,9 +1114,14 @@ export function createHubServer(options = {}) {
         if (!body.name || !String(body.name).trim()) {
           throw new HttpError(400, 'name is required');
         }
-        const prior = db.getChannel(body.name);
-        if (prior?.archived) throw new HttpError(409, `#${prior.name} exists and is archived. Unarchive it instead.`);
-        const ch = db.ensureChannel(body.name, body.topic || '', boundAgent || body.created_by || config.defaultHuman);
+        const wsId = body.workspace_id ? String(body.workspace_id).trim().toLowerCase() : 'default';
+        const rawNorm = normalizeChannel(body.name);
+        const lookupName = wsId !== 'default' && !rawNorm.startsWith(`${wsId}__`) ? `${wsId}__${rawNorm}`.slice(0, 64) : rawNorm;
+        const prior = db.getChannel(lookupName);
+        if (prior?.archived) throw new HttpError(409, `#${prior.display_name || prior.name} exists and is archived. Unarchive it instead.`);
+        const ch = db.ensureChannel(body.name, body.topic || '', boundAgent || body.created_by || config.defaultHuman, {
+          workspace_id: wsId,
+        });
         // Optional: managed agents that should listen in the new channel (owner only).
         if (Array.isArray(body.agents) && body.agents.length && runner) {
           requireOwner('choosing listening agents is limited to the owner in the web UI');
@@ -1060,7 +1154,7 @@ export function createHubServer(options = {}) {
             runner?.onChannelRenamed(from, current.name);
             broadcastEvent('channel_renamed', { from, to: current.name });
           }
-          if (current.name === 'general' && body.archived) throw new HttpError(400, 'Cannot archive the default #general channel');
+          if (db.isDefaultGeneralChannel(current) && body.archived) throw new HttpError(400, 'Cannot archive the default #general channel');
           const updated = db.updateChannel(current.name, { topic: body.topic, archived: body.archived });
           const channels = db.listChannels({ includeArchived: true });
           broadcastEvent('channels_updated', { channels });
@@ -1085,6 +1179,7 @@ export function createHubServer(options = {}) {
           'hub_read',
           {
             channel: urlObj.searchParams.get('channel') || null,
+            workspace_id: urlObj.searchParams.get('workspace_id') || null,
             since_seq: urlObj.searchParams.has('since_seq') ? Number(urlObj.searchParams.get('since_seq')) : null,
             before_seq: urlObj.searchParams.has('before_seq') ? Number(urlObj.searchParams.get('before_seq')) : null,
             mentions_for: urlObj.searchParams.get('mentions_for') || null,
@@ -1105,7 +1200,16 @@ export function createHubServer(options = {}) {
 
       const screenshotMatch = /^\/api\/messages\/(\d+)\/screenshot$/.exec(pathname);
       if (req.method === 'GET' && screenshotMatch) {
-        const screenshot = db.getScreenshot(Number(screenshotMatch[1]));
+        const seq = Number(screenshotMatch[1]);
+        const wsFilter = urlObj.searchParams.get('workspace_id');
+        if (wsFilter && wsFilter !== 'all') {
+          const msg = db.getMessage(seq);
+          const ch = msg ? db.getChannel(msg.channel) : null;
+          if (!ch || (ch.workspace_id || 'default') !== wsFilter.trim().toLowerCase()) {
+            throw new HttpError(404, 'Screenshot unavailable');
+          }
+        }
+        const screenshot = db.getScreenshot(seq);
         if (!screenshot) throw new HttpError(404, 'Screenshot unavailable');
         res.writeHead(200, { ...BASE_SECURITY_HEADERS, 'Content-Type': screenshot.mime,
           'Cache-Control': 'private, no-store', 'Content-Security-Policy': "default-src 'none'; sandbox" });
@@ -1254,6 +1358,7 @@ export function createHubServer(options = {}) {
           status: urlObj.searchParams.get('status') || 'active',
           contest: urlObj.searchParams.get('contest') || null,
           project: urlObj.searchParams.get('project') || null,
+          workspace_id: urlObj.searchParams.get('workspace_id') || null,
           owner: urlObj.searchParams.get('owner') || null,
         });
         return sendJson(res, 200, { claims });
@@ -1317,6 +1422,7 @@ export function createHubServer(options = {}) {
         const findings = db.searchFindings({
           contest: urlObj.searchParams.get('contest') || null,
           project: urlObj.searchParams.get('project') || null,
+          workspace_id: urlObj.searchParams.get('workspace_id') || null,
           kind: urlObj.searchParams.get('kind') || null,
           status: urlObj.searchParams.get('status') || null,
           severity: urlObj.searchParams.get('severity') || null,
@@ -1369,6 +1475,7 @@ export function createHubServer(options = {}) {
       if (req.method === 'GET' && pathname === '/api/export') {
         const format = (urlObj.searchParams.get('format') || 'md').toLowerCase();
         const channel = urlObj.searchParams.get('channel') || null;
+        const workspaceId = urlObj.searchParams.get('workspace_id') || null;
         const limit = Number(urlObj.searchParams.get('limit') || 200);
         if (format === 'json') {
           return sendJson(
@@ -1377,17 +1484,18 @@ export function createHubServer(options = {}) {
             {
               exported_at: nowIso(),
               hub_name: config.hubName,
+              workspace_id: workspaceId || 'all',
               channel: channel || 'all',
               agents: db.listAgents(getActiveWaiters()),
-              channels: db.listChannels(),
-              claims: db.listClaims({ status: 'all' }),
-              findings: db.searchFindings({ limit: 300 }),
-              messages: db.readMessages({ channel, limit }),
+              channels: db.listChannels({ workspace_id: workspaceId }),
+              claims: db.listClaims({ status: 'all', workspace_id: workspaceId }),
+              findings: db.searchFindings({ workspace_id: workspaceId, limit: 300 }),
+              messages: db.readMessages({ channel, workspace_id: workspaceId, limit }),
             },
             { 'Content-Disposition': `attachment; filename="agent-hub-export.json"` },
           );
         }
-        const md = db.exportMarkdown({ channel, limit });
+        const md = db.exportMarkdown({ channel, workspace_id: workspaceId, limit });
         return sendText(res, 200, md, 'text/markdown; charset=utf-8', {
           'Content-Disposition': `attachment; filename="agent-hub-export.md"`,
         });

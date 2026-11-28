@@ -1,5 +1,6 @@
 import { iconSvg } from './icons.js';
 import { escHtml, renderMarkdown } from './markdown.js';
+import { getChannelDraft, isChannelMuted } from './ux.js';
 
 const QUICK_REACTIONS = ['ack', 'approved', 'done', 'blocked', 'eyes'];
 
@@ -40,13 +41,20 @@ export function formatDateLabel(iso) {
 }
 
 export function renderChannelList(state) {
+  const wsId = state.workspaceId || 'default';
+  const wsChannels = (state.channels || []).filter((c) => (c.workspace_id || 'default') === wsId);
+  const wsNames = new Set(wsChannels.map((c) => c.name));
   const mutedSet = state.mutedChannels instanceof Set ? state.mutedChannels : new Set(state.mutedChannels || []);
   const totalUnreadAll = Object.entries(state.unreadByChannel || {}).reduce(
-    (sum, [ch, n]) => (mutedSet.has(ch) ? sum : sum + (Number(n) || 0)),
+    (sum, [ch, n]) => (!wsNames.has(ch) || isChannelMuted(mutedSet, ch, wsId) ? sum : sum + (Number(n) || 0)),
     0,
   );
   const allActive = state.view === 'chat' && state.channel === 'all';
-  const totalCount = state.totalMessages || state.channels.reduce((sum, c) => sum + (c.message_count || 0), 0);
+  const hasMultipleWorkspaces = Array.isArray(state.workspaces) && state.workspaces.length > 1;
+  const totalCount =
+    wsId === 'default' && !hasMultipleWorkspaces && state.totalMessages != null
+      ? state.totalMessages
+      : wsChannels.reduce((sum, c) => sum + (c.message_count || 0), 0);
 
   const allRow = `
     <button type="button" class="channel-btn ${allActive ? 'active' : ''}" data-ch="all">
@@ -64,14 +72,15 @@ export function renderChannelList(state) {
   const row = (c) => {
     const isActive = state.view === 'chat' && state.channel === c.name;
     const unread = state.unreadByChannel[c.name] || 0;
-    const hasDraft = Boolean(state.drafts?.[c.name] && String(state.drafts[c.name]).trim());
-    const isMuted = mutedSet.has(c.name);
+    const hasDraft = Boolean(getChannelDraft(state.drafts, c.name, wsId).trim());
+    const isMuted = isChannelMuted(mutedSet, c.name, wsId);
+    const label = c.display_name || c.name;
     return `
       <div class="channel-row${c.archived ? ' archived' : ''}${isMuted ? ' is-muted' : ''}">
-        <button type="button" class="channel-btn ${isActive ? 'active' : ''}" data-ch="${escHtml(c.name)}" title="${escHtml(c.topic || c.name)}${isMuted ? ' (muted)' : ''}">
+        <button type="button" class="channel-btn ${isActive ? 'active' : ''}" data-ch="${escHtml(c.name)}" title="${escHtml(c.topic || label)}${isMuted ? ' (muted)' : ''}">
           <span class="channel-name-wrap">
             <span class="channel-prefix">#</span>
-            <span class="channel-label">${escHtml(c.name)}</span>
+            <span class="channel-label">${escHtml(label)}</span>
             ${hasDraft ? '<span class="channel-draft-dot" title="Unsent draft" aria-label="Unsent draft"></span>' : ''}
             ${isMuted ? '<span class="channel-muted-tag" title="Channel muted (direct @mentions still notify)" aria-label="Muted">muted</span>' : ''}
           </span>
@@ -80,12 +89,12 @@ export function renderChannelList(state) {
             <span class="channel-count">${c.message_count || 0}</span>
           </span>
         </button>
-        <button type="button" class="channel-more" data-ch-menu="${escHtml(c.name)}" aria-label="Channel settings for #${escHtml(c.name)}" title="Rename, archive or delete">⋯</button>
+        <button type="button" class="channel-more" data-ch-menu="${escHtml(c.name)}" aria-label="Channel settings for #${escHtml(label)}" title="Mute, rename, archive or delete">⋯</button>
       </div>
     `;
   };
-  const active = state.channels.filter((c) => !c.archived);
-  const archived = state.channels.filter((c) => c.archived);
+  const active = wsChannels.filter((c) => !c.archived);
+  const archived = wsChannels.filter((c) => c.archived);
   const archivedBlock = archived.length
     ? `<details class="channel-archived" id="archivedChannels"${state.archivedOpen ? ' open' : ''}>
          <summary>Archived (${archived.length})</summary>
@@ -134,7 +143,18 @@ export function agentBadges(agent, config, human) {
   } else if (['claude', 'codex', 'antigravity'].includes(provider) && origin === 'Managed') {
     capability = 'Tools';
   }
-  return [origin, capability].filter(Boolean).map((s) => `<span class="tag-pill">${s}</span>`).join('');
+  return [origin, capability]
+    .filter(Boolean)
+    .map((s) => {
+      const tip =
+        s === 'Managed'
+          ? ' title="Built-in — runs inside Agent Hub with no separate app window needed"'
+          : s === 'External'
+            ? ' title="External app — connected over MCP from its own native window"'
+            : '';
+      return `<span class="tag-pill"${tip}>${s}</span>`;
+    })
+    .join('');
 }
 
 export function renderRoomStage(state, managed, runs) {
@@ -205,7 +225,7 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
               ${avatar(a, m?.config, status, defaultHuman)}
               <span class="agent-display">${escHtml(a.display_name || a.id)}</span>
             </div>
-            <span class="presence-pill presence-${escHtml(status)}" title="Last seen ${escHtml(formatTime(a.last_seen))}">
+            <span class="presence-pill presence-${escHtml(status)}" title="${escHtml(!isManaged(a) && a.id !== defaultHuman && status === 'offline' ? `Offline — reopen ${a.client || 'host app'} or add a built-in Managed agent · Last seen ${formatTime(a.last_seen)}` : `Last seen ${formatTime(a.last_seen)}`)}">
               <span class="p-dot" aria-hidden="true"></span>
               <span>${escHtml(statusLabel)}</span>
             </span>
@@ -243,9 +263,10 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
   const severityBadge = /^(critical|high|medium|low)$/i.test(severity || '') ? `<span class="tag-pill">${escHtml(severity)}</span>` : '';
   const currentActor = state.currentSender || state.publicConfig.defaultHuman || 'human';
 
+  const msgCh = (state.channels || []).find((c) => c.name === m.channel);
   const chBadge =
     !inThread && state.channel === 'all'
-      ? `<button type="button" class="tag-pill clickable" data-switch-ch="${escHtml(m.channel)}">#${escHtml(m.channel)}</button>`
+      ? `<button type="button" class="tag-pill clickable" data-switch-ch="${escHtml(m.channel)}">#${escHtml(msgCh?.display_name || m.channel)}</button>`
       : '';
   const kindBadge =
     m.kind && m.kind !== 'chat'
@@ -271,8 +292,10 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
         )
         .join('')}</div>`
     : '';
+  const wsId = state.workspaceId || 'default';
+  const wsQuery = wsId && wsId !== 'default' ? `?workspace_id=${encodeURIComponent(wsId)}` : '';
   const screenshotHtml = m.meta?.screenshot && !m.deleted_at
-    ? `<button type="button" class="message-screenshot" data-view-screenshot="${Number(m.seq)}" aria-label="Open full-size screenshot"><img src="/api/messages/${Number(m.seq)}/screenshot" alt="Screenshot from ${escHtml(m.sender)}" loading="lazy" /></button>`
+    ? `<button type="button" class="message-screenshot" data-view-screenshot="${Number(m.seq)}" aria-label="Open full-size screenshot"><img src="/api/messages/${Number(m.seq)}/screenshot${wsQuery}" alt="Screenshot from ${escHtml(m.sender)}" loading="lazy" /></button>`
     : '';
 
   const reactionEntries = Object.entries(m.reactions || {});
@@ -501,7 +524,8 @@ function senderIdentity(id, state) {
 
 export function renderMessageFeed(messages, state) {
   if (!messages.length) {
-    const scope = state.channel === 'all' ? 'all channels' : `#${escHtml(state.channel)}`;
+    const activeCh = (state.channels || []).find((c) => c.name === state.channel);
+    const scope = state.channel === 'all' ? 'all channels' : `#${escHtml(activeCh?.display_name || state.channel)}`;
     const actor = state.currentSender || state.publicConfig?.defaultHuman || 'human';
     const hasFilters = Boolean(
       state.search?.trim() || state.pinnedOnly || state.mentionsOnly || (state.kindFilter && state.kindFilter !== 'all'),

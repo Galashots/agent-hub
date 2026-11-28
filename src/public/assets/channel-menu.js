@@ -8,7 +8,9 @@
 export function buildChannelMenuItems(channel, { unread = 0, muted = false, callbacks = {} } = {}) {
   const name = typeof channel === 'string' ? channel : channel?.name;
   if (!name || name === 'all') return [];
-  const isGeneral = name === 'general';
+  const wsId = typeof channel === 'object' && channel?.workspace_id ? String(channel.workspace_id) : 'default';
+  const displayName = (typeof channel === 'object' && channel?.display_name) || name;
+  const isGeneral = name === 'general' || (wsId !== 'default' && name === `${wsId}__general`);
   const archived = Boolean(typeof channel === 'object' && channel?.archived);
   const items = [];
 
@@ -36,7 +38,7 @@ export function buildChannelMenuItems(channel, { unread = 0, muted = false, call
     });
   }
   if (callbacks.onCopyName) {
-    items.push({ id: 'copy-name', label: `Copy #${name}`, action: callbacks.onCopyName });
+    items.push({ id: 'copy-name', label: `Copy #${displayName}`, action: callbacks.onCopyName });
   }
   if (callbacks.onSettings) {
     items.push({ id: 'settings', label: 'Channel settings…', action: callbacks.onSettings });

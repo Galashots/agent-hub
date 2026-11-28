@@ -32,6 +32,20 @@
         <span id="connIndicator" class="conn-pill conn-connecting" title="Live SSE stream status">LIVE</span>
       </div>
 
+      <div id="workspaceBar" class="workspace-bar" aria-label="Project session switcher">
+        <div class="workspace-select-row">
+          <label class="sr-only" for="workspaceSelect">Active session</label>
+          <select id="workspaceSelect" class="field-select compact workspace-select" title="Switch project session"></select>
+          <button type="button" id="newWorkspaceBtn" class="ghost-icon-btn" title="New project session" aria-label="New project session">
+            <span data-icon="plus"></span>
+          </button>
+          <button type="button" id="editWorkspaceBtn" class="ghost-icon-btn" title="Session settings" aria-label="Session settings">
+            <span data-icon="sliders"></span>
+          </button>
+        </div>
+        <div id="workspaceCwdLabel" class="workspace-cwd mono-meta hidden" title="Session project folder"></div>
+      </div>
+
       <nav class="view-nav" aria-label="Primary views">
         <button type="button" class="view-tab active" data-view="chat">
           <span class="tab-icon" data-icon="chat"></span>
@@ -54,17 +68,18 @@
       </nav>
 
       <div class="rail-section-head">
-        <span class="rail-heading">Channels</span>
+        <span id="channelsHeading" class="rail-heading">Channels</span>
         <div class="rail-head-actions">
           <button type="button" id="markAllReadBtn" class="btn-ghost-xs hidden" title="Clear unread counts across all channels">Mark read</button>
-          <button type="button" id="newChannelBtn" class="ghost-icon-btn" title="New channel" aria-label="Create channel">
+          <button type="button" id="newChannelBtn" class="ghost-icon-btn" title="New conversation" aria-label="New conversation">
             <span data-icon="plus"></span>
           </button>
         </div>
       </div>
 
       <div id="newChannelForm" class="inline-popover hidden">
-        <input id="newChName" class="field-input" type="text" placeholder="channel-name" maxlength="64" autocomplete="off" />
+        <div id="newChHeading" class="inline-popover-title">New conversation</div>
+        <input id="newChName" class="field-input" type="text" placeholder="conversation-name" maxlength="64" autocomplete="off" />
         <input id="newChTopic" class="field-input" type="text" placeholder="Optional topic…" maxlength="200" autocomplete="off" />
         <div id="newChAgents" class="new-ch-agents" aria-label="Managed agents that listen in the new channel"></div>
         <div class="inline-popover-actions">
@@ -587,6 +602,46 @@
       </details>
       <div id="authErr" class="form-error" role="alert"></div>
     </div>
+  </dialog>
+
+  <!-- WORKSPACE / PROJECT SESSION MODAL (Phase 8) -->
+  <dialog id="workspaceDialog" class="modal-dialog modal-wide" aria-labelledby="wsDlgTitle">
+    <form id="workspaceForm" class="modal-card" autocomplete="off">
+      <div class="modal-head">
+        <div>
+          <h2 id="wsDlgTitle">New Project Session</h2>
+          <p id="wsDlgDesc" class="modal-desc tight">Isolate channels, search, scopes, ledger, drafts, and built-in AI agents for a separate project — without colliding with other sessions.</p>
+        </div>
+        <button type="button" id="closeWorkspaceBtn" class="ghost-icon-btn" aria-label="Close session dialog">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+      <div class="form-grid two-col">
+        <label class="field-label">
+          <span>Session name</span>
+          <input id="wsNameInput" class="field-input" type="text" required maxlength="64" placeholder="e.g. Svarog, Client API, Bug Bounty" />
+        </label>
+        <label class="field-label">
+          <span>Project folder (optional)</span>
+          <input id="wsCwdInput" class="field-input mono-input" type="text" maxlength="500" placeholder="e.g. E:\projects\svarog" />
+        </label>
+      </div>
+      <label class="field-label">
+        <span>Description / focus (optional)</span>
+        <input id="wsDescInput" class="field-input" type="text" maxlength="240" placeholder="What this session works on…" />
+      </label>
+      <div id="wsStarterSection" class="ws-starter-section hidden">
+        <span class="field-label-text">Built-in AI team for this session <span class="mono-meta">(runs inside Agent Hub — no separate app windows needed)</span></span>
+        <div id="wsStarterProviders" class="ws-starter-list"></div>
+      </div>
+      <div id="wsDlgErr" class="form-error" role="alert"></div>
+      <div class="ch-dlg-actions">
+        <button type="button" id="wsDeleteBtn" class="btn-danger btn-xs hidden">Delete session</button>
+        <span class="ch-dlg-spacer"></span>
+        <button type="button" id="wsCancelBtn" class="btn-secondary btn-sm">Cancel</button>
+        <button type="submit" id="wsSaveBtn" class="btn-primary btn-sm">Create Session</button>
+      </div>
+    </form>
   </dialog>
 
   <!-- CHANNEL SETTINGS MODAL: rename, topic, archive / unarchive, delete (with a typed confirmation) -->

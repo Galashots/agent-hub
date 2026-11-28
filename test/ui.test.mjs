@@ -11,14 +11,20 @@ import {
   findFirstUnreadSeq,
   findLastEditableSeq,
   formatWindowTitle,
+  getChannelDraft,
+  getLastRead,
+  isChannelMuted,
   isEditableTarget,
+  loadActiveWorkspace,
   loadDrafts,
   loadLastRead,
   loadMutedChannels,
   messageMentionsActor,
   parseSeqJumpQuery,
+  saveActiveWorkspace,
   saveChannelDraft,
   saveLastRead,
+  scopeChannelKey,
   toggleMutedChannel,
 } from '../src/public/assets/ux.js';
 import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, renderRunDiff, renderRunOutput, resolveActiveChef } from '../src/public/assets/kitchen.js';
@@ -944,4 +950,106 @@ test('Phase 7 brand parity & stylesheet integrity: unified mark, Obsidian Dark t
       assert.ok(defs.has(m[1]), `${rel}: undefined CSS custom property ${m[1]}`);
     }
   }
+});
+
+test('Phase 8 multi-session workspaces: dual #general drafts/cursors/mutes stay isolated, last session persists, and UI scopes cleanly', async () => {
+  const backing = new Map();
+  const storage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => backing.set(k, String(v)),
+    removeItem: (k) => backing.delete(k),
+  };
+
+  // 1. Last opened session restores across restarts; invalid values fall back to default
+  assert.equal(loadActiveWorkspace(storage, 'default'), 'default');
+  saveActiveWorkspace(storage, 'svarog');
+  assert.equal(loadActiveWorkspace(storage, 'default'), 'svarog');
+  backing.set('ahub_workspace_v1', '../bad id');
+  assert.equal(loadActiveWorkspace(storage, 'default'), 'default');
+
+  // 2. Two sessions both containing #general keep independent drafts, read cursors, and mute state (Astra #1386)
+  assert.equal(scopeChannelKey('general', 'default'), 'general');
+  assert.equal(scopeChannelKey('general', 'svarog'), 'ws:svarog:general');
+  assert.equal(scopeChannelKey('svarog__general', 'svarog'), 'svarog__general');
+
+  let drafts = saveChannelDraft(storage, 'general', 'Default session draft', 'default');
+  drafts = saveChannelDraft(storage, 'general', 'Svarog session draft', 'svarog');
+  assert.equal(getChannelDraft(drafts, 'general', 'default'), 'Default session draft');
+  assert.equal(getChannelDraft(drafts, 'general', 'svarog'), 'Svarog session draft');
+
+  let readMap = saveLastRead(storage, 'general', 120, 'default');
+  readMap = saveLastRead(storage, 'general', 45, 'svarog');
+  assert.equal(getLastRead(readMap, 'general', 'default'), 120);
+  assert.equal(getLastRead(readMap, 'general', 'svarog'), 45);
+
+  let muted = toggleMutedChannel(storage, 'general', 'svarog');
+  assert.equal(isChannelMuted(muted, 'general', 'svarog'), true);
+  assert.equal(isChannelMuted(muted, 'general', 'default'), false);
+
+  // 3. renderChannelList scopes strictly to state.workspaceId and renders clean display_name
+  const channels = [
+    { name: 'general', display_name: 'general', workspace_id: 'default', message_count: 50, archived: false },
+    { name: 'morpho', display_name: 'morpho', workspace_id: 'default', message_count: 20, archived: false },
+    { name: 'svarog__general', display_name: 'general', workspace_id: 'svarog', message_count: 4, archived: false },
+    { name: 'svarog__mobile', display_name: 'mobile', workspace_id: 'svarog', message_count: 2, archived: false },
+  ];
+  const svarogDrafts = saveChannelDraft(storage, 'svarog__mobile', 'Fix login redirect', 'svarog');
+  const svarogState = {
+    view: 'chat',
+    workspaceId: 'svarog',
+    workspaces: [{ id: 'default', name: 'Default' }, { id: 'svarog', name: 'Svarog' }],
+    channel: 'svarog__general',
+    channels,
+    unreadByChannel: { morpho: 9, svarog__mobile: 2 },
+    drafts: svarogDrafts,
+    mutedChannels: new Set(),
+    agents: [agent('kurt'), agent('claude-svarog')],
+    publicConfig: { defaultHuman: 'kurt' },
+  };
+  const chHtml = renderChannelList(svarogState);
+  assert.match(chHtml, /data-ch="svarog__general"[^]*?<span class="channel-label">general<\/span>/);
+  assert.match(chHtml, /data-ch="svarog__mobile"[^]*?channel-draft-dot/);
+  assert.doesNotMatch(chHtml, /data-ch="morpho"/, 'default workspace channels must not leak into svarog');
+  assert.match(chHtml.split('data-ch="svarog__general"')[0], /<span class="channel-unread">2<\/span>/, 'all-channels unread counts only active workspace');
+  assert.match(chHtml.split('data-ch="svarog__general"')[0], /<span class="channel-count">6<\/span>/, 'all-channels total counts only active workspace');
+
+  // 4. Svarog #general is protected in context menu & copies #general
+  const noop = () => {};
+  const wsGenItems = buildChannelMenuItems(
+    { name: 'svarog__general', display_name: 'general', workspace_id: 'svarog', archived: false },
+    { callbacks: { onRename: noop, onEditTopic: noop, onToggleArchive: noop, onCopyName: noop, onSettings: noop, onDelete: noop } },
+  );
+  assert.deepEqual(wsGenItems.map((i) => i.id), ['topic', 'copy-name', 'settings']);
+  assert.equal(wsGenItems.find((i) => i.id === 'copy-name').label, 'Copy #general');
+
+  // 5. Screenshot URLs and all-channels tags respect workspace isolation
+  const msgHtml = renderMessageHtml(
+    {
+      seq: 91,
+      channel: 'svarog__general',
+      sender: 'kurt',
+      kind: 'chat',
+      body: 'Screenshot attached',
+      meta: { screenshot: true },
+      created_at: '2026-11-28T10:30:00Z',
+    },
+    { ...svarogState, channel: 'all' },
+  );
+  assert.match(msgHtml, /src="\/api\/messages\/91\/screenshot\?workspace_id=svarog"/);
+  assert.match(msgHtml, /data-switch-ch="svarog__general">#general<\/button>/);
+
+  // 6. Strict CSP markup check for Phase 8 workspace switcher & modal
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(import.meta.dirname, '..');
+  const html = fs.readFileSync(path.join(root, 'src/public/index.html'), 'utf8');
+  assert.match(html, /id="workspaceBar"/);
+  assert.match(html, /id="workspaceSelect"/);
+  assert.match(html, /id="newWorkspaceBtn"/);
+  assert.match(html, /id="editWorkspaceBtn"/);
+  assert.match(html, /id="workspaceDialog"/);
+  assert.match(html, /id="wsStarterProviders"/);
+  assert.match(html, /id="newChHeading"/);
+  assert.doesNotMatch(html, /\sstyle=/i);
+  assert.doesNotMatch(html, /\son[a-z]+=/i);
 });

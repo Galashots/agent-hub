@@ -4,9 +4,63 @@
 export const DRAFTS_STORAGE_KEY = 'ahub_drafts_v1';
 export const LAST_READ_STORAGE_KEY = 'ahub_last_read_v1';
 export const MUTED_STORAGE_KEY = 'ahub_muted_v1';
-const MAX_SAVED_CHANNELS = 40;
+export const ACTIVE_WORKSPACE_STORAGE_KEY = 'ahub_workspace_v1';
+const MAX_SAVED_CHANNELS = 80;
 const MAX_DRAFT_LENGTH = 12000;
-const MAX_TRACKED_READ_CHANNELS = 80;
+const MAX_TRACKED_READ_CHANNELS = 160;
+
+/**
+ * Scope a channel storage key by workspace/session id so two sessions that both
+ * contain a `#general` channel never overwrite each other's drafts, read cursors, or mute state.
+ * The default workspace keeps bare channel keys for 100% backward compatibility.
+ */
+export function scopeChannelKey(channel, workspaceId = 'default') {
+  const ch = String(channel || '').trim();
+  if (!ch) return '';
+  const ws = String(workspaceId || 'default').trim().toLowerCase() || 'default';
+  if (ws === 'default' || ch.startsWith('ws:') || ch.startsWith(`${ws}__`)) return ch;
+  return `ws:${ws}:${ch}`;
+}
+
+export function loadActiveWorkspace(storage, fallback = 'default') {
+  if (!storage || typeof storage.getItem !== 'function') return fallback;
+  try {
+    const raw = String(storage.getItem(ACTIVE_WORKSPACE_STORAGE_KEY) || '').trim().toLowerCase();
+    return raw && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(raw) ? raw : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveActiveWorkspace(storage, workspaceId) {
+  const ws = String(workspaceId || 'default').trim().toLowerCase() || 'default';
+  if (storage && typeof storage.setItem === 'function') {
+    try {
+      storage.setItem(ACTIVE_WORKSPACE_STORAGE_KEY, ws);
+    } catch {
+      /* ignore storage errors */
+    }
+  }
+  return ws;
+}
+
+export function getChannelDraft(drafts = {}, channel = '', workspaceId = 'default') {
+  const key = scopeChannelKey(channel, workspaceId);
+  return key && typeof drafts?.[key] === 'string' ? drafts[key] : '';
+}
+
+export function getLastRead(lastReadMap = {}, channel = '', workspaceId = 'default') {
+  const key = scopeChannelKey(channel, workspaceId);
+  return key ? Number(lastReadMap?.[key] || 0) : 0;
+}
+
+export function isChannelMuted(mutedSet, channel = '', workspaceId = 'default') {
+  const key = scopeChannelKey(channel, workspaceId);
+  if (!key) return false;
+  if (mutedSet instanceof Set) return mutedSet.has(key);
+  if (Array.isArray(mutedSet)) return mutedSet.includes(key);
+  return false;
+}
 
 /**
  * Format browser/desktop window title with live approval and unread counters.
@@ -46,8 +100,8 @@ export function loadDrafts(storage) {
 /**
  * Persist or clear a channel's composer draft, returning the updated map.
  */
-export function saveChannelDraft(storage, channel, text) {
-  const ch = String(channel || '').trim();
+export function saveChannelDraft(storage, channel, text, workspaceId = 'default') {
+  const ch = scopeChannelKey(channel, workspaceId);
   const drafts = loadDrafts(storage);
   if (!ch) return drafts;
   const val = String(text ?? '');
@@ -166,11 +220,12 @@ export function loadLastRead(storage) {
 /**
  * Advance a channel's last-read seq cursor monotonically in Web Storage.
  */
-export function saveLastRead(storage, channel, seq) {
-  const ch = String(channel || '').trim();
+export function saveLastRead(storage, channel, seq, workspaceId = 'default') {
+  const rawCh = String(channel || '').trim();
+  const ch = scopeChannelKey(rawCh, workspaceId);
   const n = Math.floor(Number(seq) || 0);
   const map = loadLastRead(storage);
-  if (!ch || ch === 'all' || n <= 0) return map;
+  if (!ch || rawCh === 'all' || n <= 0) return map;
   if ((map[ch] || 0) >= n) return map;
   delete map[ch];
   map[ch] = n;
@@ -224,10 +279,11 @@ export function loadMutedChannels(storage) {
 /**
  * Toggle mute state for a single channel and persist cleanly.
  */
-export function toggleMutedChannel(storage, channel) {
-  const ch = String(channel || '').trim();
+export function toggleMutedChannel(storage, channel, workspaceId = 'default') {
+  const rawCh = String(channel || '').trim();
+  const ch = scopeChannelKey(rawCh, workspaceId);
   const muted = loadMutedChannels(storage);
-  if (!ch || ch === 'all') return muted;
+  if (!ch || rawCh === 'all') return muted;
   if (muted.has(ch)) muted.delete(ch);
   else muted.add(ch);
   if (storage && typeof storage.setItem === 'function') {
