@@ -62,6 +62,68 @@ export function managedAgentStates() {
   return map;
 }
 
+export function runnerSnapshot() {
+  return {
+    enabled: rs.enabled,
+    info: rs.info,
+    agents: rs.agents,
+    live: [...rs.live.values()],
+    approvals: [...rs.approvals.values()],
+    recovery: rs.recovery,
+  };
+}
+
+function notifyRunnerChange() {
+  rs.ctx?.onRunnerStateChanged?.();
+}
+
+export async function openAgentsModal(agentId = null, quickProvider = null) {
+  await openAgentsDialog(agentId, quickProvider);
+}
+
+export async function patchManagedAgent(id, patch) {
+  const res = await api(`/api/runner/agents/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+  const saved = res.agent;
+  const idx = rs.agents.findIndex((a) => a.config.id === saved.config.id);
+  if (idx >= 0) rs.agents[idx] = saved;
+  else rs.agents.push(saved);
+  updateAgentsBadge();
+  rs.ctx?.renderRoster?.();
+  notifyRunnerChange();
+  rs.ctx?.afterAgentsChanged?.();
+  return saved;
+}
+
+export async function resetManagedAgent(id) {
+  await api(`/api/runner/agents/${encodeURIComponent(id)}/reset`, { method: 'POST' });
+  const fresh = await api(`/api/runner/agents/${encodeURIComponent(id)}`).catch(() => null);
+  if (fresh?.agent) {
+    const idx = rs.agents.findIndex((a) => a.config.id === id);
+    if (idx >= 0) rs.agents[idx] = fresh.agent;
+  }
+  notifyRunnerChange();
+}
+
+export async function interruptManagedAgent(id) {
+  await api(`/api/runner/agents/${encodeURIComponent(id)}/interrupt`, { method: 'POST' });
+  notifyRunnerChange();
+}
+
+export function jumpToApprovalById(approvalId) {
+  const target = approvalId ? rs.approvals.get(approvalId) : null;
+  if (!target) return jumpToFirstApproval();
+  const run = rs.live.get(target.run_id);
+  if (run) rs.ctx.openChannel(run.channel);
+  requestAnimationFrame(() => {
+    const el = document.querySelector(`[data-approval-id="${CSS.escape(target.id)}"]`);
+    el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    el?.querySelector('button')?.focus();
+  });
+}
+
 export function initRunners(ctx) {
   rs.ctx = ctx;
   bindDialog();
@@ -143,6 +205,10 @@ async function loadRunners(source) {
   renderLiveRuns();
   updateApprovalsPill();
   await loadRecovery();
+  if (!rs.info) {
+    loadProviders().then(() => notifyRunnerChange()).catch(() => {});
+  }
+  notifyRunnerChange();
 }
 
 // ---------------- Restart recovery ----------------
@@ -234,6 +300,7 @@ export function attachRunnerSSE(es) {
   on('run_started', ({ run }) => {
     rs.live.set(run.run_id, { ...run, approvals: run.approvals || [], activity: run.activity || [] });
     renderLiveRuns({ scroll: true });
+    notifyRunnerChange();
   });
   on('run_delta', ({ run_id, delta }) => {
     const run = rs.live.get(run_id);
@@ -248,12 +315,14 @@ export function attachRunnerSSE(es) {
     if (!run) return;
     run.activity = activity;
     patchCard(run_id);
+    notifyRunnerChange();
   });
   on('run_status', ({ run_id, status }) => {
     const run = rs.live.get(run_id);
     if (!run) return;
     run.status = status;
     patchCard(run_id);
+    notifyRunnerChange();
   });
   on('approval_requested', ({ approval }) => {
     rs.approvals.set(approval.id, approval);
@@ -268,6 +337,7 @@ export function attachRunnerSSE(es) {
     }
     updateApprovalsPill();
     notifyApproval(approval);
+    notifyRunnerChange();
   });
   on('approval_resolved', ({ approval }) => {
     rs.approvals.delete(approval.id);
@@ -277,18 +347,21 @@ export function attachRunnerSSE(es) {
       patchCard(approval.run_id);
     }
     updateApprovalsPill();
+    notifyRunnerChange();
   });
   on('run_finished', ({ run_id }) => {
     rs.live.delete(run_id);
     for (const [id, a] of rs.approvals) if (a.run_id === run_id) rs.approvals.delete(id);
     renderLiveRuns();
     updateApprovalsPill();
+    notifyRunnerChange();
   });
   on('runners_updated', ({ agents }) => {
     rs.agents = agents || [];
     updateAgentsBadge();
     rs.ctx.renderRoster();
     if ($('agentsDialog').open) renderManagedList();
+    notifyRunnerChange();
   });
 }
 
@@ -755,7 +828,7 @@ function provider(id) {
   return rs.info?.providers.find((p) => p.id === id) || null;
 }
 
-async function openAgentsDialog(agentId = null) {
+async function openAgentsDialog(agentId = null, quickProvider = null) {
   if (!rs.enabled) return;
   $('newAgentBtn').disabled = true;
   $('agentConfigForm').inert = true;
@@ -768,8 +841,12 @@ async function openAgentsDialog(agentId = null) {
     await loadKeys();
     renderProviderStrip();
     renderManagedList();
-    const existing = agentId ? rs.agents.find((a) => a.config.id === agentId) : rs.agents[0];
-    fillForm(existing ? existing.config : null);
+    if (quickProvider) {
+      fillForm(null, quickProvider);
+    } else {
+      const existing = agentId ? rs.agents.find((a) => a.config.id === agentId) : rs.agents[0];
+      fillForm(existing ? existing.config : null);
+    }
     $('newAgentBtn').disabled = false;
     $('agentConfigForm').inert = false;
   } catch (err) {

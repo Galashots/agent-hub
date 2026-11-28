@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resolveRecipients } from '../src/public/assets/recipients.js';
 import { renderRoomStage, renderMessageHtml, renderRosterList, agentBadges } from '../src/public/assets/views.js';
+import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
+import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
+import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, resolveActiveChef } from '../src/public/assets/kitchen.js';
+import { buildBoardModel, renderBoardView } from '../src/public/assets/board.js';
+import { formatDesktopNotification, shouldNotifyDesktop } from '../src/public/assets/notifications.js';
 
 const agent = (id, extra = {}) => ({ id, display_name: id, client: '', metadata: {}, ...extra });
 const managedAgent = (id, role, extra = {}) =>
@@ -214,4 +219,181 @@ test('grouped room messages keep the edited indicator', () => {
   assert.match(grouped, /notified @codex \(mention removed in edit\)/);
   const plainGrouped = renderMessageHtml({ ...msg, edited_at: null }, state, { grouped: true });
   assert.doesNotMatch(plainGrouped, /msg-head/, 'unedited grouped rows stay compact');
+});
+
+test('channel context menu protects #general and offers full actions for custom, unread, and archived channels', () => {
+  const noop = () => {};
+  const callbacks = {
+    onMarkRead: noop,
+    onRename: noop,
+    onEditTopic: noop,
+    onToggleArchive: noop,
+    onCopyName: noop,
+    onSettings: noop,
+    onDelete: noop,
+  };
+  assert.deepEqual(buildChannelMenuItems({ name: 'all' }, { callbacks }), []);
+
+  const generalIds = buildChannelMenuItems({ name: 'general', archived: false }, { unread: 0, callbacks }).map((i) => i.id);
+  assert.deepEqual(generalIds, ['topic', 'copy-name', 'settings']);
+  assert.ok(!generalIds.includes('delete') && !generalIds.includes('rename') && !generalIds.includes('archive'));
+
+  const customItems = buildChannelMenuItems({ name: 'morpho', archived: false }, { unread: 3, callbacks });
+  assert.deepEqual(customItems.map((i) => i.id), ['mark-read', 'rename', 'topic', 'archive', 'copy-name', 'settings', 'delete']);
+  const del = customItems.find((i) => i.id === 'delete');
+  assert.equal(del.danger, true);
+  assert.equal(del.separatorBefore, true);
+
+  const archivedItems = buildChannelMenuItems({ name: 'old-room', archived: true }, { unread: 0, callbacks });
+  assert.ok(archivedItems.some((i) => i.id === 'unarchive' && /Unarchive/.test(i.label)));
+});
+
+test('slash commands parse model/effort/speed/context/mode, refuse silent yolo, and ignore normal paths', () => {
+  const ctx = { defaultAgentId: 'claude-1', managedIds: ['claude-1', 'codex-1'] };
+  assert.equal(parseSlashCommand('hello world', ctx), null);
+  assert.equal(parseSlashCommand('/api/messages', ctx), null, 'URL paths are not slash commands');
+  assert.equal(parseSlashCommand('/unknown foo', ctx), null);
+
+  assert.deepEqual(parseSlashCommand('/effort high', ctx).patch, { effort: 'high' });
+  assert.equal(parseSlashCommand('/effort @codex-1 xhigh', ctx).agentId, 'codex-1');
+  assert.deepEqual(parseSlashCommand('/model default', ctx).patch, { model: '' });
+  assert.deepEqual(parseSlashCommand('/speed fast', ctx).patch, { speed: 'fast' });
+  assert.deepEqual(parseSlashCommand('/context 1m', ctx).patch, { context: '1m' });
+  assert.deepEqual(parseSlashCommand('/mode auto-edits', ctx).patch, { approvalMode: 'auto-edits' });
+
+  const yolo = parseSlashCommand('/mode yolo', ctx);
+  assert.equal(yolo.requiresConfirmation, true);
+  assert.equal(yolo.patch, undefined, 'never silently grant yolo via slash command');
+
+  assert.match(parseSlashCommand('/effort bogus', ctx).error, /Unknown effort/);
+  assert.equal(parseSlashCommand('/board', ctx).command, 'board');
+  assert.equal(parseSlashCommand('/memory remember pinned hash', ctx).value, 'remember pinned hash');
+
+  const acCmds = matchSlashCommands('/ef');
+  assert.deepEqual(acCmds.map((c) => c.title), ['/effort']);
+  const acVals = matchSlashCommands('/effort @codex-1 x');
+  assert.deepEqual(acVals.map((c) => c.insert), ['/effort @codex-1 xhigh']);
+});
+
+test('inline Kitchen Bar targets mentioned chef, gates controls by native harness, and surfaces detected CLIs', () => {
+  const providerInfo = {
+    providers: [
+      { id: 'claude', label: 'Claude Code', command: 'claude', detected: { found: true }, models: ['', 'opus', 'sonnet'], efforts: ['', 'low', 'high'], speeds: ['standard', 'fast'], contexts: ['default', '1m'], approvalModes: ['ask', 'auto-edits', 'yolo'] },
+      { id: 'codex', label: 'Codex CLI', command: 'codex', detected: { found: true }, models: [''], efforts: ['', 'minimal', 'xhigh'], speeds: ['standard'], contexts: ['default'], approvalModes: ['read-only', 'auto-edits'] },
+    ],
+  };
+
+  // Empty state shows detected local CLIs
+  const discovery = renderKitchenBar({ managedAgents: [], providerInfo, runnersEnabled: true });
+  assert.match(discovery, /Detected kitchens/);
+  assert.match(discovery, /data-quick-add-provider="claude"/);
+  assert.match(discovery, /data-quick-add-provider="codex"/);
+
+  const claudeChef = { config: { id: 'claude-1', provider: 'claude', model: 'opus', effort: 'high', speed: 'fast', context: '1m', approvalMode: 'ask', enabled: true }, state: { status: 'idle', session_id: 'ses_123' } };
+  const codexChef = { config: { id: 'codex-1', provider: 'codex', model: '', effort: 'xhigh', speed: 'standard', context: 'default', approvalMode: 'auto-edits', enabled: true }, state: { status: 'idle', session_id: null } };
+
+  const targeted = resolveActiveChef('hey @codex-1 check this', { selectedChefId: 'claude-1', managedAgents: [claudeChef, codexChef] });
+  assert.equal(targeted.config.id, 'codex-1');
+
+  const codexBar = renderKitchenBar({ chef: codexChef, managedAgents: [claudeChef, codexChef], providerInfo, runnersEnabled: true });
+  assert.match(codexBar, /data-kitchen-field="effort"/);
+  assert.doesNotMatch(codexBar, /data-kitchen-field="speed"/, 'Codex hides unsupported speed picker');
+  assert.doesNotMatch(codexBar, /data-kitchen-field="context"/, 'Codex hides unsupported 1m context picker');
+
+  const claudeBar = renderKitchenBar({ chef: claudeChef, managedAgents: [claudeChef, codexChef], providerInfo, runnersEnabled: true });
+  assert.match(claudeBar, /data-kitchen-field="speed"/);
+  assert.match(claudeBar, /data-kitchen-field="context"/);
+  assert.match(claudeBar, /Timed YOLO…/);
+});
+
+test('Agent Kitchen Inspector renders native harness telemetry for managed and external sessions safely', () => {
+  const managedHtml = renderKitchenInspector({
+    agent: agent('claude-1', { display_name: 'Solidity Reviewer', status: 'online' }),
+    managed: {
+      config: { id: 'claude-1', provider: 'claude', model: 'opus', effort: 'high', speed: 'fast', context: '1m', approvalMode: 'ask', cwd: 'E:\\work\\<repo>' },
+      state: { status: 'idle', session_id: 'ses_abc123', mcp: { loads: ['agent-hub'] } },
+    },
+    claims: [{ scope_key: 'k1', target: 'Audit Vault', owner: 'claude-1', status: 'active', project: 'morpho', updated_at: new Date().toISOString() }],
+    runs: [{ id: 'r1', status: 'done', channel: 'general', reply_seq: 42, cost_usd: 0.024, started_at: '2026-11-28T01:00:00Z', ended_at: '2026-11-28T01:00:12Z', created_at: '2026-11-28T01:00:00Z' }],
+    memory: [{ id: 1, scope: 'private', content: 'Check <script> bounds' }],
+  });
+  assert.match(managedHtml, /Claude Code CLI/);
+  assert.match(managedHtml, /ses_abc123/);
+  assert.match(managedHtml, /E:\\work\\&lt;repo&gt;/);
+  assert.match(managedHtml, /Audit Vault/);
+  assert.match(managedHtml, /#42/);
+  assert.doesNotMatch(managedHtml, /<script>/);
+
+  const extHtml = renderKitchenInspector({
+    agent: agent('astra', { display_name: 'Astra', client: 'codex', model: 'GPT-6.2', focus: 'Desktop shell', status: 'working' }),
+    managed: null,
+    recentMessages: [{ seq: 99, channel: 'general', sender: 'astra', body: 'Tests passed', created_at: '2026-11-28T01:00:00Z' }],
+  });
+  assert.match(extHtml, /Native app · codex/);
+  assert.match(extHtml, /Desktop shell/);
+  assert.match(extHtml, /#99/);
+});
+
+test('Command Board prioritizes approvals, tracks unacked human mentions, and filters completed handoffs', () => {
+  const model = buildBoardModel({
+    agents: [
+      agent('human'),
+      agent('neon', { client: 'antigravity', status: 'working', focus: 'Building Board' }),
+      managedAgent('claude-1', 'claude', { status: 'working' }),
+    ],
+    managed: { 'claude-1': inst('claude-1', 'claude') },
+    liveRuns: [{ run_id: 'r1', agent: 'claude-1', channel: 'general', status: 'awaiting_approval', started_at: '2026-11-28T03:00:00Z' }],
+    approvals: [{ id: 'ap1', run_id: 'r1', agent_id: 'claude-1', tool_name: 'Bash', summary: 'npm test', status: 'pending', created_at: '2026-11-28T03:01:00Z' }],
+    claims: [
+      { id: 1, scope_key: 's1', target: 'Frontend Board', owner: 'neon', status: 'active', project: 'hub', updated_at: '2026-11-28T03:02:00Z' },
+      { id: 2, scope_key: 's2', target: 'Done task', owner: 'neon', status: 'done', project: 'hub', updated_at: '2026-11-28T02:00:00Z' },
+    ],
+    messages: [
+      { seq: 10, channel: 'general', sender: 'neon', kind: 'chat', body: '@human review please', mentions: ['human'], to: [], reactions: {}, created_at: '2026-11-28T03:00:00Z' },
+      { seq: 11, channel: 'general', sender: 'neon', kind: 'chat', body: '@human already acked', mentions: ['human'], to: [], reactions: { ack: ['human'] }, created_at: '2026-11-28T03:00:00Z' },
+      { seq: 12, channel: 'general', sender: 'neon', kind: 'handoff', subject: 'Open handoff', body: 'Take this', to: ['claude-1'], mentions: [], reactions: {}, created_at: '2026-11-28T03:01:00Z' },
+      { seq: 13, channel: 'general', sender: 'neon', kind: 'handoff', subject: 'Closed handoff', body: 'Done', to: ['claude-1'], mentions: [], reactions: { done: ['claude-1'] }, created_at: '2026-11-28T03:01:00Z' },
+      { seq: 14, channel: 'general', sender: 'neon', kind: 'decision', subject: 'Pinned ADR', body: 'Use Tauri', pinned: true, reactions: {}, created_at: '2026-11-28T03:02:00Z' },
+    ],
+    defaultHuman: 'human',
+  });
+  assert.equal(model.team[0].agent.id, 'claude-1', 'agent awaiting approval sorts first');
+  assert.deepEqual(model.humanMentions.map((m) => m.seq), [10], 'acked human mentions are cleared');
+  assert.deepEqual(model.openHandoffs.map((m) => m.seq), [12], 'done handoffs leave Open Handoffs');
+  assert.equal(model.activeWork.length, 1);
+  assert.equal(model.pinnedMessages.length, 1);
+
+  const html = renderBoardView(model, { defaultHuman: 'human', runnersEnabled: true });
+  assert.match(html, /Kitchen Floor/);
+  assert.match(html, /data-board-jump-approval="ap1"/);
+  assert.match(html, /Frontend Board/);
+  assert.match(html, /Open handoff/);
+  assert.match(html, /Pinned ADR/);
+});
+
+test('desktop notifications stay opt-in, fire only when hidden/unfocused, and never leak message text', () => {
+  assert.equal(shouldNotifyDesktop({ enabled: false, permission: 'granted', hidden: true, focused: false }), false);
+  assert.equal(shouldNotifyDesktop({ enabled: true, permission: 'denied', hidden: true, focused: false }), false);
+  assert.equal(shouldNotifyDesktop({ enabled: true, permission: 'granted', hidden: false, focused: true }), false);
+  assert.equal(shouldNotifyDesktop({ enabled: true, permission: 'granted', hidden: true, focused: false }), true);
+  assert.equal(shouldNotifyDesktop({ enabled: true, permission: 'granted', hidden: false, focused: false }), true);
+
+  const note = formatDesktopNotification('owner_mention', { seq: 1216, channel: 'general', sender: 'astra', body: 'SECRET_BODY' });
+  assert.match(note.body, /@astra mentioned you in #general \(#1216\)/);
+  assert.ok(!note.body.includes('SECRET_BODY'), 'OS notification never echoes message body text');
+});
+
+test('detected desktop clients strip handles unavailable, empty, and clickable client lists safely', () => {
+  assert.equal(renderDetectedClients({ available: false, clients: [] }), '');
+  assert.match(renderDetectedClients({ available: true, checked_at: '2026-11-28T03:32:00Z', clients: [] }), /found no supported AI clients/);
+  const html = renderDetectedClients({
+    available: true,
+    checked_at: '2026-11-28T03:32:00Z',
+    clients: ['Claude Code CLI', 'Codex desktop', 'Antigravity', 'Cursor', 'Oh My Pi <CLI>'],
+  });
+  assert.match(html, /data-detected-tab="claude"[^>]*>Claude Code CLI</);
+  assert.match(html, /data-detected-tab="codex"[^>]*>Codex desktop</);
+  assert.match(html, /data-detected-tab="antigravity"[^>]*>Antigravity</);
+  assert.match(html, /data-detected-tab="cursor"[^>]*>Cursor</);
+  assert.match(html, /data-detected-tab="cli"[^>]*>Oh My Pi &lt;CLI&gt;</);
 });

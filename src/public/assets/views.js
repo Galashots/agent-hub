@@ -207,6 +207,7 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
             ${agentBadges(a, m?.config, defaultHuman)}
             <span class="agent-foot-id">@${escHtml(a.id)} · ${escHtml(clientAndModel)}</span>
             <span class="agent-foot-time">${escHtml(formatRelativeTime(a.last_seen))}</span>
+            ${a.id !== defaultHuman ? `<button type="button" class="ghost-icon-btn agent-inspect-btn" data-inspect-agent="${escHtml(a.id)}" title="Inspect @${escHtml(a.id)} kitchen &amp; session" aria-label="Inspect @${escHtml(a.id)}">${iconSvg('sliders')}</button>` : ''}
             ${a.id !== defaultHuman ? `<button type="button" class="ghost-icon-btn agent-mention-btn" data-insert-mention="${escHtml(a.id)}" title="Mention @${escHtml(a.id)}" aria-label="Mention @${escHtml(a.id)}">@</button>` : ''}
             ${configBtn}
           </div>

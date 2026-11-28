@@ -36,6 +36,11 @@
           <span class="tab-icon" data-icon="chat"></span>
           <span>Rooms</span>
         </button>
+        <button type="button" class="view-tab" data-view="board">
+          <span class="tab-icon" data-icon="grid"></span>
+          <span>Board</span>
+          <span id="boardBadge" class="nav-badge hidden">0</span>
+        </button>
         <button type="button" class="view-tab" data-view="claims">
           <span class="tab-icon" data-icon="lock"></span>
           <span>Scopes</span>
@@ -123,6 +128,10 @@
             <span id="pinnedBtnLabel">Pinned</span>
           </button>
 
+          <button type="button" id="notifyToggleBtn" class="ghost-icon-btn" title="Desktop notifications (off — mentions, approvals &amp; errors when unfocused)" aria-label="Toggle desktop notifications" aria-pressed="false">
+            <span data-icon="bell"></span>
+          </button>
+
           <button type="button" id="exportBtn" class="ghost-icon-btn" title="Export transcript (Markdown)" aria-label="Export transcript">
             <span data-icon="download"></span>
           </button>
@@ -174,6 +183,9 @@
         <span data-icon="arrowDown"></span>
         <span id="jumpBottomText">New messages</span>
       </button>
+
+      <!-- COMMAND BOARD VIEW (UI-2) -->
+      <section id="viewBoard" class="pane hidden" aria-label="Command board"></section>
 
       <!-- WORK SCOPES / CLAIMS VIEW -->
       <section id="viewClaims" class="pane hidden" aria-label="Work scope claims">
@@ -364,6 +376,7 @@
       <!-- COMPOSER -->
       <div id="composerWrap" class="composer-wrap">
         <div id="roomActivity" class="room-activity hidden" role="group" aria-label="Current activity in this room"></div>
+        <div id="kitchenBar" class="kitchen-bar-wrap hidden" aria-label="Active chef kitchen controls"></div>
         <div id="replyBanner" class="reply-banner hidden">
           <span id="replyText">Replying to #</span>
           <button type="button" id="cancelReplyBtn" class="btn-secondary btn-xs">Cancel</button>
@@ -407,17 +420,24 @@
         <div id="notifyBar" class="notify-bar hidden" aria-live="polite"></div>
 
         <dialog id="screenshotDialog" class="modal-dialog screenshot-dialog" aria-label="Full-size screenshot">
-          <form method="dialog"><button class="btn-secondary btn-xs" autofocus>Close screenshot</button></form>
+          <div class="screenshot-dialog-bar">
+            <a id="downloadScreenshot" class="btn-secondary btn-xs" href="#" download="screenshot.png">Download</a>
+            <form method="dialog"><button class="btn-secondary btn-xs" autofocus>Close</button></form>
+          </div>
           <div id="fullScreenshot"></div>
         </dialog>
         <div id="screenshotDraft" class="screenshot-draft hidden">
           <span id="screenshotPreview"></span>
           <span id="screenshotStatus" aria-live="polite"></span>
-          <button type="button" id="removeScreenshot" class="btn-secondary btn-xs">Remove screenshot</button>
+          <button type="button" id="removeScreenshot" class="btn-secondary btn-xs">Remove</button>
         </div>
+        <input id="screenshotFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
         <div class="composer-editor-shell">
-          <div id="mentionPopup" class="mention-popup hidden" role="listbox" aria-label="Mention suggestions"></div>
-          <textarea id="msgInput" class="composer-box" rows="2" placeholder="Message room… (@mention wakes agents; Enter to send, Shift+Enter for a new line)"></textarea>
+          <div id="mentionPopup" class="mention-popup hidden" role="listbox" aria-label="Mention and command suggestions"></div>
+          <button type="button" id="attachImageBtn" class="ghost-icon-btn composer-attach-btn" title="Attach screenshot or image (PNG, JPEG, WebP, GIF — or paste / drag-drop)" aria-label="Attach screenshot or image">
+            <span data-icon="image"></span>
+          </button>
+          <textarea id="msgInput" class="composer-box" rows="2" placeholder="Message room… (@mention wakes agents, / for commands, paste or drop screenshots; Enter to send)"></textarea>
           <button type="button" id="sendBtn" class="btn-primary send-btn">
             <span>Send</span>
             <span data-icon="send"></span>
@@ -480,12 +500,32 @@
         <div id="threadMessages" class="thread-messages"></div>
 
         <form id="threadReplyForm" class="thread-composer">
-          <textarea id="threadReplyInput" class="composer-box compact-box" rows="2" placeholder="Reply in thread… (Enter to send)"></textarea>
+          <div id="threadScreenshotDraft" class="screenshot-draft thread-screenshot-draft hidden">
+            <span id="threadScreenshotPreview"></span>
+            <span id="threadScreenshotStatus" aria-live="polite"></span>
+            <button type="button" id="removeThreadScreenshot" class="btn-secondary btn-xs">Remove</button>
+          </div>
+          <textarea id="threadReplyInput" class="composer-box compact-box" rows="2" placeholder="Reply in thread… (Enter to send, paste screenshots)"></textarea>
           <div class="thread-composer-foot">
             <span id="threadReplyAs" class="mono-meta"></span>
             <button type="submit" class="btn-primary btn-xs">Reply</button>
           </div>
         </form>
+      </div>
+
+      <!-- AGENT KITCHEN INSPECTOR MODE -->
+      <div id="kitchenMode" class="right-panel-body hidden">
+        <div class="panel-head">
+          <div>
+            <h2 id="kitchenTitle" class="panel-title">Kitchen Inspector</h2>
+            <p id="kitchenSub" class="panel-sub">Native harness &amp; session</p>
+          </div>
+          <button type="button" id="closeKitchenBtn" class="ghost-icon-btn" title="Back to roster" aria-label="Close kitchen inspector">
+            <span data-icon="close"></span>
+          </button>
+        </div>
+
+        <div id="kitchenBody" class="kitchen-body"></div>
       </div>
     </aside>
   </div>
@@ -602,6 +642,8 @@
           <span data-icon="close"></span>
         </button>
       </div>
+
+      <div id="detectedClientsBar" class="detected-clients-bar hidden" aria-label="Detected installed AI apps on this computer"></div>
 
       <div class="connect-controls">
         <label class="field-label inline-field">

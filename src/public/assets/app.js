@@ -1,7 +1,15 @@
 import { api, copyToClipboard, setUnauthorizedHandler, showToast } from './api.js';
+import { buildBoardModel, renderBoardView } from './board.js';
 import { bindChannelMenu } from './channel-menu.js';
 import { hydrateIcons, iconSvg } from './icons.js';
+import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, resolveActiveChef } from './kitchen.js';
 import { escHtml } from './markdown.js';
+import {
+  isDesktopNotifyEnabled,
+  sendDesktopNotification,
+  toggleDesktopNotifications,
+} from './notifications.js';
+import { matchSlashCommands, parseSlashCommand } from './slash.js';
 import {
   buildConnectSnippet,
   formatRelativeTime,
@@ -12,7 +20,19 @@ import {
   renderMessageHtml,
   renderRosterList,
 } from './views.js';
-import { attachRunnerSSE, initRunners, managedAgentStates, renderLiveRuns, renderRoomIndicators } from './runners.js';
+import {
+  attachRunnerSSE,
+  initRunners,
+  interruptManagedAgent,
+  jumpToApprovalById,
+  managedAgentStates,
+  openAgentsModal,
+  patchManagedAgent,
+  renderLiveRuns,
+  renderRoomIndicators,
+  resetManagedAgent,
+  runnerSnapshot,
+} from './runners.js';
 import { describeParticipant, renderNotifyBar, resolveRecipients } from './recipients.js';
 
 const $ = (id) => document.getElementById(id);
@@ -44,6 +64,12 @@ const state = {
   unreadBelow: 0,
   claims: [],
   findings: [],
+  boardMessages: [],
+  boardClaims: [],
+  boardFindings: [],
+  selectedChefId: null,
+  inspectedAgentId: null,
+  inspectedData: { runs: [], memory: [] },
   replyTo: null,
   editingSeq: null,
   threadSeq: null,
@@ -53,6 +79,8 @@ const state = {
   paletteIdx: 0,
   mentionIdx: 0,
   mentionMatches: [],
+  slashMatches: [],
+  popupMode: null,
   es: null,
   reconnectTimer: null,
   reconnectDelay: 1200,
@@ -186,7 +214,10 @@ function updateHeader() {
   $('pinnedToggleBtn').classList.toggle('hidden', !isChat);
   $('postChannelSelect').classList.toggle('hidden', state.channel !== 'all');
 
-  if (state.view === 'claims') {
+  if (state.view === 'board') {
+    $('topTitle').textContent = 'Command Board';
+    $('topTopic').textContent = 'Live kitchen floor, approvals, active scopes, and handoffs';
+  } else if (state.view === 'claims') {
     $('topTitle').textContent = labels.claimsTitle || 'Work Scopes & Claims';
     $('topTopic').textContent = labels.claimsSubtitle || 'Prevent duplicate work across parallel agents';
   } else if (state.view === 'findings') {
@@ -229,7 +260,7 @@ function syncArchivedComposer() {
 // ---------- Channel settings: rename, topic, archive / unarchive, delete ----------
 const chDlg = { name: '', mode: '' };
 
-function openChannelDialog(name) {
+function openChannelDialog(name, focusField = null) {
   const ch = state.channels.find((c) => c.name === name);
   if (!ch) return;
   chDlg.name = ch.name;
@@ -247,7 +278,9 @@ function openChannelDialog(name) {
   $('chDlgConfirm').classList.add('hidden');
   $('chDlgErr').textContent = '';
   $('channelDialog').showModal();
-  (isGeneral ? $('chDlgTopic') : $('chDlgName')).focus();
+  const target = focusField === 'topic' || isGeneral ? $('chDlgTopic') : $('chDlgName');
+  target.focus();
+  if (focusField === 'name' && !isGeneral) target.select();
 }
 
 function showChannelConfirm(mode) {
@@ -529,6 +562,159 @@ function renderFindings() {
   $('findingsList').innerHTML = renderFindingsList(state.findings, state.publicConfig.labels);
 }
 
+// ---------- Inline Composer Kitchen Bar, Kitchen Inspector & Command Board ----------
+
+let lastKitchenBarHtml = null;
+
+function renderKitchenBarUI() {
+  const wrap = $('kitchenBar');
+  if (!wrap) return;
+  if (state.view !== 'chat') {
+    wrap.classList.add('hidden');
+    return;
+  }
+  const snap = runnerSnapshot();
+  if (!snap.enabled) {
+    wrap.classList.add('hidden');
+    return;
+  }
+  const chef = resolveActiveChef($('msgInput').value, {
+    selectedChefId: state.selectedChefId,
+    managedAgents: snap.agents,
+  });
+  const liveRun = chef ? snap.live.find((r) => r.agent === chef.config.id) || null : null;
+  const html = renderKitchenBar({
+    chef,
+    managedAgents: snap.agents,
+    providerInfo: snap.info,
+    liveRun,
+    runnersEnabled: snap.enabled,
+  });
+  if (!html) {
+    wrap.classList.add('hidden');
+    lastKitchenBarHtml = '';
+    return;
+  }
+  wrap.classList.remove('hidden');
+  if (html !== lastKitchenBarHtml && !wrap.contains(document.activeElement)) {
+    wrap.innerHTML = html;
+    lastKitchenBarHtml = html;
+  }
+}
+
+function renderKitchenInspectorUI() {
+  if (!state.inspectedAgentId) return;
+  const agent = state.agents.find((a) => a.id === state.inspectedAgentId);
+  if (!agent) {
+    closeKitchenInspector();
+    return;
+  }
+  const snap = runnerSnapshot();
+  const managed = snap.agents.find((a) => a.config.id === agent.id) || null;
+  const liveRun = snap.live.find((r) => r.agent === agent.id) || null;
+  const recentMessages = (state.boardMessages.length ? state.boardMessages : state.messages).filter((m) => m.sender === agent.id);
+  const claims = state.boardClaims.length ? state.boardClaims : state.claims;
+  $('kitchenTitle').textContent = `${agent.display_name || agent.id}`;
+  $('kitchenSub').textContent = managed ? `@${agent.id} · Managed native harness` : `@${agent.id} · ${agent.client || 'External MCP'}`;
+  $('kitchenBody').innerHTML = renderKitchenInspector({
+    agent,
+    managed,
+    providerInfo: snap.info,
+    claims,
+    runs: state.inspectedData.runs || [],
+    liveRun,
+    memory: state.inspectedData.memory || [],
+    recentMessages,
+    defaultHuman: state.publicConfig.defaultHuman || 'human',
+  });
+}
+
+async function openKitchenInspector(agentId) {
+  const agent = state.agents.find((a) => a.id === agentId);
+  if (!agent) {
+    showToast(`Agent @${agentId} not found`, 'error');
+    return;
+  }
+  state.inspectedAgentId = agentId;
+  state.threadSeq = null;
+  state.threadData = null;
+  state.inspectedData = { runs: [], memory: [] };
+  $('rosterMode').classList.add('hidden');
+  $('threadMode').classList.add('hidden');
+  $('kitchenMode').classList.remove('hidden');
+  renderKitchenInspectorUI();
+  if (window.innerWidth <= 1120) openRightDrawer();
+
+  const snap = runnerSnapshot();
+  const isManaged = snap.agents.some((a) => a.config.id === agentId);
+  const tasks = [api('/api/claims?status=all').then((d) => { state.boardClaims = d.claims || []; }).catch(() => {})];
+  if (isManaged) {
+    tasks.push(
+      api(`/api/runner/runs?agent=${encodeURIComponent(agentId)}&limit=15`)
+        .then((d) => { if (state.inspectedAgentId === agentId) state.inspectedData.runs = d.runs || []; })
+        .catch(() => {}),
+      api(`/api/runner/agents/${encodeURIComponent(agentId)}/memory`)
+        .then((d) => { if (state.inspectedAgentId === agentId) state.inspectedData.memory = d.memory || []; })
+        .catch(() => {}),
+    );
+  }
+  await Promise.all(tasks);
+  if (state.inspectedAgentId === agentId) renderKitchenInspectorUI();
+}
+
+function closeKitchenInspector() {
+  state.inspectedAgentId = null;
+  state.inspectedData = { runs: [], memory: [] };
+  $('kitchenMode').classList.add('hidden');
+  if (!state.threadData) $('rosterMode').classList.remove('hidden');
+}
+
+function updateBoardBadge() {
+  const snap = runnerSnapshot();
+  const count = snap.approvals.length + snap.recovery.length;
+  const badge = $('boardBadge');
+  if (!badge) return;
+  badge.textContent = String(count);
+  badge.classList.toggle('hidden', count === 0);
+}
+
+function renderBoard() {
+  updateBoardBadge();
+  if (state.view !== 'board') return;
+  const snap = runnerSnapshot();
+  const model = buildBoardModel({
+    agents: state.agents,
+    managed: managedAgentStates(),
+    liveRuns: snap.live,
+    approvals: snap.approvals,
+    recovery: snap.recovery,
+    claims: state.boardClaims.length ? state.boardClaims : state.claims,
+    messages: state.boardMessages.length ? state.boardMessages : state.messages,
+    findings: state.boardFindings.length ? state.boardFindings : state.findings,
+    defaultHuman: state.publicConfig.defaultHuman || 'human',
+  });
+  $('viewBoard').innerHTML = renderBoardView(model, {
+    defaultHuman: state.publicConfig.defaultHuman || 'human',
+    runnersEnabled: snap.enabled,
+  });
+}
+
+async function loadBoardData() {
+  try {
+    const [claimsRes, msgsRes, findingsRes] = await Promise.all([
+      api('/api/claims?status=all'),
+      api('/api/messages?limit=60&mark_read=false'),
+      api('/api/findings?limit=20'),
+    ]);
+    state.boardClaims = claimsRes.claims || [];
+    state.boardMessages = msgsRes.messages || [];
+    state.boardFindings = findingsRes.findings || [];
+  } catch {
+    /* keep existing snapshot */
+  }
+  renderBoard();
+}
+
 function renderThreadDrawer() {
   if (!state.threadData) return;
   const { root, replies } = state.threadData;
@@ -672,7 +858,9 @@ async function openThread(seq) {
     const data = await api(`/api/messages/${seq}/thread`);
     state.threadSeq = data.root.seq;
     state.threadData = data;
+    state.inspectedAgentId = null;
     $('rosterMode').classList.add('hidden');
+    $('kitchenMode').classList.add('hidden');
     $('threadMode').classList.remove('hidden');
     renderThreadDrawer();
     if (window.innerWidth <= 1120) openRightDrawer();
@@ -684,8 +872,9 @@ async function openThread(seq) {
 function closeThread() {
   state.threadSeq = null;
   state.threadData = null;
+  clearScreenshot('thread');
   $('threadMode').classList.add('hidden');
-  $('rosterMode').classList.remove('hidden');
+  if (!state.inspectedAgentId) $('rosterMode').classList.remove('hidden');
 }
 
 function jumpToMessage(seq) {
@@ -706,12 +895,15 @@ function switchView(view) {
   document.querySelectorAll('.view-tab').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
   $('viewChat').classList.toggle('hidden', view !== 'chat');
   $('composerWrap').classList.toggle('hidden', view !== 'chat');
+  $('viewBoard').classList.toggle('hidden', view !== 'board');
   renderLiveRuns();
+  renderKitchenBarUI();
   $('viewClaims').classList.toggle('hidden', view !== 'claims');
   $('viewFindings').classList.toggle('hidden', view !== 'findings');
   $('jumpBottomBtn').classList.add('hidden');
   renderChannels();
   updateHeader();
+  if (view === 'board') loadBoardData();
   if (view === 'claims') loadClaims();
   if (view === 'findings') loadFindings();
   closeMobileDrawers();
@@ -804,6 +996,12 @@ function connectSSE() {
     } else if (state.view === 'chat' && (state.channel === 'all' || state.channel === msg.channel)) {
       renderRoomIndicators();
     }
+    if (state.boardMessages.length && !state.boardMessages.some((m) => m.seq === msg.seq)) {
+      state.boardMessages.push(msg);
+      if (state.boardMessages.length > 80) state.boardMessages.shift();
+      if (state.view === 'board') renderBoard();
+    }
+    if (state.inspectedAgentId && msg.sender === state.inspectedAgentId) renderKitchenInspectorUI();
   });
 
   es.addEventListener('message_updated', (ev) => {
@@ -813,6 +1011,11 @@ function connectSSE() {
       state.messages[idx] = updated;
       renderMessages({ stickToBottom: false });
     }
+    const bIdx = state.boardMessages.findIndex((m) => m.seq === updated.seq);
+    if (bIdx !== -1) {
+      state.boardMessages[bIdx] = updated;
+      if (state.view === 'board') renderBoard();
+    }
     if (state.threadSeq && (updated.seq === state.threadSeq || updated.reply_to === state.threadSeq)) {
       openThread(state.threadSeq);
     }
@@ -821,8 +1024,10 @@ function connectSSE() {
   es.addEventListener('message_deleted', (ev) => {
     const deleted = JSON.parse(ev.data);
     state.messages = state.messages.filter((m) => m.seq !== deleted.seq);
+    state.boardMessages = state.boardMessages.filter((m) => m.seq !== deleted.seq);
     state.totalMessages = Math.max(0, state.totalMessages - 1);
     renderMessages({ stickToBottom: false });
+    if (state.view === 'board') renderBoard();
     if (state.threadSeq === deleted.seq) closeThread();
   });
 
@@ -832,6 +1037,8 @@ function connectSSE() {
       state.agents = d.agents;
       populateAgentControls();
       renderRoster();
+      renderBoard();
+      renderKitchenInspectorUI();
     }
   });
 
@@ -879,10 +1086,56 @@ function connectSSE() {
   es.addEventListener('claims_updated', () => {
     loadOverview();
     if (state.view === 'claims') loadClaims();
+    if (state.view === 'board') loadBoardData();
+    if (state.inspectedAgentId) openKitchenInspector(state.inspectedAgentId);
   });
 
   es.addEventListener('findings_updated', () => {
     if (state.view === 'findings') loadFindings();
+    if (state.view === 'board') loadBoardData();
+  });
+
+  es.addEventListener('owner_mention', (ev) => {
+    try {
+      const payload = JSON.parse(ev.data);
+      sendDesktopNotification('owner_mention', payload, async () => {
+        if (payload.channel && payload.channel !== state.channel) {
+          state.channel = payload.channel;
+          switchView('chat');
+          await loadMessages();
+        } else {
+          switchView('chat');
+        }
+        if (payload.seq) jumpToMessage(Number(payload.seq));
+      });
+    } catch {
+      /* ignore malformed */
+    }
+  });
+
+  es.addEventListener('approval_requested', (ev) => {
+    try {
+      const { approval } = JSON.parse(ev.data);
+      if (approval) sendDesktopNotification('approval', approval, () => jumpToApprovalById(approval.id));
+    } catch {
+      /* ignore */
+    }
+  });
+
+  es.addEventListener('run_finished', (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      if (data?.status === 'error') {
+        sendDesktopNotification('run_error', data, () => {
+          if (data.message_seq) {
+            switchView('chat');
+            jumpToMessage(Number(data.message_seq));
+          }
+        });
+      }
+    } catch {
+      /* ignore */
+    }
   });
 
   es.onerror = () => {
@@ -896,59 +1149,181 @@ function connectSSE() {
   };
 }
 
-// ---------------- Composer & @Mention Autocomplete ----------------
+// ---------------- Composer, Screenshots, Slash Commands & @Mention Autocomplete ----------------
 
-let screenshotDraft = null;
+const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const screenshotDrafts = { room: null, thread: null };
 let sendingMessage = false;
 
-function clearScreenshot() {
-  screenshotDraft = null;
-  $('screenshotDraft').classList.add('hidden');
-  $('screenshotPreview').replaceChildren();
-  $('screenshotStatus').textContent = '';
+function screenshotDom(target = 'room') {
+  return target === 'thread'
+    ? { wrap: $('threadScreenshotDraft'), preview: $('threadScreenshotPreview'), status: $('threadScreenshotStatus') }
+    : { wrap: $('screenshotDraft'), preview: $('screenshotPreview'), status: $('screenshotStatus') };
+}
+
+function clearScreenshot(target = 'room') {
+  screenshotDrafts[target] = null;
+  const dom = screenshotDom(target);
+  if (!dom.wrap) return;
+  dom.wrap.classList.add('hidden');
+  dom.preview.replaceChildren();
+  dom.status.textContent = '';
 }
 
 function clearScreenshotForOtherChannel() {
-  if (screenshotDraft && screenshotDraft.channel !== composerChannel()) clearScreenshot();
+  if (screenshotDrafts.room && screenshotDrafts.room.channel !== composerChannel()) clearScreenshot('room');
 }
 
-function pasteScreenshot(event) {
-  const images = Array.from(event.clipboardData?.files || []).filter((file) => file.type.startsWith('image/'));
-  if (!images.length) return;
-  event.preventDefault();
-  const file = images[0];
-  if (sendingMessage || screenshotDraft || images.length > 1) return showToast('Send or remove one screenshot at a time.', 'info');
-  if (!['image/png', 'image/jpeg'].includes(file.type)) return showToast('Paste a PNG or JPEG screenshot.', 'error');
-  if (!file.size || file.size > 8 * 1024 * 1024) return showToast('Choose a screenshot up to 8 MB.', 'error');
+function extractClipboardImages(clipboardData) {
+  const fromFiles = Array.from(clipboardData?.files || []).filter((file) => file.type?.startsWith('image/'));
+  if (fromFiles.length) return fromFiles;
+  const fromItems = [];
+  for (const item of Array.from(clipboardData?.items || [])) {
+    if (item.kind === 'file' && item.type?.startsWith('image/')) {
+      const f = item.getAsFile?.();
+      if (f) fromItems.push(f);
+    }
+  }
+  return fromItems;
+}
+
+function attachImageFile(file, target = 'room') {
+  if (!file) return;
+  if (sendingMessage || screenshotDrafts[target]) {
+    return showToast('Send or remove the current screenshot first.', 'info');
+  }
+  if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
+    return showToast('Attach a PNG, JPEG, WebP, or GIF image.', 'error');
+  }
+  if (!file.size || file.size > 8 * 1024 * 1024) {
+    return showToast('Choose a screenshot up to 8 MB.', 'error');
+  }
+  const dom = screenshotDom(target);
+  const channel = target === 'thread' ? state.threadData?.root?.channel || composerChannel() : composerChannel();
+  const draft = { channel, data: null, mime: file.type };
+  screenshotDrafts[target] = draft;
+  dom.wrap.classList.remove('hidden');
+  dom.status.textContent = 'Reading screenshot…';
   const reader = new FileReader();
-  const draft = { channel: composerChannel(), data: null };
-  screenshotDraft = draft;
-  $('screenshotDraft').classList.remove('hidden');
-  $('screenshotStatus').textContent = 'Reading screenshot…';
   reader.onload = () => {
-    if (screenshotDraft !== draft) return;
-    draft.data = reader.result.split(',')[1];
+    if (screenshotDrafts[target] !== draft) return;
+    draft.data = String(reader.result || '').split(',')[1] || '';
     const preview = new Image();
     preview.alt = 'Screenshot ready to send';
     preview.src = reader.result;
-    $('screenshotPreview').replaceChildren(preview);
-    $('screenshotStatus').textContent = `Screenshot ready for #${draft.channel}`;
+    dom.preview.replaceChildren(preview);
+    dom.status.textContent = target === 'thread'
+      ? `Screenshot ready for thread #${state.threadData?.root?.seq || ''}`
+      : `Screenshot ready for #${draft.channel}`;
   };
   reader.onerror = () => {
-    if (screenshotDraft !== draft) return;
-    clearScreenshot();
-    showToast('Could not read this screenshot. Paste it again.', 'error');
+    if (screenshotDrafts[target] !== draft) return;
+    clearScreenshot(target);
+    showToast('Could not read this screenshot. Try again.', 'error');
   };
   reader.readAsDataURL(file);
+}
+
+function pasteScreenshot(event, target = 'room') {
+  const images = extractClipboardImages(event.clipboardData);
+  if (!images.length) return;
+  event.preventDefault();
+  if (images.length > 1) return showToast('Send or remove one screenshot at a time.', 'info');
+  attachImageFile(images[0], target);
+}
+
+async function executeSlashCommand(parsed) {
+  if (parsed.error) {
+    showToast(parsed.error, 'error');
+    return false;
+  }
+  if (parsed.command === 'help') {
+    showToast('Commands: /model, /effort, /speed, /context, /mode, /new, /stop, /inspect, /board, /claim, /memory', 'info', 6000);
+    return true;
+  }
+  if (parsed.command === 'board') {
+    switchView('board');
+    return true;
+  }
+  if (parsed.command === 'claim') {
+    switchView('claims');
+    $('newClaimForm').classList.remove('hidden');
+    $('claimTargetInput').value = parsed.value;
+    $('claimTargetInput').focus();
+    return true;
+  }
+  if (parsed.command === 'memory') {
+    const ch = composerChannel();
+    await api('/api/memory', {
+      method: 'POST',
+      body: JSON.stringify({ content: parsed.value, scope: 'room', channel: ch }),
+    });
+    showToast(`Saved note to #${ch} room memory`, 'success');
+    return true;
+  }
+  if (parsed.command === 'inspect') {
+    const targetId = parsed.agentId || state.agents.find((a) => a.id !== 'system' && a.id !== state.publicConfig.defaultHuman)?.id;
+    if (!targetId) {
+      showToast('No agent available to inspect', 'info');
+      return false;
+    }
+    await openKitchenInspector(targetId);
+    return true;
+  }
+  if (parsed.requiresConfirmation) {
+    showToast(`Confirm Timed YOLO for @${parsed.agentId} in the agent dialog.`, 'info', 4000);
+    await openAgentsModal(parsed.agentId);
+    return true;
+  }
+  if (parsed.command === 'new') {
+    await resetManagedAgent(parsed.agentId);
+    showToast(`@${parsed.agentId} will start a fresh native session`, 'success');
+    return true;
+  }
+  if (parsed.command === 'stop') {
+    await interruptManagedAgent(parsed.agentId);
+    showToast(`Interrupting @${parsed.agentId}…`, 'info');
+    return true;
+  }
+  if (parsed.patch) {
+    await patchManagedAgent(parsed.agentId, parsed.patch);
+    showToast(`@${parsed.agentId} · ${parsed.command} → ${parsed.value || 'default'}`, 'success');
+    return true;
+  }
+  return false;
 }
 
 async function sendCurrentMessage() {
   if (sendingMessage || $('msgInput').disabled) return;
   clearScreenshotForOtherChannel();
-  const draft = screenshotDraft;
+  const draft = screenshotDrafts.room;
   if (draft && !draft.data) return showToast('Reading screenshot. Send when the preview is ready.', 'info');
   const body = $('msgInput').value.trim();
   if (!body && !draft) return;
+
+  if (!draft && body.startsWith('/')) {
+    const snap = runnerSnapshot();
+    const activeChef = resolveActiveChef(body, { selectedChefId: state.selectedChefId, managedAgents: snap.agents });
+    const parsed = parseSlashCommand(body, {
+      defaultAgentId: activeChef?.config?.id || null,
+      managedIds: snap.agents.map((a) => a.config.id),
+    });
+    if (parsed) {
+      try {
+        const ok = await executeSlashCommand(parsed);
+        if (ok) {
+          $('msgInput').value = '';
+          hideMentionPopup();
+          updateNotifyBar();
+          renderKitchenBarUI();
+        }
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+  }
+
   const channel = state.channel === 'all' ? $('postChannelSelect').value || 'general' : state.channel;
   const files = $('filesInput')
     .value.split(',')
@@ -973,11 +1348,12 @@ async function sendCurrentMessage() {
         wake: true,
       }),
     });
-    if (draft && screenshotDraft === draft) clearScreenshot();
+    if (draft && screenshotDrafts.room === draft) clearScreenshot('room');
     if (channel !== composerChannel() || $('msgInput').value.trim() !== body) return;
     $('msgInput').value = '';
     $('subjectInput').value = '';
     updateNotifyBar();
+    renderKitchenBarUI();
     $('filesInput').value = '';
     $('filesRow').classList.add('hidden');
     state.replyTo = null;
@@ -1033,6 +1409,8 @@ function isSendKey(e) {
 function hideMentionPopup() {
   $('mentionPopup').classList.add('hidden');
   state.mentionMatches = [];
+  state.slashMatches = [];
+  state.popupMode = null;
   state.mentionIdx = 0;
 }
 
@@ -1040,6 +1418,29 @@ function updateMentionAutocomplete() {
   const box = $('msgInput');
   const pos = box.selectionStart;
   const before = box.value.slice(0, pos);
+
+  // Slash command completion when the draft starts with `/`
+  if (before.startsWith('/')) {
+    const slashHits = matchSlashCommands(before);
+    if (slashHits.length) {
+      state.popupMode = 'slash';
+      state.slashMatches = slashHits.slice(0, 7);
+      state.mentionMatches = [];
+      state.mentionIdx = Math.min(state.mentionIdx, state.slashMatches.length - 1);
+      $('mentionPopup').innerHTML = state.slashMatches
+        .map(
+          (c, i) =>
+            `<button type="button" class="mention-option ${i === state.mentionIdx ? 'selected' : ''}" data-pick-slash="${escHtml(c.insert)}">
+               <span class="mention-who"><strong>${escHtml(c.title)}</strong></span>
+               <span class="mono-meta">${escHtml(c.hint)}</span>
+             </button>`,
+        )
+        .join('');
+      $('mentionPopup').classList.remove('hidden');
+      return;
+    }
+  }
+
   const match = /(?:^|[\s(])@([a-zA-Z0-9_-]*)$/.exec(before);
   if (!match) {
     hideMentionPopup();
@@ -1066,6 +1467,8 @@ function updateMentionAutocomplete() {
     hideMentionPopup();
     return;
   }
+  state.popupMode = 'mention';
+  state.slashMatches = [];
   state.mentionMatches = candidates.slice(0, 6);
   state.mentionIdx = Math.min(state.mentionIdx, state.mentionMatches.length - 1);
   $('mentionPopup').innerHTML = state.mentionMatches
@@ -1080,6 +1483,15 @@ function updateMentionAutocomplete() {
   $('mentionPopup').classList.remove('hidden');
 }
 
+function insertSlashCompletion(insertText) {
+  const box = $('msgInput');
+  box.value = insertText;
+  box.focus();
+  box.setSelectionRange(insertText.length, insertText.length);
+  hideMentionPopup();
+  updateMentionAutocomplete();
+}
+
 function insertMentionCompletion(agentId) {
   const box = $('msgInput');
   const pos = box.selectionStart;
@@ -1090,6 +1502,7 @@ function insertMentionCompletion(agentId) {
   box.focus();
   box.setSelectionRange(replaced.length, replaced.length);
   hideMentionPopup();
+  renderKitchenBarUI();
 }
 
 // ---------------- Connect Apps Modal ----------------
@@ -1101,9 +1514,23 @@ function renderConnectSnippet() {
   $('connectSnippetCode').textContent = code;
 }
 
+async function loadDetectedClientsBar() {
+  const bar = $('detectedClientsBar');
+  if (!bar) return;
+  try {
+    const scan = await api('/api/runner/detected-clients');
+    const html = renderDetectedClients(scan);
+    bar.innerHTML = html;
+    bar.classList.toggle('hidden', !html);
+  } catch {
+    bar.classList.add('hidden');
+  }
+}
+
 function openConnectDialog() {
   renderConnectSnippet();
   $('connectDialog').showModal();
+  loadDetectedClientsBar();
 }
 
 // ---------------- Command Palette (Ctrl+K) ----------------
@@ -1111,14 +1538,16 @@ function openConnectDialog() {
 function buildPaletteItems(query) {
   const q = query.trim().toLowerCase();
   const items = [
-    { label: 'View: Rooms (All channels)', hint: 'view', run: () => { state.channel = 'all'; switchView('chat'); loadMessages(); } },
-    { label: 'View: Work Scopes & Claims', hint: 'view', run: () => switchView('claims') },
-    { label: `View: ${state.publicConfig.labels?.ledgerTitle || 'Shared Ledger'}`, hint: 'view', run: () => switchView('findings') },
+    { label: 'View: Command Board (Kitchen Floor & Approvals)', hint: 'Alt+2', run: () => switchView('board') },
+    { label: 'View: Rooms (All channels)', hint: 'Alt+1', run: () => { state.channel = 'all'; switchView('chat'); loadMessages(); } },
+    { label: 'View: Work Scopes & Claims', hint: 'Alt+3', run: () => switchView('claims') },
+    { label: `View: ${state.publicConfig.labels?.ledgerTitle || 'Shared Ledger'}`, hint: 'Alt+4', run: () => switchView('findings') },
     ...state.channels.map((c) => ({
       label: `Channel: #${c.name}${c.archived ? ' (archived)' : ''}`,
       hint: `${c.message_count || 0} msgs`,
       run: () => { state.channel = c.name; switchView('chat'); loadMessages(); },
     })),
+    ...(state.publicConfig.runnersEnabled ? [{ label: 'Action: Add / Configure Managed Chefs (Agents)', hint: 'kitchen', run: () => openAgentsModal() }] : []),
     { label: 'Action: Connect AI Apps (MCP / CLI snippets)', hint: 'setup', run: () => openConnectDialog() },
     { label: 'Action: Create New Channel', hint: 'channel', run: () => openNewChannelForm() },
     { label: 'Action: Add Memory Note', hint: 'memory', run: () => openMemoryDialog() },
@@ -1178,6 +1607,38 @@ function bindEvents() {
     if (e.target.id === 'archivedChannels') state.archivedOpen = e.target.open;
   }, true);
   bindChannelMenu($('channelList'), {
+    getChannel: (name) => state.channels.find((c) => c.name === name),
+    getUnread: (name) => state.unreadByChannel[name] || 0,
+    onMarkRead(name) {
+      delete state.unreadByChannel[name];
+      renderChannels();
+      showToast(`Marked #${name} as read`, 'info', 1800);
+    },
+    onRename(name) {
+      openChannelDialog(name, 'name');
+    },
+    onEditTopic(name) {
+      openChannelDialog(name, 'topic');
+    },
+    async onToggleArchive(name, ch) {
+      if (ch?.archived) {
+        try {
+          await api(`/api/channels/${encodeURIComponent(name)}`, { method: 'PATCH', body: JSON.stringify({ archived: false }) });
+          await refreshChannels();
+          renderChannels();
+          updateHeader();
+          showToast(`#${name} is active again`, 'success');
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      } else {
+        openChannelDialog(name);
+        if (chDlg.name === name && $('channelDialog').open) showChannelConfirm('archive');
+      }
+    },
+    onCopyName(name) {
+      copyToClipboard(`#${name}`, `Copied #${name}`);
+    },
     onSettings: openChannelDialog,
     onDelete(name) {
       openChannelDialog(name);
@@ -1185,11 +1646,7 @@ function bindEvents() {
     },
   });
   $('channelList').addEventListener('click', (e) => {
-    const more = e.target.closest('[data-ch-menu]');
-    if (more) {
-      openChannelDialog(more.dataset.chMenu);
-      return;
-    }
+    if (e.target.closest('[data-ch-menu]')) return;
     const btn = e.target.closest('[data-ch]');
     if (!btn) return;
     state.channel = btn.dataset.ch;
@@ -1242,6 +1699,7 @@ function bindEvents() {
   $('closeRosterBtn').addEventListener('click', closeMobileDrawers);
   $('drawerBackdrop').addEventListener('click', closeMobileDrawers);
   $('closeThreadBtn').addEventListener('click', closeThread);
+  $('closeKitchenBtn').addEventListener('click', closeKitchenInspector);
 
   $('themeToggleBtn').addEventListener('click', () => {
     const cur = document.documentElement.getAttribute('data-theme');
@@ -1249,6 +1707,21 @@ function bindEvents() {
   });
 
   $('exportBtn').addEventListener('click', () => triggerExport('md'));
+
+  function syncNotifyToggleBtn() {
+    const on = isDesktopNotifyEnabled() && typeof Notification !== 'undefined' && Notification.permission === 'granted';
+    $('notifyToggleBtn').setAttribute('aria-pressed', String(on));
+    $('notifyToggleBtn').classList.toggle('active-toggle', on);
+    $('notifyToggleBtn').title = on
+      ? 'Desktop notifications ON (mentions, approvals & errors when unfocused) — click to pause'
+      : 'Desktop notifications OFF — click to enable for mentions, approvals & errors';
+  }
+  syncNotifyToggleBtn();
+  $('notifyToggleBtn').addEventListener('click', async () => {
+    const res = await toggleDesktopNotifications();
+    syncNotifyToggleBtn();
+    showToast(res.message, res.enabled ? 'success' : 'info');
+  });
 
   $('pinnedToggleBtn').addEventListener('click', () => {
     state.pinnedOnly = !state.pinnedOnly;
@@ -1441,23 +1914,33 @@ function bindEvents() {
     }
   });
 
-  // Thread reply form
+  // Thread reply form (with screenshot paste support)
+  $('threadReplyInput').addEventListener('paste', (e) => pasteScreenshot(e, 'thread'));
+  $('removeThreadScreenshot').addEventListener('click', () => {
+    clearScreenshot('thread');
+    $('threadReplyInput').focus();
+  });
   $('threadReplyForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const draft = screenshotDrafts.thread;
+    if (draft && !draft.data) return showToast('Reading screenshot. Send when the preview is ready.', 'info');
     const body = $('threadReplyInput').value.trim();
-    if (!body || !state.threadData) return;
+    if ((!body && !draft) || !state.threadData) return;
     try {
       await api('/api/messages', {
         method: 'POST',
+        ...(draft ? { headers: { 'Content-Type': 'application/json', 'X-Hub-Screenshot': '1' } } : {}),
         body: JSON.stringify({
           channel: state.threadData.root.channel,
           sender: state.currentSender,
           reply_to: state.threadData.root.seq,
           body,
+          ...(draft ? { screenshot: draft.data } : {}),
           wake: true,
         }),
       });
       $('threadReplyInput').value = '';
+      if (draft && screenshotDrafts.thread === draft) clearScreenshot('thread');
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -1494,32 +1977,310 @@ function bindEvents() {
     updateNotifyBar();
   });
   $('mentionPopup').addEventListener('click', (e) => {
+    const slashOpt = e.target.closest('[data-pick-slash]');
+    if (slashOpt) return insertSlashCompletion(slashOpt.dataset.pickSlash);
     const opt = e.target.closest('[data-pick-mention]');
     if (opt) insertMentionCompletion(opt.dataset.pickMention);
   });
 
   $('sendBtn').addEventListener('click', sendCurrentMessage);
-  $('msgInput').addEventListener('paste', pasteScreenshot);
+  $('msgInput').addEventListener('paste', (e) => pasteScreenshot(e, 'room'));
+  $('attachImageBtn').addEventListener('click', () => $('screenshotFileInput').click());
+  $('screenshotFileInput').addEventListener('change', () => {
+    const file = $('screenshotFileInput').files?.[0];
+    $('screenshotFileInput').value = '';
+    if (file) attachImageFile(file, 'room');
+  });
+
+  // Drag-and-drop screenshots directly onto the composer or chat feed
+  let dragDepth = 0;
+  for (const dropZone of [$('composerWrap'), $('viewChat')]) {
+    dropZone.addEventListener('dragenter', (e) => {
+      if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return;
+      e.preventDefault();
+      dragDepth += 1;
+      $('composerWrap').classList.add('is-drop-target');
+    });
+    dropZone.addEventListener('dragover', (e) => {
+      if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return;
+      e.preventDefault();
+    });
+    dropZone.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) $('composerWrap').classList.remove('is-drop-target');
+    });
+    dropZone.addEventListener('drop', (e) => {
+      dragDepth = 0;
+      $('composerWrap').classList.remove('is-drop-target');
+      const images = Array.from(e.dataTransfer?.files || []).filter((f) => f.type?.startsWith('image/'));
+      if (!images.length) return;
+      e.preventDefault();
+      if (images.length > 1) return showToast('Drop one screenshot at a time.', 'info');
+      attachImageFile(images[0], 'room');
+    });
+  }
+
   document.addEventListener('click', (event) => {
     const button = event.target.closest('[data-view-screenshot]');
     if (!button) return;
+    const seq = button.dataset.viewScreenshot;
+    const src = `/api/messages/${seq}/screenshot`;
     const image = new Image();
-    image.alt = button.querySelector('img').alt;
-    image.src = '/api/messages/' + button.dataset.viewScreenshot + '/screenshot';
+    image.alt = button.querySelector('img')?.alt || `Screenshot #${seq}`;
+    image.src = src;
     $('fullScreenshot').replaceChildren(image);
+    $('downloadScreenshot').href = src;
+    $('downloadScreenshot').download = `screenshot-${seq}.png`;
     $('screenshotDialog').showModal();
+  });
+  $('screenshotDialog').addEventListener('click', (event) => {
+    if (event.target === $('screenshotDialog')) $('screenshotDialog').close();
   });
   $('screenshotDialog').addEventListener('close', () => $('fullScreenshot').replaceChildren());
   $('removeScreenshot').addEventListener('click', () => {
-    clearScreenshot();
+    clearScreenshot('room');
     $('msgInput').focus();
   });
   $('postChannelSelect').addEventListener('change', clearScreenshotForOtherChannel);
   $('msgInput').addEventListener('input', () => {
     updateMentionAutocomplete();
     updateNotifyBar();
+    renderKitchenBarUI();
   });
   $('postChannelSelect').addEventListener('change', updateNotifyBar);
+
+  // Inline Composer Kitchen Bar interactions
+  $('kitchenBar').addEventListener('change', async (e) => {
+    const selChef = e.target.closest('[data-kitchen-select]');
+    if (selChef) {
+      state.selectedChefId = selChef.value;
+      lastKitchenBarHtml = null;
+      renderKitchenBarUI();
+      return;
+    }
+    const fieldSel = e.target.closest('[data-kitchen-field]');
+    if (!fieldSel) return;
+    const chefId = fieldSel.dataset.chefId;
+    const field = fieldSel.dataset.kitchenField;
+    const val = fieldSel.value;
+    if (field === 'approvalMode' && val === 'yolo') {
+      lastKitchenBarHtml = null;
+      renderKitchenBarUI();
+      showToast(`Confirm Timed YOLO for @${chefId} in the agent dialog.`, 'info', 4000);
+      await openAgentsModal(chefId);
+      return;
+    }
+    try {
+      await patchManagedAgent(chefId, { [field]: val });
+      showToast(`@${chefId} · ${field} updated`, 'success', 2200);
+      lastKitchenBarHtml = null;
+      renderKitchenBarUI();
+    } catch (err) {
+      showToast(err.message, 'error');
+      lastKitchenBarHtml = null;
+      renderKitchenBarUI();
+    }
+  });
+
+  $('kitchenBar').addEventListener('click', async (e) => {
+    const openAll = e.target.closest('[data-open-agents]');
+    if (openAll) return openAgentsModal();
+    const quickAdd = e.target.closest('[data-quick-add-provider]');
+    if (quickAdd) return openAgentsModal(null, quickAdd.dataset.quickAddProvider);
+    const inspectBtn = e.target.closest('[data-inspect-agent]');
+    if (inspectBtn) return openKitchenInspector(inspectBtn.dataset.inspectAgent);
+    const resetBtn = e.target.closest('[data-kitchen-reset]');
+    if (resetBtn) {
+      try {
+        await resetManagedAgent(resetBtn.dataset.kitchenReset);
+        showToast(`@${resetBtn.dataset.kitchenReset} will start a fresh session`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const stopBtn = e.target.closest('[data-kitchen-stop]');
+    if (stopBtn) {
+      try {
+        await interruptManagedAgent(stopBtn.dataset.kitchenStop);
+        showToast(`Interrupting @${stopBtn.dataset.kitchenStop}…`, 'info');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+  });
+
+  // Agent Kitchen Inspector Drawer interactions
+  $('kitchenBody').addEventListener('click', async (e) => {
+    const copyBtn = e.target.closest('[data-copy-text]');
+    if (copyBtn) return copyToClipboard(copyBtn.dataset.copyText, 'Copied path');
+    const mentionBtn = e.target.closest('[data-insert-mention]');
+    if (mentionBtn) {
+      switchView('chat');
+      const box = $('msgInput');
+      box.value = `${box.value}${box.value && !/\s$/.test(box.value) ? ' ' : ''}@${mentionBtn.dataset.insertMention} `;
+      box.focus();
+      updateNotifyBar();
+      renderKitchenBarUI();
+      closeMobileDrawers();
+      return;
+    }
+    const cfgBtn = e.target.closest('[data-config-agent]');
+    if (cfgBtn) return openAgentsModal(cfgBtn.dataset.configAgent);
+    const resetBtn = e.target.closest('[data-kitchen-reset]');
+    if (resetBtn) {
+      try {
+        await resetManagedAgent(resetBtn.dataset.kitchenReset);
+        showToast(`@${resetBtn.dataset.kitchenReset} will start a fresh session`, 'success');
+        openKitchenInspector(resetBtn.dataset.kitchenReset);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const stopBtn = e.target.closest('[data-kitchen-stop]');
+    if (stopBtn) {
+      try {
+        await interruptManagedAgent(stopBtn.dataset.kitchenStop);
+        showToast(`Interrupting @${stopBtn.dataset.kitchenStop}…`, 'info');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const jumpBtn = e.target.closest('[data-jump-seq]');
+    if (jumpBtn) {
+      switchView('chat');
+      jumpToMessage(Number(jumpBtn.dataset.jumpSeq));
+      return;
+    }
+    const claimBtn = e.target.closest('[data-board-claim-status]');
+    if (claimBtn) {
+      try {
+        await api('/api/claims/release', {
+          method: 'POST',
+          body: JSON.stringify({ scope_key: claimBtn.dataset.key, status: claimBtn.dataset.boardClaimStatus }),
+        });
+        showToast(`Scope marked ${claimBtn.dataset.boardClaimStatus}`, 'success');
+        if (state.inspectedAgentId) openKitchenInspector(state.inspectedAgentId);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+  });
+
+  $('kitchenBody').addEventListener('submit', async (e) => {
+    const form = e.target.closest('[data-kitchen-mem-form]');
+    if (!form) return;
+    e.preventDefault();
+    const id = form.dataset.kitchenMemForm;
+    const input = form.querySelector('input[name="note"]');
+    const content = input?.value?.trim();
+    if (!content) return;
+    try {
+      await api(`/api/runner/agents/${encodeURIComponent(id)}/memory`, {
+        method: 'POST',
+        body: JSON.stringify({ content, scope: 'private' }),
+      });
+      input.value = '';
+      showToast(`Saved note for @${id}`, 'success');
+      openKitchenInspector(id);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  // Command Board interactions
+  $('viewBoard').addEventListener('click', async (e) => {
+    const openAgents = e.target.closest('[data-open-agents]');
+    if (openAgents) return openAgentsModal();
+    const inspectBtn = e.target.closest('[data-inspect-agent]');
+    if (inspectBtn) return openKitchenInspector(inspectBtn.dataset.inspectAgent);
+    const approvalBtn = e.target.closest('[data-board-jump-approval]');
+    if (approvalBtn) return jumpToApprovalById(approvalBtn.dataset.boardJumpApproval);
+    const stopBtn = e.target.closest('[data-kitchen-stop]');
+    if (stopBtn) {
+      try {
+        await interruptManagedAgent(stopBtn.dataset.kitchenStop);
+        showToast(`Interrupting @${stopBtn.dataset.kitchenStop}…`, 'info');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const pingBtn = e.target.closest('[data-board-ping]');
+    if (pingBtn) {
+      switchView('chat');
+      const box = $('msgInput');
+      box.value = `${box.value}${box.value && !/\s$/.test(box.value) ? ' ' : ''}@${pingBtn.dataset.boardPing} `;
+      box.focus();
+      updateNotifyBar();
+      renderKitchenBarUI();
+      return;
+    }
+    const goChat = e.target.closest('[data-board-go-chat]');
+    if (goChat) {
+      state.channel = goChat.dataset.boardGoChat;
+      switchView('chat');
+      loadMessages();
+      return;
+    }
+    const jumpMsg = e.target.closest('[data-board-jump-msg]');
+    if (jumpMsg) {
+      const ch = jumpMsg.dataset.boardCh;
+      const seq = Number(jumpMsg.dataset.boardJumpMsg);
+      if (ch && ch !== state.channel) {
+        state.channel = ch;
+        switchView('chat');
+        await loadMessages();
+      } else {
+        switchView('chat');
+      }
+      jumpToMessage(seq);
+      return;
+    }
+    const ackBtn = e.target.closest('[data-board-ack]');
+    if (ackBtn) {
+      try {
+        await api(`/api/messages/${ackBtn.dataset.boardAck}/reactions`, {
+          method: 'POST',
+          body: JSON.stringify({ agent: state.currentSender, reaction: 'ack' }),
+        });
+        showToast(`Acknowledged #${ackBtn.dataset.boardAck}`, 'success', 1800);
+        loadBoardData();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const claimBtn = e.target.closest('[data-board-claim-status]');
+    if (claimBtn) {
+      try {
+        await api('/api/claims/release', {
+          method: 'POST',
+          body: JSON.stringify({ scope_key: claimBtn.dataset.key, status: claimBtn.dataset.boardClaimStatus }),
+        });
+        showToast(`Scope marked ${claimBtn.dataset.boardClaimStatus}`, 'success');
+        await Promise.all([loadBoardData(), loadOverview()]);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const actionBtn = e.target.closest('[data-board-action]');
+    if (actionBtn) {
+      const act = actionBtn.dataset.boardAction;
+      if (act === 'claim') {
+        switchView('claims');
+        $('newClaimForm').classList.remove('hidden');
+        $('claimTargetInput').focus();
+      } else if (act === 'memory') {
+        openMemoryDialog();
+      } else if (act === 'refresh') {
+        loadBoardData();
+      }
+    }
+  });
   $('notifyBar').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-fix-token]');
     if (!btn) return;
@@ -1543,26 +2304,38 @@ function bindEvents() {
     updateNotifyBar();
     closeMobileDrawers();
   }
-  $('rosterList').addEventListener('click', mentionParticipant);
+  $('rosterList').addEventListener('click', (e) => {
+    const inspectBtn = e.target.closest('[data-inspect-agent]');
+    if (inspectBtn) {
+      openKitchenInspector(inspectBtn.dataset.inspectAgent);
+      return;
+    }
+    mentionParticipant(e);
+  });
   $('roomParticipants').addEventListener('click', mentionParticipant);
   $('msgInput').addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return; // IME composition owns these keys
-    if (!$('mentionPopup').classList.contains('hidden') && state.mentionMatches.length) {
+    const activeList = state.popupMode === 'slash' ? state.slashMatches : state.mentionMatches;
+    if (!$('mentionPopup').classList.contains('hidden') && activeList.length) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        state.mentionIdx = (state.mentionIdx + 1) % state.mentionMatches.length;
+        state.mentionIdx = (state.mentionIdx + 1) % activeList.length;
         updateMentionAutocomplete();
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
-        state.mentionIdx = (state.mentionIdx - 1 + state.mentionMatches.length) % state.mentionMatches.length;
+        state.mentionIdx = (state.mentionIdx - 1 + activeList.length) % activeList.length;
         updateMentionAutocomplete();
         return;
       }
       if (e.key === 'Enter' || e.key === 'Tab') {
         e.preventDefault();
-        insertMentionCompletion(state.mentionMatches[state.mentionIdx].id);
+        if (state.popupMode === 'slash') {
+          insertSlashCompletion(state.slashMatches[state.mentionIdx].insert);
+        } else {
+          insertMentionCompletion(state.mentionMatches[state.mentionIdx].id);
+        }
         return;
       }
       if (e.key === 'Escape') {
@@ -1781,6 +2554,14 @@ function bindEvents() {
   $('connectAppsBtn').addEventListener('click', openConnectDialog);
   $('closeConnectBtn').addEventListener('click', () => $('connectDialog').close());
   $('connectAgentName').addEventListener('input', renderConnectSnippet);
+  $('detectedClientsBar').addEventListener('click', (e) => {
+    const pill = e.target.closest('[data-detected-tab]');
+    if (!pill) return;
+    const tab = pill.dataset.detectedTab;
+    state.connectClient = tab;
+    document.querySelectorAll('[data-client]').forEach((b) => b.classList.toggle('active', b.dataset.client === tab));
+    renderConnectSnippet();
+  });
   document.querySelectorAll('[data-client]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.connectClient = btn.dataset.client;
@@ -1869,6 +2650,11 @@ function bindEvents() {
       e.preventDefault();
       if ($('paletteDialog').open) $('paletteDialog').close();
       else openPalette();
+    } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      if (e.key === '1') { e.preventDefault(); switchView('chat'); }
+      else if (e.key === '2' || e.key === '0') { e.preventDefault(); switchView('board'); }
+      else if (e.key === '3') { e.preventDefault(); switchView('claims'); }
+      else if (e.key === '4') { e.preventDefault(); switchView('findings'); }
     } else if (e.key === 'Escape') {
       closeMobileDrawers();
       hideMentionPopup();
@@ -1915,6 +2701,12 @@ initRunners({
   },
   afterAgentsChanged() {
     loadOverview().catch(() => {});
+  },
+  onRunnerStateChanged() {
+    lastKitchenBarHtml = null;
+    renderKitchenBarUI();
+    renderBoard();
+    renderKitchenInspectorUI();
   },
 });
 bootstrap();
