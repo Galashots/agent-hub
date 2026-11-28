@@ -819,6 +819,18 @@ test('Phase 5C: Mobile PWA manifest, Service Worker (/sw.js) security contract, 
     assert.match(csp, /worker-src 'self'/);
     assert.doesNotMatch(csp, /unsafe-inline/);
 
+    // Phase 6A: /health, /api/config/public, and SSE ready all emit matching 12-hex ui_hash
+    const health = await (await fetch(`${url}/health`)).json();
+    assert.match(health.ui_hash, /^[a-f0-9]{12}$/);
+    const pubCfg = await (await fetch(`${url}/api/config/public`, { headers: { Authorization: `Bearer ${token}` } })).json();
+    assert.equal(pubCfg.uiHash, health.ui_hash);
+    const sseAc = new AbortController();
+    const sseRes = await fetch(`${url}/events`, { headers: { Authorization: `Bearer ${token}` }, signal: sseAc.signal });
+    const reader = sseRes.body.getReader();
+    const firstChunk = new TextDecoder().decode((await reader.read()).value || new Uint8Array());
+    sseAc.abort();
+    assert.match(firstChunk, new RegExp(`"ui_hash":"${health.ui_hash}"`));
+
     // 2. Web App Manifest serves with application/manifest+json and standalone metadata
     const manRes = await fetch(`${url}/manifest.webmanifest`);
     assert.equal(manRes.status, 200);

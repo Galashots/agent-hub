@@ -708,6 +708,7 @@ test('Phase 5C: Mobile bottom nav, PWA companion markup, and strict CSP complian
   assert.match(html, /id="mobileBoardBadge"/);
   assert.match(html, /id="mobileClaimsBadge"/);
   assert.match(html, /id="installPwaBtn"/);
+  assert.match(html, /id="updateAvailableBtn"/);
   assert.match(html, /rel="manifest" href="\/manifest\.webmanifest"/);
   assert.doesNotMatch(html, /\sstyle=/i, 'index.html must contain zero inline style attributes');
   assert.doesNotMatch(html, /\son[a-z]+=/i, 'index.html must contain zero inline event handlers');

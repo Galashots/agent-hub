@@ -1922,6 +1922,20 @@ svg.icon {
 .approvals-pill:hover { border-color: var(--amber); }
 .approvals-pill .icon { width: 13px; height: 13px; }
 
+.update-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 99px;
+  border: 1px solid var(--green-border);
+  background: var(--green-soft);
+  color: var(--green);
+  font: 600 11.5px var(--font-mono);
+  cursor: pointer;
+}
+.update-pill:hover { border-color: var(--green); }
+
 .live-runs { display: flex; flex-direction: column; gap: 8px; padding: 0 0 12px; }
 .live-runs:empty { display: none; }
 

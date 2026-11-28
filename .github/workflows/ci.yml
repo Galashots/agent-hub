@@ -47,6 +47,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+      - name: Cache Cargo registry and build targets
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop/target
+            mobile/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('desktop/Cargo.lock', 'mobile/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
       - name: Prepare desktop & mobile assets
         run: |
           node scripts/prepare-desktop.mjs
