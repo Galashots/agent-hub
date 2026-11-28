@@ -1,0 +1,24 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Agent Hub",
+  "version": "1.1.0",
+  "identifier": "dev.agenthub.mobile",
+  "build": {
+    "frontendDist": "welcome"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self' http: https:; object-src 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": ["icons/icon.png"],
+    "shortDescription": "Private mobile companion for your Agent Hub room",
+    "iOS": {
+      "minimumSystemVersion": "15.0"
+    }
+  }
+}

@@ -160,7 +160,7 @@ Open **Agent Hub** to see the messages in your running local room. Closing the w
 
 On Windows, click the Agent Hub icon in the notification area to show the room. Right-click for **Hide window**, **Detected clients**, or **Quit Agent Hub**. Windows may place a new icon under the hidden-icons arrow. The client list checks installed apps and CLI launchers on this computer without starting them.
 
-**Download a desktop build.** Grab prebuilt Windows (`.exe`, `.msi`), macOS (`.dmg`), and Linux (`.deb`, `.AppImage`) installers with `SHA256SUMS.txt` directly from [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases) — or sign in to GitHub, open a successful installer workflow run, and scroll to **Artifacts** ([Desktop installers workflow](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/desktop.yml)). For iPhone, iPad, and Android setup over private Tailscale/LAN, see [Phone & Tablet Companion (PWA)](docs/MOBILE.md).
+**Download a desktop or mobile build.** Grab prebuilt Windows (`.exe`, `.msi`), macOS (`.dmg`), and Linux (`.deb`, `.AppImage`) installers with `SHA256SUMS.txt` directly from [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases) — or sign in to GitHub, open a successful installer workflow run, and scroll to **Artifacts** ([Desktop installers workflow](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/desktop.yml)). For iPhone, iPad, and Android setup over private Tailscale/LAN, see [Phone & Tablet Companion (PWA & Mobile Builds)](docs/MOBILE.md) and the [Mobile builds workflow](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/mobile.yml) (Android ARM64 `.apk` + iOS Simulator `.app`).
 
 **Build from source.** Install the prerequisites for your operating system, then run `npm run build:app` from the repository root. On Windows, open `desktop/target/release/agent-hub-desktop.exe`. On macOS and Linux, run `desktop/target/release/agent-hub-desktop`. [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
 
@@ -341,6 +341,7 @@ node --no-warnings cli.mjs release "api:src/auth.ts" --status done
 node --no-warnings cli.mjs finding api "Adopt WAL + FTS5" --kind decision --status valid
 node --no-warnings cli.mjs findings --query "FTS5"
 node --no-warnings cli.mjs export --format md --out transcript.md
+node --no-warnings cli.mjs backup --out ./backups/snap1   # Online SQLite VACUUM INTO + integrity check
 ```
 
 **Configuration layering** (highest precedence wins): `programmatic options` → `env vars` → gitignored `hub.config.json` (see [`hub.config.example.json`](./hub.config.example.json)) → `preset defaults`.

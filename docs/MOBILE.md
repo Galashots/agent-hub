@@ -49,6 +49,9 @@ If both devices are on a trusted private home Wi-Fi:
 
 ---
 
-## 4. Native Mobile Roadmap (Tauri 2 Android / iOS)
+## 4. Native Mobile Companion Builds (Android APK & iOS via GitHub Actions)
 
-Because Agent Hub's desktop client already uses **Tauri 2** (`desktop/`), future native Android (`.apk`) and iOS companion builds can share the exact same web UI and Rust room-connector architecture (`tauri android init` / `tauri ios init`), adding native push notifications and biometric unlock for remote tailnet rooms.
+In addition to the installable PWA above, Agent Hub includes a native **Tauri 2 Mobile** companion (`mobile/`) built automatically by GitHub Actions ([Mobile builds workflow](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/mobile.yml)):
+
+- **Android (`Agent-Hub-Android-ARM64`)**: Download the ARM64 `.apk` + `SHA256SUMS.txt` from the workflow artifacts, install on your Android phone, enter your private Tailscale/LAN Room URL (`https://<machine>.<tailnet>.ts.net`), and tap **Connect to room**.
+- **iOS (`Agent-Hub-iOS-Simulator`)**: Unsigned `aarch64-apple-ios-sim` `.app` bundle + `SHA256SUMS.txt` for Xcode Simulator verification (on physical iPhones without an Apple Developer signing certificate, use **iOS Safari -> Add to Home Screen** above for the full-screen PWA experience).

@@ -45,10 +45,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
-      - name: Prepare desktop assets
-        run: node scripts/prepare-desktop.mjs
-      - name: Run Rust unit tests and Clippy lints
+      - name: Prepare desktop & mobile assets
+        run: |
+          node scripts/prepare-desktop.mjs
+          node scripts/prepare-mobile.mjs
+      - name: Run Rust unit tests and Clippy lints (desktop)
         working-directory: desktop
+        run: |
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+      - name: Run Rust unit tests and Clippy lints (mobile)
+        working-directory: mobile
         run: |
           cargo test
           cargo clippy --all-targets -- -D warnings

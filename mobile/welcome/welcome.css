@@ -1,0 +1,86 @@
+:root {
+  color-scheme: dark light;
+  --bg: #0d0e11;
+  --card: #191c22;
+  --border: rgba(255, 255, 255, 0.14);
+  --text: #f2f3f5;
+  --muted: #a5acb8;
+  --accent: #bd4322;
+  --accent-hover: #a6381b;
+  --input-bg: #090a0c;
+  --err: #ff8e89;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f7f6f1;
+    --card: #ffffff;
+    --border: rgba(20, 22, 26, 0.16);
+    --text: #16181d;
+    --muted: #464c58;
+    --accent: #c14624;
+    --accent-hover: #a93b1d;
+    --input-bg: #f3f1ea;
+    --err: #b42823;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  background: var(--bg);
+  color: var(--text);
+  padding: max(20px, env(safe-area-inset-top)) 16px max(20px, env(safe-area-inset-bottom));
+}
+
+.card {
+  width: min(400px, 100%);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 24px 20px;
+  text-align: center;
+}
+
+.mark { display: block; margin: 0 auto 10px; }
+h1 { margin: 0 0 6px; font-size: 1.5rem; }
+.subtitle { margin: 0 0 20px; font-size: 0.92rem; line-height: 1.45; color: var(--muted); }
+
+.form { display: flex; flex-direction: column; gap: 12px; text-align: left; }
+.field { display: flex; flex-direction: column; gap: 6px; font-size: 0.85rem; font-weight: 600; }
+.field input {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 1rem;
+}
+
+.status { margin: 0; min-height: 1.2em; font-size: 0.85rem; color: var(--muted); }
+.status.is-error { color: var(--err); }
+
+.actions { display: flex; flex-direction: column; gap: 8px; }
+button {
+  min-height: 46px;
+  border-radius: 9px;
+  font-size: 0.95rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn-primary { border: 0; background: var(--accent); color: #fff; }
+.btn-primary:hover { background: var(--accent-hover); }
+.btn-primary:disabled { opacity: 0.6; cursor: wait; }
+.btn-secondary { border: 1px solid var(--border); background: transparent; color: var(--text); }
+.hidden { display: none; }
+
+.hint { margin: 18px 0 0; font-size: 0.78rem; line-height: 1.45; color: var(--muted); }
+.hint code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.75rem; }
