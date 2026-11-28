@@ -149,6 +149,7 @@ export function renderUsagePanel(usage, { paused = false } = {}) {
   const t = usage.totals;
   const days = Number(usage.days || 7);
   const agents = (usage.by_agent || []).filter((a) => a.daily_budget_usd != null || a.spent_usd > 0 || a.runs > 0);
+  const hasActivity = Number(t.runs || 0) > 0 || Number(t.spent_usd || 0) > 0 || agents.length > 0;
   const maxSpend = Math.max(0.0001, ...agents.map((a) => Number(a.spent_usd || 0)));
 
   const agentRows = agents.length
@@ -183,6 +184,23 @@ export function renderUsagePanel(usage, { paused = false } = {}) {
       </div>`;
     })
     .join('');
+
+  if (!hasActivity) {
+    return `<details class="board-disclosure board-usage-collapsed" aria-label="Cost and usage dashboard">
+      <summary class="board-disclosure-head">
+        <span class="board-disclosure-title">Cost &amp; Usage (${days}d)</span>
+        <span class="mono-meta">${paused ? 'Paused · ' : ''}${escHtml(fmtUsdVal(t.spent_usd))} · ${Number(t.runs || 0)} runs</span>
+      </summary>
+      <div class="board-disclosure-body">
+        <div class="usage-kpis">
+          <div class="usage-kpi"><span class="mono-meta">Today</span><strong>${escHtml(fmtUsdVal(t.today_usd))}</strong><span class="mono-meta">${t.today_runs} runs</span></div>
+          <div class="usage-kpi"><span class="mono-meta">Last ${days} days</span><strong>${escHtml(fmtUsdVal(t.spent_usd))}</strong><span class="mono-meta">${t.runs} runs</span></div>
+          <div class="usage-kpi"><span class="mono-meta">Tokens (${days}d)</span><strong>${escHtml(fmtTokCompact(Number(t.input_tokens || 0) + Number(t.output_tokens || 0)))}</strong><span class="mono-meta">${escHtml(fmtTokCompact(t.input_tokens || 0))} in · ${escHtml(fmtTokCompact(t.output_tokens || 0))} out</span></div>
+        </div>
+        <div class="usage-agents">${agentRows}</div>
+      </div>
+    </details>`;
+  }
 
   return `<section class="board-section board-usage" aria-label="Cost and usage dashboard">
     <div class="board-section-head">
@@ -298,6 +316,14 @@ export function renderJobsPanel(jobs = [], { showForm = false, selectedJobId = n
         .join('')
     : '<p class="mono-meta">No supervised background jobs configured yet. Add watchers, test runners, or periodic scripts managed directly by Agent Hub.</p>';
 
+  if (!list.length && !showForm) {
+    return `<section class="board-section board-jobs-compact" aria-label="Supervised background jobs">
+      <span class="board-disclosure-title">Background Jobs</span>
+      <span class="mono-meta">0 active</span>
+      <button type="button" class="btn-secondary btn-xs" data-board-toggle-job-form="1">+ New Job</button>
+    </section>`;
+  }
+
   return `<section class="board-section board-jobs" aria-label="Supervised background jobs">
     <div class="board-section-head">
       <h3>Background Jobs &amp; Watchers</h3>
@@ -311,52 +337,64 @@ export function renderJobsPanel(jobs = [], { showForm = false, selectedJobId = n
   </section>`;
 }
 
+function capColumnItems(items, emptyHtml, limit = 4) {
+  if (!items.length) return emptyHtml;
+  if (items.length <= limit) return items.join('');
+  const head = items.slice(0, limit).join('');
+  const tail = items.slice(limit).join('');
+  return `${head}<details class="board-col-more"><summary>Show ${items.length - limit} more</summary><div class="board-col-body">${tail}</div></details>`;
+}
+
 export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled = false, paused = false, usage = null, system = null, jobs = null, showJobForm = false, selectedJobId = null, selectedJobLogs = null } = {}) {
   const needsCount = model.pendingApprovals.length + model.recovery.length + model.humanMentions.length;
 
-  const teamTiles = model.team.length
-    ? model.team
-        .map(({ agent: a, managed: m, run, status, step, pendingApproval, claimCount }) => {
-          const c = m?.config;
-          const hue = agentHueClass(a.id);
-          const statusLabel = status === 'awaiting_approval' ? 'needs approval' : status;
-          const sub = c
-            ? [c.provider, c.model || 'default', c.effort].filter(Boolean).join(' · ')
-            : [a.client, a.model].filter(Boolean).join(' · ') || 'connected agent';
-          const activityLine = pendingApproval
-            ? `Needs approval: ${pendingApproval.tool_name}`
-            : step
-              ? `${step.name}${step.summary ? ` — ${step.summary}` : ''}`
-              : run?.text
-                ? 'Writing a reply…'
-                : a.focus || a.role || 'Ready';
+  const renderTile = ({ agent: a, managed: m, run, status, step, pendingApproval, claimCount }) => {
+    const c = m?.config;
+    const hue = agentHueClass(a.id);
+    const statusLabel = status === 'awaiting_approval' ? 'needs approval' : status;
+    const sub = c
+      ? [c.provider, c.model || 'default', c.effort].filter(Boolean).join(' · ')
+      : [a.client, a.model].filter(Boolean).join(' · ') || 'connected agent';
+    const activityLine = pendingApproval
+      ? `Needs approval: ${pendingApproval.tool_name}`
+      : step
+        ? `${step.name}${step.summary ? ` — ${step.summary}` : ''}`
+        : run?.text
+          ? 'Writing a reply…'
+          : a.focus || a.role || 'Ready';
 
-          return `<article class="board-agent-tile ${hue} ${status === 'awaiting_approval' ? 'needs-approval' : ''} ${status === 'offline' ? 'is-offline' : ''}" data-board-agent="${escHtml(a.id)}">
-            <div class="board-tile-head">
-              ${avatar(a, c, status, defaultHuman)}
-              <div class="board-tile-id">
-                <strong>${escHtml(a.display_name || a.id)}</strong>
-                <span class="mono-meta">@${escHtml(a.id)}</span>
-              </div>
-              <span class="presence-pill presence-${escHtml(status)}"><span class="p-dot" aria-hidden="true"></span><span>${escHtml(statusLabel)}</span></span>
-            </div>
-            <div class="board-tile-badges">
-              ${agentBadges(a, c, defaultHuman)}
-              <span class="mono-meta">${escHtml(sub)}</span>
-              ${claimCount ? `<span class="tag-pill st-active">${claimCount} ${claimCount === 1 ? 'scope' : 'scopes'}</span>` : ''}
-            </div>
-            <p class="board-tile-focus">${escHtml(activityLine.slice(0, 120))}</p>
-            <div class="board-tile-actions">
-              ${pendingApproval
-                ? `<button type="button" class="btn-primary btn-xs" data-board-jump-approval="${escHtml(pendingApproval.id)}">${iconSvg('shield')} Review</button>`
-                : run
-                  ? `<button type="button" class="btn-danger btn-xs" data-kitchen-stop="${escHtml(a.id)}">${iconSvg('stop')} Stop</button>`
-                  : `<button type="button" class="btn-secondary btn-xs" data-board-ping="${escHtml(a.id)}">@ Ping</button>`}
-              <button type="button" class="btn-secondary btn-xs" data-inspect-agent="${escHtml(a.id)}">${iconSvg('sliders')} Kitchen</button>
-            </div>
-          </article>`;
-        })
-        .join('')
+    return `<article class="board-agent-tile ${hue} ${status === 'awaiting_approval' ? 'needs-approval' : ''} ${status === 'offline' ? 'is-offline' : ''}" data-board-agent="${escHtml(a.id)}">
+      <div class="board-tile-head">
+        ${avatar(a, c, status, defaultHuman)}
+        <div class="board-tile-id">
+          <strong>${escHtml(a.display_name || a.id)}</strong>
+          <span class="mono-meta">@${escHtml(a.id)} · ${escHtml(sub)}</span>
+        </div>
+        <span class="presence-pill presence-${escHtml(status)}"><span class="p-dot" aria-hidden="true"></span><span>${escHtml(statusLabel)}</span></span>
+      </div>
+      <p class="board-tile-focus" title="${escHtml(activityLine)}">${escHtml(activityLine.slice(0, 120))}</p>
+      <div class="board-tile-actions">
+        ${agentBadges(a, c, defaultHuman)}
+        ${claimCount ? `<span class="tag-pill st-active">${claimCount} ${claimCount === 1 ? 'scope' : 'scopes'}</span>` : ''}
+        <span class="flex-1"></span>
+        ${pendingApproval
+          ? `<button type="button" class="btn-primary btn-xs" data-board-jump-approval="${escHtml(pendingApproval.id)}">${iconSvg('shield')} Review</button>`
+          : run
+            ? `<button type="button" class="btn-danger btn-xs" data-kitchen-stop="${escHtml(a.id)}">${iconSvg('stop')} Stop</button>`
+            : `<button type="button" class="btn-secondary btn-xs" data-board-ping="${escHtml(a.id)}">@</button>`}
+        <button type="button" class="btn-secondary btn-xs" data-inspect-agent="${escHtml(a.id)}">${iconSvg('sliders')} Inspect</button>
+      </div>
+    </article>`;
+  };
+
+  const activeTeam = model.team.filter((t) => t.status !== 'offline' && t.status !== 'disabled');
+  const offlineTeam = model.team.filter((t) => t.status === 'offline' || t.status === 'disabled');
+  const teamTiles = model.team.length
+    ? `${activeTeam.length ? `<div class="board-team-grid">${activeTeam.map(renderTile).join('')}</div>` : '<p class="mono-meta">No agents currently online.</p>'}${
+        offlineTeam.length
+          ? `<details class="board-disclosure board-offline-fold"><summary class="board-disclosure-head"><span class="board-disclosure-title">Offline (${offlineTeam.length})</span><span class="mono-meta">${offlineTeam.map((t) => `@${escHtml(t.agent.id)}`).join(', ')}</span></summary><div class="board-team-grid board-disclosure-body">${offlineTeam.map(renderTile).join('')}</div></details>`
+          : ''
+      }`
     : `<div class="empty-state compact"><h3>No active chefs yet</h3><p>Add a managed agent or connect Claude Code, Codex, or Antigravity over MCP.</p></div>`;
 
   // Column 1: Needs Kurt
@@ -473,13 +511,13 @@ export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled 
     ${renderDiskAlert(system)}
     <div class="board-toolbar">
       <div class="board-toolbar-copy">
-        ${paused ? '<span class="tag-pill sev-medium">Chefs paused</span> ' : ''}<span class="mono-meta">${model.team.length} chefs · ${model.activeWork.length} active scopes · ${needsCount} needing attention</span>
+        ${paused ? '<span class="tag-pill sev-medium">Chefs paused</span> ' : ''}<span class="mono-meta">${model.team.length} agents · ${model.activeWork.length} active scopes · ${needsCount} needing attention</span>
       </div>
       <div class="board-toolbar-actions">
         ${runnersEnabled ? (paused
           ? `<button type="button" class="btn-primary btn-xs" data-board-resume="1">${iconSvg('zap')} Resume all</button>`
-          : `<button type="button" class="btn-danger btn-xs" data-board-pause="1" title="Pause all managed chefs (keeps queues intact)">${iconSvg('stop')} Pause all</button>`) : ''}
-        ${runnersEnabled ? `<button type="button" class="btn-primary btn-xs" data-open-agents="1">${iconSvg('plus')} Add Chef</button>` : ''}
+          : `<button type="button" class="btn-secondary btn-xs" data-board-pause="1" title="Pause all managed chefs (keeps queues intact)">${iconSvg('stop')} Pause all</button>`) : ''}
+        ${runnersEnabled ? `<button type="button" class="btn-secondary btn-xs" data-open-agents="1">${iconSvg('plus')} Add Chef</button>` : ''}
         <button type="button" class="btn-secondary btn-xs" data-board-action="claim">${iconSvg('lock')} Claim Scope</button>
         <button type="button" class="btn-secondary btn-xs" data-board-action="memory">Memory</button>
         <button type="button" class="btn-secondary btn-xs" data-board-action="refresh">${iconSvg('refresh')} Refresh</button>
@@ -489,9 +527,9 @@ export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled 
     <section class="board-section" aria-label="Team pulse">
       <div class="board-section-head">
         <h3>Kitchen Floor</h3>
-        <span class="mono-meta">Click Kitchen on any chef to inspect its native harness &amp; turns</span>
+        <span class="mono-meta">Click Inspect on any agent to view its session &amp; turns</span>
       </div>
-      <div class="board-team-grid">${teamTiles}</div>
+      ${teamTiles}
     </section>
 
     ${runnersEnabled && usage ? renderUsagePanel(usage, { paused }) : ''}
@@ -500,19 +538,19 @@ export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled 
     <section class="board-columns" aria-label="Coordination board">
       <div class="board-col">
         <div class="board-col-head"><h4>Needs You</h4><span class="nav-badge ${needsCount ? '' : 'hidden'}">${needsCount}</span></div>
-        <div class="board-col-body">${needsItems.length ? needsItems.join('') : '<p class="board-col-empty">All clear — nothing waiting on you.</p>'}</div>
+        <div class="board-col-body">${capColumnItems(needsItems, '<p class="board-col-empty">All clear — nothing waiting on you.</p>', 4)}</div>
       </div>
       <div class="board-col">
         <div class="board-col-head"><h4>Active Work</h4><span class="mono-meta">${activeItems.length}</span></div>
-        <div class="board-col-body">${activeItems.length ? activeItems.join('') : '<p class="board-col-empty">No active scope claims.</p>'}</div>
+        <div class="board-col-body">${capColumnItems(activeItems, '<p class="board-col-empty">No active scope claims.</p>', 4)}</div>
       </div>
       <div class="board-col">
         <div class="board-col-head"><h4>Open Handoffs</h4><span class="mono-meta">${handoffItems.length}</span></div>
-        <div class="board-col-body">${handoffItems.length ? handoffItems.join('') : '<p class="board-col-empty">No open handoffs.</p>'}</div>
+        <div class="board-col-body">${capColumnItems(handoffItems, '<p class="board-col-empty">No open handoffs.</p>', 4)}</div>
       </div>
       <div class="board-col">
         <div class="board-col-head"><h4>Recently Completed</h4><span class="mono-meta">${doneItems.length}</span></div>
-        <div class="board-col-body">${doneItems.length ? doneItems.join('') : '<p class="board-col-empty">Completed scopes and decisions appear here.</p>'}</div>
+        <div class="board-col-body">${capColumnItems(doneItems, '<p class="board-col-empty">Completed scopes and decisions appear here.</p>', 4)}</div>
       </div>
     </section>
 

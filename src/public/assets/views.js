@@ -1,4 +1,5 @@
 import { iconSvg } from './icons.js';
+import { MAX_SCREENSHOTS, screenshotUrl } from './chat-images.js';
 import { escHtml, renderMarkdown } from './markdown.js';
 import { getChannelDraft, isChannelMuted } from './ux.js';
 
@@ -230,7 +231,7 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
               <span>${escHtml(statusLabel)}</span>
             </span>
           </div>
-          ${a.focus || a.role ? `<div class="agent-focus">${escHtml(a.focus || a.role)}</div>` : ''}
+          ${a.focus || a.role ? `<div class="agent-focus" title="${escHtml(a.focus || a.role)}">${escHtml(a.focus || a.role)}</div>` : ''}
           <div class="agent-foot">
             ${agentBadges(a, m?.config, defaultHuman)}
             <span class="agent-foot-id">@${escHtml(a.id)} · ${escHtml(clientAndModel)}</span>
@@ -247,7 +248,10 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
   const external = sorted.filter((a) => !isManaged(a) && a.id !== defaultHuman && !a.metadata?.instance_uid);
   const others = sorted.filter((a) => !inApp.includes(a) && !external.includes(a));
   const group = (title, list) => (list.length ? `<h3 class="roster-group">${title} <span class="mono-meta">${list.length}</span></h3>${list.map(card).join('')}` : '');
-  return group('In this app', inApp) + group('Connected apps', external) + group('You and retired agents', others);
+  const othersBlock = others.length
+    ? `<details class="roster-collapsed"><summary class="roster-group">You and retired agents <span class="mono-meta">${others.length}</span></summary>${others.map(card).join('')}</details>`
+    : '';
+  return group('In this app', inApp) + group('Connected apps', external) + othersBlock;
 }
 
 export function renderMessageHtml(m, state, { grouped = false, inThread = false } = {}) {
@@ -292,11 +296,16 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
         )
         .join('')}</div>`
     : '';
-  const wsId = state.workspaceId || 'default';
-  const wsQuery = wsId && wsId !== 'default' ? `?workspace_id=${encodeURIComponent(wsId)}` : '';
-  const screenshotHtml = m.meta?.screenshot && !m.deleted_at
-    ? `<button type="button" class="message-screenshot" data-view-screenshot="${Number(m.seq)}" aria-label="Open full-size screenshot"><img src="/api/messages/${Number(m.seq)}/screenshot${wsQuery}" alt="Screenshot from ${escHtml(m.sender)}" loading="lazy" /></button>`
-    : '';
+  let screenshotHtml = '';
+  if (m.meta?.screenshot && !m.deleted_at) {
+    const count = Math.min(MAX_SCREENSHOTS, Math.max(1, Number(m.meta.screenshot_count) || 1));
+    const buttons = Array.from({ length: count }, (_, i) => {
+      const label = count > 1 ? `Screenshot ${i + 1} of ${count}` : 'Screenshot';
+      const src = screenshotUrl(m.seq, i, state.workspaceId);
+      return `<button type="button" class="message-screenshot" data-view-screenshot="${Number(m.seq)}" data-image-index="${i}" aria-label="Open ${label.toLowerCase()}"><img src="${escHtml(src)}" alt="${label} from ${escHtml(m.sender)}" loading="lazy" /></button>`;
+    }).join('');
+    screenshotHtml = count > 1 ? `<div class="screenshot-gallery">${buttons}</div>` : buttons;
+  }
 
   const reactionEntries = Object.entries(m.reactions || {});
   const reactionsHtml = reactionEntries

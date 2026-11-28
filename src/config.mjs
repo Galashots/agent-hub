@@ -7,7 +7,7 @@ import { getPreset } from './presets.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..');
 export const PUBLIC_DIR = path.join(__dirname, 'public');
-export const VERSION = '1.4.0';
+export const VERSION = '1.5.0';
 
 export const DEFAULT_ALIASES = {
   claude: 'claude',

@@ -7,6 +7,8 @@ import { parseBusMarkdown } from '../src/bridge.mjs';
 import { extractMentions, loadConfig } from '../src/config.mjs';
 import { HubDB, buildSafeFtsQuery } from '../src/db.mjs';
 import { renderMarkdown } from '../src/public/assets/markdown.js';
+import { parseAgyModelsOutput, parseCodexModelListResult } from '../src/runners/cli-tools.mjs';
+import { normalizeAgentConfig } from '../src/runners/schema.mjs';
 
 test('channel deletion exports the same messages it removes while another writer is active', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-channel-export-'));
@@ -327,4 +329,101 @@ test('renderMarkdown strips trailing punctuation on bare URLs and renders strike
   assert.ok(html.includes('<li class="md-task is-done">'));
   assert.ok(html.includes('<li class="md-task">'));
   assert.ok(!html.includes('<script>'));
+});
+
+test('Phase 9: live CLI model parsers (Codex app-server & Antigravity agy) extract models, efforts, and speeds cleanly', () => {
+  const codexParsed = parseCodexModelListResult({
+    data: [
+      {
+        id: 'gpt-daybreak-blue-latest',
+        displayName: 'Daybreak Blue',
+        description: 'Frontier coding & reasoning model',
+        isDefault: false,
+        hidden: false,
+        supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }, { reasoningEffort: 'ultra' }],
+        additionalSpeedTiers: [],
+        serviceTiers: ['default'],
+      },
+      {
+        id: 'gpt-6.2-astra',
+        displayName: 'GPT-6.2-Astra',
+        isDefault: true,
+        hidden: false,
+        supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }, { reasoningEffort: 'xhigh' }],
+        additionalSpeedTiers: ['fast', 'ultrafast'],
+        serviceTiers: ['priority', 'ultrafast'],
+      },
+      {
+        id: 'hidden-internal',
+        displayName: 'Internal Only',
+        hidden: true,
+      },
+    ],
+  });
+  assert.equal(codexParsed.length, 2, 'hidden models are excluded');
+  const daybreak = codexParsed.find((m) => m.id === 'gpt-daybreak-blue-latest');
+  assert.ok(daybreak);
+  assert.equal(daybreak.label, 'Daybreak Blue');
+  assert.deepEqual(daybreak.efforts, ['low', 'high', 'ultra']);
+  assert.deepEqual(daybreak.speeds, ['standard']);
+  const astra = codexParsed.find((m) => m.id === 'gpt-6.2-astra');
+  assert.equal(astra.isDefault, true);
+  assert.deepEqual(astra.speeds, ['standard', 'fast', 'ultrafast']);
+
+  const agyParsed = parseAgyModelsOutput([
+    'MODEL_ID\tDISPLAY_NAME\tSTATUS',
+    'gemini-4-neon-high\tGemini 4 Neon (High)\tdefault',
+    'claude-opus-5-5-high\tClaude Opus 5.5 (High)\tavailable',
+    'gemini-4-neon-high\tDuplicate\tavailable',
+  ].join('\n'));
+  assert.equal(agyParsed.length, 2);
+  assert.equal(agyParsed[0].id, 'gemini-4-neon-high');
+  assert.equal(agyParsed[0].label, 'Gemini 4 Neon (High)');
+  assert.equal(agyParsed[0].isDefault, true);
+  assert.equal(agyParsed[1].id, 'claude-opus-5-5-high');
+});
+
+test('Phase 9: guarded Timed Full Auto (yolo) works on Codex app-server and Antigravity ACP, and refuses unsafe transports or unconfirmed grants', () => {
+  // Missing confirmation refuses yolo
+  assert.throws(
+    () => normalizeAgentConfig({ id: 'codex-1', provider: 'codex', approvalMode: 'yolo' }),
+    /confirmYolo/i,
+  );
+  // Legacy exec transport refuses yolo on Codex
+  assert.throws(
+    () => normalizeAgentConfig({ id: 'codex-1', provider: 'codex', transport: 'exec', approvalMode: 'yolo', confirmYolo: true, yoloMinutes: 60 }),
+    /app-server|interactive/i,
+  );
+  // Valid Codex app-server yolo succeeds with bounded expiry & ultrafast speed
+  const cx = normalizeAgentConfig({
+    id: 'codex-1',
+    provider: 'codex',
+    model: 'gpt-daybreak-blue-latest',
+    effort: 'ultra',
+    speed: 'ultrafast',
+    approvalMode: 'yolo',
+    confirmYolo: true,
+    yoloMinutes: 90,
+  });
+  assert.equal(cx.approvalMode, 'yolo');
+  assert.equal(cx.speed, 'ultrafast');
+  assert.equal(cx.effort, 'ultra');
+  assert.ok(cx.yoloExpiresAt && Date.parse(cx.yoloExpiresAt) > Date.now());
+
+  // Legacy per-turn transport refuses yolo on Antigravity
+  assert.throws(
+    () => normalizeAgentConfig({ id: 'agy-1', provider: 'antigravity', agyAccount: 'enterprise', transport: 'per-turn', approvalMode: 'yolo', confirmYolo: true }),
+    /ACP|interactive/i,
+  );
+  // Valid Antigravity ACP yolo succeeds
+  const agy = normalizeAgentConfig({
+    id: 'agy-1',
+    provider: 'antigravity',
+    agyAccount: 'enterprise',
+    approvalMode: 'yolo',
+    confirmYolo: true,
+    yoloMinutes: 45,
+  });
+  assert.equal(agy.approvalMode, 'yolo');
+  assert.ok(agy.yoloExpiresAt && Date.parse(agy.yoloExpiresAt) > Date.now());
 });

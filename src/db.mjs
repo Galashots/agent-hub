@@ -150,6 +150,16 @@ export class HubDB {
         mime TEXT NOT NULL,
         image BLOB NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS message_screenshot_items (
+        seq INTEGER NOT NULL REFERENCES message_screenshots(seq) ON DELETE CASCADE,
+        position INTEGER NOT NULL CHECK (position > 0),
+        mime TEXT NOT NULL,
+        image BLOB NOT NULL,
+        PRIMARY KEY (seq, position)
+      );
+      CREATE VIEW IF NOT EXISTS all_message_screenshots AS
+        SELECT seq, 0 AS position, mime, image FROM message_screenshots
+        UNION ALL SELECT seq, position, mime, image FROM message_screenshot_items;
       CREATE INDEX IF NOT EXISTS idx_messages_sender_seq ON messages(sender, seq);
       CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to);
       CREATE INDEX IF NOT EXISTS idx_messages_pinned ON messages(channel, pinned, seq);
@@ -980,8 +990,8 @@ export class HubDB {
       exported_at: nowIso(),
       channel,
       messages: this.db.prepare('SELECT * FROM messages WHERE channel = ? ORDER BY seq').all(ch),
-      screenshots: this.db.prepare(`SELECT seq, mime, image FROM message_screenshots WHERE seq IN (${seqs}) ORDER BY seq`).all(ch)
-        .map(({ seq, mime, image }) => ({ seq, mime, base64: Buffer.from(image).toString('base64') })),
+      screenshots: this.db.prepare(`SELECT * FROM all_message_screenshots WHERE seq IN (${seqs}) ORDER BY seq, position`).all(ch)
+        .map(({ seq, position, mime, image }) => ({ seq, ...(position ? { index: position } : {}), mime, base64: Buffer.from(image).toString('base64') })),
       reactions: this.db.prepare(`SELECT * FROM message_reactions WHERE seq IN (${seqs}) ORDER BY seq`).all(ch),
       mentions: this.db.prepare(`SELECT * FROM message_mentions WHERE seq IN (${seqs}) ORDER BY seq`).all(ch),
       deliveries: this.db.prepare(`SELECT * FROM message_deliveries WHERE seq IN (${seqs}) ORDER BY seq`).all(ch),
@@ -1214,6 +1224,7 @@ export class HubDB {
     client = null,
     allowArchived = false,
     screenshot = null,
+    screenshots = screenshot ? [screenshot] : [],
   }) {
     const ch = normalizeChannel(channel);
     const from = normalizeAgent(sender, this.aliases) || 'system';
@@ -1241,7 +1252,8 @@ export class HubDB {
     const ts = created_at || nowIso();
 
     const metaObj = { ...meta };
-    if (screenshot) metaObj.screenshot = true;
+    if (screenshots.length) metaObj.screenshot = true;
+    if (screenshots.length > 1) metaObj.screenshot_count = screenshots.length;
     if (mentionAll) metaObj.mention_all = true;
     // Qualified @role#instance forms that matched nobody: delivered to no one, surfaced to the sender.
     if (unresolved && unresolved.length) metaObj.unresolved_mentions = unresolved;
@@ -1268,8 +1280,13 @@ export class HubDB {
     );
 
     seq = Number(info.lastInsertRowid);
-    if (screenshot) {
-      this.db.prepare('INSERT INTO message_screenshots (seq, mime, image) VALUES (?, ?, ?)').run(seq, screenshot.mime, screenshot.image);
+    if (screenshots.length) {
+      const [first, ...rest] = screenshots;
+      this.db.prepare('INSERT INTO message_screenshots (seq, mime, image) VALUES (?, ?, ?)').run(seq, first.mime, first.image);
+      if (rest.length) {
+        const insert = this.db.prepare('INSERT INTO message_screenshot_items (seq, position, mime, image) VALUES (?, ?, ?, ?)');
+        rest.forEach((item, i) => insert.run(seq, i + 1, item.mime, item.image));
+      }
     }
     const mentionTargets = new Set([...finalMentions, ...explicitTo]);
     if (mentionAll) mentionTargets.add('*');
@@ -1308,9 +1325,9 @@ export class HubDB {
     return this.hydrateMessage(row);
   }
 
-  getScreenshot(seq) {
-    return this.db.prepare(`SELECT s.mime, s.image FROM message_screenshots s
-      JOIN messages m ON m.seq = s.seq WHERE s.seq = ? AND m.deleted_at IS NULL`).get(seq);
+  getScreenshot(seq, position = 0) {
+    return this.db.prepare(`SELECT s.mime, s.image FROM all_message_screenshots s
+      JOIN messages m ON m.seq = s.seq WHERE s.seq = ? AND s.position = ? AND m.deleted_at IS NULL`).get(seq, position);
   }
 
   getThread(seq) {
@@ -2133,6 +2150,171 @@ export class HubDB {
     const out = { inbound: 0, outbound: 0 };
     for (const r of rows) out[r.direction] = Number(r.cnt);
     return out;
+  }
+
+  // ---------------- Hub Settings & Online Backups (Phase 9) ----------------
+
+  getHubSettings() {
+    const defaults = {
+      hubName: '',
+      defaultHuman: '',
+      defaultApprovalMode: 'ask',
+      maxHops: null,
+      autoUpdateClis: false,
+      autoUpdateIntervalHours: 24,
+      autoUpdateProviders: ['claude', 'codex', 'antigravity'],
+      lastCliUpdateCheckAt: null,
+      cliUpdateLog: [],
+    };
+    const row = this.db.prepare("SELECT value FROM hub_meta WHERE key = 'hub_settings_v1'").get();
+    if (!row?.value) return defaults;
+    const saved = safeJsonParse(row.value, {});
+    return {
+      ...defaults,
+      ...(saved && typeof saved === 'object' ? saved : {}),
+      autoUpdateProviders: Array.isArray(saved?.autoUpdateProviders)
+        ? saved.autoUpdateProviders.filter((p) => ['claude', 'codex', 'antigravity'].includes(p))
+        : defaults.autoUpdateProviders,
+      cliUpdateLog: Array.isArray(saved?.cliUpdateLog) ? saved.cliUpdateLog.slice(-15) : [],
+    };
+  }
+
+  updateHubSettings(patch = {}) {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw statusError(400, 'Settings payload must be an object');
+    }
+    const cur = this.getHubSettings();
+    const next = { ...cur };
+    if (patch.hubName !== undefined) {
+      next.hubName = String(patch.hubName || '').trim().slice(0, 64);
+    }
+    if (patch.defaultHuman !== undefined) {
+      const clean = String(patch.defaultHuman || '').trim();
+      next.defaultHuman = clean ? normalizeAgent(clean, this.aliases).slice(0, 32) : '';
+    }
+    if (patch.defaultApprovalMode !== undefined) {
+      const allowed = ['ask', 'auto-edits', 'plan', 'read-only'];
+      const mode = String(patch.defaultApprovalMode || '').trim().toLowerCase();
+      if (!allowed.includes(mode)) throw statusError(400, `defaultApprovalMode must be one of: ${allowed.join(', ')}`);
+      next.defaultApprovalMode = mode;
+    }
+    if (patch.maxHops !== undefined) {
+      if (patch.maxHops === null || patch.maxHops === '') {
+        next.maxHops = null;
+      } else {
+        const n = Number(patch.maxHops);
+        if (!Number.isInteger(n) || n < 1 || n > 20) throw statusError(400, 'maxHops must be an integer between 1 and 20');
+        next.maxHops = n;
+      }
+    }
+    if (patch.autoUpdateClis !== undefined) {
+      next.autoUpdateClis = Boolean(patch.autoUpdateClis);
+    }
+    if (patch.autoUpdateIntervalHours !== undefined) {
+      const h = Number(patch.autoUpdateIntervalHours);
+      if (!Number.isInteger(h) || h < 1 || h > 168) throw statusError(400, 'autoUpdateIntervalHours must be between 1 and 168');
+      next.autoUpdateIntervalHours = h;
+    }
+    if (patch.autoUpdateProviders !== undefined) {
+      if (!Array.isArray(patch.autoUpdateProviders)) throw statusError(400, 'autoUpdateProviders must be an array');
+      next.autoUpdateProviders = [...new Set(patch.autoUpdateProviders.map((p) => String(p || '').trim().toLowerCase()).filter((p) => ['claude', 'codex', 'antigravity'].includes(p)))];
+    }
+    if (patch.lastCliUpdateCheckAt !== undefined) {
+      next.lastCliUpdateCheckAt = patch.lastCliUpdateCheckAt ? String(patch.lastCliUpdateCheckAt).slice(0, 40) : null;
+    }
+    if (patch.appendCliUpdateLog && typeof patch.appendCliUpdateLog === 'object') {
+      const e = patch.appendCliUpdateLog;
+      next.cliUpdateLog = [
+        ...(cur.cliUpdateLog || []),
+        {
+          at: String(e.at || nowIso()).slice(0, 40),
+          provider: String(e.provider || '').slice(0, 32),
+          ok: Boolean(e.ok),
+          changed: Boolean(e.changed),
+          before_version: e.before_version ? String(e.before_version).slice(0, 80) : null,
+          after_version: e.after_version ? String(e.after_version).slice(0, 80) : null,
+          summary: String(e.summary || '').slice(0, 240),
+        },
+      ].slice(-15);
+    }
+
+    this.db
+      .prepare("INSERT INTO hub_meta (key, value) VALUES ('hub_settings_v1', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(JSON.stringify(next));
+    return next;
+  }
+
+  getDbStats() {
+    const count = (sql) => Number(this.db.prepare(sql).get()?.c || 0);
+    let sizeBytes = 0;
+    try {
+      sizeBytes = fs.statSync(this.dbPath).size;
+    } catch {
+      /* ignore */
+    }
+    return {
+      messages: count('SELECT COUNT(*) AS c FROM messages WHERE deleted_at IS NULL'),
+      channels: count('SELECT COUNT(*) AS c FROM channels WHERE archived = 0'),
+      workspaces: count('SELECT COUNT(*) AS c FROM workspaces WHERE archived = 0'),
+      agents: count('SELECT COUNT(*) AS c FROM agents'),
+      active_claims: count("SELECT COUNT(*) AS c FROM claims WHERE status = 'active'"),
+      findings: count('SELECT COUNT(*) AS c FROM findings'),
+      fts: Boolean(this.ftsAvailable),
+      db_bytes: sizeBytes,
+    };
+  }
+
+  createOnlineBackup(backupsRootDir) {
+    const stamp = nowIso().replace(/[:.]/g, '-');
+    const backupDir = path.join(backupsRootDir, `manual-${stamp}-${crypto.randomBytes(2).toString('hex')}`);
+    fs.mkdirSync(backupDir, { recursive: true });
+    const outDbPath = path.join(backupDir, 'hub.sqlite');
+    this.db.prepare('VACUUM INTO ?').run(outDbPath);
+
+    const probe = new DatabaseSync(outDbPath, { readOnly: true });
+    let integrity = 'unknown';
+    try {
+      integrity = probe.prepare('PRAGMA integrity_check').get()?.integrity_check || 'unknown';
+    } finally {
+      probe.close();
+    }
+    if (integrity !== 'ok') {
+      throw statusError(500, `Backup integrity check failed: ${integrity}`);
+    }
+    const buf = fs.readFileSync(outDbPath);
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    return {
+      ok: true,
+      name: path.basename(backupDir),
+      backup_dir: backupDir,
+      db_path: outDbPath,
+      sha256,
+      bytes: buf.length,
+      integrity,
+      counts: this.getDbStats(),
+      created_at: nowIso(),
+    };
+  }
+
+  listBackups(backupsRootDir, limit = 12) {
+    if (!backupsRootDir || !fs.existsSync(backupsRootDir)) return [];
+    const entries = [];
+    for (const dirent of fs.readdirSync(backupsRootDir, { withFileTypes: true })) {
+      if (!dirent.isDirectory()) continue;
+      const dbFile = path.join(backupsRootDir, dirent.name, 'hub.sqlite');
+      if (!fs.existsSync(dbFile)) continue;
+      try {
+        const st = fs.statSync(dbFile);
+        entries.push({
+          name: dirent.name,
+          bytes: st.size,
+          created_at: st.mtime.toISOString(),
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    return entries.sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, limit);
   }
 
   // ---------------- Export ----------------

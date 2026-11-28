@@ -100,7 +100,7 @@ test('screenshots stay private, survive restarts, and are exported before deleti
     const submit = (image) => fetch(`${url}/api/messages`, { method: 'POST', headers, body: JSON.stringify({ channel: 'sketches', screenshot: image }) });
     assert.equal((await submit('YWJj')).status, 400);
     const saved = [];
-    const imageUrl = (seq) => `${url}/api/messages/${seq}/screenshot`;
+    const imageUrl = (seq, index = 0) => `${url}/api/messages/${seq}/screenshot?index=${index}`;
     for (const fixture of fixtures) {
       const truncated = Buffer.from(fixture.base64, 'base64').subarray(0, -1).toString('base64');
       assert.equal((await submit(truncated)).status, 400);
@@ -113,11 +113,35 @@ test('screenshots stay private, survive restarts, and are exported before deleti
       assert.equal((await fetch(imageUrl(message.seq))).status, 401);
       saved.push({ seq: message.seq, ...fixture });
     }
+    const submitGroup = (screenshots, extra = {}) => fetch(`${url}/api/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ channel: 'sketches', screenshots, ...extra }),
+    });
+    const images = fixtures.map(({ base64 }) => base64);
+    assert.equal((await submitGroup([...images, 'not-an-image'])).status, 400);
+    assert.equal((await submitGroup(Array(9).fill(images[0]))).status, 413);
+    assert.equal((await submitGroup([])).status, 400);
+    const response = await submitGroup(images, { reply_to: saved[0].seq });
+    assert.equal(response.status, 201);
+    const { message: group } = await response.json();
+    assert.equal(group.seq, saved.at(-1).seq + 1);
+    assert.equal(group.reply_to, saved[0].seq);
+    assert.equal(group.meta.screenshot_count, 3);
+    assert.equal(group.body, '3 screenshots');
+    fixtures.forEach((fixture, index) => {
+      assert.ok(!JSON.stringify(group).includes(fixture.base64));
+      saved.push({ seq: group.seq, ...(index ? { index } : {}), ...fixture });
+    });
+    assert.equal((await fetch(imageUrl(group.seq, 1))).status, 401);
+    assert.equal((await fetch(imageUrl(group.seq, 1) + '&workspace_id=another', { headers })).status, 404);
+    assert.equal((await fetch(imageUrl(group.seq, 3), { headers })).status, 404);
+    const deleted = (await (await submitGroup(images)).json()).message;
+    assert.equal((await fetch(`${url}/api/messages/${deleted.seq}`, { method: 'DELETE', headers })).status, 200);
+    assert.equal((await fetch(imageUrl(deleted.seq, 1), { headers })).status, 404);
     await hub.close();
     hub = createHubServer(options);
     ({ url } = await hub.listen());
-    for (const { seq, mime, base64 } of saved) {
-      const image = await fetch(imageUrl(seq), { headers });
+    for (const { seq, index, mime, base64 } of saved) {
+      const image = await fetch(imageUrl(seq, index), { headers });
       assert.equal(image.headers.get('content-type'), mime);
       assert.deepEqual(Buffer.from(await image.arrayBuffer()), Buffer.from(base64, 'base64'));
     }
@@ -127,7 +151,7 @@ test('screenshots stay private, survive restarts, and are exported before deleti
     assert.equal(deletion.status, 200);
     const { export_path } = await deletion.json();
     assert.deepEqual(JSON.parse(fs.readFileSync(export_path, 'utf8')).screenshots, saved);
-    for (const { seq } of saved) assert.equal((await fetch(imageUrl(seq), { headers })).status, 404);
+    for (const { seq, index } of saved) assert.equal((await fetch(imageUrl(seq, index), { headers })).status, 404);
   } finally {
     await hub.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -1191,6 +1215,121 @@ test('Phase 8: Multi-session project workspaces strictly isolate channels, FTS5 
     // Default session stays 100% intact after deleting Svarog
     const defAfter = await (await fetch(`${url}/api/messages?workspace_id=default&mark_read=false`, { headers: ownerHeaders })).json();
     assert.equal(defAfter.messages.length, 1);
+  } finally {
+    await hub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
+test('Phase 9: Owner-only /api/settings persistence, online VACUUM INTO /api/backups, and provider live-model/update auth boundaries', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-settings-'));
+  const token = 'ahub_settings_test_token_0123456789abcdef012345678';
+  let hub = createHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir,
+    token,
+    hubName: 'Initial Hub',
+    defaultHuman: 'kurt',
+    seed: false,
+    bridgeEnabled: false,
+    runnersEnabled: true,
+  });
+
+  try {
+    const { url } = await hub.listen();
+    const bearerHeaders = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+    // 1. Settings & Backups are strictly owner-only (401 unauth, 403 API bearer)
+    assert.equal((await fetch(`${url}/api/settings`)).status, 401);
+    assert.equal((await fetch(`${url}/api/settings`, { headers: bearerHeaders })).status, 403);
+    assert.equal((await fetch(`${url}/api/backups`, { method: 'POST', headers: bearerHeaders, body: '{}' })).status, 403);
+    assert.equal((await fetch(`${url}/api/runner/providers/codex/update`, { method: 'POST', headers: bearerHeaders, body: '{}' })).status, 403);
+
+    const loginRes = await fetch(`${url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    assert.equal(loginRes.status, 200);
+    const ownerCookie = loginRes.headers.get('set-cookie').split(';')[0];
+    const ownerHeaders = { Cookie: ownerCookie, 'Content-Type': 'application/json' };
+
+    // 2. Owner reads & patches settings; updates apply live without restart
+    const get0 = await (await fetch(`${url}/api/settings`, { headers: ownerHeaders })).json();
+    assert.equal(get0.effective.hubName, 'Initial Hub');
+    assert.equal(get0.settings.autoUpdateClis, false);
+
+    const patchRes = await fetch(`${url}/api/settings`, {
+      method: 'PATCH',
+      headers: ownerHeaders,
+      body: JSON.stringify({
+        hubName: 'Kurt Command Center',
+        defaultApprovalMode: 'auto-edits',
+        maxHops: 7,
+        autoUpdateClis: true,
+        autoUpdateIntervalHours: 12,
+        autoUpdateProviders: ['claude', 'codex', 'antigravity'],
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = await patchRes.json();
+    assert.equal(patched.effective.hubName, 'Kurt Command Center');
+    assert.equal(patched.effective.maxHops, 7);
+    assert.equal(patched.settings.autoUpdateClis, true);
+    assert.equal(patched.settings.autoUpdateIntervalHours, 12);
+
+    const pubCfg = await (await fetch(`${url}/api/config/public`, { headers: ownerHeaders })).json();
+    assert.equal(pubCfg.hubName, 'Kurt Command Center');
+    assert.equal(pubCfg.defaultApprovalMode, 'auto-edits');
+    assert.equal(pubCfg.autoUpdateClis, true);
+
+    // 3. Create verified online SQLite backup via POST /api/backups (no secret.token copied)
+    const bkRes = await fetch(`${url}/api/backups`, { method: 'POST', headers: ownerHeaders, body: '{}' });
+    assert.equal(bkRes.status, 201);
+    const bkData = await bkRes.json();
+    assert.equal(bkData.backup.ok, true);
+    assert.equal(bkData.backup.integrity, 'ok');
+    assert.match(bkData.backup.sha256, /^[a-f0-9]{64}$/);
+    assert.equal(fs.existsSync(path.join(bkData.backup.backup_dir, 'hub.sqlite')), true);
+    assert.equal(fs.existsSync(path.join(bkData.backup.backup_dir, 'secret.token')), false, 'backup must never copy secret.token');
+    assert.ok(bkData.backups.some((b) => b.name === bkData.backup.name));
+
+    // 4. Reject invalid settings cleanly
+    assert.equal(
+      (await fetch(`${url}/api/settings`, { method: 'PATCH', headers: ownerHeaders, body: JSON.stringify({ maxHops: 99 }) })).status,
+      400,
+    );
+    assert.equal(
+      (await fetch(`${url}/api/runner/providers/omp/update`, { method: 'POST', headers: ownerHeaders, body: '{}' })).status,
+      400,
+    );
+
+    // 5. Settings survive a full server restart
+    await hub.close();
+    hub = createHubServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      token,
+      hubName: 'Initial Hub',
+      defaultHuman: 'kurt',
+      seed: false,
+      bridgeEnabled: false,
+      runnersEnabled: true,
+    });
+    const { url: url2 } = await hub.listen();
+    const pubAfter = await (await fetch(`${url2}/api/config/public`, { headers: { Authorization: `Bearer ${token}` } })).json();
+    assert.equal(pubAfter.hubName, 'Kurt Command Center');
+    assert.equal(pubAfter.autoUpdateClis, true);
+    const login2 = await fetch(`${url2}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    const cookie2 = login2.headers.get('set-cookie').split(';')[0];
+    const settingsAfter = await (await fetch(`${url2}/api/settings`, { headers: { Cookie: cookie2 } })).json();
+    assert.equal(settingsAfter.effective.maxHops, 7);
   } finally {
     await hub.close();
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });

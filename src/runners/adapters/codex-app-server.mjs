@@ -153,12 +153,19 @@ export class CodexAppServerSession extends EventEmitter {
       await this.#ensureThread();
       const approvalPolicy = codexApprovalPolicy(this.config.approvalMode);
       const sandboxPolicy = codexSandboxPolicy(this.config.approvalMode, this.cwd, this.config.addDirs, this.readOnlyDirs);
+      const serviceTier =
+        this.config.speed === 'fast'
+          ? 'priority'
+          : this.config.speed === 'ultrafast'
+            ? 'ultrafast'
+            : null;
       const turnRes = await this.#request('turn/start', {
         threadId: this.sessionId,
         input: [{ type: 'text', text }],
         cwd: this.cwd,
         model: this.config.model || null,
         effort: this.config.effort || null,
+        ...(serviceTier ? { serviceTier } : {}),
         approvalPolicy,
         sandboxPolicy,
       });

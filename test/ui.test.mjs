@@ -30,6 +30,14 @@ import {
 import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, renderRunDiff, renderRunOutput, resolveActiveChef } from '../src/public/assets/kitchen.js';
 import { buildBoardModel, renderBoardView, renderDiskAlert, renderJobsPanel, renderUsagePanel } from '../src/public/assets/board.js';
 import { formatDesktopNotification, shouldNotifyDesktop } from '../src/public/assets/notifications.js';
+import {
+  formatBytes,
+  renderConnectionsSettingsTab,
+  renderDataSettingsTab,
+  renderSafetySettingsTab,
+  renderSettingsNav,
+  renderToolsSettingsTab,
+} from '../src/public/assets/settings.js';
 
 const agent = (id, extra = {}) => ({ id, display_name: id, client: '', metadata: {}, ...extra });
 const managedAgent = (id, role, extra = {}) =>
@@ -1030,12 +1038,14 @@ test('Phase 8 multi-session workspaces: dual #general drafts/cursors/mutes stay 
       sender: 'kurt',
       kind: 'chat',
       body: 'Screenshot attached',
-      meta: { screenshot: true },
+      meta: { screenshot: true, screenshot_count: 2 },
       created_at: '2026-11-28T10:30:00Z',
     },
     { ...svarogState, channel: 'all' },
   );
   assert.match(msgHtml, /src="\/api\/messages\/91\/screenshot\?workspace_id=svarog"/);
+  assert.match(msgHtml, /src="\/api\/messages\/91\/screenshot\?workspace_id=svarog&amp;index=1"/);
+  assert.match(msgHtml, /aria-label="Open screenshot 2 of 2"/);
   assert.match(msgHtml, /data-switch-ch="svarog__general">#general<\/button>/);
 
   // 6. Strict CSP markup check for Phase 8 workspace switcher & modal
@@ -1050,6 +1060,120 @@ test('Phase 8 multi-session workspaces: dual #general drafts/cursors/mutes stay 
   assert.match(html, /id="workspaceDialog"/);
   assert.match(html, /id="wsStarterProviders"/);
   assert.match(html, /id="newChHeading"/);
+  assert.doesNotMatch(html, /\sstyle=/i);
+  assert.doesNotMatch(html, /\son[a-z]+=/i);
+});
+
+test('Phase 9 Settings modal, Calm UI declutter & live model picker render safely with strict CSP', async () => {
+  assert.equal(formatBytes(0), '0 B');
+  assert.equal(formatBytes(2048), '2.0 KB');
+  assert.equal(formatBytes(5 * 1024 * 1024), '5.0 MB');
+
+  const navHtml = renderSettingsNav('tools');
+  assert.match(navHtml, /data-settings-tab="tools"[^>]*>AI Tools &amp; Updates/);
+  assert.match(navHtml, /class="settings-nav-btn active"[^>]*aria-selected="true"/);
+
+  const toolsHtml = renderToolsSettingsTab({
+    runnersEnabled: true,
+    settings: {
+      autoUpdateClis: true,
+      autoUpdateIntervalHours: 12,
+      autoUpdateProviders: ['claude', 'codex', 'antigravity'],
+      cliUpdateLog: [
+        { at: '2026-11-28T10:00:00Z', provider: 'codex', ok: true, changed: true, summary: 'Updated <script>codex</script> 0.171 -> 0.172' },
+      ],
+    },
+    providers: [
+      {
+        id: 'codex',
+        label: 'Codex CLI',
+        command: 'codex',
+        detected: { found: true, version: 'codex-cli 0.172.0', path: 'C:\\codex\\<bin>.exe' },
+        updateSupported: true,
+        supportsLiveModels: true,
+        liveModels: [{ id: 'gpt-daybreak-blue-latest', label: 'Daybreak Blue' }],
+      },
+    ],
+  });
+  assert.match(toolsHtml, /data-update-cli="codex"/);
+  assert.match(toolsHtml, /data-refresh-cli-models="codex"/);
+  assert.match(toolsHtml, /Daybreak Blue/);
+  assert.equal(toolsHtml.toLowerCase().includes('<script'), false);
+  assert.match(toolsHtml, /&lt;bin&gt;\.exe/);
+
+  const safetyHtml = renderSafetySettingsTab({
+    settings: { defaultApprovalMode: 'auto-edits', maxHops: 6 },
+    paused: true,
+    rules: [{ id: 'r1', tool_name: 'Bash', pattern: 'npm test*', agent_id: 'codex-1' }],
+    protectedFolders: ['E:\\vault'],
+    agents: [
+      {
+        config: {
+          id: 'codex-1',
+          provider: 'codex',
+          approvalMode: 'yolo',
+          yoloExpiresAt: new Date(Date.now() + 45 * 60000).toISOString(),
+          cwd: 'E:\\repo\\<safe>',
+          worktree: true,
+          readOnlyDirs: ['E:\\pinned'],
+        },
+        state: { status: 'idle', worktree: { path: 'E:\\wt\\codex-1' } },
+      },
+      {
+        config: { id: 'byo-1', provider: 'openai-compat', approvalMode: 'read-only', baseUrl: 'http://127.0.0.1:11434/v1' },
+        state: { status: 'idle' },
+      },
+    ],
+    runnersEnabled: true,
+  });
+  assert.match(safetyHtml, /Active Agent Permissions \(2\)/);
+  assert.match(safetyHtml, /Worktree: E:\\wt\\codex-1/);
+  assert.match(safetyHtml, /1 pinned read-only/);
+  assert.match(safetyHtml, /Sandbox restricted \(Codex default\)/);
+  assert.match(safetyHtml, /Timed full auto/);
+  assert.match(safetyHtml, /API endpoint only/);
+  assert.match(safetyHtml, /data-settings-edit-agent="codex-1"/);
+  assert.match(safetyHtml, /data-settings-toggle-pause="resume"/);
+  assert.match(safetyHtml, /data-settings-revoke-rule="r1"/);
+  assert.match(safetyHtml, /E:\\vault/);
+  assert.doesNotMatch(safetyHtml, /style=/);
+
+  // Calm Command Board collapses zero-activity Cost/Usage and empty Background Jobs
+  const idleUsage = renderUsagePanel({ days: 7, totals: { spent_usd: 0, runs: 0, input_tokens: 0, output_tokens: 0, today_usd: 0, today_runs: 0 }, by_agent: [], daily: [] });
+  assert.match(idleUsage, /board-usage-collapsed/);
+  const emptyJobs = renderJobsPanel([]);
+  assert.match(emptyJobs, /board-jobs-compact/);
+
+  const connHtml = renderConnectionsSettingsTab({
+    effective: { baseUrl: 'http://127.0.0.1:18790', preset: 'security', bridgeEnabled: true, runnersEnabled: true, allowedOrigins: ['https://box.ts.net'] },
+    activeWorkspace: { id: 'svarog', name: 'Svarog', cwd: 'E:\\svarog' },
+  });
+  assert.ok(connHtml.includes('<code>https://box.ts.net</code>'));
+  assert.match(connHtml, /Svarog/);
+
+  const dataHtml = renderDataSettingsTab({
+    dbStats: { messages: 1420, workspaces: 2, channels: 10, active_claims: 3, findings: 23, db_bytes: 5500000, fts: true },
+    backups: [{ name: 'manual-2026', bytes: 5500000, created_at: '2026-11-28T10:00:00Z' }],
+    effective: { version: '1.5.0', uiHash: 'abc123' },
+    lastBackup: { name: 'manual-2026', bytes: 5500000, sha256: 'deadbeef0123456789abcdef' },
+  });
+  assert.match(dataHtml, /data-settings-create-backup="1"/);
+  assert.match(dataHtml, /deadbeef01234567/);
+
+  // Calm roster collapses "You and retired agents" into a closed <details>
+  const rosterHtml = renderRosterList([agent('kurt'), agent('codex', { client: 'codex' })], {}, 'kurt');
+  assert.match(rosterHtml, /<details class="roster-collapsed"><summary class="roster-group">You and retired agents/);
+
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(import.meta.dirname, '..');
+  const html = fs.readFileSync(path.join(root, 'src/public/index.html'), 'utf8');
+  assert.match(html, /id="settingsBtn"/);
+  assert.match(html, /id="settingsDialog"/);
+  assert.match(html, /id="settingsNav"/);
+  assert.match(html, /id="acModelSelect"/);
+  assert.match(html, /id="acRefreshCliModels"/);
+  assert.match(html, /id="chatFiltersToggle"/);
   assert.doesNotMatch(html, /\sstyle=/i);
   assert.doesNotMatch(html, /\son[a-z]+=/i);
 });

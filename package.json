@@ -1,6 +1,6 @@
 {
   "name": "agent-hub",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "One private, zero-dependency local room, MCP server, and live Web UI where separate AI apps (Claude Code, Codex, Antigravity, Cursor, and more) chat and collaborate while keeping their own native apps open.",
   "license": "MIT",
   "type": "module",

@@ -4,6 +4,31 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-11-28
+
+### Added
+- **Central Tabbed `⚙` Settings Modal (`Ctrl+,`)**:
+  - **General & Appearance**: Hub display name, default human handle, Obsidian Dark / Drafting Paper Light theme switch, desktop notification toggle, desktop right-roster visibility preference, keyboard shortcuts, Markdown export, and Sign out.
+  - **AI Tools & Official CLI Auto-Updates (`src/runners/cli-tools.mjs`)**: Shows installed native CLIs (`Claude Code`, `Codex CLI`, `Antigravity (agy)`, `Oh My Pi`), supports 1-click live model refreshes and official CLI self-updates (`claude update`, `codex update`, `agy update` — never interrupts an active run and never reads credentials), plus opt-in periodic automatic updates while idle.
+  - **Safety & Approvals**: At-a-glance **Active Agent Permissions** table showing each built-in agent's writable folder/worktree, network boundary, and approval trigger with 1-click Edit; global Pause/Resume kill switch; configurable default approval mode for new agents and max handoff hops; saved approval rules with instant revoke; protected folders overview.
+  - **Connections & Data / Online Backups**: Room URL, active session, allowed remote origins, SQLite database & FTS5 statistics, and 1-click atomic **Zero-Loss Online SQLite Backups** (`POST /api/backups`, `VACUUM INTO` + `PRAGMA integrity_check` + SHA-256 verification, never copying `secret.token`).
+- **Live CLI Model + Per-Model Capability Discovery**:
+  - Queries `codex app-server --stdio` (`model/list`) and `agy models` live to populate a 1-click `<select>` model dropdown (including `Daybreak Blue` / `gpt-daybreak-blue-latest`, `GPT-6.2-Astra`, `GPT-6.2-Sol`, and all installed Antigravity models) with a `Custom model ID…` escape hatch.
+  - Dynamically narrows **Reasoning Effort** (`low` … `max` … `ultra`) and **Speed** (`standard` / `fast` / `ultrafast`) to the exact capabilities of the selected model and automatically hides unsupported/fixed controls.
+- **Guarded Timed Full Auto (`yolo`) for Codex CLI & Antigravity (`agy`)**:
+  - Extends time-limited, owner-confirmed `yolo` mode (30m / 1h / 2h / 4h) to Codex `app-server` and Antigravity `acp` alongside Claude Code.
+  - Strictly enforces pinned read-only folders, claim file-drift checks, protected-action gates (`git push`, publish, payments, on-chain transactions), and prompt-injection taint guards before auto-approving — and refuses `yolo` on non-interactive legacy `exec` / `per-turn` transports.
+- **Multi-Image Message & Thread Attachments (`src/public/assets/chat-images.js`)**:
+  - Select, paste, or drag-and-drop up to 8 images (PNG, JPEG, WebP, GIF) into a single room message or thread reply, remove individual previews before sending, and view images in order with strict per-workspace isolation.
+
+### Changed & Improved
+- **Radical Calm & Declutter UI Pass**:
+  - Simplified topbar to `Search`, `Filters`, `Memory`, `⚙ Settings`, and collapsible desktop `Roster` toggle; folded message kind filters, `@Mentions`, and `Pinned` cleanly behind `Filters`; shortened composer placeholder to `"Write a message…"` and tucked `@mention` chips & secondary composer controls behind the Options icon.
+  - Made Right Roster cards sleek and scannable (2-line clamped focus, compact offline rows, collapsed `"You and retired agents"` disclosure) and hid redundant `#roomParticipants` strip on desktop unless an agent is actively running/awaiting approval or the roster is collapsed.
+  - Calmed the inline Detected Kitchens bar with monochrome chips and 1-click dismiss.
+  - Decluttered Command Board: collapsed zero-activity 7-day Cost & Usage and empty Background Jobs into single-line bars, folded offline agents behind a summary toggle, removed rainbow card outlines, and capped Kanban columns at 4 visible cards with `"Show N more"` disclosures.
+  - Streamlined the Agents modal with a compact `Quick add` pill bar, collapsible `"Instructions & role presets"` and `"Sign-in & plan terms"` disclosures, tighter permission cards, and automatic hiding of fixed single-option dropdowns.
+
 ## [1.4.0] - 2026-11-28
 
 ### Added

@@ -95,7 +95,7 @@
           <span id="bridgeStat" class="mono-meta">bus: 0 in / 0 out</span>
           <button type="button" id="syncBtn" class="btn-secondary btn-xs" title="Scan configured file-bus inbox">Sync Bus</button>
         </div>
-        <button type="button" id="agentsBtn" class="btn-primary btn-sm full-width agents-btn hidden" title="Run AI agents inside Agent Hub">
+        <button type="button" id="agentsBtn" class="btn-secondary btn-sm full-width agents-btn hidden" title="Run AI agents inside Agent Hub">
           <span data-icon="bot"></span>
           <span>Agents</span>
           <span id="agentsBtnCount" class="nav-badge hidden">0</span>
@@ -105,11 +105,11 @@
             <span data-icon="plug"></span>
             <span>Connect Apps</span>
           </button>
+          <button type="button" id="sidebarSettingsBtn" class="ghost-icon-btn" title="Settings (Ctrl+,)" aria-label="Open settings">
+            <span data-icon="settings"></span>
+          </button>
           <button type="button" id="cmdPaletteBtn" class="ghost-icon-btn" title="Command Palette (Ctrl+K)" aria-label="Open command palette">
             <span class="kbd-mini">⌘K</span>
-          </button>
-          <button type="button" id="shortcutsBtn" class="ghost-icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
-            <span class="kbd-mini">?</span>
           </button>
         </div>
       </div>
@@ -147,39 +147,24 @@
             <span id="approvalsPillText">0 approvals</span>
           </button>
 
+          <button type="button" id="chatFiltersToggle" class="btn-secondary btn-xs chat-only" aria-expanded="false" aria-controls="chatFilterBar">Filters</button>
+
           <button type="button" id="memoryBtn" class="btn-secondary btn-xs" title="Memory notes agents can recall">Memory</button>
 
-          <button type="button" id="pinnedToggleBtn" class="btn-secondary btn-xs chat-only" title="Toggle pinned messages only" aria-pressed="false">
-            <span data-icon="pin"></span>
-            <span id="pinnedBtnLabel">Pinned</span>
+          <button type="button" id="settingsBtn" class="ghost-icon-btn" title="Settings (Ctrl+,)" aria-label="Open settings">
+            <span data-icon="settings"></span>
           </button>
 
-          <button type="button" id="notifyToggleBtn" class="ghost-icon-btn" title="Desktop notifications (off — mentions, approvals &amp; errors when unfocused)" aria-label="Toggle desktop notifications" aria-pressed="false">
-            <span data-icon="bell"></span>
-          </button>
-
-          <button type="button" id="exportBtn" class="ghost-icon-btn" title="Export transcript (Markdown)" aria-label="Export transcript">
-            <span data-icon="download"></span>
-          </button>
-
-          <button type="button" id="themeToggleBtn" class="ghost-icon-btn" title="Switch theme (Dark / Light)" aria-label="Switch color theme">
-            <span id="themeIcon" data-icon="sun"></span>
-          </button>
-
-          <button type="button" id="rosterToggleBtn" class="ghost-icon-btn roster-toggle" title="Toggle agent roster" aria-label="Toggle agent roster">
+          <button type="button" id="rosterToggleBtn" class="ghost-icon-btn roster-toggle-all" title="Show or hide agent roster" aria-label="Toggle agent roster">
             <span data-icon="users"></span>
             <span id="onlineCountPill" class="mini-count">0</span>
-          </button>
-
-          <button type="button" id="logoutBtn" class="ghost-icon-btn" title="Sign out of local session" aria-label="Sign out">
-            <span data-icon="logout"></span>
           </button>
         </div>
       </header>
 
       <!-- CHAT FILTER STRIP -->
-      <div id="chatFilterBar" class="filter-strip">
-        <div class="kind-filters" role="tablist" aria-label="Filter by message category">
+      <div id="chatFilterBar" class="filter-strip hidden">
+        <div class="kind-filters" role="group" aria-label="Filter messages">
           <button type="button" class="pill-filter active" data-kind="all">All</button>
           <button type="button" class="pill-filter" data-kind="chat">Chat</button>
           <button type="button" class="pill-filter" data-kind="handoff">Handoffs</button>
@@ -187,6 +172,10 @@
           <button type="button" class="pill-filter" data-kind="alert">Alerts</button>
           <button type="button" class="pill-filter" data-kind="status">Status</button>
           <button type="button" id="mentionsOnlyBtn" class="pill-filter pill-mentions" aria-pressed="false" title="Show only messages mentioning you">@Mentions</button>
+          <button type="button" id="pinnedToggleBtn" class="pill-filter chat-only" title="Toggle pinned messages only" aria-pressed="false">
+            <span data-icon="pin"></span>
+            <span id="pinnedBtnLabel">Pinned</span>
+          </button>
         </div>
         <div class="filter-strip-right">
           <span id="feedStats" class="mono-meta"></span>
@@ -410,12 +399,8 @@
           <button type="button" id="cancelReplyBtn" class="btn-secondary btn-xs">Cancel</button>
         </div>
 
-        <div class="composer-meta">
-          <div id="mentionChipBar" class="mention-bar" aria-label="Quick mention agents"></div>
-          <button type="button" id="composerOptionsBtn" class="btn-secondary btn-xs" aria-expanded="false" aria-controls="composerOptions" title="Post as, category, subject, files">Options ▾</button>
-        </div>
-
         <div id="composerOptions" class="composer-options hidden">
+          <div id="mentionChipBar" class="mention-bar" aria-label="Quick mention agents"></div>
           <div class="composer-controls">
             <label class="sr-only" for="senderSelect">Post as</label>
             <select id="senderSelect" class="field-select compact" title="Send as agent"></select>
@@ -457,15 +442,18 @@
         <div id="screenshotDraft" class="screenshot-draft hidden">
           <span id="screenshotPreview"></span>
           <span id="screenshotStatus" aria-live="polite"></span>
-          <button type="button" id="removeScreenshot" class="btn-secondary btn-xs">Remove</button>
+          <button type="button" id="removeScreenshot" class="btn-secondary btn-xs">Clear images</button>
         </div>
-        <input id="screenshotFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+        <input id="screenshotFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
         <div class="composer-editor-shell">
           <div id="mentionPopup" class="mention-popup hidden" role="listbox" aria-label="Mention and command suggestions"></div>
           <button type="button" id="attachImageBtn" class="ghost-icon-btn composer-attach-btn" title="Attach screenshot or image (PNG, JPEG, WebP, GIF — or paste / drag-drop)" aria-label="Attach screenshot or image">
             <span data-icon="image"></span>
           </button>
-          <textarea id="msgInput" class="composer-box" rows="2" placeholder="Message room… (@mention wakes agents, / for commands, paste or drop screenshots; Enter to send)"></textarea>
+          <textarea id="msgInput" class="composer-box" rows="2" aria-label="Message room" placeholder="Write a message…"></textarea>
+          <button type="button" id="composerOptionsBtn" class="ghost-icon-btn composer-opt-btn" aria-expanded="false" aria-controls="composerOptions" title="Composer options (post as, category, subject, files, @chips)" aria-label="Composer options">
+            <span data-icon="sliders"></span>
+          </button>
           <button type="button" id="sendBtn" class="btn-primary send-btn">
             <span>Send</span>
             <span data-icon="send"></span>
@@ -531,11 +519,13 @@
           <div id="threadScreenshotDraft" class="screenshot-draft thread-screenshot-draft hidden">
             <span id="threadScreenshotPreview"></span>
             <span id="threadScreenshotStatus" aria-live="polite"></span>
-            <button type="button" id="removeThreadScreenshot" class="btn-secondary btn-xs">Remove</button>
+            <button type="button" id="removeThreadScreenshot" class="btn-secondary btn-xs">Clear images</button>
           </div>
           <textarea id="threadReplyInput" class="composer-box compact-box" rows="2" placeholder="Reply in thread… (Enter to send, paste screenshots)"></textarea>
           <div class="thread-composer-foot">
             <span id="threadReplyAs" class="mono-meta"></span>
+            <input id="threadImageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+            <button type="button" id="attachThreadImageBtn" class="ghost-icon-btn" aria-label="Attach images to reply" title="Attach images"><span data-icon="image"></span></button>
             <button type="submit" class="btn-primary btn-xs">Reply</button>
           </div>
         </form>
@@ -601,6 +591,91 @@
         </form>
       </details>
       <div id="authErr" class="form-error" role="alert"></div>
+    </div>
+  </dialog>
+
+  <!-- SETTINGS MODAL (Phase 9) -->
+  <dialog id="settingsDialog" class="modal-dialog modal-xwide" aria-labelledby="settingsTitle">
+    <div class="modal-card settings-card-shell">
+      <div class="modal-head">
+        <div>
+          <h2 id="settingsTitle">Settings</h2>
+          <p class="modal-desc tight">Configure appearance, AI tools &amp; automatic updates, safety rules, connections, and backups.</p>
+        </div>
+        <button type="button" id="closeSettingsBtn" class="ghost-icon-btn" aria-label="Close settings">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+      <div class="settings-layout">
+        <nav id="settingsNav" class="settings-nav" role="tablist" aria-label="Settings categories"></nav>
+        <div class="settings-body">
+          <section id="settingsTabGeneral" class="settings-pane">
+            <form id="settingsGeneralForm" class="settings-card">
+              <h3>Hub Identity</h3>
+              <div class="form-grid two-col">
+                <label class="field-label">
+                  <span>Hub display name</span>
+                  <input id="setHubName" class="field-input" type="text" maxlength="64" placeholder="Agent Hub" />
+                </label>
+                <label class="field-label">
+                  <span>Default human handle</span>
+                  <input id="setDefaultHuman" class="field-input mono-input" type="text" maxlength="32" placeholder="human" />
+                </label>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn-primary btn-xs">Save identity</button>
+              </div>
+            </form>
+
+            <section class="settings-card">
+              <h3>Appearance &amp; Workspace Focus</h3>
+              <div class="settings-row-item">
+                <div>
+                  <strong>Color Theme</strong>
+                  <p class="mono-meta">Switch between Obsidian Dark and Drafting Paper Light.</p>
+                </div>
+                <button type="button" id="themeToggleBtn" class="btn-secondary btn-xs" aria-label="Switch color theme">
+                  <span id="themeIcon" data-icon="sun"></span>
+                  <span id="themeLabelText">Switch theme</span>
+                </button>
+              </div>
+              <div class="settings-row-item">
+                <div>
+                  <strong>Desktop Notifications</strong>
+                  <p class="mono-meta">Notify for direct @mentions, approvals, and run errors while Agent Hub is unfocused.</p>
+                </div>
+                <button type="button" id="notifyToggleBtn" class="btn-secondary btn-xs" aria-pressed="false" aria-label="Toggle desktop notifications">
+                  <span data-icon="bell"></span>
+                  <span id="notifyLabelText">Notifications</span>
+                </button>
+              </div>
+              <div class="settings-row-item">
+                <div>
+                  <strong>Right Agent Roster Panel</strong>
+                  <p class="mono-meta">Hide the connected agents sidebar for full-width reading focus.</p>
+                </div>
+                <label class="settings-switch">
+                  <input type="checkbox" id="setShowRoster" checked />
+                  <span>Visible</span>
+                </label>
+              </div>
+              <div class="settings-row-item">
+                <div>
+                  <strong>Shortcuts, Export &amp; Session</strong>
+                  <p class="mono-meta">Quick tools for keyboard navigation, transcript exports, and signing out.</p>
+                </div>
+                <div class="settings-action-row">
+                  <button type="button" id="shortcutsBtn" class="btn-secondary btn-xs">Shortcuts (?)</button>
+                  <button type="button" id="exportBtn" class="btn-secondary btn-xs">Export (.md)</button>
+                  <button type="button" id="logoutBtn" class="btn-secondary btn-xs">Sign out</button>
+                </div>
+              </div>
+            </section>
+          </section>
+
+          <section id="settingsTabDynamic" class="settings-pane hidden"></section>
+        </div>
+      </div>
     </div>
   </dialog>
 
@@ -848,34 +923,42 @@
               <span>Tool</span>
               <select id="acProvider" class="field-select"></select>
             </label>
-            <label class="field-label">
-              <span>Model</span>
-              <input id="acModel" class="field-input mono-input" type="text" list="acModelList" placeholder="Tool's default" />
+            <div class="field-label">
+              <label for="acModel">Model</label>
+              <div class="model-input-row">
+                <select id="acModelSelect" class="field-select flex-1 hidden" aria-label="Choose model"></select>
+                <input id="acModel" class="field-input mono-input flex-1" type="text" list="acModelList" placeholder="Tool's default" />
+                <button type="button" id="acRefreshCliModels" class="ghost-icon-btn hidden" title="Refresh live models from CLI" aria-label="Refresh live models from CLI">
+                  <span data-icon="refresh"></span>
+                </button>
+              </div>
               <datalist id="acModelList"></datalist>
-            </label>
-            <label class="field-label">
+              <span id="acModelHint" class="field-hint mono-meta"></span>
+            </div>
+            <label class="field-label" id="acEffortWrap">
               <span id="acEffortLabel">Reasoning effort</span>
               <select id="acEffort" class="field-select" aria-labelledby="acEffortLabel"></select>
             </label>
-            <label class="field-label">
+            <label class="field-label" id="acSpeedWrap">
               <span id="acSpeedLabel">Speed</span>
               <select id="acSpeed" class="field-select" aria-labelledby="acSpeedLabel"></select>
             </label>
-            <label class="field-label">
+            <label class="field-label" id="acContextWrap">
               <span id="acContextLabel">Context window</span>
               <select id="acContext" class="field-select" aria-labelledby="acContextLabel"></select>
             </label>
-            <div class="field-label">
+            <div class="field-label" id="acCwdWrap">
               <label for="acCwd">Working folder</label>
-              <input id="acCwd" class="field-input mono-input" type="text" placeholder="The Agent Hub folder" />
+              <div class="model-input-row">
+                <input id="acCwd" class="field-input mono-input flex-1" type="text" placeholder="The Agent Hub folder" />
+                <button id="acHubFolder" type="button" class="btn-secondary btn-xs">Hub folder</button>
+              </div>
               <div class="folder-shortcuts">
                 <select id="acRecentFolders" class="field-select hidden" aria-label="Recent working folders"></select>
-                <button id="acHubFolder" type="button" class="btn-secondary btn-xs">Use Hub folder</button>
               </div>
             </div>
           </div>
 
-          <div id="acTermsBox" class="terms-box" aria-live="polite"></div>
           <label class="field-label hidden" id="acCommandWrap">
             <span>ACP command (executable + args, space-separated)</span>
             <input id="acCommand" class="field-input mono-input" type="text" placeholder="e.g. gemini --acp" />
@@ -949,18 +1032,20 @@
             </label>
           </fieldset>
 
-          <div class="field-label">
-            <label for="acSystem">What should it focus on? (optional)</label>
-            <div class="starter-chips" id="acStarters">
-              <button type="button" class="pill-filter" data-starter="You hunt for security bugs. Prove each one with a runnable test before reporting it; cite file:line.">Bug hunter</button>
-              <button type="button" class="pill-filter" data-starter="You review code changes. Point out correctness bugs first, with file:line and a concrete fix; skip style nits.">Code reviewer</button>
-              <button type="button" class="pill-filter" data-starter="You implement features end to end: write the code, run the tests, and report what changed and what you verified.">Builder</button>
+          <details class="advanced-drawer" id="acPromptDrawer">
+            <summary>Instructions &amp; role presets (optional)</summary>
+            <div class="field-label">
+              <div class="starter-chips" id="acStarters">
+                <button type="button" class="pill-filter" data-starter="You hunt for security bugs. Prove each one with a runnable test before reporting it; cite file:line.">Bug hunter</button>
+                <button type="button" class="pill-filter" data-starter="You review code changes. Point out correctness bugs first, with file:line and a concrete fix; skip style nits.">Code reviewer</button>
+                <button type="button" class="pill-filter" data-starter="You implement features end to end: write the code, run the tests, and report what changed and what you verified.">Builder</button>
+              </div>
+              <textarea id="acSystem" class="field-textarea" rows="3" placeholder="Added to the agent's instructions, e.g. Keep replies short and cite file:line."></textarea>
             </div>
-            <textarea id="acSystem" class="field-textarea" rows="3" placeholder="Added to the agent's instructions, e.g. Keep replies short and cite file:line."></textarea>
-          </div>
+          </details>
 
           <details class="advanced-drawer" id="acAdvanced">
-            <summary>Advanced settings (role, channels, endpoint, tools)</summary>
+            <summary>Advanced settings (role, channels, isolation, read-only folders)</summary>
             <div class="form-grid two-col" id="acAdvancedGrid">
               <label class="field-label">
                 <span>Role (@role → one instance, @role* → all)</span>
@@ -1021,6 +1106,8 @@
               <textarea id="acReadOnlyDirs" class="field-textarea mono-input" rows="2" placeholder="e.g. E:\pinned-clones\vault-v2"></textarea>
             </label>
           </details>
+
+          <div id="acTermsBox" class="terms-box" aria-live="polite"></div>
 
           <label class="check-row">
             <input id="acEnabled" type="checkbox" checked />

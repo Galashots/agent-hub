@@ -1,4 +1,5 @@
 import { api, copyToClipboard, setUnauthorizedHandler, showToast } from './api.js';
+import { MAX_SCREENSHOTS, MAX_SCREENSHOT_BYTES, MAX_GALLERY_BYTES } from './chat-images.js';
 import { buildBoardModel, renderBoardView } from './board.js';
 import { bindChannelMenu } from './channel-menu.js';
 import { hydrateIcons, iconSvg } from './icons.js';
@@ -9,6 +10,13 @@ import {
   sendDesktopNotification,
   toggleDesktopNotifications,
 } from './notifications.js';
+import {
+  renderConnectionsSettingsTab,
+  renderDataSettingsTab,
+  renderSafetySettingsTab,
+  renderSettingsNav,
+  renderToolsSettingsTab,
+} from './settings.js';
 import { matchSlashCommands, parseSlashCommand } from './slash.js';
 import {
   buildConnectSnippet,
@@ -129,6 +137,8 @@ function applyTheme(theme) {
   if (metaTheme) metaTheme.setAttribute('content', next === 'light' ? '#f7f6f1' : '#0d0e11');
   const iconWrap = $('themeIcon');
   if (iconWrap) iconWrap.innerHTML = iconSvg(next === 'dark' ? 'sun' : 'moon');
+  const labelEl = $('themeLabelText');
+  if (labelEl) labelEl.textContent = next === 'dark' ? 'Switch to Light' : 'Switch to Dark';
 }
 
 function initTheme() {
@@ -139,6 +149,27 @@ function initTheme() {
     applyTheme('light');
   } else {
     applyTheme('dark');
+  }
+}
+
+function setDesktopRosterVisible(visible) {
+  const show = Boolean(visible);
+  $('appShell')?.classList.toggle('roster-collapsed', !show);
+  if ($('setShowRoster')) $('setShowRoster').checked = show;
+  $('rosterToggleBtn')?.classList.toggle('active-toggle', show && window.innerWidth > 1120);
+  try {
+    localStorage.setItem('ahub_roster_collapsed', show ? '0' : '1');
+  } catch {
+    /* ignore */
+  }
+}
+
+function initDesktopRosterPref() {
+  try {
+    const collapsed = localStorage.getItem('ahub_roster_collapsed') === '1';
+    setDesktopRosterVisible(!collapsed);
+  } catch {
+    setDesktopRosterVisible(true);
   }
 }
 
@@ -285,6 +316,7 @@ async function selectWorkspace(nextWsId, { load = true } = {}) {
   if (prevChannel) persistCurrentDraft(prevChannel);
 
   const valid = state.workspaces.some((w) => w.id === targetId && !w.archived) ? targetId : 'default';
+  if (valid !== state.workspaceId) closeThread();
   state.workspaceId = saveActiveWorkspace(window.localStorage, valid);
   state.channel = defaultChannelForWorkspace(state.workspaceId);
   state.pinnedOnly = false;
@@ -460,11 +492,38 @@ function populateChannelAndProjectSelects() {
 
 // ---------------- Rendering ----------------
 
+function updateChatFilters() {
+  const toggle = $('chatFiltersToggle');
+  const bar = $('chatFilterBar');
+  const inChat = state.view === 'chat';
+  const labels = [];
+  for (const button of bar.querySelectorAll('[data-kind]')) {
+    const selected = button.dataset.kind === state.kindFilter;
+    button.classList.toggle('active', selected);
+    button.setAttribute('aria-pressed', String(selected));
+    if (selected && button.dataset.kind !== 'all') labels.push(button.textContent);
+  }
+  const mentions = $('mentionsOnlyBtn');
+  mentions.classList.toggle('active', state.mentionsOnly);
+  mentions.setAttribute('aria-pressed', String(state.mentionsOnly));
+  if (state.mentionsOnly) labels.push(mentions.textContent);
+  const pinnedBtn = $('pinnedToggleBtn');
+  if (pinnedBtn) {
+    pinnedBtn.classList.toggle('active', state.pinnedOnly);
+    pinnedBtn.setAttribute('aria-pressed', String(state.pinnedOnly));
+    if (state.pinnedOnly) labels.push('Pinned');
+  }
+  toggle.textContent = ['Filters', ...labels].join(' · ');
+  toggle.classList.toggle('active-toggle', labels.length > 0);
+  toggle.classList.toggle('hidden', !inChat);
+  bar.classList.toggle('hidden', !inChat || toggle.getAttribute('aria-expanded') !== 'true');
+}
+
 function updateHeader() {
   clearScreenshotForOtherChannel();
   const labels = state.publicConfig.labels || {};
   const isChat = state.view === 'chat';
-  $('chatFilterBar').classList.toggle('hidden', !isChat);
+  updateChatFilters();
   $('pinnedToggleBtn').classList.toggle('hidden', !isChat);
   $('postChannelSelect').classList.toggle('hidden', state.channel !== 'all');
 
@@ -911,13 +970,7 @@ function resetFeedFilters() {
   $('searchBox').value = '';
   $('clearSearchBtn').classList.add('hidden');
   $('pinnedToggleBtn').setAttribute('aria-pressed', 'false');
-  if ($('mentionsOnlyBtn')) {
-    $('mentionsOnlyBtn').setAttribute('aria-pressed', 'false');
-    $('mentionsOnlyBtn').classList.remove('active');
-  }
-  $('chatFilterBar')
-    .querySelectorAll('[data-kind]')
-    .forEach((p) => p.classList.toggle('active', p.dataset.kind === 'all'));
+  updateChatFilters();
   loadMessages();
 }
 
@@ -1072,6 +1125,17 @@ function renderKitchenBarUI() {
   if (!snap.enabled) {
     wrap.classList.add('hidden');
     return;
+  }
+  if (!snap.agents.length) {
+    try {
+      if (localStorage.getItem('ahub_kitchen_discovery_dismissed') === '1') {
+        wrap.classList.add('hidden');
+        lastKitchenBarHtml = '';
+        return;
+      }
+    } catch {
+      /* ignore */
+    }
   }
   const chef = resolveActiveChef($('msgInput').value, {
     selectedChefId: state.selectedChefId,
@@ -1443,8 +1507,11 @@ async function loadFindings() {
 }
 
 async function openThread(seq) {
+  const workspace = state.workspaceId;
   try {
     const data = await api(`/api/messages/${seq}/thread`);
+    if (workspace !== state.workspaceId) return;
+    if (state.threadData?.root?.seq !== data.root.seq) clearScreenshot('thread');
     state.threadSeq = data.root.seq;
     state.threadData = data;
     state.inspectedAgentId = null;
@@ -1700,6 +1767,30 @@ function connectSSE() {
     }
   });
 
+  es.addEventListener('settings_updated', (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      if (d?.effective) {
+        state.publicConfig = { ...state.publicConfig, ...d.effective };
+        $('hubNameEl').textContent = state.publicConfig.hubName || 'Agent Hub';
+        updateDocumentTitle();
+      }
+      if (d?.settings && state.settingsData) {
+        state.settingsData.settings = d.settings;
+        if (d.effective) state.settingsData.effective = d.effective;
+        if ($('settingsDialog')?.open) renderSettingsModal();
+      }
+    } catch {
+      /* ignore */
+    }
+  });
+
+  es.addEventListener('providers_updated', () => {
+    if ($('settingsDialog')?.open && state.settingsTab === 'tools') {
+      loadSettingsData({ refreshProviders: true }).catch(() => {});
+    }
+  });
+
   es.addEventListener('channels_updated', (ev) => {
     const d = JSON.parse(ev.data);
     if (d.channels) {
@@ -1785,6 +1876,7 @@ function connectSSE() {
 const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const screenshotDrafts = { room: null, thread: null };
 let sendingMessage = false;
+let sendingThread = false;
 
 function screenshotDom(target = 'room') {
   return target === 'thread'
@@ -1818,49 +1910,82 @@ function extractClipboardImages(clipboardData) {
   return fromItems;
 }
 
-function attachImageFile(file, target = 'room') {
-  if (!file) return;
-  if (sendingMessage || screenshotDrafts[target]) {
-    return showToast('Send or remove the current screenshot first.', 'info');
-  }
-  if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
-    return showToast('Attach a PNG, JPEG, WebP, or GIF image.', 'error');
-  }
-  if (!file.size || file.size > 8 * 1024 * 1024) {
-    return showToast('Choose a screenshot up to 8 MB.', 'error');
-  }
+function renderScreenshotDraft(target) {
+  const draft = screenshotDrafts[target];
+  if (!draft?.items.length) return clearScreenshot(target);
   const dom = screenshotDom(target);
-  const channel = target === 'thread' ? state.threadData?.root?.channel || composerChannel() : composerChannel();
-  const draft = { channel, data: null, mime: file.type };
-  screenshotDrafts[target] = draft;
   dom.wrap.classList.remove('hidden');
-  dom.status.textContent = 'Reading screenshot…';
-  const reader = new FileReader();
-  reader.onload = () => {
-    if (screenshotDrafts[target] !== draft) return;
-    draft.data = String(reader.result || '').split(',')[1] || '';
-    const preview = new Image();
-    preview.alt = 'Screenshot ready to send';
-    preview.src = reader.result;
-    dom.preview.replaceChildren(preview);
-    dom.status.textContent = target === 'thread'
-      ? `Screenshot ready for thread #${state.threadData?.root?.seq || ''}`
-      : `Screenshot ready for #${draft.channel}`;
-  };
-  reader.onerror = () => {
-    if (screenshotDrafts[target] !== draft) return;
-    clearScreenshot(target);
-    showToast('Could not read this screenshot. Try again.', 'error');
-  };
-  reader.readAsDataURL(file);
+  const previews = draft.items.map((item, index) => {
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'draft-thumbnail';
+    remove.title = `Remove image ${index + 1}`;
+    remove.setAttribute('aria-label', remove.title);
+    if (item.url) {
+      const img = new Image();
+      img.alt = '';
+      img.src = item.url;
+      remove.append(img);
+    } else {
+      remove.textContent = 'Reading…';
+    }
+    remove.addEventListener('click', () => {
+      if (screenshotDrafts[target] !== draft || (target === 'thread' ? sendingThread : sendingMessage)) return;
+      draft.items = draft.items.filter((candidate) => candidate !== item);
+      renderScreenshotDraft(target);
+    });
+    return remove;
+  });
+  dom.preview.replaceChildren(...previews);
+  const count = draft.items.length;
+  dom.status.textContent = draft.items.some((item) => !item.url)
+    ? 'Reading images…' : `${count} ${count === 1 ? 'image' : 'images'} ready`;
+}
+
+function attachImageFiles(files, target) {
+  if (!files.length || (target === 'thread' ? sendingThread : sendingMessage)) return;
+  const channel = target === 'thread' ? state.threadData?.root?.channel : composerChannel();
+  if (!channel) return;
+  if (target === 'room') clearScreenshotForOtherChannel();
+  const draft = screenshotDrafts[target] || { channel, items: [] };
+  if (files.length + draft.items.length > MAX_SCREENSHOTS) return showToast(`Attach up to ${MAX_SCREENSHOTS} images per message.`, 'info');
+  if (files.some((file) => !ALLOWED_IMAGE_TYPES.has(file.type))) return showToast('Choose PNG, JPEG, WebP, or GIF images.', 'error');
+  if (files.some((file) => !file.size || file.size > MAX_SCREENSHOT_BYTES)) return showToast('Each image must be 8 MB or smaller.', 'error');
+  const bytes = [...files, ...draft.items].reduce((total, item) => total + item.size, 0);
+  if (bytes > MAX_GALLERY_BYTES) return showToast('Choose up to 24 MB of images per message.', 'error');
+
+  screenshotDrafts[target] = draft;
+  for (const file of files) {
+    const item = { size: file.size, url: null };
+    draft.items.push(item);
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (screenshotDrafts[target] !== draft || !draft.items.includes(item)) return;
+      item.url = reader.result;
+      renderScreenshotDraft(target);
+    };
+    reader.onerror = () => {
+      if (screenshotDrafts[target] !== draft || !draft.items.includes(item)) return;
+      draft.items = draft.items.filter((candidate) => candidate !== item);
+      renderScreenshotDraft(target);
+      showToast('Could not read an image. Please attach it again.', 'error');
+    };
+    reader.readAsDataURL(file);
+  }
+  renderScreenshotDraft(target);
 }
 
 function pasteScreenshot(event, target = 'room') {
   const images = extractClipboardImages(event.clipboardData);
   if (!images.length) return;
   event.preventDefault();
-  if (images.length > 1) return showToast('Send or remove one screenshot at a time.', 'info');
-  attachImageFile(images[0], target);
+  attachImageFiles(images, target);
+}
+
+function screenshotPayload(draft) {
+  if (!draft) return {};
+  const images = draft.items.map((item) => item.url.split(',')[1]);
+  return images.length === 1 ? { screenshot: images[0] } : { screenshots: images };
 }
 
 async function executeSlashCommand(parsed) {
@@ -1950,7 +2075,7 @@ async function sendCurrentMessage() {
   if (sendingMessage || $('msgInput').disabled) return;
   clearScreenshotForOtherChannel();
   const draft = screenshotDrafts.room;
-  if (draft && !draft.data) return showToast('Reading screenshot. Send when the preview is ready.', 'info');
+  if (draft?.items.some((item) => !item.url)) return showToast('Wait for the image previews before sending.', 'info');
   const body = $('msgInput').value.trim();
   if (!body && !draft) return;
 
@@ -1999,7 +2124,7 @@ async function sendCurrentMessage() {
         reply_to: state.replyTo,
         files,
         body,
-        ...(draft ? { screenshot: draft.data } : {}),
+        ...screenshotPayload(draft),
         wake: true,
       }),
     });
@@ -2054,7 +2179,7 @@ function updateNotifyBar() {
 function setComposerOptionsOpen(open) {
   $('composerOptions').classList.toggle('hidden', !open);
   $('composerOptionsBtn').setAttribute('aria-expanded', String(open));
-  $('composerOptionsBtn').textContent = open ? 'Options ▴' : 'Options ▾';
+  $('composerOptionsBtn').classList.toggle('active-toggle', open);
   try {
     localStorage.setItem('ahub_composer_options', open ? '1' : '0');
   } catch {
@@ -2256,10 +2381,7 @@ function buildPaletteItems(query) {
       hint: '@me',
       run: () => {
         state.mentionsOnly = !state.mentionsOnly;
-        if ($('mentionsOnlyBtn')) {
-          $('mentionsOnlyBtn').setAttribute('aria-pressed', String(state.mentionsOnly));
-          $('mentionsOnlyBtn').classList.toggle('active', state.mentionsOnly);
-        }
+        updateChatFilters();
         switchView('chat');
         loadMessages();
       },
@@ -2283,6 +2405,9 @@ function buildPaletteItems(query) {
     { label: `Action: New conversation in ${currentWorkspace().name}`, hint: 'channel', run: () => openNewChannelForm() },
     { label: 'Action: Add Memory Note', hint: 'memory', run: () => openMemoryDialog() },
     ...(state.channel !== 'all' ? [{ label: `Action: Rename / Archive / Delete #${channelLabel(state.channel)}`, hint: 'channel', run: () => openChannelDialog(state.channel) }] : []),
+    { label: 'Settings: Open Agent Hub Settings (Tools, Updates, Backups)', hint: 'Ctrl+,', run: () => openSettingsDialog('general') },
+    { label: 'Settings: AI Tools, Live Models & CLI Auto-Updates', hint: 'tools', run: () => openSettingsDialog('tools') },
+    { label: 'Settings: Create Online SQLite Backup', hint: 'backup', run: () => openSettingsDialog('data') },
     { label: 'Action: Switch Color Theme (Dark / Light)', hint: 'theme', run: () => applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark') },
     { label: 'Action: Export Current View as Markdown', hint: 'export', run: () => triggerExport('md') },
     { label: 'Action: Export Workspace as JSON', hint: 'export', run: () => triggerExport('json') },
@@ -2323,6 +2448,267 @@ function triggerExport(format = 'md') {
   const qs = new URLSearchParams({ format, workspace_id: state.workspaceId || 'default' });
   if (state.view === 'chat' && state.channel !== 'all') qs.set('channel', state.channel);
   window.open(`/api/export?${qs.toString()}`, '_blank', 'noopener');
+}
+
+// ---------------- Settings Modal (Phase 9) ----------------
+
+function renderSettingsModal() {
+  const nav = $('settingsNav');
+  const genPane = $('settingsTabGeneral');
+  const dynPane = $('settingsTabDynamic');
+  if (!nav || !genPane || !dynPane) return;
+
+  const tab = state.settingsTab || 'general';
+  nav.innerHTML = renderSettingsNav(tab);
+  const isGeneral = tab === 'general';
+  genPane.classList.toggle('hidden', !isGeneral);
+  dynPane.classList.toggle('hidden', isGeneral);
+
+  const data = state.settingsData || { settings: {}, effective: state.publicConfig, dbStats: {}, backups: [] };
+  if (isGeneral) {
+    if ($('setHubName') && document.activeElement !== $('setHubName')) {
+      $('setHubName').value = data.settings?.hubName || data.effective?.hubName || state.publicConfig.hubName || 'Agent Hub';
+    }
+    if ($('setDefaultHuman') && document.activeElement !== $('setDefaultHuman')) {
+      $('setDefaultHuman').value = data.settings?.defaultHuman || data.effective?.defaultHuman || state.publicConfig.defaultHuman || 'human';
+    }
+    if ($('setShowRoster')) {
+      $('setShowRoster').checked = !$('appShell')?.classList.contains('roster-collapsed');
+    }
+    return;
+  }
+
+  const snap = runnerSnapshot();
+  if (tab === 'tools') {
+    dynPane.innerHTML = renderToolsSettingsTab({
+      providers: state.settingsProviders || snap.info?.providers || [],
+      settings: data.settings || {},
+      updatingProvider: state.updatingCliProvider || null,
+      runnersEnabled: Boolean(state.publicConfig.runnersEnabled),
+    });
+  } else if (tab === 'safety') {
+    dynPane.innerHTML = renderSafetySettingsTab({
+      settings: data.settings || {},
+      paused: snap.paused,
+      rules: state.settingsRules || [],
+      protectedFolders: data.effective?.protectedFolders || [],
+      agents: snap.agents || [],
+      runnersEnabled: Boolean(state.publicConfig.runnersEnabled),
+    });
+  } else if (tab === 'connections') {
+    dynPane.innerHTML = renderConnectionsSettingsTab({
+      effective: data.effective || state.publicConfig,
+      activeWorkspace: currentWorkspace(),
+    });
+  } else if (tab === 'data') {
+    dynPane.innerHTML = renderDataSettingsTab({
+      dbStats: data.dbStats || {},
+      backups: data.backups || [],
+      effective: data.effective || state.publicConfig,
+      system: state.settingsSystem || state.boardSystem || null,
+      lastBackup: state.settingsLastBackup || null,
+    });
+  }
+}
+
+async function loadSettingsData({ refreshProviders = false } = {}) {
+  const runnersOn = Boolean(state.publicConfig.runnersEnabled);
+  const [settingsRes, provRes, rulesRes, sysRes] = await Promise.all([
+    api('/api/settings').catch(() => null),
+    runnersOn ? api(`/api/runner/providers${refreshProviders ? '?refresh=true' : ''}`).catch(() => null) : Promise.resolve(null),
+    runnersOn ? api('/api/runner/rules').catch(() => null) : Promise.resolve(null),
+    runnersOn ? api('/api/runner/system').catch(() => null) : Promise.resolve(null),
+  ]);
+  if (settingsRes) state.settingsData = settingsRes;
+  if (provRes?.providers) state.settingsProviders = provRes.providers;
+  if (rulesRes?.rules) state.settingsRules = rulesRes.rules;
+  if (sysRes) state.settingsSystem = sysRes;
+  if ($('settingsDialog')?.open) renderSettingsModal();
+}
+
+async function openSettingsDialog(tab = 'general') {
+  state.settingsTab = tab || 'general';
+  state.settingsLastBackup = null;
+  renderSettingsModal();
+  if (!$('settingsDialog').open) $('settingsDialog').showModal();
+  await loadSettingsData();
+}
+
+function bindSettingsDialog() {
+  $('settingsBtn')?.addEventListener('click', () => openSettingsDialog('general'));
+  $('sidebarSettingsBtn')?.addEventListener('click', () => openSettingsDialog('general'));
+  $('closeSettingsBtn')?.addEventListener('click', () => $('settingsDialog').close());
+  $('settingsDialog')?.addEventListener('click', (e) => {
+    if (e.target === $('settingsDialog')) $('settingsDialog').close();
+  });
+  $('settingsNav')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-settings-tab]');
+    if (!btn) return;
+    state.settingsTab = btn.dataset.settingsTab;
+    renderSettingsModal();
+  });
+  $('setShowRoster')?.addEventListener('change', (e) => {
+    setDesktopRosterVisible(e.target.checked);
+  });
+  $('settingsGeneralForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api('/api/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          hubName: $('setHubName').value.trim(),
+          defaultHuman: $('setDefaultHuman').value.trim(),
+        }),
+      });
+      if (state.settingsData) {
+        state.settingsData.settings = res.settings;
+        state.settingsData.effective = res.effective;
+      }
+      state.publicConfig = { ...state.publicConfig, ...res.effective };
+      $('hubNameEl').textContent = state.publicConfig.hubName || 'Agent Hub';
+      updateDocumentTitle();
+      showToast('Hub identity saved', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+  $('settingsTabDynamic')?.addEventListener('submit', async (e) => {
+    const autoForm = e.target.closest('[data-settings-autoupdate-form]');
+    if (autoForm) {
+      e.preventDefault();
+      const autoUpdateClis = autoForm.querySelector('[name="autoUpdateClis"]')?.checked === true;
+      const autoUpdateIntervalHours = Number(autoForm.querySelector('[name="autoUpdateIntervalHours"]')?.value || 24);
+      const autoUpdateProviders = [...autoForm.querySelectorAll('[name="autoUpdateProviders"]:checked')].map((i) => i.value);
+      try {
+        const res = await api('/api/settings', {
+          method: 'PATCH',
+          body: JSON.stringify({ autoUpdateClis, autoUpdateIntervalHours, autoUpdateProviders }),
+        });
+        if (state.settingsData) state.settingsData.settings = res.settings;
+        state.publicConfig.autoUpdateClis = Boolean(res.settings.autoUpdateClis);
+        renderSettingsModal();
+        showToast(autoUpdateClis ? 'Automatic idle CLI updates enabled' : 'Automatic CLI updates turned off', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const safetyForm = e.target.closest('[data-settings-safety-form]');
+    if (safetyForm) {
+      e.preventDefault();
+      const defaultApprovalMode = safetyForm.querySelector('[name="defaultApprovalMode"]')?.value || 'ask';
+      const maxHops = Number(safetyForm.querySelector('[name="maxHops"]')?.value || 4);
+      try {
+        const res = await api('/api/settings', {
+          method: 'PATCH',
+          body: JSON.stringify({ defaultApprovalMode, maxHops }),
+        });
+        if (state.settingsData) {
+          state.settingsData.settings = res.settings;
+          state.settingsData.effective = res.effective;
+        }
+        state.publicConfig.defaultApprovalMode = res.settings.defaultApprovalMode;
+        renderSettingsModal();
+        showToast('Safety defaults saved', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+  });
+  $('settingsTabDynamic')?.addEventListener('click', async (e) => {
+    const refreshBtn = e.target.closest('[data-refresh-cli-models]');
+    if (refreshBtn) {
+      const pid = refreshBtn.dataset.refreshCliModels;
+      refreshBtn.disabled = true;
+      refreshBtn.textContent = 'Refreshing…';
+      try {
+        const res = await api(`/api/runner/providers/${encodeURIComponent(pid)}/models?refresh=true`);
+        await loadSettingsData({ refreshProviders: true });
+        showToast(res.ok ? `Loaded ${res.models.length} live models from ${pid}` : res.error || 'Could not load models', res.ok ? 'success' : 'error');
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        renderSettingsModal();
+      }
+      return;
+    }
+    const updBtn = e.target.closest('[data-update-cli]');
+    if (updBtn) {
+      const pid = updBtn.dataset.updateCli;
+      state.updatingCliProvider = pid;
+      renderSettingsModal();
+      try {
+        const res = await api(`/api/runner/providers/${encodeURIComponent(pid)}/update`, { method: 'POST', body: '{}' });
+        showToast(res.summary || `${pid} update finished`, res.ok ? 'success' : 'error', 4500);
+        await loadSettingsData({ refreshProviders: true });
+      } catch (err) {
+        showToast(err.message, 'error', 4500);
+      } finally {
+        state.updatingCliProvider = null;
+        renderSettingsModal();
+      }
+      return;
+    }
+    const pauseBtn = e.target.closest('[data-settings-toggle-pause]');
+    if (pauseBtn) {
+      const pause = pauseBtn.dataset.settingsTogglePause === 'pause';
+      try {
+        await togglePauseRunners(pause);
+        renderSettingsModal();
+        renderBoard();
+        showToast(pause ? 'All managed agents paused' : 'Managed agents resumed', pause ? 'info' : 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const revRule = e.target.closest('[data-settings-revoke-rule]');
+    if (revRule) {
+      const id = revRule.dataset.settingsRevokeRule;
+      try {
+        await api(`/api/runner/rules/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        state.settingsRules = (state.settingsRules || []).filter((r) => r.id !== id);
+        renderSettingsModal();
+        showToast('Approval rule revoked', 'info');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const editAgent = e.target.closest('[data-settings-edit-agent]');
+    if (editAgent) {
+      $('settingsDialog').close();
+      openAgentsModal(editAgent.dataset.settingsEditAgent);
+      return;
+    }
+    const openOther = e.target.closest('[data-settings-open]');
+    if (openOther) {
+      $('settingsDialog').close();
+      if (openOther.dataset.settingsOpen === 'connect') openConnectDialog();
+      else if (openOther.dataset.settingsOpen === 'agents') openAgentsModal();
+      return;
+    }
+    const backupBtn = e.target.closest('[data-settings-create-backup]');
+    if (backupBtn) {
+      backupBtn.disabled = true;
+      backupBtn.textContent = 'Backing up…';
+      try {
+        const res = await api('/api/backups', { method: 'POST', body: '{}' });
+        state.settingsLastBackup = res.backup;
+        if (state.settingsData && Array.isArray(res.backups)) state.settingsData.backups = res.backups;
+        showToast(`Verified backup created (${res.backup.name})`, 'success', 3500);
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        renderSettingsModal();
+      }
+      return;
+    }
+    const expBtn = e.target.closest('[data-settings-export]');
+    if (expBtn) {
+      triggerExport(expBtn.dataset.settingsExport);
+    }
+  });
 }
 
 // ---------------- Event Wiring ----------------
@@ -2415,6 +2801,7 @@ function bindEvents() {
     if ($('newChannelForm').classList.contains('hidden')) openNewChannelForm();
     else $('newChannelForm').classList.add('hidden');
   });
+  bindSettingsDialog();
   bindWorkspaceDialog();
   bindChannelDialog();
   bindMemoryDialog();
@@ -2449,8 +2836,13 @@ function bindEvents() {
   // Topbar controls
   $('mobileMenuBtn').addEventListener('click', openLeftDrawer);
   $('rosterToggleBtn').addEventListener('click', () => {
-    closeThread();
-    openRightDrawer();
+    if (window.innerWidth <= 1120) {
+      closeThread();
+      openRightDrawer();
+    } else {
+      const collapsed = $('appShell').classList.contains('roster-collapsed');
+      setDesktopRosterVisible(collapsed);
+    }
   });
   $('closeRosterBtn').addEventListener('click', closeMobileDrawers);
   $('drawerBackdrop').addEventListener('click', closeMobileDrawers);
@@ -2481,7 +2873,7 @@ function bindEvents() {
 
   $('pinnedToggleBtn').addEventListener('click', () => {
     state.pinnedOnly = !state.pinnedOnly;
-    $('pinnedToggleBtn').setAttribute('aria-pressed', String(state.pinnedOnly));
+    updateChatFilters();
     loadMessages();
   });
 
@@ -2512,21 +2904,23 @@ function bindEvents() {
   });
 
   // Kind filter pills + @Mentions toggle
+  $('chatFiltersToggle').addEventListener('click', (event) => {
+    const toggle = event.currentTarget;
+    toggle.setAttribute('aria-expanded', String(toggle.getAttribute('aria-expanded') !== 'true'));
+    updateChatFilters();
+  });
   $('chatFilterBar').addEventListener('click', (e) => {
     const mentionsBtn = e.target.closest('#mentionsOnlyBtn');
     if (mentionsBtn) {
       state.mentionsOnly = !state.mentionsOnly;
-      mentionsBtn.setAttribute('aria-pressed', String(state.mentionsOnly));
-      mentionsBtn.classList.toggle('active', state.mentionsOnly);
+      updateChatFilters();
       loadMessages();
       return;
     }
     const pill = e.target.closest('[data-kind]');
     if (!pill) return;
     state.kindFilter = pill.dataset.kind;
-    $('chatFilterBar')
-      .querySelectorAll('[data-kind]')
-      .forEach((p) => p.classList.toggle('active', p === pill));
+    updateChatFilters();
     loadMessages();
   });
 
@@ -2794,28 +3188,35 @@ function bindEvents() {
   });
   $('threadReplyForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (sendingThread) return;
     const draft = screenshotDrafts.thread;
-    if (draft && !draft.data) return showToast('Reading screenshot. Send when the preview is ready.', 'info');
+    if (draft?.items.some((item) => !item.url)) return showToast('Wait for the image previews before sending.', 'info');
     const body = $('threadReplyInput').value.trim();
     if ((!body && !draft) || !state.threadData) return;
+    const root = state.threadData.root;
+    sendingThread = true;
     try {
       await api('/api/messages', {
         method: 'POST',
         ...(draft ? { headers: { 'Content-Type': 'application/json', 'X-Hub-Screenshot': '1' } } : {}),
         body: JSON.stringify({
-          channel: state.threadData.root.channel,
+          channel: root.channel,
           sender: state.currentSender,
-          reply_to: state.threadData.root.seq,
+          reply_to: root.seq,
           body,
-          ...(draft ? { screenshot: draft.data } : {}),
+          ...screenshotPayload(draft),
           wake: true,
         }),
       });
-      $('threadReplyInput').value = '';
-      syncComposerRows($('threadReplyInput'), 2, 6);
+      if (state.threadData?.root?.seq === root.seq && $('threadReplyInput').value.trim() === body) {
+        $('threadReplyInput').value = '';
+        syncComposerRows($('threadReplyInput'), 2, 6);
+      }
       if (draft && screenshotDrafts.thread === draft) clearScreenshot('thread');
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      sendingThread = false;
     }
   });
   $('threadReplyInput').addEventListener('keydown', (e) => {
@@ -2861,21 +3262,28 @@ function bindEvents() {
 
   $('sendBtn').addEventListener('click', sendCurrentMessage);
   $('msgInput').addEventListener('paste', (e) => pasteScreenshot(e, 'room'));
-  $('attachImageBtn').addEventListener('click', () => $('screenshotFileInput').click());
-  $('screenshotFileInput').addEventListener('change', () => {
-    const file = $('screenshotFileInput').files?.[0];
-    $('screenshotFileInput').value = '';
-    if (file) attachImageFile(file, 'room');
-  });
+  for (const [target, buttonId, inputId] of [
+    ['room', 'attachImageBtn', 'screenshotFileInput'],
+    ['thread', 'attachThreadImageBtn', 'threadImageInput'],
+  ]) {
+    const input = $(inputId);
+    $(buttonId).addEventListener('click', () => input.click());
+    input.addEventListener('change', () => {
+      attachImageFiles(Array.from(input.files || []), target);
+      input.value = '';
+    });
+  }
 
   // Drag-and-drop screenshots directly onto the composer or chat feed
-  let dragDepth = 0;
-  for (const dropZone of [$('composerWrap'), $('viewChat')]) {
+  for (const dropZone of [$('composerWrap'), $('viewChat'), $('threadReplyForm')]) {
+    let dragDepth = 0;
+    const target = dropZone.id === 'threadReplyForm' ? 'thread' : 'room';
+    const highlight = target === 'thread' ? dropZone : $('composerWrap');
     dropZone.addEventListener('dragenter', (e) => {
       if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return;
       e.preventDefault();
       dragDepth += 1;
-      $('composerWrap').classList.add('is-drop-target');
+      highlight.classList.add('is-drop-target');
     });
     dropZone.addEventListener('dragover', (e) => {
       if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return;
@@ -2883,16 +3291,15 @@ function bindEvents() {
     });
     dropZone.addEventListener('dragleave', () => {
       dragDepth = Math.max(0, dragDepth - 1);
-      if (dragDepth === 0) $('composerWrap').classList.remove('is-drop-target');
+      if (dragDepth === 0) highlight.classList.remove('is-drop-target');
     });
     dropZone.addEventListener('drop', (e) => {
       dragDepth = 0;
-      $('composerWrap').classList.remove('is-drop-target');
+      highlight.classList.remove('is-drop-target');
       const images = Array.from(e.dataTransfer?.files || []).filter((f) => f.type?.startsWith('image/'));
       if (!images.length) return;
       e.preventDefault();
-      if (images.length > 1) return showToast('Drop one screenshot at a time.', 'info');
-      attachImageFile(images[0], 'room');
+      attachImageFiles(images, target);
     });
   }
 
@@ -2900,14 +3307,13 @@ function bindEvents() {
     const button = event.target.closest('[data-view-screenshot]');
     if (!button) return;
     const seq = button.dataset.viewScreenshot;
-    const wsQ = state.workspaceId && state.workspaceId !== 'default' ? `?workspace_id=${encodeURIComponent(state.workspaceId)}` : '';
-    const src = `/api/messages/${seq}/screenshot${wsQ}`;
+    const src = button.querySelector('img').src;
     const image = new Image();
     image.alt = button.querySelector('img')?.alt || `Screenshot #${seq}`;
     image.src = src;
     $('fullScreenshot').replaceChildren(image);
     $('downloadScreenshot').href = src;
-    $('downloadScreenshot').download = `screenshot-${seq}.png`;
+    $('downloadScreenshot').download = `screenshot-${seq}-${Number(button.dataset.imageIndex || 0) + 1}`;
     $('screenshotDialog').showModal();
   });
   $('screenshotDialog').addEventListener('click', (event) => {
@@ -2963,6 +3369,16 @@ function bindEvents() {
   });
 
   $('kitchenBar').addEventListener('click', async (e) => {
+    if (e.target.closest('[data-dismiss-kitchen-discovery]')) {
+      try {
+        localStorage.setItem('ahub_kitchen_discovery_dismissed', '1');
+      } catch {
+        /* ignore */
+      }
+      lastKitchenBarHtml = null;
+      renderKitchenBarUI();
+      return;
+    }
     const openAll = e.target.closest('[data-open-agents]');
     if (openAll) return openAgentsModal();
     const quickAdd = e.target.closest('[data-quick-add-provider]');
@@ -3791,7 +4207,11 @@ function bindEvents() {
 
   // Global keyboard shortcuts
   window.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+      e.preventDefault();
+      if ($('settingsDialog').open) $('settingsDialog').close();
+      else openSettingsDialog('general');
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       if ($('paletteDialog').open) $('paletteDialog').close();
       else openPalette();
@@ -3876,6 +4296,7 @@ function initPwaSupport() {
 
 hydrateIcons();
 initTheme();
+initDesktopRosterPref();
 initPwaSupport();
 bindEvents();
 try {

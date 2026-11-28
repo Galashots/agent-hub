@@ -16,12 +16,14 @@ const MODE_LABELS = {
   'read-only': 'Read-only',
   yolo: 'Timed full auto',
 };
-const OPTION_LABELS = { '': "Tool's default", standard: 'Standard', fast: 'Fast', default: "Model's default", '1m': 'Extended (1M tokens)', xhigh: 'Extra high', ultra: 'Ultra' };
+const OPTION_LABELS = { '': "Tool's default", standard: 'Standard', fast: 'Fast', ultrafast: 'Ultrafast', default: "Model's default", '1m': 'Extended (1M tokens)', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra' };
 
 const rs = {
   enabled: false,
   paused: false,
   info: null, // providers + approval modes
+  liveModels: new Map(), // providerId -> { models: [{id, label, efforts, speeds, isDefault}], source, note }
+  modelLoadSeq: 0,
   agents: [], // [{config, state}]
   live: new Map(), // run_id -> run view
   approvals: new Map(), // id -> approval (pending only)
@@ -681,7 +683,8 @@ function renderTermsBox(pid, cfg = {}) {
     return `${x.host}${tail ? `/…/${tail}` : ''}`;
   };
   if (t.sources?.length) lines.push(`<span>Terms: ${t.sources.map((u) => `<a href="${escHtml(u)}" target="_blank" rel="noopener noreferrer">${escHtml(linkLabel(u))}</a>`).join(' · ')}</span>`);
-  $('acTermsBox').innerHTML = lines.join('');
+  const summaryLabel = block ? 'Action required: sign-in & terms' : 'Sign-in & plan terms';
+  $('acTermsBox').innerHTML = `<details class="terms-disclosure${block ? ' has-block' : ''}"${block ? ' open' : ''}><summary>${escHtml(summaryLabel)}</summary><div class="terms-disclosure-body">${lines.join('')}</div></details>`;
 }
 
 function presetFor(id) {
@@ -891,22 +894,28 @@ async function openAgentsDialog(agentId = null, quickProvider = null) {
 }
 
 function renderProviderStrip() {
+  const shortNames = {
+    claude: 'Claude Code',
+    codex: 'Codex CLI',
+    antigravity: 'Antigravity (agy)',
+    omp: 'Oh My Pi',
+    acp: 'ACP CLI',
+    'openai-compat': 'BYO / Local API',
+  };
   const chips = rs.info.providers
+    .filter((p) => !p.command || p.detected?.found)
     .map((p) => {
       const d = p.detected || {};
       const state = !p.command ? 'byo' : d.found ? 'found' : 'missing';
-      const ver = d.version ? ` ${d.version.replace(/\(.*\)/, '').trim()}` : '';
-      const label = state === 'byo'
-        ? (p.id === 'acp' ? 'Any ACP v1 CLI command' : 'DeepSeek, Qwen, Kimi, GLM, OpenRouter, Gemini, local…')
-        : state === 'found' ? `found${ver}` : 'not installed';
-      return `<button type="button" class="provider-chip provider-${state}" data-quick-provider="${escHtml(p.id)}" ${state === 'missing' ? 'disabled' : ''} title="${escHtml(p.notes)}">
-        <span class="provider-name">${escHtml(p.label)}</span>
-        <span class="mono-meta">${escHtml(label)}${p.status === 'experimental' ? ' · experimental' : ''}</span>
-        ${state !== 'missing' ? `<span class="provider-add">${iconSvg('plus')} Add</span>` : ''}
+      const ver = d.version ? d.version.replace(/\(.*\)/, '').trim() : '';
+      const tip = [p.label, ver, p.notes].filter(Boolean).join(' · ');
+      return `<button type="button" class="provider-pill provider-${state}" data-quick-provider="${escHtml(p.id)}" title="${escHtml(tip)}">
+        <span class="provider-pill-dot" aria-hidden="true"></span>
+        <span>${escHtml(shortNames[p.id] || p.label)}</span>
       </button>`;
     })
     .join('');
-  $('providerStrip').innerHTML = `${chips}<button type="button" class="ghost-icon-btn" data-refresh-providers="1" title="Detect again" aria-label="Detect installed tools again">${iconSvg('refresh')}</button>`;
+  $('providerStrip').innerHTML = `<span class="provider-strip-label mono-meta">Quick add</span>${chips}<button type="button" class="ghost-icon-btn" data-refresh-providers="1" title="Detect installed tools again" aria-label="Detect installed tools again">${iconSvg('refresh')}</button>`;
 }
 
 function renderManagedList() {
@@ -960,13 +969,109 @@ async function checkHandleField() {
   }
 }
 
-function setOptions(select, values, current) {
+function setOptions(select, values, current, wrapId = null) {
   select.disabled = values.length <= 1;
   select.replaceChildren(...values.map((value) => {
     const label = OPTION_LABELS[value] ?? value.charAt(0).toUpperCase() + value.slice(1);
     return new Option(select.disabled ? `${label} (fixed)` : label, value);
   }));
   select.value = values.includes(current) ? current : values[0];
+  if (wrapId && $(wrapId)) $(wrapId).classList.toggle('hidden', values.length <= 1);
+}
+
+function getModelCatalogForProvider(pid) {
+  const live = rs.liveModels.get(pid);
+  if (live && Array.isArray(live.models) && live.models.length) return live.models;
+  const p = provider(pid);
+  return (p?.models || []).filter(Boolean).map((id) => ({ id, label: id }));
+}
+
+function syncModelOptionsUI(pid, currentModel, cfg = {}) {
+  const p = provider(pid);
+  if (!p) return;
+  const sel = $('acModelSelect');
+  const inp = $('acModel');
+  const listEl = $('acModelList');
+  const hint = $('acModelHint');
+  const refreshBtn = $('acRefreshCliModels');
+  const isByo = pid === 'openai-compat';
+  const catalog = isByo ? [] : getModelCatalogForProvider(pid);
+  const live = rs.liveModels.get(pid);
+
+  if (refreshBtn) refreshBtn.classList.toggle('hidden', !p.supportsLiveModels);
+
+  // Always keep datalist populated for keyboard users
+  listEl.innerHTML = catalog
+    .map((m) => `<option value="${escHtml(m.id)}" label="${escHtml(m.label || m.id)}"></option>`)
+    .join('');
+
+  if (sel && !isByo && catalog.length > 0) {
+    const opts = [new Option("Tool's default", '')];
+    for (const m of catalog) {
+      const text = m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id;
+      opts.push(new Option(`${text}${m.isDefault ? ' · default' : ''}`, m.id));
+    }
+    opts.push(new Option('Custom model ID…', '__custom'));
+    sel.replaceChildren(...opts);
+    sel.classList.remove('hidden');
+    const cur = String(currentModel ?? inp.value ?? '').trim();
+    if (!cur) {
+      sel.value = '';
+      inp.classList.add('hidden');
+    } else if (catalog.some((m) => m.id === cur)) {
+      sel.value = cur;
+      inp.classList.add('hidden');
+    } else {
+      sel.value = '__custom';
+      inp.classList.remove('hidden');
+    }
+  } else if (sel) {
+    sel.classList.add('hidden');
+    inp.classList.remove('hidden');
+  }
+
+  // Dynamically narrow Reasoning Effort & Speed to what the selected model actually supports (#1433)
+  const selectedId = String(currentModel ?? inp.value ?? '').trim();
+  const modelMeta = catalog.find((m) => m.id === selectedId) || null;
+  const effOpts = modelMeta?.efforts?.length ? ['', ...modelMeta.efforts] : p.efforts;
+  const spdOpts = modelMeta?.speeds?.length ? modelMeta.speeds : p.speeds;
+  const curEffort = $('acEffort').value || cfg.effort || '';
+  const curSpeed = $('acSpeed').value || cfg.speed || 'standard';
+  setOptions($('acEffort'), effOpts, curEffort, 'acEffortWrap');
+  setOptions($('acSpeed'), spdOpts, curSpeed, 'acSpeedWrap');
+
+  if (hint) {
+    if (isByo) {
+      hint.textContent = '';
+    } else if (live?.source === 'cli' && catalog.length) {
+      hint.textContent = modelMeta?.description
+        ? `${modelMeta.description} (${catalog.length} live CLI models)`
+        : `${catalog.length} live models loaded from ${p.command || pid}`;
+    } else if (p.supportsLiveModels && !live) {
+      hint.textContent = `Loading live models from ${p.command || pid}…`;
+    } else if (live?.error) {
+      hint.textContent = `Could not query live models (${live.error}). Type a model ID or leave blank for Tool's default.`;
+    } else {
+      hint.textContent = `Leave on "Tool's default" to automatically follow the latest default model.`;
+    }
+  }
+}
+
+async function fetchLiveCliModels(pid, { refresh = false, cfg = {} } = {}) {
+  const p = provider(pid);
+  if (!p?.supportsLiveModels) return;
+  const seq = ++rs.modelLoadSeq;
+  if ($('acModelHint') && refresh) $('acModelHint').textContent = `Refreshing live models from ${p.command || pid}…`;
+  try {
+    const res = await api(`/api/runner/providers/${encodeURIComponent(pid)}/models${refresh ? '?refresh=true' : ''}`);
+    if (seq !== rs.modelLoadSeq || $('acProvider').value !== pid) return;
+    rs.liveModels.set(pid, res);
+    syncModelOptionsUI(pid, $('acModel').value, cfg);
+  } catch (err) {
+    if (seq !== rs.modelLoadSeq || $('acProvider').value !== pid) return;
+    rs.liveModels.set(pid, { ok: false, models: [], source: 'preset', error: err.message });
+    syncModelOptionsUI(pid, $('acModel').value, cfg);
+  }
 }
 
 function applyProviderToForm(pid, cfg = {}) {
@@ -978,11 +1083,16 @@ function applyProviderToForm(pid, cfg = {}) {
   $('acKeyMode').value = 'none';
   $('acKeyEnv').value = cfg.apiKeyEnv || '';
   $('acBaseUrl').value = cfg.baseUrl || '';
-  setOptions($('acEffort'), p.efforts, cfg.effort ?? '');
-  setOptions($('acSpeed'), p.speeds, cfg.speed ?? 'standard');
-  setOptions($('acContext'), p.contexts, cfg.context ?? 'default');
-  $('acModelList').innerHTML = (p.models || []).filter(Boolean).map((m) => `<option value="${escHtml(m)}"></option>`).join('');
-  const mode = p.approvalModes.includes(cfg.approvalMode) ? cfg.approvalMode : p.approvalModes[0];
+  setOptions($('acEffort'), p.efforts, cfg.effort ?? '', 'acEffortWrap');
+  setOptions($('acSpeed'), p.speeds, cfg.speed ?? 'standard', 'acSpeedWrap');
+  setOptions($('acContext'), p.contexts, cfg.context ?? 'default', 'acContextWrap');
+  syncModelOptionsUI(pid, cfg.model ?? '', cfg);
+  if (p.supportsLiveModels && !rs.liveModels.has(pid)) {
+    fetchLiveCliModels(pid, { refresh: false, cfg });
+  }
+  const preferredDefault = rs.ctx?.state?.publicConfig?.defaultApprovalMode;
+  const fallbackMode = preferredDefault && p.approvalModes.includes(preferredDefault) ? preferredDefault : p.approvalModes[0];
+  const mode = p.approvalModes.includes(cfg.approvalMode) ? cfg.approvalMode : fallbackMode;
   $('acApprovalModes').innerHTML = p.approvalModes
     .map(
       (m) => `<label class="mode-option ${m === 'yolo' ? 'mode-danger' : ''}">
@@ -1077,6 +1187,7 @@ function fillForm(cfg, quickProvider = null) {
   $('acBaseUrl').value = cfg?.baseUrl || '';
   $('acKeyEnv').value = cfg?.apiKeyEnv || '';
   $('acSystem').value = cfg?.systemPrompt || '';
+  if ($('acPromptDrawer')) $('acPromptDrawer').open = Boolean(cfg?.systemPrompt?.trim());
   $('acHubTools').checked = cfg ? cfg.hubTools !== false : true;
   $('acUserMcp').checked = Boolean(cfg?.inheritUserMcp);
   $('acWorktree').checked = Boolean(cfg?.worktree);
@@ -1217,6 +1328,25 @@ function bindDialog() {
   $('acProvider').addEventListener('change', () => {
     $('acModel').value = ''; // a model id belongs to one tool
     applyProviderToForm($('acProvider').value, {});
+  });
+  $('acModelSelect')?.addEventListener('change', () => {
+    const val = $('acModelSelect').value;
+    const pid = $('acProvider').value;
+    if (val === '__custom') {
+      $('acModel').classList.remove('hidden');
+      $('acModel').focus();
+    } else {
+      $('acModel').value = val;
+      $('acModel').classList.add('hidden');
+    }
+    syncModelOptionsUI(pid, $('acModel').value, {});
+  });
+  $('acModel')?.addEventListener('input', () => {
+    const pid = $('acProvider').value;
+    if (pid !== 'openai-compat') syncModelOptionsUI(pid, $('acModel').value, {});
+  });
+  $('acRefreshCliModels')?.addEventListener('click', () => {
+    fetchLiveCliModels($('acProvider').value, { refresh: true, cfg: {} });
   });
   const debouncedCheck = () => {
     clearTimeout(handleTimer);

@@ -25,7 +25,7 @@ const EFFORT_SHORT = {
   max: 'Max',
 };
 
-const SPEED_SHORT = { standard: 'Standard', fast: 'Fast' };
+const SPEED_SHORT = { standard: 'Standard', fast: 'Fast', ultrafast: 'Ultrafast' };
 const CONTEXT_SHORT = { default: 'Standard ctx', '1m': '1M context' };
 
 const PROVIDER_KITCHEN_LABEL = {
@@ -86,6 +86,7 @@ export function renderKitchenBar({
       <div class="kitchen-detect-list">${chips}
         <button type="button" class="kitchen-detect-chip" data-quick-add-provider="openai-compat">${iconSvg('plus')} <span>BYO / Local</span></button>
       </div>
+      <button type="button" class="ghost-icon-btn kitchen-dismiss-btn" data-dismiss-kitchen-discovery="1" title="Dismiss banner (you can always add agents from the Agents button)" aria-label="Dismiss detected tools banner">${iconSvg('close')}</button>
     </div>`;
   }
 
@@ -102,7 +103,8 @@ export function renderKitchenBar({
     })
     .join('');
 
-  const modelChoices = p?.models?.length ? p.models : [];
+  const liveIds = Array.isArray(p?.liveModels) ? p.liveModels.map((m) => m.id).filter(Boolean) : [];
+  const modelChoices = liveIds.length ? ['', ...liveIds] : p?.models?.length ? p.models : [];
   const modelList = [...new Set([c.model || '', ...modelChoices])];
   const modelControl = modelChoices.length
     ? `<select class="kitchen-select" data-kitchen-field="model" data-chef-id="${escHtml(c.id)}" aria-label="Model for @${escHtml(c.id)}" title="Model">

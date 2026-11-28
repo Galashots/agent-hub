@@ -24,13 +24,13 @@ export const PROVIDERS = {
     command: 'codex',
     status: 'experimental',
     models: [''],
-    efforts: ['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ultra'],
-    speeds: ['standard'],
+    efforts: ['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    speeds: ['standard', 'fast', 'ultrafast'],
     contexts: ['default'],
-    approvalModes: ['read-only', 'ask', 'auto-edits'],
+    approvalModes: ['read-only', 'ask', 'auto-edits', 'yolo'],
     interactiveApprovals: true,
     defaultRole: 'codex',
-    notes: 'Long-lived `codex app-server` JSON-RPC v2 session with interactive approvals and live diffs (set transport="exec" for per-turn `codex exec`). No yolo; workspace-write sandbox keeps network off.',
+    notes: 'Long-lived `codex app-server` JSON-RPC v2 session with live model discovery, interactive approvals, guarded Timed full auto (yolo), and live diffs (set transport="exec" for per-turn `codex exec`). Workspace-write sandbox keeps network off.',
   },
   antigravity: {
     id: 'antigravity',
@@ -41,11 +41,11 @@ export const PROVIDERS = {
     efforts: ['', 'low', 'medium', 'high', 'xhigh', 'max'],
     speeds: ['standard'],
     contexts: ['default'],
-    approvalModes: ['plan', 'auto-edits', 'ask'],
+    approvalModes: ['plan', 'auto-edits', 'ask', 'yolo'],
     interactiveApprovals: true,
     defaultRole: 'agy',
     notes:
-      'Uses `agy acp` (Agent Client Protocol v1 over stdio) for interactive approvals when approvalMode="ask" or transport="acp", or `agy -p --output-format stream-json` per turn otherwise. Run `agy models` for model ids. Each agy agent keeps an isolated home folder with filtered MCP config.',
+      'Uses `agy acp` (Agent Client Protocol v1 over stdio) for interactive approvals & guarded Timed full auto (yolo), or `agy -p --output-format stream-json` per turn otherwise. Live models discovered via `agy models`. Each agy agent keeps an isolated home folder with filtered MCP config.',
   },
   omp: {
     id: 'omp',
@@ -272,6 +272,12 @@ export function normalizeAgentConfig(input = {}, existing = null) {
     throw new Error('command is required for generic acp agents');
   }
   const transport = pickEnum(merged.transport, ['', 'app-server', 'exec', 'acp', 'per-turn'], '', 'transport');
+  if (approvalMode === 'yolo' && providerId === 'codex' && transport === 'exec') {
+    throw new Error('Timed full auto (yolo) for Codex requires the default app-server transport so protected actions stay guarded');
+  }
+  if (approvalMode === 'yolo' && providerId === 'antigravity' && transport === 'per-turn') {
+    throw new Error('Timed full auto (yolo) for Antigravity requires ACP transport so protected actions stay guarded');
+  }
 
   const budget = merged.maxBudgetUsd;
   const maxBudgetUsd = budget === undefined || budget === null || budget === '' ? null : Number(budget);

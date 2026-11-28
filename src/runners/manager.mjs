@@ -38,6 +38,7 @@ import { KEY_NAME_RE, Keychain } from './keychain.mjs';
 import { MODEL_PRESETS, PRESETS_CHECKED, BLOCKED_ENDPOINTS, blockedEndpoint, blockedKeyKind } from './presets.mjs';
 import { PROVIDER_TERMS, TERMS_CHECKED, checkTerms, looksLikeClaudeOAuth } from './terms.mjs';
 import { listModels, testConnection } from './adapters/openai-compat.mjs';
+import { CLI_TOOL_SPECS, discoverCliModels, readCliVersion, runCliUpdate } from './cli-tools.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MCP_STDIO_PATH = path.resolve(__dirname, '..', '..', 'mcp-stdio.mjs');
@@ -89,7 +90,8 @@ export class RunnerManager {
     this.config = runtime.config;
     this.token = options.token || '';
     this.getBaseUrl = options.getBaseUrl || (() => this.config.baseUrl);
-    this.maxHops = Math.max(1, Number(options.maxHops || this.config.runners?.maxHops || 4));
+    const savedSettings = typeof this.db.getHubSettings === 'function' ? this.db.getHubSettings() : {};
+    this.maxHops = Math.max(1, Number(options.maxHops || savedSettings.maxHops || this.config.runners?.maxHops || 4));
     this.sessionFactory = options.sessionFactory || null;
     this.baseEnv = options.env || process.env;
     this.store = new RunnerStore(this.db);
@@ -109,6 +111,8 @@ export class RunnerManager {
     this.pendingApprovals = new Map(); // approval id -> { agentId, requestId, timer }
     this.pendingDiffs = new Set(); // in-flight read-only git diff snapshots
     this.detectCache = null;
+    this.liveModelsCache = new Map(); // providerId -> { at, result }
+    this.cliUpdating = new Set(); // providerIds currently running official self-update
     this.paused = false;
     this.closed = false;
     for (const cfg of this.store.listAgentConfigs()) {
@@ -131,6 +135,10 @@ export class RunnerManager {
       }
     }, 60_000);
     this.heartbeat.unref?.();
+    this.autoUpdateTimer = setInterval(() => {
+      this.maybeRunAutoUpdates().catch(() => {});
+    }, 30 * 60_000);
+    this.autoUpdateTimer.unref?.();
     this.jobs.startAutoJobs();
   }
 
@@ -178,20 +186,149 @@ export class RunnerManager {
   // ---------------- Public API ----------------
 
   async describeProviders({ refresh = false } = {}) {
-    if (!refresh && this.detectCache && Date.now() - this.detectCache.at < 60_000) return this.detectCache.value;
+    if (!refresh && this.detectCache && Date.now() - this.detectCache.at < 60_000) {
+      return {
+        ...this.detectCache.value,
+        maxHops: this.maxHops,
+        providers: this.detectCache.value.providers.map((p) => {
+          const cachedModels = this.liveModelsCache.get(p.id);
+          return {
+            ...p,
+            updating: this.cliUpdating.has(p.id),
+            ...(cachedModels ? { liveModels: cachedModels.result.models, liveModelsCheckedAt: cachedModels.result.checked_at, liveModelsSource: cachedModels.result.source } : {}),
+          };
+        }),
+      };
+    }
     const base = describeProviders();
     const providers = await Promise.all(
       base.providers.map(async (p) => {
-        if (!p.command) return { ...p, detected: { found: true, path: null, version: null } };
+        const spec = CLI_TOOL_SPECS[p.id] || null;
+        const cachedModels = this.liveModelsCache.get(p.id);
+        const extra = {
+          updateSupported: Boolean(spec?.updateArgs),
+          supportsLiveModels: Boolean(spec?.modelsArgs),
+          updateNote: spec?.updateNote || '',
+          updating: this.cliUpdating.has(p.id),
+          liveModels: cachedModels?.result?.models || null,
+          liveModelsCheckedAt: cachedModels?.result?.checked_at || null,
+          liveModelsSource: cachedModels?.result?.source || null,
+        };
+        if (!p.command) return { ...p, ...extra, detected: { found: true, path: null, version: null } };
         const cmd = resolveCommand(p.command, { env: this.baseEnv });
-        if (!cmd) return { ...p, detected: { found: false, path: null, version: null } };
-        const version = await readVersion(cmd, this.baseEnv);
-        return { ...p, detected: { found: true, path: cmd.prefixArgs[0] || cmd.file, version } };
+        if (!cmd) return { ...p, ...extra, detected: { found: false, path: null, version: null } };
+        const version = await readCliVersion(cmd, { env: this.baseEnv });
+        return { ...p, ...extra, detected: { found: true, path: cmd.prefixArgs[0] || cmd.file, version } };
       }),
     );
     const value = { ...base, providers, maxHops: this.maxHops };
     this.detectCache = { at: Date.now(), value };
     return value;
+  }
+
+  /** Query an installed provider CLI for live models (e.g. `agy models`) with 10-minute caching. */
+  async discoverProviderModels(providerId, { refresh = false } = {}) {
+    const pid = String(providerId || '').trim().toLowerCase();
+    const p = PROVIDERS[pid];
+    if (!p) throw new RunnerHttpError(404, `unknown provider '${pid}'`);
+    const cached = this.liveModelsCache.get(pid);
+    if (!refresh && cached && Date.now() - cached.at < 10 * 60_000) {
+      return cached.result;
+    }
+    const cmd = p.command ? resolveCommand(p.command, { env: this.baseEnv }) : null;
+    const result = await discoverCliModels(pid, cmd, { env: this.baseEnv });
+    this.liveModelsCache.set(pid, { at: Date.now(), result });
+    return result;
+  }
+
+  /**
+   * Run a provider's official CLI self-update command (`claude update`, `codex update`, `agy update`).
+   * Strictly refuses to run while any managed agent using that provider has an active run in flight.
+   */
+  async updateProviderCli(providerId, { source = 'manual' } = {}) {
+    const pid = String(providerId || '').trim().toLowerCase();
+    const p = PROVIDERS[pid];
+    const spec = CLI_TOOL_SPECS[pid];
+    if (!p) throw new RunnerHttpError(404, `unknown provider '${pid}'`);
+    if (!spec?.updateArgs) {
+      throw new RunnerHttpError(400, spec?.updateNote || `Self-update is not supported for '${pid}'`);
+    }
+    if (this.cliUpdating.has(pid)) {
+      throw new RunnerHttpError(409, `${spec.label} update is already in progress`);
+    }
+    const busy = [...this.agents.values()].filter((st) => st.config.provider === pid && st.current);
+    if (busy.length > 0) {
+      const names = busy.map((st) => `@${st.config.id}`).join(', ');
+      throw new RunnerHttpError(409, `Cannot update ${spec.label} while ${names} is actively running; wait for the turn to finish or stop it first`);
+    }
+    const cmd = p.command ? resolveCommand(p.command, { env: this.baseEnv }) : null;
+    if (!cmd) throw new RunnerHttpError(404, `${spec.label} binary '${p.command}' is not installed on PATH`);
+
+    this.cliUpdating.add(pid);
+    this.#broadcast('providers_updated', { provider: pid, updating: true }, true);
+    try {
+      const res = await runCliUpdate(pid, cmd, { env: this.baseEnv });
+      // If the binary version changed, gracefully stop idle persistent sessions for this provider so the next turn uses the new CLI.
+      if (res.ok && res.changed) {
+        const stops = [];
+        for (const st of this.agents.values()) {
+          if (st.config.provider === pid && !st.current && st.session) {
+            const sess = st.session;
+            st.session = null;
+            st.sessionKey = null;
+            stops.push(Promise.resolve(sess.stop()).catch(() => {}));
+          }
+        }
+        await Promise.all(stops);
+      }
+      this.detectCache = null;
+      this.liveModelsCache.delete(pid);
+      if (typeof this.db.updateHubSettings === 'function') {
+        this.db.updateHubSettings({
+          lastCliUpdateCheckAt: res.updated_at,
+          appendCliUpdateLog: {
+            at: res.updated_at,
+            provider: pid,
+            ok: res.ok,
+            changed: res.changed,
+            before_version: res.before_version,
+            after_version: res.after_version,
+            summary: source === 'auto' ? `[auto] ${res.summary}` : res.summary,
+          },
+        });
+      }
+      return res;
+    } finally {
+      this.cliUpdating.delete(pid);
+      this.#broadcast('providers_updated', { provider: pid, updating: false }, true);
+    }
+  }
+
+  /** Opt-in idle auto-updater triggered periodically only when enabled in Hub Settings. */
+  async maybeRunAutoUpdates() {
+    if (this.closed || this.paused || typeof this.db.getHubSettings !== 'function') return { ran: false, reason: 'unavailable' };
+    const s = this.db.getHubSettings();
+    if (!s.autoUpdateClis) return { ran: false, reason: 'disabled' };
+    const intervalMs = Math.max(1, Number(s.autoUpdateIntervalHours || 24)) * 3600_000;
+    const lastMs = s.lastCliUpdateCheckAt ? Date.parse(s.lastCliUpdateCheckAt) : 0;
+    if (lastMs && Date.now() - lastMs < intervalMs) return { ran: false, reason: 'not_due' };
+
+    this.db.updateHubSettings({ lastCliUpdateCheckAt: nowIso() });
+    const results = [];
+    for (const pid of s.autoUpdateProviders || []) {
+      if (this.closed || this.paused) break;
+      const p = PROVIDERS[pid];
+      if (!p?.command || !CLI_TOOL_SPECS[pid]?.updateArgs) continue;
+      if (!resolveCommand(p.command, { env: this.baseEnv })) continue;
+      const busy = [...this.agents.values()].some((st) => st.config.provider === pid && st.current);
+      if (busy) continue;
+      try {
+        results.push(await this.updateProviderCli(pid, { source: 'auto' }));
+      } catch {
+        /* logged inside updateProviderCli */
+      }
+    }
+    return { ran: true, results };
   }
 
   listAgents() {
@@ -935,7 +1072,7 @@ export class RunnerManager {
         systemPrompt,
       });
     }
-    if (c.provider === 'antigravity' && (c.transport === 'acp' || c.approvalMode === 'ask')) {
+    if (c.provider === 'antigravity' && (c.transport === 'acp' || c.approvalMode === 'ask' || c.approvalMode === 'yolo')) {
       return new AcpSession({
         provider: 'antigravity',
         config: c,
@@ -1233,6 +1370,28 @@ export class RunnerManager {
       this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
       return;
     }
+    // Guarded Timed Full Auto (yolo) for interactive-approval adapters (Codex app-server, Antigravity ACP):
+    // evaluated strictly AFTER readOnlyDirs, claim drift, and protectedReason, and NEVER active on
+    // tainted/untrusted triggers or interactive user questions.
+    if (
+      !guard &&
+      !ctx.taintGuarded &&
+      !ctx.untrustedTrigger &&
+      ctx.effectiveMode === 'yolo' &&
+      p.toolName !== 'ExitPlanMode' &&
+      p.toolName !== 'AskUserQuestion'
+    ) {
+      st.session.respondPermission(p.requestId, { behavior: 'allow' });
+      if (ctx.activity.length >= MAX_ACTIVITY) ctx.activity.shift();
+      ctx.activity.push({
+        id: p.toolUseId || p.requestId,
+        name: p.toolName,
+        summary: 'Allowed (Timed full auto)',
+        status: 'ok',
+      });
+      this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
+      return;
+    }
     // Persistent hub approval rules (APP-PLAN §4): evaluated AFTER readOnlyDirs and protectedReason,
     // and NEVER active on runs triggered by untrusted non-owner text.
     if (!guard && !ctx.taintGuarded && !ctx.untrustedTrigger && p.toolName !== 'ExitPlanMode' && p.toolName !== 'AskUserQuestion') {
@@ -1515,6 +1674,14 @@ export class RunnerManager {
       }
       if (m === 'GET' && p === '/api/runner/providers') {
         return sendJson(res, 200, await this.describeProviders({ refresh: urlObj.searchParams.get('refresh') === 'true' })), true;
+      }
+      const provModelsRoute = /^\/api\/runner\/providers\/([a-z0-9_-]+)\/models$/.exec(p);
+      if (provModelsRoute && m === 'GET') {
+        return sendJson(res, 200, await this.discoverProviderModels(provModelsRoute[1], { refresh: urlObj.searchParams.get('refresh') === 'true' })), true;
+      }
+      const provUpdateRoute = /^\/api\/runner\/providers\/([a-z0-9_-]+)\/update$/.exec(p);
+      if (provUpdateRoute && m === 'POST') {
+        return sendJson(res, 200, await this.updateProviderCli(provUpdateRoute[1], { source: 'manual' })), true;
       }
       if (m === 'GET' && p === '/api/runner/agents') return sendJson(res, 200, { agents: this.listAgents(), paused: this.paused }), true;
       if (m === 'GET' && p === '/api/runner/budget') return sendJson(res, 200, this.budgetSummary()), true;
@@ -1830,6 +1997,7 @@ export class RunnerManager {
   async close() {
     this.closed = true;
     clearInterval(this.heartbeat);
+    clearInterval(this.autoUpdateTimer);
     for (const p of this.pendingApprovals.values()) clearTimeout(p.timer);
     this.pendingApprovals.clear();
     const stops = [];

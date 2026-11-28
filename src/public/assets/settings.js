@@ -1,0 +1,337 @@
+// Pure, CSP-safe render helpers for the tabbed Settings modal (Phase 9).
+// Unit-testable under Node without a DOM.
+
+import { escHtml } from './markdown.js';
+import { formatRelativeTime } from './views.js';
+
+const SETTINGS_TABS = [
+  { id: 'general', label: 'General' },
+  { id: 'tools', label: 'AI Tools & Updates' },
+  { id: 'safety', label: 'Safety & Approvals' },
+  { id: 'connections', label: 'Connections' },
+  { id: 'data', label: 'Data & Backups' },
+];
+
+export function formatBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function renderSettingsNav(activeTab = 'general') {
+  return SETTINGS_TABS.map(
+    (t) =>
+      `<button type="button" class="settings-nav-btn${t.id === activeTab ? ' active' : ''}" role="tab" aria-selected="${t.id === activeTab ? 'true' : 'false'}" data-settings-tab="${escHtml(t.id)}">${escHtml(t.label)}</button>`,
+  ).join('');
+}
+
+export function renderToolsSettingsTab({ providers = [], settings = {}, updatingProvider = null, runnersEnabled = true } = {}) {
+  if (!runnersEnabled) {
+    return `<div class="empty-state compact"><h3>Managed CLI tools are disabled</h3><p>Start Agent Hub without <code>AGENT_HUB_RUNNERS=0</code> to manage Claude Code, Codex CLI, and Antigravity inside the hub.</p></div>`;
+  }
+  const cliProviders = (providers || []).filter((p) => p.command || p.id === 'omp');
+  const autoOn = Boolean(settings.autoUpdateClis);
+  const interval = Number(settings.autoUpdateIntervalHours || 24);
+  const selectedProvs = new Set(Array.isArray(settings.autoUpdateProviders) ? settings.autoUpdateProviders : ['claude', 'codex', 'antigravity']);
+  const log = Array.isArray(settings.cliUpdateLog) ? settings.cliUpdateLog.slice().reverse() : [];
+
+  const autoCard = `
+    <form class="settings-card" data-settings-autoupdate-form="1">
+      <div class="settings-card-head">
+        <div>
+          <h3>Automatic CLI Updates</h3>
+          <p class="mono-meta">Keep installed AI tools on their newest versions and tools automatically while idle — never interrupts an active run.</p>
+        </div>
+        <label class="settings-switch">
+          <input type="checkbox" name="autoUpdateClis" ${autoOn ? 'checked' : ''} />
+          <span>${autoOn ? 'Enabled' : 'Off'}</span>
+        </label>
+      </div>
+      <div class="settings-inline-controls">
+        <label class="field-label">
+          <span>Check frequency</span>
+          <select class="field-select compact" name="autoUpdateIntervalHours">
+            <option value="6"${interval === 6 ? ' selected' : ''}>Every 6 hours</option>
+            <option value="12"${interval === 12 ? ' selected' : ''}>Every 12 hours</option>
+            <option value="24"${interval === 24 ? ' selected' : ''}>Daily (24 hours)</option>
+            <option value="168"${interval === 168 ? ' selected' : ''}>Weekly (7 days)</option>
+          </select>
+        </label>
+        <div class="field-label flex-1">
+          <span>Tools included</span>
+          <div class="ws-starter-list">
+            ${['claude', 'codex', 'antigravity']
+              .map((pid) => {
+                const lbl = pid === 'claude' ? 'Claude Code' : pid === 'codex' ? 'Codex CLI' : 'Antigravity (agy)';
+                return `<label class="ws-starter-chip"><input type="checkbox" name="autoUpdateProviders" value="${pid}" ${selectedProvs.has(pid) ? 'checked' : ''} /><span>${lbl}</span></label>`;
+              })
+              .join('')}
+          </div>
+        </div>
+        <button type="submit" class="btn-primary btn-xs">Save</button>
+      </div>
+      ${settings.lastCliUpdateCheckAt ? `<p class="mono-meta">Last check: ${escHtml(formatRelativeTime(settings.lastCliUpdateCheckAt))}</p>` : ''}
+    </form>
+  `;
+
+  const toolCards = cliProviders
+    .map((p) => {
+      const found = Boolean(p.detected?.found);
+      const busy = Boolean(p.updating || updatingProvider === p.id);
+      const models = Array.isArray(p.liveModels) ? p.liveModels : [];
+      const modelPreview = models.length
+        ? `<div class="settings-model-chips">${models
+            .slice(0, 8)
+            .map((m) => `<span class="tag-pill" title="${escHtml(m.id)}">${escHtml(m.label || m.id)}</span>`)
+            .join('')}${models.length > 8 ? `<span class="mono-meta">+${models.length - 8} more</span>` : ''}</div>`
+        : '';
+      return `
+        <article class="settings-tool-card">
+          <div class="settings-tool-head">
+            <div>
+              <strong>${escHtml(p.label)}</strong>
+              <span class="tag-pill ${found ? 'st-active' : ''}">${found ? escHtml(p.detected?.version || 'Installed') : 'Not installed'}</span>
+            </div>
+            <div class="settings-tool-actions">
+              ${p.supportsLiveModels && found ? `<button type="button" class="btn-secondary btn-xs" data-refresh-cli-models="${escHtml(p.id)}" ${busy ? 'disabled' : ''}>Refresh models</button>` : ''}
+              ${p.updateSupported && found ? `<button type="button" class="btn-secondary btn-xs" data-update-cli="${escHtml(p.id)}" ${busy ? 'disabled' : ''}>${busy ? 'Updating…' : 'Update now'}</button>` : ''}
+            </div>
+          </div>
+          ${p.detected?.path ? `<div class="mono-meta settings-path">${escHtml(p.detected.path)}</div>` : ''}
+          <p class="mono-meta">${escHtml(p.updateNote || 'Leave Model on "Tool\'s default" to track the latest default automatically.')}</p>
+          ${modelPreview}
+        </article>
+      `;
+    })
+    .join('');
+
+  const logHtml = log.length
+    ? `<section class="settings-card">
+         <h3>Recent Update Activity</h3>
+         <ul class="settings-log-list">
+           ${log
+             .slice(0, 8)
+             .map(
+               (entry) => `<li>
+                 <span class="tag-pill ${entry.ok ? 'st-active' : 'sev-high'}">${entry.ok ? (entry.changed ? 'updated' : 'ok') : 'error'}</span>
+                 <strong>${escHtml(entry.provider)}</strong>
+                 <span>${escHtml(entry.summary)}</span>
+                 <span class="mono-meta">${escHtml(formatRelativeTime(entry.at))}</span>
+               </li>`,
+             )
+             .join('')}
+         </ul>
+       </section>`
+    : '';
+
+  return `${autoCard}<div class="settings-tool-grid">${toolCards}</div>${logHtml}`;
+}
+
+function summarizeAgentPermission(entry) {
+  const c = entry?.config || {};
+  const s = entry?.state || {};
+  const mode = c.approvalMode || 'ask';
+  let whenAsks = 'Asks before commands & edits';
+  if (mode === 'auto-edits') whenAsks = 'Auto-edits files; asks before commands';
+  else if (mode === 'auto') whenAsks = 'Provider classifier decides';
+  else if (mode === 'plan') whenAsks = 'Plans first; asks before changes';
+  else if (mode === 'read-only') whenAsks = 'Read-only (no edits or shell writes)';
+  else if (mode === 'yolo') {
+    const mins = c.yoloExpiresAt ? Math.max(0, Math.round((Date.parse(c.yoloExpiresAt) - Date.now()) / 60000)) : 0;
+    whenAsks = mins > 0 ? `Timed full auto (${mins}m left; protected actions still ask)` : 'Timed full auto (expired → asks)';
+  }
+
+  let writable = 'None (chat only)';
+  if (c.provider !== 'openai-compat') {
+    if (mode === 'read-only') {
+      writable = 'None (read-only)';
+    } else if (c.worktree) {
+      writable = s.worktree?.path ? `Worktree: ${s.worktree.path}` : `Isolated git worktree (${c.cwd || 'Hub folder'})`;
+    } else {
+      writable = c.cwd || 'Hub folder (default)';
+    }
+    if (Array.isArray(c.readOnlyDirs) && c.readOnlyDirs.length) {
+      writable += ` · ${c.readOnlyDirs.length} pinned read-only`;
+    }
+  }
+
+  let network = 'CLI / tool network policy';
+  if (c.provider === 'openai-compat') {
+    network = c.baseUrl ? `API endpoint only (${c.baseUrl})` : 'API endpoint only (no shell)';
+  } else if (mode === 'read-only') {
+    network = 'Restricted (read-only sandbox)';
+  } else if (c.provider === 'codex') {
+    network = 'Sandbox restricted (Codex default)';
+  }
+  return { writable, network, whenAsks, mode };
+}
+
+export function renderSafetySettingsTab({ settings = {}, paused = false, rules = [], protectedFolders = [], agents = [], runnersEnabled = true } = {}) {
+  const mode = settings.defaultApprovalMode || 'ask';
+  const maxHops = settings.maxHops || 4;
+  const agentList = Array.isArray(agents) ? agents : [];
+  const permsHtml = agentList.length
+    ? `<div class="settings-perm-wrap">
+        <table class="settings-perm-table">
+          <thead>
+            <tr>
+              <th>Agent</th>
+              <th>Writable folder</th>
+              <th>Network</th>
+              <th>When it asks</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            ${agentList
+              .map((entry) => {
+                const c = entry.config || {};
+                const p = summarizeAgentPermission(entry);
+                const modeCls = p.mode === 'yolo' ? 'sev-high' : p.mode === 'read-only' ? 'st-done' : '';
+                return `<tr>
+                  <td><strong>@${escHtml(c.id)}</strong><div class="mono-meta">${escHtml(c.provider || '')}${c.enabled === false ? ' · disabled' : ''}</div></td>
+                  <td class="mono-meta">${escHtml(p.writable)}</td>
+                  <td class="mono-meta">${escHtml(p.network)}</td>
+                  <td><span class="tag-pill ${modeCls}">${escHtml(p.whenAsks)}</span></td>
+                  <td><button type="button" class="btn-secondary btn-xs" data-settings-edit-agent="${escHtml(c.id)}">Edit</button></td>
+                </tr>`;
+              })
+              .join('')}
+          </tbody>
+        </table>
+      </div>`
+    : `<p class="mono-meta">No built-in managed agents configured yet. <button type="button" class="btn-secondary btn-xs" data-settings-open="agents">Add an agent…</button></p>`;
+
+  const rulesHtml = rules.length
+    ? `<ul class="settings-rules-list">${rules
+        .map(
+          (r) => `<li>
+            <span class="mono-meta"><strong>${escHtml(r.tool_name)}</strong> · <code>${escHtml(r.pattern)}</code> · ${r.agent_id ? `@${escHtml(r.agent_id)}` : 'all agents'}</span>
+            <button type="button" class="btn-secondary btn-xs" data-settings-revoke-rule="${escHtml(r.id)}">Revoke</button>
+          </li>`,
+        )
+        .join('')}</ul>`
+    : `<p class="mono-meta">No saved approval rules yet. Click "Allow &amp; save rule" on any approval card to add one.</p>`;
+
+  const foldersHtml = protectedFolders.length
+    ? `<ul class="settings-path-list">${protectedFolders.map((f) => `<li class="mono-meta"><code>${escHtml(f)}</code></li>`).join('')}</ul>`
+    : `<p class="mono-meta">No extra protected folders configured in <code>hub.config.json</code>.</p>`;
+
+  return `
+    ${
+      runnersEnabled
+        ? `<section class="settings-card">
+             <div class="settings-card-head">
+               <div>
+                 <h3>Active Agent Permissions (${agentList.length})</h3>
+                 <p class="mono-meta">At-a-glance summary of what each built-in agent can write to, its network boundary, and when it stops to ask.</p>
+               </div>
+               <button type="button" class="${paused ? 'btn-primary' : 'btn-danger'} btn-xs" data-settings-toggle-pause="${paused ? 'resume' : 'pause'}">${paused ? 'Resume all agents' : 'Pause all agents'}</button>
+             </div>
+             ${permsHtml}
+           </section>`
+        : ''
+    }
+    <form class="settings-card" data-settings-safety-form="1">
+      <h3>Defaults &amp; Limits</h3>
+      <div class="form-grid two-col">
+        <label class="field-label">
+          <span>Default approval mode for new agents</span>
+          <select class="field-select" name="defaultApprovalMode">
+            <option value="ask"${mode === 'ask' ? ' selected' : ''}>Ask me first (recommended)</option>
+            <option value="auto-edits"${mode === 'auto-edits' ? ' selected' : ''}>Auto-edit files</option>
+            <option value="plan"${mode === 'plan' ? ' selected' : ''}>Plan first</option>
+            <option value="read-only"${mode === 'read-only' ? ' selected' : ''}>Read-only</option>
+          </select>
+        </label>
+        <label class="field-label">
+          <span>Max agent-to-agent handoff hops (1–20)</span>
+          <input class="field-input mono-input" type="number" name="maxHops" min="1" max="20" value="${Number(maxHops)}" />
+        </label>
+      </div>
+      <div class="form-actions">
+        <button type="submit" class="btn-primary btn-xs">Save safety defaults</button>
+      </div>
+    </form>
+    <section class="settings-card">
+      <h3>Saved Approval Rules (${rules.length})</h3>
+      <p class="mono-meta">Protected actions (git push, publish, payments, on-chain tx) and pinned read-only folders can never be auto-approved.</p>
+      ${rulesHtml}
+    </section>
+    <section class="settings-card">
+      <h3>Protected Folders</h3>
+      ${foldersHtml}
+    </section>
+  `;
+}
+
+export function renderConnectionsSettingsTab({ effective = {}, activeWorkspace = null } = {}) {
+  const origins = Array.isArray(effective.allowedOrigins) ? effective.allowedOrigins : [];
+  return `
+    <section class="settings-card">
+      <h3>Local Hub Endpoint</h3>
+      <dl class="settings-kv">
+        <dt>Room URL</dt><dd><code>${escHtml(effective.baseUrl || '')}</code></dd>
+        <dt>Active Session</dt><dd>${escHtml(activeWorkspace?.name || 'Default Workspace')}${activeWorkspace?.cwd ? ` · <code>${escHtml(activeWorkspace.cwd)}</code>` : ''}</dd>
+        <dt>Preset</dt><dd>${escHtml(effective.preset || 'general')}</dd>
+        <dt>File-Bus Bridge</dt><dd>${effective.bridgeEnabled ? 'Enabled' : 'Disabled'}</dd>
+        <dt>Managed Runners</dt><dd>${effective.runnersEnabled ? 'Enabled' : 'Disabled'}</dd>
+        <dt>Allowed Remote Origins</dt><dd>${origins.length ? origins.map((o) => `<code>${escHtml(o)}</code>`).join(', ') : '<span class="mono-meta">Loopback only (127.0.0.1)</span>'}</dd>
+      </dl>
+      <div class="settings-action-row">
+        <button type="button" class="btn-secondary btn-xs" data-settings-open="connect">Connect External Apps &amp; Scoped Tokens…</button>
+        ${effective.runnersEnabled ? '<button type="button" class="btn-secondary btn-xs" data-settings-open="agents">Configure Built-in Agents…</button>' : ''}
+      </div>
+    </section>
+  `;
+}
+
+export function renderDataSettingsTab({ dbStats = {}, backups = [], effective = {}, system = null, lastBackup = null } = {}) {
+  const diskFree = system?.disk?.free_bytes != null ? formatBytes(system.disk.free_bytes) : '—';
+  const backupRows = (backups || []).length
+    ? `<ul class="settings-log-list">${backups
+        .map(
+          (b) => `<li>
+            <code>${escHtml(b.name)}</code>
+            <span class="mono-meta">${escHtml(formatBytes(b.bytes))} · ${escHtml(formatRelativeTime(b.created_at))}</span>
+          </li>`,
+        )
+        .join('')}</ul>`
+    : `<p class="mono-meta">No backups recorded yet.</p>`;
+
+  return `
+    <section class="settings-card">
+      <h3>Database &amp; Storage</h3>
+      <div class="settings-stat-grid">
+        <div class="settings-stat"><span class="settings-stat-val">${Number(dbStats.messages || 0)}</span><span class="mono-meta">Messages</span></div>
+        <div class="settings-stat"><span class="settings-stat-val">${Number(dbStats.workspaces || 1)}</span><span class="mono-meta">Sessions</span></div>
+        <div class="settings-stat"><span class="settings-stat-val">${Number(dbStats.channels || 0)}</span><span class="mono-meta">Channels</span></div>
+        <div class="settings-stat"><span class="settings-stat-val">${Number(dbStats.active_claims || 0)}</span><span class="mono-meta">Active Scopes</span></div>
+        <div class="settings-stat"><span class="settings-stat-val">${Number(dbStats.findings || 0)}</span><span class="mono-meta">Ledger Entries</span></div>
+        <div class="settings-stat"><span class="settings-stat-val">${escHtml(formatBytes(dbStats.db_bytes))}</span><span class="mono-meta">SQLite Size</span></div>
+      </div>
+      <p class="mono-meta">FTS5 search: ${dbStats.fts ? 'active' : 'fallback'} · Free disk: ${escHtml(diskFree)} · Server: v${escHtml(effective.version || '')} (${escHtml(effective.uiHash || '')})</p>
+    </section>
+    <section class="settings-card">
+      <div class="settings-card-head">
+        <div>
+          <h3>Zero-Loss Online Backup</h3>
+          <p class="mono-meta">Creates an atomic SQLite <code>VACUUM INTO</code> snapshot with <code>PRAGMA integrity_check</code> + SHA-256 verification (excludes <code>secret.token</code>).</p>
+        </div>
+        <button type="button" class="btn-primary btn-xs" data-settings-create-backup="1">Create Backup Now</button>
+      </div>
+      ${lastBackup ? `<p class="test-result ok">Verified backup saved: <code>${escHtml(lastBackup.name)}</code> (${escHtml(formatBytes(lastBackup.bytes))}, sha256 <code>${escHtml(String(lastBackup.sha256 || '').slice(0, 16))}…</code>)</p>` : ''}
+      ${backupRows}
+    </section>
+    <section class="settings-card">
+      <h3>Export Current Session</h3>
+      <div class="settings-action-row">
+        <button type="button" class="btn-secondary btn-xs" data-settings-export="md">Export Markdown (.md)</button>
+        <button type="button" class="btn-secondary btn-xs" data-settings-export="json">Export JSON (.json)</button>
+      </div>
+    </section>
+  `;
+}

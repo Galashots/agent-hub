@@ -15,12 +15,12 @@ import {
   timingSafeTokenEqual,
 } from './config.mjs';
 import { HubDB } from './db.mjs';
+import { MAX_SCREENSHOTS, MAX_SCREENSHOT_BYTES, MAX_GALLERY_BYTES } from './public/assets/chat-images.js';
 import { desktopInventoryFile, readDesktopClients } from './desktop-clients.mjs';
 import { executeTool, handleMcpRpc } from './mcp-core.mjs';
 import { RunnerManager } from './runners/manager.mjs';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
-const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
 const MCP_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
 const MIME_TYPES = {
@@ -193,6 +193,17 @@ export function createHubServer(options = {}) {
   const folder = config.dataDir;
   const instance = crypto.createHash('sha256').update(process.platform === 'win32' ? folder.toLowerCase() : folder).digest('hex').slice(0, 20);
   const cookieName = `ahub_session_${instance}`;
+
+  const baseHubName = config.hubName;
+  const baseDefaultHuman = config.defaultHuman;
+  const baseMaxHops = config.runners.maxHops;
+  const initialSettings = db.getHubSettings();
+  if (initialSettings.hubName) config.hubName = initialSettings.hubName;
+  if (initialSettings.defaultHuman) {
+    config.defaultHuman = initialSettings.defaultHuman;
+    db.defaultHuman = initialSettings.defaultHuman;
+  }
+  if (initialSettings.maxHops) config.runners.maxHops = initialSettings.maxHops;
 
   if (options.seed !== false) {
     db.seedWorkspace(config);
@@ -866,6 +877,7 @@ export function createHubServer(options = {}) {
       // ---------------- REST API (/api/*) ----------------
 
       if (req.method === 'GET' && pathname === '/api/config/public') {
+        const s = db.getHubSettings();
         return sendJson(res, 200, {
           hubName: config.hubName,
           version: VERSION,
@@ -881,7 +893,74 @@ export function createHubServer(options = {}) {
           ftsAvailable: db.ftsAvailable,
           projects: db.listProjects(),
           workspaces: db.listWorkspaces(),
+          defaultApprovalMode: s.defaultApprovalMode || 'ask',
+          autoUpdateClis: Boolean(s.autoUpdateClis),
         });
+      }
+
+      // ---------------- Hub Settings & Online Backups (Phase 9, owner-only) ----------------
+      if (pathname === '/api/settings' && req.method === 'GET') {
+        requireOwner('Viewing full hub settings is limited to the owner in the web UI');
+        const settings = db.getHubSettings();
+        return sendJson(res, 200, {
+          settings,
+          effective: {
+            hubName: config.hubName,
+            defaultHuman: config.defaultHuman,
+            maxHops: runner ? runner.maxHops : config.runners.maxHops,
+            preset: config.preset,
+            host,
+            port: serverPort,
+            baseUrl: `http://${host}:${serverPort}`,
+            rootDir: process.env.AGENT_HUB_DISPLAY_ROOT || config.rootDir,
+            version: VERSION,
+            uiHash: uiBuildHash,
+            allowedOrigins: config.allowedOrigins,
+            bridgeEnabled: Boolean(bridge?.enabled),
+            runnersEnabled: Boolean(runner),
+            protectedFolders: config.runners.protectedFolders,
+          },
+          dbStats: db.getDbStats(),
+          backups: db.listBackups(path.join(config.dataDir, 'backups')),
+        });
+      }
+      if (pathname === '/api/settings' && req.method === 'PATCH') {
+        requireOwner('Changing hub settings is limited to the owner in the web UI');
+        const body = await readJsonBody(req);
+        const settings = db.updateHubSettings(body);
+        config.hubName = settings.hubName || baseHubName;
+        config.defaultHuman = settings.defaultHuman || baseDefaultHuman;
+        db.defaultHuman = config.defaultHuman;
+        const effectiveMaxHops = settings.maxHops || baseMaxHops;
+        config.runners.maxHops = effectiveMaxHops;
+        if (runner) runner.maxHops = effectiveMaxHops;
+        const effective = {
+          hubName: config.hubName,
+          defaultHuman: config.defaultHuman,
+          maxHops: effectiveMaxHops,
+          preset: config.preset,
+          host,
+          port: serverPort,
+          baseUrl: `http://${host}:${serverPort}`,
+          rootDir: process.env.AGENT_HUB_DISPLAY_ROOT || config.rootDir,
+          version: VERSION,
+          uiHash: uiBuildHash,
+          allowedOrigins: config.allowedOrigins,
+          bridgeEnabled: Boolean(bridge?.enabled),
+          runnersEnabled: Boolean(runner),
+          protectedFolders: config.runners.protectedFolders,
+        };
+        broadcastEvent('settings_updated', { settings, effective }, null, true);
+        return sendJson(res, 200, { settings, effective });
+      }
+      if (pathname === '/api/backups' && req.method === 'GET') {
+        requireOwner('Viewing backups is limited to the owner in the web UI');
+        return sendJson(res, 200, { backups: db.listBackups(path.join(config.dataDir, 'backups')) });
+      }
+      if (pathname === '/api/backups' && req.method === 'POST') {
+        requireOwner('Creating backups is limited to the owner in the web UI');
+        const backup = db.createOnlineBackup(path.join(config.dataDir, 'backups'));
+        return sendJson(res, 201, { backup, backups: db.listBackups(path.join(config.dataDir, 'backups')) });
       }
 
       // ---------------- Workspaces / Multi-Session Projects (Phase 8) ----------------
@@ -1209,7 +1288,9 @@ export function createHubServer(options = {}) {
             throw new HttpError(404, 'Screenshot unavailable');
           }
         }
-        const screenshot = db.getScreenshot(seq);
+        const index = urlObj.searchParams.get('index') ?? '0';
+        if (!/^\d+$/.test(index) || Number(index) >= MAX_SCREENSHOTS) throw new HttpError(404, 'Screenshot unavailable');
+        const screenshot = db.getScreenshot(seq, Number(index));
         if (!screenshot) throw new HttpError(404, 'Screenshot unavailable');
         res.writeHead(200, { ...BASE_SECURITY_HEADERS, 'Content-Type': screenshot.mime,
           'Cache-Control': 'private, no-store', 'Content-Security-Policy': "default-src 'none'; sandbox" });
@@ -1218,11 +1299,17 @@ export function createHubServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/messages') {
         const hasScreenshot = req.headers['x-hub-screenshot'] === '1';
-        const body = await readJsonBody(req, hasScreenshot ? MAX_BODY_BYTES + 4 * Math.ceil(MAX_SCREENSHOT_BYTES / 3) : MAX_BODY_BYTES);
-        if (hasScreenshot && !body.screenshot) throw new HttpError(400, 'Missing screenshot');
-        const screenshot = body.screenshot === undefined ? null : decodeScreenshot(body.screenshot);
+        // Each independently base64-encoded image may contribute its own padding.
+        const body = await readJsonBody(req, hasScreenshot ? MAX_BODY_BYTES + 4 * (Math.ceil(MAX_GALLERY_BYTES / 3) + MAX_SCREENSHOTS) : MAX_BODY_BYTES);
+        if (body.screenshot !== undefined && body.screenshots !== undefined) throw new HttpError(400, 'Use one screenshot field');
+        const images = body.screenshots === undefined ? (body.screenshot === undefined ? [] : [body.screenshot]) : body.screenshots;
+        if (!Array.isArray(images) || ((hasScreenshot || body.screenshots !== undefined) && !images.length)) throw new HttpError(400, 'Missing screenshot');
+        if (images.length > MAX_SCREENSHOTS) throw new HttpError(413, `Choose up to ${MAX_SCREENSHOTS} screenshots`);
+        const screenshots = images.map(decodeScreenshot);
+        if (screenshots.reduce((bytes, item) => bytes + item.image.length, 0) > MAX_GALLERY_BYTES) throw new HttpError(413, 'Screenshots exceed 24 MB total');
         if (hasScreenshot) {
           delete body.screenshot;
+          delete body.screenshots;
           if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES) throw new HttpError(413, 'Message exceeds size limit');
         }
         const sender = boundAgent
@@ -1240,8 +1327,8 @@ export function createHubServer(options = {}) {
           reply_to: body.reply_to ?? null,
           kind: body.kind || 'chat',
           subject: body.subject || '',
-          body: screenshot && !String(body.body ?? '').trim() ? 'Screenshot' : body.body,
-          screenshot,
+          body: String(body.body ?? '').trim() || (screenshots.length > 1 ? `${screenshots.length} screenshots` : screenshots.length ? 'Screenshot' : ''),
+          screenshots,
           files: body.files || [],
           wake: body.wake !== false,
           forceWake: Boolean(body.force_wake),
