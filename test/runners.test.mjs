@@ -1943,3 +1943,124 @@ test('Phase 3A: Live terminal output streams via run_output SSE, redacts secrets
     await cleanup();
   }
 });
+
+// ---------------- Phase 3B: Enforced read-only pinned folders, per-agent git worktrees & disk health ----------------
+
+test('Phase 3B unit: readOnlyDirReason blocks file edits and mutating shell commands in pinned folders, while allowing read-only inspection', async () => {
+  const { readOnlyDirReason } = await import('../src/runners/protected.mjs');
+  const { claudeReadOnlyDenyRules, checkDiskHealth } = await import('../src/runners/workspace.mjs');
+  const { buildClaudeArgs } = await import('../src/runners/adapters/claude.mjs');
+  const { codexSandboxPolicy } = await import('../src/runners/adapters/codex-app-server.mjs');
+  const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
+  const pinned = fs.mkdtempSync(path.join(base, 'ahub-pinned-'));
+  const work = fs.mkdtempSync(path.join(base, 'ahub-work-'));
+  try {
+    const insideFile = path.join(pinned, 'src', 'Vault.sol');
+    const outsideFile = path.join(work, 'scratch.sol');
+
+    assert.ok(readOnlyDirReason('Edit', { file_path: insideFile }, [pinned], work), 'Edit inside pinned dir blocked');
+    assert.ok(readOnlyDirReason('file_change', { paths: [insideFile], grantRoot: pinned }, [pinned], work), 'Codex file_change blocked');
+    assert.equal(readOnlyDirReason('Edit', { file_path: outsideFile }, [pinned], work), '', 'Edit outside pinned dir allowed');
+
+    // Shell commands: mutating inside/targeting pinned dir blocked; read-only git status allowed
+    assert.ok(readOnlyDirReason('Bash', { command: 'rm -rf src', cwd: pinned }, [pinned], work), 'rm inside pinned dir blocked');
+    assert.ok(readOnlyDirReason('exec_command', { command: `git reset --hard HEAD`, cwd: pinned }, [pinned], work), 'git reset inside pinned dir blocked');
+    assert.ok(readOnlyDirReason('Bash', { command: `echo hi > "${insideFile}"`, cwd: work }, [pinned], work), 'redirect into pinned dir blocked');
+    assert.equal(readOnlyDirReason('Bash', { command: 'git status', cwd: pinned }, [pinned], work), '', 'read-only git status allowed');
+    assert.equal(readOnlyDirReason('Bash', { command: 'rm -rf tmp', cwd: work }, [pinned], work), '', 'mutating command outside pinned dir allowed');
+
+    // Claude args always emit Edit/Write deny rules for pinned dirs even in ask/auto-edits
+    const rules = claudeReadOnlyDenyRules([pinned]);
+    assert.ok(rules.some((r) => r.startsWith('Edit(') && r.endsWith('/**)')));
+    const clArgs = buildClaudeArgs({ provider: 'claude', approvalMode: 'auto-edits', readOnlyDirs: [pinned] });
+    const denyVal = clArgs[clArgs.indexOf('--disallowedTools') + 1];
+    assert.match(denyVal, /Write\(/);
+
+    // Codex sandbox excludes pinned dirs from writableRoots (and downgrades to readOnly if cwd itself is pinned)
+    const pol1 = codexSandboxPolicy('auto-edits', pinned, [], [pinned]);
+    assert.equal(pol1.type, 'readOnly');
+    const pol2 = codexSandboxPolicy('auto-edits', work, [pinned], [pinned]);
+    assert.equal(pol2.type, 'workspaceWrite');
+    assert.deepEqual(pol2.writableRoots, [work]);
+
+    // Disk health check reports volume and emits warning when threshold is forced high
+    const healthy = await checkDiskHealth([{ label: 'work', path: work }], { warnFreeBytes: 1, criticalFreeBytes: 0, warnFreePct: 0, criticalFreePct: 0 });
+    assert.equal(healthy.status, 'ok');
+    assert.ok(healthy.volumes.length >= 1);
+    const low = await checkDiskHealth([{ label: 'work', path: work }], { warnFreeBytes: Number.MAX_SAFE_INTEGER, criticalFreeBytes: 0, warnFreePct: 0, criticalFreePct: 0 });
+    assert.equal(low.status, 'warn');
+    assert.equal(low.warnings.length, 1);
+  } finally {
+    fs.rmSync(pinned, { recursive: true, force: true });
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('Phase 3B E2E: Pinned readOnlyDirs auto-deny edits without prompting, per-agent git worktree isolates repo, and /api/runner/system reports disk health', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
+  const repoDir = fs.mkdtempSync(path.join(base, 'ahub-wt-repo-'));
+  const pinnedDir = fs.mkdtempSync(path.join(base, 'ahub-ro-pin-'));
+  const { url, call, owner, cleanup } = await startHub({ runnerApiAdmin: false });
+  const sse = sseCollector(url);
+  await sse.ready;
+  try {
+    // Initialize a minimal git repo with one commit for worktree isolation testing
+    execFileSync('git', ['init'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@agent-hub.local'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repoDir, 'README.md'), 'base commit\n', 'utf8');
+    execFileSync('git', ['add', 'README.md'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+
+    // 1. Agent with readOnlyDirs=[pinnedDir] + worktree=true
+    const created = await owner('POST', '/api/runner/agents', {
+      id: 'wtbot',
+      provider: 'codex',
+      approvalMode: 'ask',
+      cwd: repoDir,
+      worktree: true,
+      readOnlyDirs: [pinnedDir],
+      command: [process.execPath, FAKE_CODEX],
+      hubTools: false,
+      contextMessages: 0,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.json));
+
+    // 2. Attempting EDIT_FILE inside pinnedDir is auto-denied immediately with ZERO approval_requested cards
+    const pinnedTarget = path.join(pinnedDir, 'Protected.sol');
+    const aprBefore = sse.events.filter((e) => e.event === 'approval_requested').length;
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: `@wtbot EDIT_FILE: ${pinnedTarget}` });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'wtbot', 15000, 'wtbot pinned edit blocked');
+    assert.equal(sse.events.filter((e) => e.event === 'approval_requested').length, aprBefore, 'pinned readOnlyDir must auto-deny without approval prompt');
+    const reply = (await call('GET', '/api/messages?channel=general&sender=wtbot&limit=1&mark_read=false')).json.messages[0];
+    assert.match(reply.body, /Declined edit/);
+
+    // 3. Worktree was automatically created under data/runners/wtbot/worktree and base repo stayed clean
+    const wtInfo = await call('GET', '/api/runner/agents/wtbot/worktree');
+    assert.equal(wtInfo.status, 200);
+    assert.equal(wtInfo.json.worktree.exists, true);
+    assert.equal(wtInfo.json.worktree.dirty, false);
+    assert.ok(fs.existsSync(path.join(wtInfo.json.worktree.path, 'README.md')));
+
+    // Dirtying the isolated worktree leaves base repo clean, blocks non-forced DELETE (409), and force DELETE removes it
+    fs.writeFileSync(path.join(wtInfo.json.worktree.path, 'scratch.txt'), 'isolated change\n', 'utf8');
+    assert.equal(fs.existsSync(path.join(repoDir, 'scratch.txt')), false, 'base repo must stay clean');
+    assert.equal((await call('DELETE', '/api/runner/agents/wtbot/worktree')).status, 403, 'worktree delete is owner-only');
+    assert.equal((await owner('DELETE', '/api/runner/agents/wtbot/worktree', {})).status, 409, 'dirty worktree refuses non-forced delete');
+    const forced = await owner('DELETE', '/api/runner/agents/wtbot/worktree', { force: true });
+    assert.equal(forced.status, 200);
+    assert.equal(forced.json.removed, true);
+
+    // 4. GET /api/runner/system returns disk health telemetry
+    const sysRes = await call('GET', '/api/runner/system');
+    assert.equal(sysRes.status, 200);
+    assert.ok(['ok', 'warn', 'critical'].includes(sysRes.json.status));
+    assert.ok(Array.isArray(sysRes.json.volumes) && sysRes.json.volumes.length >= 1);
+  } finally {
+    sse.close();
+    await cleanup();
+    fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    fs.rmSync(pinnedDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});

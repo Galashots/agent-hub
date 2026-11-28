@@ -16,6 +16,7 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
 import { killTree } from '../env.mjs';
+import { isInsideDir } from '../workspace.mjs';
 import { summarizeToolInput } from './summaries.mjs';
 
 function tomlString(s) {
@@ -33,11 +34,17 @@ export function codexSandboxMode(approvalMode) {
   return approvalMode === 'read-only' ? 'read-only' : 'workspace-write';
 }
 
-export function codexSandboxPolicy(approvalMode, cwd, addDirs = []) {
+export function codexSandboxPolicy(approvalMode, cwd, addDirs = [], readOnlyDirs = []) {
   if (approvalMode === 'read-only') {
     return { type: 'readOnly', networkAccess: false };
   }
-  const writableRoots = [...new Set([cwd, ...(addDirs || [])].filter(Boolean))];
+  const ro = (readOnlyDirs || []).filter(Boolean);
+  const writableRoots = [...new Set([cwd, ...(addDirs || [])].filter(Boolean))].filter(
+    (root) => !ro.some((d) => isInsideDir(root, d)),
+  );
+  if (!writableRoots.length) {
+    return { type: 'readOnly', networkAccess: false };
+  }
   return {
     type: 'workspaceWrite',
     writableRoots,
@@ -62,7 +69,7 @@ export function buildCodexAppServerArgs(config, { disableMcp = [], hubMcp = null
 }
 
 export class CodexAppServerSession extends EventEmitter {
-  constructor({ config, command, cwd, env, resumeSessionId = null, codexMcp = {}, systemPrompt = '' }) {
+  constructor({ config, command, cwd, env, resumeSessionId = null, codexMcp = {}, systemPrompt = '', readOnlyDirs = [] }) {
     super();
     this.persistent = true;
     this.config = config;
@@ -72,6 +79,7 @@ export class CodexAppServerSession extends EventEmitter {
     this.sessionId = resumeSessionId || null;
     this.codexMcp = codexMcp;
     this.systemPrompt = systemPrompt || '';
+    this.readOnlyDirs = readOnlyDirs || [];
     this.child = null;
     this.exited = false;
     this.busy = false;
@@ -144,7 +152,7 @@ export class CodexAppServerSession extends EventEmitter {
     try {
       await this.#ensureThread();
       const approvalPolicy = codexApprovalPolicy(this.config.approvalMode);
-      const sandboxPolicy = codexSandboxPolicy(this.config.approvalMode, this.cwd, this.config.addDirs);
+      const sandboxPolicy = codexSandboxPolicy(this.config.approvalMode, this.cwd, this.config.addDirs, this.readOnlyDirs);
       const turnRes = await this.#request('turn/start', {
         threadId: this.sessionId,
         input: [{ type: 'text', text }],

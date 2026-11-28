@@ -328,6 +328,15 @@ export function renderKitchenInspector({
     specs.push(['Freedom', MODE_SHORT[c.approvalMode] || c.approvalMode]);
     specs.push(['Native session', s?.session_id ? `${s.session_id.slice(0, 24)}${s.session_id.length > 24 ? '…' : ''}` : 'Fresh on next turn']);
     specs.push(['Working folder', c.cwd || 'Hub workspace default', c.cwd || '']);
+    if (s?.worktree?.exists) {
+      const wtLabel = `${s.worktree.branch || s.worktree.head}${s.worktree.dirty ? ` · ${s.worktree.files_changed} changed` : ' · clean'}`;
+      specs.push(['Git worktree', wtLabel, s.worktree.path]);
+    } else if (c.worktree) {
+      specs.push(['Git worktree', 'Enabled (created on next turn)']);
+    }
+    if ((c.readOnlyDirs || []).length) {
+      specs.push(['Pinned read-only', c.readOnlyDirs.join(', ')]);
+    }
     if (s?.mcp) {
       const loaded = (s.mcp.loads || []).length ? s.mcp.loads.join(', ') : 'Hub MCP only';
       specs.push(['MCP servers', loaded]);

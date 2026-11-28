@@ -877,7 +877,15 @@
                 <input id="acUserMcp" type="checkbox" />
                 <span>Also load my own MCP servers</span>
               </label>
+              <label class="check-row" id="acWorktreeWrap">
+                <input id="acWorktree" type="checkbox" />
+                <span>Isolate in a per-agent git worktree (keeps base working folder clean)</span>
+              </label>
             </div>
+            <label class="field-label" id="acReadOnlyDirsWrap">
+              <span>Pinned read-only folders (one path per line — edits &amp; destructive shell commands always blocked)</span>
+              <textarea id="acReadOnlyDirs" class="field-textarea mono-input" rows="2" placeholder="e.g. E:\pinned-clones\vault-v2"></textarea>
+            </label>
           </details>
 
           <label class="check-row">

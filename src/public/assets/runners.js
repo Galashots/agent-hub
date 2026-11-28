@@ -992,6 +992,8 @@ function applyProviderToForm(pid, cfg = {}) {
   const mcpCapable = isClaude || pid === 'codex' || pid === 'antigravity' || isOmp || isAcp;
   $('acHubToolsWrap').classList.toggle('hidden', !mcpCapable);
   $('acUserMcpWrap').classList.toggle('hidden', !(isClaude || pid === 'codex' || pid === 'antigravity'));
+  $('acWorktreeWrap').classList.toggle('hidden', isByo);
+  $('acReadOnlyDirsWrap').classList.toggle('hidden', isByo);
   $('acCommandWrap').classList.toggle('hidden', !isAcp);
   $('acCommand').required = isAcp;
   const transportOpts = pid === 'codex'
@@ -1067,6 +1069,8 @@ function fillForm(cfg, quickProvider = null) {
   $('acSystem').value = cfg?.systemPrompt || '';
   $('acHubTools').checked = cfg ? cfg.hubTools !== false : true;
   $('acUserMcp').checked = Boolean(cfg?.inheritUserMcp);
+  $('acWorktree').checked = Boolean(cfg?.worktree);
+  $('acReadOnlyDirs').value = (cfg?.readOnlyDirs || []).join('\n');
   $('acEnabled').checked = cfg ? cfg.enabled !== false : true;
   $('acAutoPlan').checked = Boolean(cfg?.autoAcceptPlan);
   applyProviderToForm(pid, cfg || {});
@@ -1080,6 +1084,8 @@ function fillForm(cfg, quickProvider = null) {
           cfg.autocompact ||
           cfg.dailyBudgetUsd ||
           cfg.transport ||
+          cfg.worktree ||
+          cfg.readOnlyDirs?.length ||
           cfg.inheritUserMcp ||
           cfg.noChannels ||
           cfg.hubTools === false ||
@@ -1114,6 +1120,8 @@ function readForm() {
     systemPrompt: $('acSystem').value,
     hubTools: $('acHubTools').checked,
     inheritUserMcp: $('acUserMcp').checked,
+    worktree: pid !== 'openai-compat' && $('acWorktree').checked,
+    readOnlyDirs: pid !== 'openai-compat' ? $('acReadOnlyDirs').value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [],
     enabled: $('acEnabled').checked,
     baseUrl: $('acBaseUrl').value.trim(),
     apiKeyEnv: $('acKeyEnv').value.trim(),

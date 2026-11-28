@@ -707,22 +707,25 @@ function renderBoard() {
     runnersEnabled: snap.enabled,
     paused: snap.paused,
     usage: state.boardUsage || null,
+    system: state.boardSystem || null,
   });
 }
 
 async function loadBoardData() {
   try {
     const snap = runnerSnapshot();
-    const [claimsRes, msgsRes, findingsRes, usageRes] = await Promise.all([
+    const [claimsRes, msgsRes, findingsRes, usageRes, sysRes] = await Promise.all([
       api('/api/claims?status=all'),
       api('/api/messages?limit=60&mark_read=false'),
       api('/api/findings?limit=20'),
       snap.enabled ? api('/api/runner/usage?days=7').catch(() => null) : Promise.resolve(null),
+      snap.enabled ? api('/api/runner/system').catch(() => null) : Promise.resolve(null),
     ]);
     state.boardClaims = claimsRes.claims || [];
     state.boardMessages = msgsRes.messages || [];
     state.boardFindings = findingsRes.findings || [];
     if (usageRes) state.boardUsage = usageRes;
+    if (sysRes) state.boardSystem = sysRes;
   } catch {
     /* keep existing snapshot */
   }

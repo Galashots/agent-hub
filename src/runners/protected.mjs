@@ -1,7 +1,8 @@
 // Actions that must never be auto-approved: pushing code, publishing packages or releases, payments,
 // submissions, and on-chain transactions. In modes where the CLI decides by itself (auto, yolo) they are
 // denied outright with CLI deny rules; in asking modes they always surface as a protected approval card
-// with no "always allow". See docs/APP-PLAN.md §4.
+// with no "always allow". See docs/APP-PLAN.md §4 & §11 #9.
+import { findReadOnlyMatch, isInsideDir } from './workspace.mjs';
 
 // Commands treated as protected (also turned into Claude Code deny rules for auto/yolo).
 export const PROTECTED_BASH_PREFIXES = [
@@ -42,6 +43,12 @@ const PROTECTED_COMMAND_RES = [
 // Shell-like tools across adapters (Claude Bash/PowerShell, Codex app-server exec_command, …).
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'shell', 'local_shell', 'exec_command', 'shell_command', 'run_command']);
 
+// File-editing tools across adapters (Claude Edit/Write/MultiEdit, Codex file_change, ACP file_change, …).
+const FILE_WRITE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'file_change', 'apply_patch', 'Replace', 'CreateFile', 'DeleteFile']);
+
+// Shell constructs that mutate files/working trees (read-only commands like git status/log/rg stay allowed).
+const MUTATING_SHELL_RE = /(?:^|[\s;&|(`'"])(?:rm|del|erase|rmdir|rd|mv|move|cp|copy|touch|truncate|chmod|chown|tee|dd|patch|mkdir|Remove-Item|Set-Content|Add-Content|Clear-Content|Out-File|New-Item|Move-Item|Copy-Item|Rename-Item)\b|(?:^|[\s;&|])(?:sed|perl)\s+[^\n]*-i\b|\bgit(?:\.exe)?\s+(?:checkout|reset|clean|apply|am|cherry-pick|revert|commit|add|rm|mv|merge|rebase|stash)\b|(?<![12&])>>?(?![&])|(?:\bnode|\bpython3?|\bpowershell|\bpwsh)\b[^\n]*(?:writeFile|unlink|rmSync|rmdirSync|open\([^)]*['"][wa])/i;
+
 // MCP / custom tool names that act on the outside world.
 const PROTECTED_TOOL_RE = /(submit|publish|send_?(message|mail|email|transaction|tx)|transfer|purchase|checkout|payment|pay_|create_pull_request|merge_pull_request|create_release)/i;
 
@@ -67,5 +74,66 @@ export function protectedReason(toolName, input = {}) {
     return '';
   }
   if (PROTECTED_TOOL_RE.test(name)) return 'acts outside this machine (submit / send / publish / pay)';
+  return '';
+}
+
+function collectInputPaths(input = {}) {
+  const out = [];
+  for (const k of ['file_path', 'path', 'target_file', 'notebook_path', 'grantRoot', 'destination', 'dest']) {
+    if (typeof input[k] === 'string' && input[k].trim()) out.push(input[k].trim());
+  }
+  if (Array.isArray(input.paths)) {
+    for (const p of input.paths) if (typeof p === 'string' && p.trim()) out.push(p.trim());
+  }
+  if (Array.isArray(input.edits)) {
+    for (const e of input.edits) if (typeof e?.file_path === 'string' && e.file_path.trim()) out.push(e.file_path.trim());
+  }
+  return out;
+}
+
+function extractCommandPathTokens(cmd) {
+  const tokens = [];
+  const re = /"([^"]+)"|'([^']+)'|([^\s;|&`()]+)/g;
+  let m;
+  while ((m = re.exec(String(cmd || ''))) !== null) {
+    const raw = (m[1] ?? m[2] ?? m[3] ?? '').replace(/^[><]+/, '');
+    if (!raw || raw.startsWith('-')) continue;
+    // Only inspect path-like tokens (slashes, backslashes, drive prefixes, or relative dot paths)
+    if (/[\\/]/.test(raw) || /^[A-Za-z]:/.test(raw) || raw === '.' || raw === '..') {
+      tokens.push(raw);
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Enforced read-only pinned folders check (APP-PLAN §11 #9).
+ * Returns a non-empty reason string when a file mutation or mutating shell command targets a pinned folder.
+ */
+export function readOnlyDirReason(toolName, input = {}, readOnlyDirs = [], cwd = '') {
+  const dirs = (readOnlyDirs || []).map((d) => String(d || '').trim()).filter(Boolean);
+  if (!dirs.length) return '';
+  const name = String(toolName || '');
+  const baseCwd = String(input?.cwd || cwd || '');
+
+  if (FILE_WRITE_TOOLS.has(name)) {
+    const matched = findReadOnlyMatch(collectInputPaths(input), dirs, baseCwd);
+    if (matched) return `pinned read-only folder (${matched})`;
+    return '';
+  }
+
+  if (SHELL_TOOLS.has(name)) {
+    const cmd = commandText(input);
+    if (!MUTATING_SHELL_RE.test(cmd)) return '';
+    // 1. Shell command running inside a pinned read-only directory
+    if (baseCwd) {
+      for (const d of dirs) {
+        if (isInsideDir(baseCwd, d)) return `mutating command inside pinned read-only folder (${d})`;
+      }
+    }
+    // 2. Shell command targeting a path inside a pinned read-only directory
+    const matched = findReadOnlyMatch(extractCommandPathTokens(cmd), dirs, baseCwd);
+    if (matched) return `mutating command targets pinned read-only folder (${matched})`;
+  }
   return '';
 }

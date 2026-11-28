@@ -2610,3 +2610,22 @@ svg.icon {
   .usage-kpis { grid-template-columns: minmax(0, 1fr); }
   .usage-days { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
+
+/* Phase 3B: Low-disk warning banner on Command Board */
+.board-disk-alert {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--amber-border);
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: 12.5px;
+}
+.board-disk-alert.is-critical {
+  border-color: var(--red-border);
+  background: var(--red-soft);
+  color: var(--red);
+}
+.board-disk-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.board-disk-head .icon { width: 14px; height: 14px; }
+.board-disk-alert ul { margin: 0; padding-left: 18px; }

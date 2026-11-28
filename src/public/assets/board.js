@@ -199,7 +199,21 @@ export function renderUsagePanel(usage, { paused = false } = {}) {
   </section>`;
 }
 
-export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled = false, paused = false, usage = null } = {}) {
+/** Render low-disk health warnings from GET /api/runner/system (hidden when every volume is healthy). */
+export function renderDiskAlert(system) {
+  const warnings = Array.isArray(system?.warnings) ? system.warnings : [];
+  if (!warnings.length) return '';
+  const critical = system.status === 'critical' || warnings.some((w) => w.level === 'critical');
+  const items = warnings
+    .map((w) => `<li>${escHtml(w.message || '')}</li>`)
+    .join('');
+  return `<section class="board-disk-alert ${critical ? 'is-critical' : 'is-warn'}" role="status" aria-label="Disk space warning">
+    <div class="board-disk-head">${iconSvg('alert')} <strong>${critical ? 'Critical disk space' : 'Low disk space warning'}</strong></div>
+    <ul>${items}</ul>
+  </section>`;
+}
+
+export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled = false, paused = false, usage = null, system = null } = {}) {
   const needsCount = model.pendingApprovals.length + model.recovery.length + model.humanMentions.length;
 
   const teamTiles = model.team.length
@@ -358,6 +372,7 @@ export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled 
     : '<span class="mono-meta">No pinned decisions yet. Pin key messages in any room to anchor them here.</span>';
 
   return `
+    ${renderDiskAlert(system)}
     <div class="board-toolbar">
       <div class="board-toolbar-copy">
         ${paused ? '<span class="tag-pill sev-medium">Chefs paused</span> ' : ''}<span class="mono-meta">${model.team.length} chefs · ${model.activeWork.length} active scopes · ${needsCount} needing attention</span>

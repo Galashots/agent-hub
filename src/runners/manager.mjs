@@ -19,11 +19,19 @@ import { PerTurnSession } from './adapters/per-turn.mjs';
 import { captureGitDiff, summarizeUnifiedDiff } from './diff.mjs';
 import { buildChildEnv, killTree, resolveAgentCommand, resolveCommand } from './env.mjs';
 import { handleStatus, newInstanceUid, parseRoleMentions, suggestHandle } from './identity.mjs';
-import { protectedReason } from './protected.mjs';
+import { protectedReason, readOnlyDirReason } from './protected.mjs';
 import { eligibleRecentFolders } from './recent-folders.mjs';
 import { PROVIDERS, describeProviders, normalizeAgentConfig, redactSecrets } from './schema.mjs';
 import { RunnerStore } from './store.mjs';
 import { homeOf, planUserMcp } from './user-mcp.mjs';
+import {
+  checkDiskHealth,
+  ensureAgentWorktreeSync,
+  inspectWorktree,
+  inspectWorktreeSync,
+  removeAgentWorktree,
+  worktreePathFor,
+} from './workspace.mjs';
 import { KEY_NAME_RE, Keychain } from './keychain.mjs';
 import { MODEL_PRESETS, PRESETS_CHECKED, BLOCKED_ENDPOINTS, blockedEndpoint, blockedKeyKind } from './presets.mjs';
 import { PROVIDER_TERMS, TERMS_CHECKED, checkTerms, looksLikeClaudeOAuth } from './terms.mjs';
@@ -117,7 +125,11 @@ export class RunnerManager {
   }
 
   #newState(config) {
-    return { config, session: null, sessionKey: '', queue: [], current: null, recentRuns: [], logs: [], inventory: null };
+    return { config, session: null, sessionKey: '', queue: [], current: null, recentRuns: [], logs: [], inventory: null, worktreePath: '' };
+  }
+
+  #effectiveReadOnlyDirs(c) {
+    return [...new Set([...(this.config.runners?.protectedFolders || []), ...(c?.readOnlyDirs || [])].filter(Boolean))];
   }
 
   #broadcast(event, data) {
@@ -191,6 +203,10 @@ export class RunnerManager {
         harness: st.inventory,
         // Accounts & terms: a block (the agent will not start) or warnings, from src/runners/terms.mjs.
         terms: checkTerms(st.config),
+        worktree:
+          st.config.worktree || st.worktreePath
+            ? inspectWorktreeSync(worktreePathFor(this.config.dataDir, st.config.id), this.baseEnv)
+            : null,
         // Which of the user's own MCP servers this agent loads and which are switched off (set at session start).
         // Names only: the raw entries (agyKeep) can hold the user's own tokens in env or args.
         mcp: st.mcpPlan
@@ -348,11 +364,24 @@ export class RunnerManager {
       st.current = null;
       this.#closeOutRun(st, ctx, 'agent deleted mid-run; check its work');
     }
-    st.session?.stop();
+    const stopP = Promise.resolve(st.session?.stop?.()).catch(() => {});
     this.agents.delete(id);
     // Provider session goes; private notes and runs stay attached to the retired uid (history/provenance)
     // and are never visible to a later agent that reclaims this name.
     this.store.deleteAgentConfig(id, st.config.uid);
+    // Clean up an untouched worktree once the child releases its cwd handle; leave dirty worktrees intact.
+    if (st.config.worktree || st.worktreePath) {
+      stopP
+        .then(() =>
+          removeAgentWorktree({
+            repoDir: st.config.cwd || this.config.rootDir,
+            worktreeDir: worktreePathFor(this.config.dataDir, id),
+            force: false,
+            env: this.baseEnv,
+          }),
+        )
+        .catch(() => {});
+    }
     this.#retireParticipantState(id, `owner ${id} (${st.config.uid}) was deleted`);
     const row = this.db.getAgent(id);
     if (row) this.db.upsertAgent({ id, status: 'offline', metadata: { ...row.metadata, managed: false, retired_at: nowIso() } });
@@ -504,6 +533,24 @@ export class RunnerManager {
       totals,
       daily: raw.daily,
       by_agent,
+    };
+  }
+
+  async systemHealth() {
+    const entries = [
+      { label: 'Hub data', path: this.config.dataDir },
+      { label: 'Hub workspace', path: this.config.rootDir },
+    ];
+    for (const st of this.agents.values()) {
+      if (st.config.enabled && st.config.cwd) {
+        entries.push({ label: `@${st.config.id}`, path: st.config.cwd });
+      }
+    }
+    const disk = await checkDiskHealth(entries);
+    return {
+      ...disk,
+      paused: this.paused,
+      protected_folders: this.config.runners?.protectedFolders || [],
     };
   }
 
@@ -762,7 +809,21 @@ export class RunnerManager {
       const key = this.#requireKey(c);
       if (c.apiKeyRef) extraEnv.OPENAI_API_KEY = key;
     }
-    const cwd = c.cwd || this.config.rootDir;
+    const baseCwd = c.cwd || this.config.rootDir;
+    const readOnlyDirs = this.#effectiveReadOnlyDirs(c);
+    let cwd = baseCwd;
+    if (c.worktree && c.provider !== 'openai-compat') {
+      const wt = ensureAgentWorktreeSync({
+        repoDir: baseCwd,
+        worktreeDir: worktreePathFor(dataDir, c.id),
+        agentId: c.id,
+        env: this.baseEnv,
+      });
+      cwd = wt.path;
+      if (st) st.worktreePath = wt.path;
+    } else if (st) {
+      st.worktreePath = '';
+    }
     // The user's own MCP servers. Off by default (inheritUserMcp: false). Turned on, every server loads
     // except other Agent Hub entries: a managed agent connected to another hub would show up there under
     // that entry's handle (the live hub's entry for Claude is `--agent claude`, for agy `--agent neon`).
@@ -827,13 +888,13 @@ export class RunnerManager {
     }
     if (cwd && !fs.existsSync(cwd)) throw new Error(`working folder does not exist: ${cwd}`);
     if (c.provider === 'claude') {
-      return new ClaudeSession({ config: c, command, cwd, env, resumeSessionId: resumeId, systemPrompt, mcpConfigFile });
+      return new ClaudeSession({ config: c, command, cwd, env, resumeSessionId: resumeId, systemPrompt, mcpConfigFile, readOnlyDirs });
     }
     if (c.provider === 'codex') {
       if (c.transport === 'exec') {
         return new PerTurnSession({ kind: 'codex', config: c, command, cwd, env, resumeSessionId: resumeId, codexMcp, systemPrompt });
       }
-      return new CodexAppServerSession({ config: c, command, cwd, env, resumeSessionId: resumeId, codexMcp, systemPrompt });
+      return new CodexAppServerSession({ config: c, command, cwd, env, resumeSessionId: resumeId, codexMcp, systemPrompt, readOnlyDirs });
     }
     if (c.provider === 'omp' || c.provider === 'acp') {
       return new AcpSession({
@@ -875,6 +936,13 @@ export class RunnerManager {
       lines.push(
         'You have Agent Hub MCP tools: use hub_finding_search before repeating an investigation, hub_finding_log for durable decisions and findings, hub_claim/hub_release before editing shared files, and hub_read for older room history.',
       );
+    }
+    const roDirs = this.#effectiveReadOnlyDirs(c);
+    if (roDirs.length) {
+      lines.push(`Pinned read-only folders (edits and mutating commands are enforced read-only and blocked): ${roDirs.join(', ')}.`);
+    }
+    if (c.worktree) {
+      lines.push('You are running inside an isolated git worktree so the base repository working tree stays untouched.');
     }
     if (c.systemPrompt.trim()) lines.push('', c.systemPrompt.trim());
     return lines.join('\n');
@@ -1102,6 +1170,17 @@ export class RunnerManager {
       st.session?.respondPermission(p.requestId, { behavior: 'deny', message: 'No active run.' });
       return;
     }
+    const roReason = readOnlyDirReason(p.toolName, p.input, this.#effectiveReadOnlyDirs(c), st.worktreePath || c.cwd || this.config.rootDir);
+    if (roReason) {
+      st.session?.respondPermission(p.requestId, {
+        behavior: 'deny',
+        message: `Blocked by Agent Hub: ${roReason}. Do not modify pinned read-only folders; work in a separate copy or git worktree.`,
+      });
+      if (ctx.activity.length >= MAX_ACTIVITY) ctx.activity.shift();
+      ctx.activity.push({ id: p.toolUseId || p.requestId, name: p.toolName, summary: `Blocked: ${roReason}`, status: 'error' });
+      this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
+      return;
+    }
     const guard = protectedReason(p.toolName, p.input);
     if (p.toolName === 'ExitPlanMode' && c.autoAcceptPlan) {
       st.session.respondPermission(p.requestId, { behavior: 'allow' });
@@ -1252,12 +1331,12 @@ export class RunnerManager {
         ? { output_json: JSON.stringify({ chunks: ctx.output.chunks, total_bytes: ctx.output.bytes, truncated: ctx.output.truncated }) }
         : {}),
     });
-    if (!finalDiff && c.provider !== 'openai-compat' && c.cwd) {
+    const diffCwd = st.worktreePath || c.cwd;
+    if (!finalDiff && c.provider !== 'openai-compat' && diffCwd) {
       // Capture read-only git diff snapshot asynchronously so run_finished never blocks.
       const runId = ctx.run_id;
       const agentId = c.id;
-      const cwd = c.cwd;
-      captureGitDiff(cwd, { env: this.baseEnv })
+      captureGitDiff(diffCwd, { env: this.baseEnv })
         .then((gitDiff) => {
           if (!gitDiff || this.closed) return;
           this.store.updateRun(runId, { diff_json: JSON.stringify(gitDiff) });
@@ -1361,6 +1440,7 @@ export class RunnerManager {
       if (m === 'GET' && p === '/api/runner/agents') return sendJson(res, 200, { agents: this.listAgents(), paused: this.paused }), true;
       if (m === 'GET' && p === '/api/runner/budget') return sendJson(res, 200, this.budgetSummary()), true;
       if (m === 'GET' && p === '/api/runner/usage') return sendJson(res, 200, this.usageSummary({ days: urlObj.searchParams.get('days') })), true;
+      if (m === 'GET' && p === '/api/runner/system') return sendJson(res, 200, await this.systemHealth()), true;
       if (m === 'POST' && p === '/api/runner/pause') {
         const body = await readJsonBody(req);
         return sendJson(res, 200, this.pause({ interruptRunning: Boolean(body.interrupt) })), true;
@@ -1428,6 +1508,37 @@ export class RunnerManager {
         }
         if (action === 'interrupt' && m === 'POST') return sendJson(res, 200, this.interrupt(id)), true;
         if (action === 'reset' && m === 'POST') return sendJson(res, 200, this.resetSession(id)), true;
+        if (action === 'worktree') {
+          const st = this.agents.get(id);
+          if (!st) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
+          const wtDir = worktreePathFor(this.config.dataDir, id);
+          const repoDir = st.config.cwd || this.config.rootDir;
+          if (m === 'GET') {
+            return sendJson(res, 200, { worktree: await inspectWorktree(wtDir, this.baseEnv), enabled: Boolean(st.config.worktree), repo: repoDir }), true;
+          }
+          if (m === 'POST') {
+            if (st.config.provider === 'openai-compat') throw new RunnerHttpError(400, 'worktree isolation is only available for CLI agents');
+            const wt = ensureAgentWorktreeSync({ repoDir, worktreeDir: wtDir, agentId: id, env: this.baseEnv });
+            st.worktreePath = wt.path;
+            this.#broadcastAgents();
+            return sendJson(res, 200, { worktree: wt }), true;
+          }
+          if (m === 'DELETE') {
+            if (st.current) throw new RunnerHttpError(409, 'agent is running; interrupt it first');
+            const body = await readJsonBody(req).catch(() => ({}));
+            const force = body.force === true || urlObj.searchParams.get('force') === 'true';
+            // Stop an idle child session first so it releases its cwd directory handle (required on Windows)
+            // and so the next turn never runs inside a deleted worktree.
+            if (st.session) {
+              await Promise.resolve(st.session.stop()).catch(() => {});
+              st.session = null;
+            }
+            const removed = await removeAgentWorktree({ repoDir, worktreeDir: wtDir, force, env: this.baseEnv });
+            st.worktreePath = '';
+            this.#broadcastAgents();
+            return sendJson(res, 200, removed), true;
+          }
+        }
         if (action === 'memory' && m === 'GET') {
           if (!this.agents.has(id)) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
           return sendJson(res, 200, { memory: this.store.listMemory(this.agents.get(id).config.uid, { query: urlObj.searchParams.get('query') || '', limit: 100 }) }), true;

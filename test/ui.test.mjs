@@ -6,7 +6,7 @@ import { renderRoomStage, renderMessageHtml, renderRosterList, agentBadges } fro
 import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
 import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
 import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, renderRunDiff, renderRunOutput, resolveActiveChef } from '../src/public/assets/kitchen.js';
-import { buildBoardModel, renderBoardView, renderUsagePanel } from '../src/public/assets/board.js';
+import { buildBoardModel, renderBoardView, renderDiskAlert, renderUsagePanel } from '../src/public/assets/board.js';
 import { formatDesktopNotification, shouldNotifyDesktop } from '../src/public/assets/notifications.js';
 
 const agent = (id, extra = {}) => ({ id, display_name: id, client: '', metadata: {}, ...extra });
@@ -539,4 +539,29 @@ test('Phase 3A: Kitchen Inspector renders read-only terminal output (live & pers
   assert.match(panel, /class="usage-meter is-exceeded"/);
   assert.match(panel, /Cap hit/);
   assert.doesNotMatch(panel, /style=/);
+});
+
+test('Phase 3B: Kitchen Inspector surfaces worktree and pinned read-only folders, and Command Board shows low-disk warnings only when triggered', () => {
+  assert.equal(renderDiskAlert({ status: 'ok', warnings: [] }), '');
+  const warnHtml = renderDiskAlert({
+    status: 'critical',
+    warnings: [{ level: 'critical', message: 'E:\\ (Hub data) is low on disk space: 1.2 GiB free (1.0%)' }],
+  });
+  assert.match(warnHtml, /board-disk-alert is-critical/);
+  assert.match(warnHtml, /Critical disk space/);
+  assert.match(warnHtml, /1\.2 GiB free/);
+  assert.doesNotMatch(warnHtml, /style=/);
+
+  const insp = renderKitchenInspector({
+    agent: managedAgent('wt-1', 'codex'),
+    managed: {
+      config: { id: 'wt-1', provider: 'codex', approvalMode: 'ask', cwd: 'E:\\repo', worktree: true, readOnlyDirs: ['E:\\pinned\\vault'] },
+      state: { status: 'idle', worktree: { exists: true, path: 'E:\\data\\runners\\wt-1\\worktree', branch: 'ahub/wt-1', head: 'abc1234', dirty: true, files_changed: 2 } },
+    },
+  });
+  assert.match(insp, /Git worktree/);
+  assert.match(insp, /ahub\/wt-1 · 2 changed/);
+  assert.match(insp, /Pinned read-only/);
+  assert.match(insp, /E:\\pinned\\vault/);
+  assert.doesNotMatch(insp, /style=/);
 });

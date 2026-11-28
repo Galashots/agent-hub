@@ -172,6 +172,19 @@ function cleanList(value, re, field, max = 50) {
   return out.slice(0, max);
 }
 
+function cleanPathList(value, field, max = 10) {
+  if (value === undefined || value === null || value === '') return [];
+  const raw = Array.isArray(value) ? value : String(value).split(/\r?\n/);
+  const out = [];
+  for (const item of raw) {
+    const s = String(item || '').trim();
+    if (!s) continue;
+    if (s.length > 500) throw new Error(`invalid ${field} entry '${s.slice(0, 40)}'`);
+    if (!out.includes(s)) out.push(s);
+  }
+  return out.slice(0, max);
+}
+
 function cleanText(value, max) {
   if (value === undefined || value === null) return '';
   return String(value).replace(/\r\n/g, '\n').slice(0, max);
@@ -294,7 +307,9 @@ export function normalizeAgentConfig(input = {}, existing = null) {
     transport,
     command,
     cwd,
+    worktree: Boolean(merged.worktree),
     addDirs: cleanList(merged.addDirs, /^.{1,500}$/, 'addDirs', 10),
+    readOnlyDirs: cleanPathList(merged.readOnlyDirs, 'readOnlyDirs', 10),
     model,
     effort: pickEnum(merged.effort, p.efforts, '', 'effort'),
     speed: pickEnum(merged.speed, p.speeds, 'standard', 'speed'),

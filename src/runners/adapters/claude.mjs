@@ -17,6 +17,7 @@ import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
 import { killTree } from '../env.mjs';
 import { claudeProtectedDenyRules } from '../protected.mjs';
+import { claudeReadOnlyDenyRules } from '../workspace.mjs';
 import { summarizeToolInput } from './summaries.mjs';
 
 const PERMISSION_MODE = {
@@ -44,7 +45,7 @@ export function claudeModelArg(config) {
  * The appended system prompt is fixed at a session's first request (later resumes replay it), so the
  * runner starts a new session when it changes.
  */
-export function buildClaudeArgs(config, { resumeSessionId = null, systemPrompt = '', mcpConfigFile = null } = {}) {
+export function buildClaudeArgs(config, { resumeSessionId = null, systemPrompt = '', mcpConfigFile = null, readOnlyDirs = [] } = {}) {
   const args = [
     '-p',
     '--input-format', 'stream-json',
@@ -69,9 +70,10 @@ export function buildClaudeArgs(config, { resumeSessionId = null, systemPrompt =
   if (mcpConfigFile && config.hubTools) allowed.push('mcp__agent-hub');
   if (allowed.length) args.push('--allowedTools', allowed.join(','));
   // In modes where the CLI decides on its own, protected actions are denied outright (deny rules win).
-  const denied = [...(config.disallowedTools || [])];
+  // Pinned read-only folders are always denied for Edit/Write in every mode (APP-PLAN §11 #9).
+  const denied = [...(config.disallowedTools || []), ...claudeReadOnlyDenyRules(readOnlyDirs.length ? readOnlyDirs : config.readOnlyDirs || [])];
   if (config.approvalMode === 'yolo' || config.approvalMode === 'auto') denied.push(...claudeProtectedDenyRules());
-  if (denied.length) args.push('--disallowedTools', denied.join(','));
+  if (denied.length) args.push('--disallowedTools', [...new Set(denied)].join(','));
   for (const d of config.addDirs || []) args.push('--add-dir', d);
   if (config.maxBudgetUsd) args.push('--max-budget-usd', String(config.maxBudgetUsd));
   if (resumeSessionId) args.push('--resume', resumeSessionId);
@@ -90,7 +92,7 @@ export function buildClaudeArgs(config, { resumeSessionId = null, systemPrompt =
  *   exit {code, signal}
  */
 export class ClaudeSession extends EventEmitter {
-  constructor({ config, command, cwd, env, resumeSessionId = null, systemPrompt = '', mcpConfigFile = null }) {
+  constructor({ config, command, cwd, env, resumeSessionId = null, systemPrompt = '', mcpConfigFile = null, readOnlyDirs = [] }) {
     super();
     this.persistent = true;
     this.config = config;
@@ -100,6 +102,7 @@ export class ClaudeSession extends EventEmitter {
     this.sessionId = resumeSessionId;
     this.systemPrompt = systemPrompt;
     this.mcpConfigFile = mcpConfigFile;
+    this.readOnlyDirs = readOnlyDirs || [];
     this.child = null;
     this.busy = false;
     this.exited = false;
@@ -123,6 +126,7 @@ export class ClaudeSession extends EventEmitter {
         resumeSessionId: this.sessionId,
         systemPrompt: this.systemPrompt,
         mcpConfigFile: this.mcpConfigFile,
+        readOnlyDirs: this.readOnlyDirs,
       }),
     ];
     this.exited = false;
