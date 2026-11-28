@@ -8,6 +8,50 @@ import { extractMentions, loadConfig } from '../src/config.mjs';
 import { HubDB, buildSafeFtsQuery } from '../src/db.mjs';
 import { renderMarkdown } from '../src/public/assets/markdown.js';
 
+test('channel deletion exports the same messages it removes while another writer is active', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-channel-export-'));
+  const file = path.join(dir, 'room.sqlite');
+  const room = new HubDB(file);
+  const other = new HubDB(file);
+  t.after(() => {
+    other.close();
+    room.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  room.ensureChannel('art');
+  room.postMessage({ channel: 'art', sender: 'artist', body: 'Saved sketch' });
+  other.db.exec('PRAGMA busy_timeout = 0');
+  const exportChannel = room.exportChannel.bind(room);
+  room.exportChannel = (name) => {
+    const snapshot = exportChannel(name);
+    assert.throws(() => other.postMessage({ channel: name, sender: 'artist', body: 'Late sketch' }), /locked|busy/i);
+    return snapshot;
+  };
+  assert.throws(() => room.deleteChannel('art', { exportDir: file }));
+  assert.equal(room.readMessages({ channel: 'art' }).length, 1);
+  const result = room.deleteChannel('art', { exportDir: dir });
+  assert.equal(result.messages, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(result.exportPath, 'utf8')).messages.map(m => m.body), ['Saved sketch']);
+  assert.equal(room.deleteChannel('art', { exportDir: dir }), null);
+});
+
+test('owner memory filters the room and audience before limiting results', () => {
+  const db = new HubDB(':memory:');
+  try {
+    db.ensureChannel('art');
+    db.ensureChannel('general');
+    const note = db.saveMemory({ scope: 'room', channel: 'art', content: 'Draft caption' });
+    db.saveMemory({ scope: 'room', channel: 'general', content: 'Draft layout' });
+    db.saveMemory({ scope: 'shared', content: 'Draft schedule' });
+    for (const query of ['', 'Draft']) {
+      const results = db.recallMemory({ all: true, channel: 'art', scope: 'room', query, limit: 1 });
+      assert.deepEqual(results.map((n) => n.id), [note.id]);
+    }
+  } finally {
+    db.close();
+  }
+});
+
 test('config layering respects preset, config file, and opt-in bridge defaults', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-cfg-'));
   try {
@@ -167,4 +211,94 @@ test('renderMarkdown neutralizes XSS vectors and renders safe formatting + menti
   assert.ok(html.includes('<span class="mention-tag">@reviewer</span>'));
   assert.ok(html.includes('data-jump-seq="42"'));
   assert.ok(html.includes('data-copy-code="true"'));
+});
+
+test('HubDB: original delivery is immutable across edits; old databases are upgraded once without inventing recipients', () => {
+  const dir = fs.mkdtempSync(path.join(process.env.AGENT_HUB_TEST_TMP || os.tmpdir(), 'ahub-deliveries-'));
+  const dbPath = path.join(dir, 'hub.sqlite');
+  try {
+    let db = new HubDB(dbPath);
+    for (const id of ['alice', 'bob', 'carol']) db.upsertAgent({ id });
+    const m1 = db.postMessage({ sender: 'human', body: 'hi @alice @bob', to: ['bob'] });
+    assert.deepEqual(m1.delivered_to.map((d) => d.agent), ['alice', 'bob'], 'To + text overlap is delivered once');
+    assert.deepEqual(m1.mentions, ['alice', 'bob']);
+    assert.deepEqual(m1.to, ['bob']);
+    assert.ok(m1.delivered_to.every((d) => d.origin === 'send' && d.at === m1.created_at));
+    const m2 = db.postMessage({ sender: 'human', body: 'heads up @all' });
+    assert.deepEqual(m2.delivered_to.map((d) => d.agent), ['alice', 'bob', 'carol'], '@all is snapshotted at send time');
+    db.upsertAgent({ id: 'dave' });
+    assert.ok(!db.getMessage(m2.seq).delivered_to.some((d) => d.agent === 'dave'), 'later signups gain no original delivery');
+
+    // Editing changes current mentions and search, never the original delivery.
+    const before = JSON.stringify(m1.delivered_to);
+    const e1 = db.editMessage(m1.seq, { body: 'actually @carol' });
+    assert.deepEqual(e1.mentions, ['carol']);
+    assert.equal(JSON.stringify(e1.delivered_to), before);
+    assert.ok(db.readMessages({ mentions_for: 'carol' }).some((m) => m.seq === m1.seq), 'search follows the text');
+    assert.ok(!db.readMessages({ delivered_for: 'carol' }).some((m) => m.seq === m1.seq), 'edits deliver to nobody new');
+    assert.ok(db.readMessages({ delivered_for: 'alice' }).some((m) => m.seq === m1.seq), 'original recipient keeps it');
+    assert.ok(db.readMessages({ mentions_for: 'bob' }).some((m) => m.seq === m1.seq), 'explicit To stays searchable');
+
+    // Simulate a pre-upgrade database: no delivery rows, no marker, and an edit made by old code
+    // (text changed, mention index left as originally routed).
+    const m3 = db.postMessage({ sender: 'human', body: 'ping @alice' });
+    db.db.exec('DELETE FROM message_deliveries; DELETE FROM hub_meta;');
+    db.db.prepare("UPDATE messages SET body = 'ping @carol', edited_at = '2026-01-01T00:00:00Z' WHERE seq = ?").run(m3.seq);
+    db.close();
+
+    db = new HubDB(dbPath);
+    const r3 = db.getMessage(m3.seq);
+    assert.deepEqual(r3.delivered_to, [{ agent: 'alice', at: m3.created_at, origin: 'reconstructed' }], 'original target kept, labelled reconstructed');
+    assert.deepEqual(r3.mentions, ['carol'], 'current text re-parsed on upgrade');
+    assert.ok(db.readMessages({ mentions_for: 'carol' }).some((m) => m.seq === m3.seq));
+    assert.ok(!db.readMessages({ delivered_for: 'carol' }).some((m) => m.seq === m3.seq));
+    const r2 = db.getMessage(m2.seq);
+    assert.ok(r2.delivered_to.some((d) => d.agent === '*' && d.origin === 'reconstructed'), 'a surviving wildcard stays a wildcard');
+    assert.ok(!r2.delivered_to.some((d) => d.agent === 'dave'), 'no invented people');
+    const snapshot = JSON.stringify(db.db.prepare('SELECT * FROM message_deliveries ORDER BY seq, agent_id').all());
+    db.close();
+
+    db = new HubDB(dbPath); // second open: migration does not run again
+    assert.equal(JSON.stringify(db.db.prepare('SELECT * FROM message_deliveries ORDER BY seq, agent_id').all()), snapshot, 'no duplicates, timestamps unchanged');
+    const m4 = db.postMessage({ sender: 'human', body: 'new @dave' });
+    assert.deepEqual(m4.delivered_to.map((d) => [d.agent, d.origin]), [['dave', 'send']]);
+    db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
+test('HubDB upgrade: old rows get text-only mentions after their original delivery is preserved (idempotent)', () => {
+  const dir = fs.mkdtempSync(path.join(process.env.AGENT_HUB_TEST_TMP || os.tmpdir(), 'ahub-mentions-text-'));
+  const dbPath = path.join(dir, 'hub.sqlite');
+  try {
+    let db = new HubDB(dbPath);
+    db.upsertAgent({ id: 'bob' });
+    db.upsertAgent({ id: 'carol' });
+    const toOnly = db.postMessage({ sender: 'human', body: 'no mention in this text', to: ['bob'] });
+    const mixed = db.postMessage({ sender: 'human', body: 'hey @carol', to: ['bob'] });
+    // Simulate rows written by the old code: To recipients folded into `mentions`, and no upgrade marker.
+    db.db.prepare("UPDATE messages SET mentions_json = '[\"bob\"]' WHERE seq = ?").run(toOnly.seq);
+    db.db.prepare("UPDATE messages SET mentions_json = '[\"carol\",\"bob\"]' WHERE seq = ?").run(mixed.seq);
+    db.db.exec("DELETE FROM hub_meta WHERE key = 'mentions_text_v1'");
+    const deliveriesBefore = JSON.stringify(db.db.prepare('SELECT * FROM message_deliveries ORDER BY seq, agent_id').all());
+    db.close();
+
+    db = new HubDB(dbPath);
+    const a = db.getMessage(toOnly.seq);
+    assert.deepEqual(a.mentions, [], 'a To-only message mentions nobody in its text');
+    assert.deepEqual(a.to, ['bob']);
+    assert.deepEqual(db.getMessage(mixed.seq).mentions, ['carol']);
+    assert.ok(db.readMessages({ mentions_for: 'bob' }).some((m) => m.seq === toOnly.seq), 'To recipient still finds it');
+    assert.ok(db.readMessages({ delivered_for: 'bob' }).some((m) => m.seq === toOnly.seq), 'original delivery intact');
+    assert.equal(JSON.stringify(db.db.prepare('SELECT * FROM message_deliveries ORDER BY seq, agent_id').all()), deliveriesBefore, 'deliveries untouched');
+    const after = JSON.stringify(db.db.prepare('SELECT seq, mentions_json, meta_json FROM messages ORDER BY seq').all());
+    db.close();
+
+    db = new HubDB(dbPath);
+    assert.equal(JSON.stringify(db.db.prepare('SELECT seq, mentions_json, meta_json FROM messages ORDER BY seq').all()), after, 'second open changes nothing');
+    db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
 });

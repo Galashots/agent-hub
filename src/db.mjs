@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { looksLikeSecret } from './runners/schema.mjs';
 import {
   DEFAULT_ALIASES,
   deterministicAgentColor,
@@ -9,6 +10,7 @@ import {
   normalizeAgent,
   normalizeChannel,
   nowIso,
+  timingSafeTokenEqual,
 } from './config.mjs';
 
 function safeJsonParse(str, fallback) {
@@ -33,6 +35,21 @@ export function buildSafeFtsQuery(input) {
     .slice(0, 12);
   if (tokens.length === 0) return '';
   return tokens.map((t) => `"${t}"*`).join(' AND ');
+}
+
+function safeJson(s, dflt) {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return dflt;
+  }
+}
+
+/** An error the HTTP layer answers with this status (409 archived, 400 bad name…). */
+export function statusError(status, message) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
 }
 
 export class HubDB {
@@ -116,6 +133,11 @@ export class HubDB {
       );
 
       CREATE INDEX IF NOT EXISTS idx_messages_channel_seq ON messages(channel, seq);
+      CREATE TABLE IF NOT EXISTS message_screenshots (
+        seq INTEGER PRIMARY KEY REFERENCES messages(seq) ON DELETE CASCADE,
+        mime TEXT NOT NULL,
+        image BLOB NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS idx_messages_sender_seq ON messages(sender, seq);
       CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to);
       CREATE INDEX IF NOT EXISTS idx_messages_pinned ON messages(channel, pinned, seq);
@@ -195,6 +217,21 @@ export class HubDB {
         hub_seq INTEGER,
         imported_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS participant_tokens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id TEXT NOT NULL,
+        label TEXT NOT NULL DEFAULT '',
+        token_prefix TEXT NOT NULL DEFAULT '',
+        token_hash TEXT NOT NULL UNIQUE,
+        created_by TEXT NOT NULL DEFAULT 'human',
+        created_at TEXT NOT NULL,
+        last_used_at TEXT,
+        revoked_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_participant_tokens_agent ON participant_tokens(agent_id, revoked_at);
+      CREATE INDEX IF NOT EXISTS idx_participant_tokens_hash ON participant_tokens(token_hash);
     `);
 
     // Safe additive migrations for pre-existing v1 databases
@@ -204,7 +241,11 @@ export class HubDB {
     this.addColumnIfMissing('messages', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
     this.addColumnIfMissing('messages', 'edited_at', 'TEXT');
     this.addColumnIfMissing('messages', 'deleted_at', 'TEXT');
+    this.db.exec(`CREATE TRIGGER IF NOT EXISTS remove_deleted_screenshot AFTER UPDATE OF deleted_at ON messages
+      WHEN NEW.deleted_at IS NOT NULL BEGIN DELETE FROM message_screenshots WHERE seq = NEW.seq; END;`);
     this.addColumnIfMissing('claims', 'expires_at', 'TEXT');
+    this.addColumnIfMissing('claims', 'file_path', "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing('claims', 'content_hash', "TEXT NOT NULL DEFAULT ''");
     this.addColumnIfMissing('findings', 'kind', "TEXT NOT NULL DEFAULT 'note'");
     this.addColumnIfMissing('findings', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
 
@@ -291,6 +332,111 @@ export class HubDB {
     } catch {
       this.ftsAvailable = false;
     }
+
+    // Original delivery: who the Hub notified when a message was sent, and when. Immutable: edits change
+    // the text and the current-mention index (message_mentions), never these rows.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS message_deliveries (
+        seq INTEGER NOT NULL,
+        agent_id TEXT NOT NULL,
+        instance_uid TEXT NOT NULL DEFAULT '',
+        delivered_at TEXT NOT NULL,
+        origin TEXT NOT NULL DEFAULT 'send',
+        PRIMARY KEY (seq, agent_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_message_deliveries_agent_seq ON message_deliveries(agent_id, seq);
+      CREATE TABLE IF NOT EXISTS hub_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `);
+    this.ensureMemory();
+    this.migrateDeliveries();
+    this.migrateMentionsText();
+  }
+
+  /**
+   * One-time step after migrateDeliveries (which has already preserved each message's original audience):
+   * before this version `mentions` also listed explicit To recipients, so old rows could show a mention the
+   * text does not contain. Re-derive `mentions` and the search index from the text for every old row. The
+   * To list and the delivery rows are untouched; nothing is sent anywhere. Idempotent via its own marker.
+   */
+  migrateMentionsText() {
+    if (this.db.prepare("SELECT 1 FROM hub_meta WHERE key = 'mentions_text_v1'").get()) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const ctx = this.mentionParseContext();
+      const rows = this.db.prepare('SELECT * FROM messages WHERE deleted_at IS NULL').all();
+      for (const row of rows) this.reindexCurrentMentions(row, ctx);
+      this.db.prepare("INSERT INTO hub_meta (key, value) VALUES ('mentions_text_v1', ?)").run(nowIso());
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /**
+   * One-time upgrade for databases created before message_deliveries existed.
+   * Until this version an edit never touched message_mentions, so it still holds each message's original
+   * routing: copy it as reconstructed deliveries stamped with the message's send time. A '*' (@all) row is
+   * kept as '*' (the members it reached were never recorded). Then re-parse the current text of messages
+   * that were edited, so search reflects what they say now. Pure SQL: nothing is replayed to any transport.
+   */
+  migrateDeliveries() {
+    if (this.db.prepare("SELECT 1 FROM hub_meta WHERE key = 'deliveries_v1'").get()) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec(`
+        INSERT OR IGNORE INTO message_deliveries (seq, agent_id, instance_uid, delivered_at, origin)
+        SELECT mm.seq, mm.agent_id, '', m.created_at, 'reconstructed'
+        FROM message_mentions mm JOIN messages m ON m.seq = mm.seq
+        WHERE mm.agent_id != m.sender
+      `);
+      const edited = this.db.prepare('SELECT * FROM messages WHERE edited_at IS NOT NULL AND deleted_at IS NULL').all();
+      for (const row of edited) this.reindexCurrentMentions(row);
+      this.db.prepare("INSERT INTO hub_meta (key, value) VALUES ('deliveries_v1', ?)").run(nowIso());
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /** The instance uid currently bound to a handle ('' for external participants or unknown handles). */
+  currentInstanceUid(handle) {
+    const row = this.db.prepare('SELECT metadata_json FROM agents WHERE id = ?').get(handle);
+    const uid = safeJsonParse(row?.metadata_json, {})?.instance_uid;
+    return uid ? String(uid) : '';
+  }
+
+  mentionParseContext() {
+    return {
+      aliases: this.aliases,
+      knownAgents: this.db.prepare('SELECT id, metadata_json FROM agents').all(),
+      defaultHuman: this.defaultHuman,
+    };
+  }
+
+  /**
+   * Re-parse a message's current subject + body (same rules as sending: aliases, qualified handles, @all,
+   * sender exclusion, code spans ignored) and rewrite its current-mention metadata and search index.
+   * The explicit To list stays as sent and stays in the index. Original deliveries are not touched.
+   */
+  reindexCurrentMentions(row, ctx = null) {
+    const to = safeJsonParse(row.to_agents_json, []);
+    const { mentions, mentionAll, unresolved } = extractMentions(`${row.subject || ''}\n${row.body || ''}`, [], ctx || this.mentionParseContext());
+    const current = mentions.filter((m) => m !== row.sender);
+    const meta = safeJsonParse(row.meta_json, {});
+    if (mentionAll) meta.mention_all = true;
+    else delete meta.mention_all;
+    if (unresolved && unresolved.length) meta.unresolved_mentions = unresolved;
+    else delete meta.unresolved_mentions;
+    this.db.prepare('UPDATE messages SET mentions_json = ?, meta_json = ? WHERE seq = ?').run(JSON.stringify(current), JSON.stringify(meta), row.seq);
+    this.db.prepare('DELETE FROM message_mentions WHERE seq = ?').run(row.seq);
+    const ins = this.db.prepare('INSERT OR IGNORE INTO message_mentions (seq, agent_id) VALUES (?, ?)');
+    for (const target of new Set([...current, ...to])) if (target && target !== row.sender) ins.run(row.seq, target);
+    if (mentionAll) ins.run(row.seq, '*');
   }
 
   seedWorkspace(config) {
@@ -303,7 +449,9 @@ export class HubDB {
     }
     for (const a of config.roster || []) {
       if (a?.id && !this.getAgent(a.id)) {
-        this.upsertAgent(a);
+        // Seeded non-human entries are placeholders until someone actually uses the handle.
+        const isHuman = normalizeAgent(a.id, this.aliases) === this.defaultHuman;
+        this.upsertAgent({ ...a, metadata: { ...(a.metadata || {}), ...(isHuman ? {} : { placeholder: true }) } });
       }
     }
     if (config.welcomeMessage && this.getLatestSeq() === 0) {
@@ -435,10 +583,229 @@ export class HubDB {
       INSERT INTO channels (name, topic, created_by, created_at, archived)
       VALUES (?, ?, ?, ?, 0)
       ON CONFLICT(name) DO UPDATE SET
-        topic = CASE WHEN excluded.topic != '' AND channels.topic = '' THEN excluded.topic ELSE channels.topic END,
-        archived = 0
+        topic = CASE WHEN excluded.topic != '' AND channels.topic = '' THEN excluded.topic ELSE channels.topic END
     `).run(ch, String(topic || '').slice(0, 240), normalizeAgent(createdBy, this.aliases) || 'system', ts);
+    // An archived channel stays archived here: posting or "creating" it again never un-archives it.
     return this.db.prepare('SELECT * FROM channels WHERE name = ?').get(ch);
+  }
+
+  /**
+   * Memory notes (APP-PLAN §5, §12.5). Scopes: 'private' (one agent identity: a managed instance uid, or
+   * 'ext:<handle>' for an agent connected over MCP), 'room' (everyone working in one channel), 'shared'
+   * (every agent). Same table the runner already used; created here so MCP tools work without runners.
+   */
+  ensureMemory() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS agent_memory (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id TEXT NOT NULL,
+        content TEXT NOT NULL,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_memory_agent ON agent_memory(agent_id, id);
+    `);
+    this.addColumnIfMissing('agent_memory', 'owner_uid', "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing('agent_memory', 'scope', "TEXT NOT NULL DEFAULT 'private'");
+    this.addColumnIfMissing('agent_memory', 'channel', "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing('agent_memory', 'project_dir', "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing('agent_memory', 'last_used_at', "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing('agent_memory', 'archived_at', "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing('agent_memory', 'supersedes_id', 'INTEGER');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_agent_memory_owner ON agent_memory(owner_uid, id);');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_agent_memory_room ON agent_memory(scope, channel, id);');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_agent_memory_project ON agent_memory(scope, project_dir, id);');
+    this.memoryFts = false;
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS agent_memory_fts USING fts5(content, tags_json, content='agent_memory', content_rowid='id', tokenize='unicode61');
+        CREATE TRIGGER IF NOT EXISTS agent_memory_ai AFTER INSERT ON agent_memory BEGIN
+          INSERT INTO agent_memory_fts(rowid, content, tags_json) VALUES (new.id, new.content, new.tags_json);
+        END;
+        CREATE TRIGGER IF NOT EXISTS agent_memory_ad AFTER DELETE ON agent_memory BEGIN
+          INSERT INTO agent_memory_fts(agent_memory_fts, rowid, content, tags_json) VALUES ('delete', old.id, old.content, old.tags_json);
+        END;
+      `);
+      this.memoryFts = true;
+    } catch {
+      this.memoryFts = false;
+    }
+  }
+
+  normalizeProjectDir(dir) {
+    const raw = String(dir || '').trim();
+    if (!raw) return '';
+    const resolved = path.resolve(raw).replace(/[\\/]+$/, (m) => (m.length > 1 && !/^[A-Za-z]:\\$/.test(raw) ? '' : m));
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  }
+
+  saveMemory({ agent_id = '', owner_uid = '', scope = 'private', channel = '', project_dir = '', content, tags = [], source = '', supersedes_id = null }) {
+    const text = String(content || '').trim();
+    if (!text) throw statusError(400, 'memory content cannot be empty');
+    if (!['private', 'room', 'project', 'shared'].includes(scope)) throw statusError(400, "scope must be 'private', 'room', 'project' or 'shared'");
+    if (looksLikeSecret(text)) throw statusError(400, 'that note looks like it contains a key or token; memory never stores secrets');
+    const ch = scope === 'room' ? normalizeChannel(channel) : '';
+    if (scope === 'room' && !this.getChannel(ch)) throw statusError(400, `#${ch} does not exist`);
+    if (scope === 'private' && !owner_uid) throw statusError(400, 'a private note needs an owner');
+    const normProject = scope === 'project' ? this.normalizeProjectDir(project_dir) : '';
+    if (scope === 'project' && !normProject) throw statusError(400, 'a project note needs project_dir');
+    const supId = supersedes_id != null && supersedes_id !== '' ? Number(supersedes_id) : null;
+    if (supId != null) {
+      if (!Number.isInteger(supId) || supId <= 0) throw statusError(400, 'supersedes_id must be a positive note id');
+      if (!this.getMemoryNote(supId)) throw statusError(404, `superseded memory note #${supId} not found`);
+    }
+    const ts = nowIso();
+    const info = this.db
+      .prepare('INSERT INTO agent_memory (agent_id, owner_uid, scope, channel, project_dir, content, tags_json, source, created_at, last_used_at, archived_at, supersedes_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(
+        String(agent_id).slice(0, 64),
+        scope === 'private' ? owner_uid : '',
+        scope,
+        ch,
+        normProject.slice(0, 500),
+        text.slice(0, 4000),
+        JSON.stringify((tags || []).map(String).slice(0, 12)),
+        String(source).slice(0, 120),
+        ts,
+        ts,
+        '',
+        supId,
+      );
+    if (supId != null) {
+      // Automatically archive the superseded note so conflicting facts are not injected together.
+      this.db.prepare("UPDATE agent_memory SET archived_at = ? WHERE id = ? AND archived_at = ''").run(ts, supId);
+    }
+    return this.getMemoryNote(Number(info.lastInsertRowid));
+  }
+
+  getMemoryNote(id) {
+    const r = this.db.prepare('SELECT * FROM agent_memory WHERE id = ?').get(Number(id));
+    return r ? { ...r, tags: safeJson(r.tags_json, []), archived: Boolean(r.archived_at) } : null;
+  }
+
+  archiveMemoryNote(id, archived = true) {
+    const existing = this.getMemoryNote(id);
+    if (!existing) return null;
+    this.db.prepare('UPDATE agent_memory SET archived_at = ? WHERE id = ?').run(archived ? nowIso() : '', Number(id));
+    return this.getMemoryNote(id);
+  }
+
+  touchMemoryNotes(ids = []) {
+    const clean = [...new Set((ids || []).map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+    if (!clean.length) return;
+    const ts = nowIso();
+    const placeholders = clean.map(() => '?').join(',');
+    this.db.prepare(`UPDATE agent_memory SET last_used_at = ? WHERE id IN (${placeholders})`).run(ts, ...clean);
+  }
+
+  deleteMemoryNote(id) {
+    return this.db.prepare('DELETE FROM agent_memory WHERE id = ?').run(Number(id)).changes > 0;
+  }
+
+  /**
+   * Notes one identity may read: its own private notes, room notes of `channel`, project notes of
+   * `project_dir`, and shared notes. Excludes archived/superseded notes unless `include_archived: true`.
+   * With `all: true` (the owner's memory drawer) every note, optionally limited by scope/channel/project.
+   */
+  recallMemory({ owner_uid = '', channel = '', project_dir = '', query = '', limit = 20, all = false, scope = '', include_archived = false, touch = false } = {}) {
+    const lim = Math.max(1, Math.min(Number(limit) || 20, 200));
+    const ch = channel ? normalizeChannel(channel) : '';
+    const normProject = project_dir ? this.normalizeProjectDir(project_dir) : '';
+    let where = all
+      ? '1 = 1'
+      : "((m.scope = 'private' AND m.owner_uid = ? AND m.owner_uid != '') OR m.scope = 'shared' OR (m.scope = 'room' AND m.channel = ? AND m.channel != '') OR (m.scope = 'project' AND m.project_dir = ? AND m.project_dir != ''))";
+    const args = all ? [] : [owner_uid, ch, normProject];
+    if (!include_archived) {
+      where += " AND (m.archived_at IS NULL OR m.archived_at = '')";
+    }
+    if (all && ch) {
+      where += " AND (m.scope != 'room' OR m.channel = ?)";
+      args.push(ch);
+    }
+    if (all && normProject) {
+      where += " AND (m.scope != 'project' OR m.project_dir = ?)";
+      args.push(normProject);
+    }
+    if (all && scope) {
+      where += ' AND m.scope = ?';
+      args.push(scope);
+    }
+    const q = String(query || '').trim();
+    let rows = null;
+    if (q && this.memoryFts) {
+      const terms = q.split(/\s+/).map((t) => t.replace(/["'*^:(){}[\]]/g, '')).filter((t) => t.length > 1).slice(0, 6);
+      if (terms.length) {
+        try {
+          rows = this.db
+            .prepare(`SELECT m.* FROM agent_memory m JOIN agent_memory_fts f ON f.rowid = m.id WHERE ${where} AND agent_memory_fts MATCH ? ORDER BY m.id DESC LIMIT ?`)
+            .all(...args, terms.map((t) => `"${t}"`).join(' OR '), lim);
+        } catch {
+          rows = null;
+        }
+      }
+    }
+    if (!rows) rows = this.db.prepare(`SELECT m.* FROM agent_memory m WHERE ${where} ORDER BY m.id DESC LIMIT ?`).all(...args, lim);
+    if (touch && rows.length) {
+      const ts = nowIso();
+      this.touchMemoryNotes(rows.map((r) => r.id));
+      for (const r of rows) r.last_used_at = ts;
+    }
+    return rows.map((r) => ({ ...r, tags: safeJson(r.tags_json, []), archived: Boolean(r.archived_at) }));
+  }
+
+  getChannel(name) {
+    return this.db.prepare('SELECT * FROM channels WHERE name = ?').get(normalizeChannel(name)) || null;
+  }
+
+  /**
+   * Rename a channel and move everything that names it: messages (the FTS index follows through its
+   * update trigger), per-channel read cursors and managed-run history. #general cannot be renamed.
+   */
+  renameChannel(from, to) {
+    const a = normalizeChannel(from);
+    const raw = String(to || '').trim().replace(/^#/, '');
+    if (!/^[a-z0-9_-]{1,64}$/.test(raw)) throw statusError(400, 'Channel names use a-z, 0-9, - and _ (up to 64)');
+    const b = raw;
+    if (a === 'general') throw statusError(400, 'Cannot rename the default #general channel');
+    if (a === b) return this.getChannel(a);
+    if (!this.getChannel(a)) return null;
+    if (this.getChannel(b)) throw statusError(409, `#${b} already exists`);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('INSERT INTO channels (name, topic, created_by, created_at, archived) SELECT ?, topic, created_by, created_at, archived FROM channels WHERE name = ?').run(b, a);
+      this.db.prepare('UPDATE messages SET channel = ? WHERE channel = ?').run(b, a);
+      this.db.prepare('UPDATE channel_cursors SET channel = ? WHERE channel = ?').run(b, a);
+      if (this.hasTable('runner_runs')) this.db.prepare('UPDATE runner_runs SET channel = ? WHERE channel = ?').run(b, a);
+      this.db.prepare('DELETE FROM channels WHERE name = ?').run(a);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return this.getChannel(b);
+  }
+
+  /** Everything a channel export holds: the channel row and every message with its reactions and deliveries. */
+  exportChannel(name) {
+    const ch = normalizeChannel(name);
+    const channel = this.getChannel(ch);
+    if (!channel) return null;
+    const seqs = 'SELECT seq FROM messages WHERE channel = ?';
+    return {
+      exported_at: nowIso(),
+      channel,
+      messages: this.db.prepare('SELECT * FROM messages WHERE channel = ? ORDER BY seq').all(ch),
+      screenshots: this.db.prepare(`SELECT seq, mime, image FROM message_screenshots WHERE seq IN (${seqs}) ORDER BY seq`).all(ch)
+        .map(({ seq, mime, image }) => ({ seq, mime, base64: Buffer.from(image).toString('base64') })),
+      reactions: this.db.prepare(`SELECT * FROM message_reactions WHERE seq IN (${seqs}) ORDER BY seq`).all(ch),
+      mentions: this.db.prepare(`SELECT * FROM message_mentions WHERE seq IN (${seqs}) ORDER BY seq`).all(ch),
+      deliveries: this.db.prepare(`SELECT * FROM message_deliveries WHERE seq IN (${seqs}) ORDER BY seq`).all(ch),
+    };
+  }
+
+  hasTable(name) {
+    return Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
   }
 
   updateChannel(name, { topic, archived } = {}) {
@@ -452,11 +819,47 @@ export class HubDB {
     return this.db.prepare('SELECT * FROM channels WHERE name = ?').get(ch);
   }
 
-  deleteChannel(name) {
+  /**
+   * Delete a channel and everything in it, in one transaction: messages (and their FTS rows, through the
+   * delete trigger), reactions, mentions, deliveries, read cursors, bridge records and managed-run history.
+   * With exportDir, a JSON export is written first; if that write fails nothing is deleted.
+   * Returns null when the channel does not exist, else { messages, exportPath }.
+   */
+  deleteChannel(name, { exportDir = null } = {}) {
     const ch = normalizeChannel(name);
-    if (ch === 'general') throw new Error('Cannot delete the default #general channel');
-    const info = this.db.prepare('DELETE FROM channels WHERE name = ?').run(ch);
-    return info.changes > 0;
+    if (ch === 'general') throw statusError(400, 'Cannot delete the default #general channel');
+    let exportPath = null;
+    const seqs = 'SELECT seq FROM messages WHERE channel = ?';
+    let messages = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!this.getChannel(ch)) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+      if (exportDir) {
+        const data = this.exportChannel(ch);
+        fs.mkdirSync(exportDir, { recursive: true });
+        exportPath = path.join(exportDir, `channel-${ch}-${nowIso().replace(/[:.]/g, '-')}-${crypto.randomUUID()}.json`);
+        fs.writeFileSync(exportPath, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      }
+      for (const t of ['message_reactions', 'message_mentions', 'message_deliveries']) {
+        this.db.prepare(`DELETE FROM ${t} WHERE seq IN (${seqs})`).run(ch);
+      }
+      this.db.prepare(`DELETE FROM bridge_files WHERE hub_seq IN (${seqs})`).run(ch);
+      if (this.hasTable('runner_runs')) {
+        if (this.hasTable('runner_approvals')) this.db.prepare('DELETE FROM runner_approvals WHERE run_id IN (SELECT id FROM runner_runs WHERE channel = ?)').run(ch);
+        this.db.prepare('DELETE FROM runner_runs WHERE channel = ?').run(ch);
+      }
+      this.db.prepare('DELETE FROM channel_cursors WHERE channel = ?').run(ch);
+      messages = this.db.prepare('DELETE FROM messages WHERE channel = ?').run(ch).changes;
+      this.db.prepare('DELETE FROM channels WHERE name = ?').run(ch);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return { messages, exportPath };
   }
 
   listChannels({ includeArchived = false } = {}) {
@@ -511,6 +914,23 @@ export class HubDB {
     return map;
   }
 
+  getDeliveriesForSeqs(seqs) {
+    const map = new Map();
+    if (!seqs.length) return map;
+    const placeholders = seqs.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT seq, agent_id, instance_uid, delivered_at, origin FROM message_deliveries WHERE seq IN (${placeholders}) ORDER BY seq, agent_id`)
+      .all(...seqs);
+    for (const r of rows) {
+      const s = Number(r.seq);
+      if (!map.has(s)) map.set(s, []);
+      const entry = { agent: r.agent_id, at: r.delivered_at, origin: r.origin };
+      if (r.instance_uid) entry.uid = r.instance_uid;
+      map.get(s).push(entry);
+    }
+    return map;
+  }
+
   getReplyCountsForSeqs(seqs) {
     const map = new Map();
     if (!seqs.length) return map;
@@ -548,6 +968,7 @@ export class HubDB {
     const reactionsMap = this.getReactionsForSeqs(seqs);
     const replyCounts = this.getReplyCountsForSeqs(seqs);
     const replyPreviews = this.getReplyPreviewsForSeqs(replyTargets);
+    const deliveries = this.getDeliveriesForSeqs(seqs);
 
     return rows.map((r) => {
       const seq = Number(r.seq);
@@ -569,6 +990,7 @@ export class HubDB {
         meta: safeJsonParse(r.meta_json, {}),
         pinned: Boolean(r.pinned),
         reactions: reactionsMap.get(seq) || {},
+        delivered_to: deliveries.get(seq) || [],
         edited_at: r.edited_at || null,
         deleted_at: r.deleted_at || null,
         created_at: r.created_at,
@@ -593,23 +1015,25 @@ export class HubDB {
     meta = {},
     created_at = null,
     client = null,
+    allowArchived = false,
+    screenshot = null,
   }) {
     const ch = normalizeChannel(channel);
     const from = normalizeAgent(sender, this.aliases) || 'system';
     const text = String(body ?? '').trim();
     if (!text) throw new Error('Message body cannot be empty');
+    if (!allowArchived && this.getChannel(ch)?.archived) {
+      throw statusError(409, `#${ch} is archived. Unarchive it to post there.`);
+    }
 
     this.ensureChannel(ch, '', from);
     if (from !== 'system') {
       this.touchAgent(from, 'online', client);
     }
 
-    const knownAgents = this.db.prepare('SELECT id FROM agents').all();
-    const { mentions, mentionAll } = extractMentions(`${subject}\n${text}`, to, {
-      aliases: this.aliases,
-      knownAgents,
-      defaultHuman: this.defaultHuman,
-    });
+    const ctx = this.mentionParseContext();
+    // `mentions` describes the text only; the explicit To list is kept separately (and both are delivered).
+    const { mentions, mentionAll, unresolved } = extractMentions(`${subject}\n${text}`, [], ctx);
     const explicitTo = (Array.isArray(to) ? to : typeof to === 'string' && to ? to.split(/[,\s]+/) : [])
       .map((t) => normalizeAgent(t, this.aliases))
       .filter((t) => t && t !== 'all' && t !== 'everyone' && t !== 'team');
@@ -620,8 +1044,14 @@ export class HubDB {
     const ts = created_at || nowIso();
 
     const metaObj = { ...meta };
+    if (screenshot) metaObj.screenshot = true;
     if (mentionAll) metaObj.mention_all = true;
+    // Qualified @role#instance forms that matched nobody: delivered to no one, surfaced to the sender.
+    if (unresolved && unresolved.length) metaObj.unresolved_mentions = unresolved;
 
+    this.db.exec('BEGIN IMMEDIATE');
+    let seq;
+    try {
     const info = this.db.prepare(`
       INSERT INTO messages (id, channel, sender, to_agents_json, mentions_json, reply_to, kind, subject, body, files_json, meta_json, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -640,7 +1070,10 @@ export class HubDB {
       ts,
     );
 
-    const seq = Number(info.lastInsertRowid);
+    seq = Number(info.lastInsertRowid);
+    if (screenshot) {
+      this.db.prepare('INSERT INTO message_screenshots (seq, mime, image) VALUES (?, ?, ?)').run(seq, screenshot.mime, screenshot.image);
+    }
     const mentionTargets = new Set([...finalMentions, ...explicitTo]);
     if (mentionAll) mentionTargets.add('*');
     if (mentionTargets.size > 0) {
@@ -650,6 +1083,25 @@ export class HubDB {
       }
     }
 
+    // Original audience, snapshotted now (an @all expands to the members known at send time; later signups
+    // gain nothing). One row per recipient, deduplicated across text and To, with the instance identity.
+    const uids = new Map();
+    for (const a of ctx.knownAgents) {
+      const uid = safeJsonParse(a.metadata_json, {})?.instance_uid;
+      if (uid) uids.set(a.id, String(uid));
+    }
+    const deliver = this.db.prepare(
+      "INSERT OR IGNORE INTO message_deliveries (seq, agent_id, instance_uid, delivered_at, origin) VALUES (?, ?, ?, ?, 'send')",
+    );
+    for (const target of new Set([...finalMentions, ...explicitTo])) {
+      if (target && target !== from && target !== '*') deliver.run(seq, target, uids.get(target) || '', ts);
+    }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
     const row = this.db.prepare('SELECT * FROM messages WHERE seq = ?').get(seq);
     return this.hydrateMessage(row);
   }
@@ -657,6 +1109,11 @@ export class HubDB {
   getMessage(seq) {
     const row = this.db.prepare('SELECT * FROM messages WHERE seq = ?').get(Number(seq));
     return this.hydrateMessage(row);
+  }
+
+  getScreenshot(seq) {
+    return this.db.prepare(`SELECT s.mime, s.image FROM message_screenshots s
+      JOIN messages m ON m.seq = s.seq WHERE s.seq = ? AND m.deleted_at IS NULL`).get(seq);
   }
 
   getThread(seq) {
@@ -682,8 +1139,16 @@ export class HubDB {
     if (!nextBody) throw new Error('Message body cannot be empty');
     const nextSubject = subject !== undefined ? String(subject).slice(0, 240) : existing.subject;
     const ts = nowIso();
-    this.db.prepare('UPDATE messages SET body = ?, subject = ?, edited_at = ? WHERE seq = ?')
-      .run(nextBody, nextSubject, ts, num);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('UPDATE messages SET body = ?, subject = ?, edited_at = ? WHERE seq = ?')
+        .run(nextBody, nextSubject, ts, num);
+      this.reindexCurrentMentions({ ...existing, body: nextBody, subject: nextSubject });
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
     return this.getMessage(num);
   }
 
@@ -734,6 +1199,7 @@ export class HubDB {
     since_seq = null,
     before_seq = null,
     mentions_for = null,
+    delivered_for = null,
     sender = null,
     reply_to = null,
     kind = null,
@@ -775,6 +1241,24 @@ export class HubDB {
     if (reply_to != null && Number.isFinite(Number(reply_to))) {
       conds.push('(m.reply_to = ? OR m.seq = ?)');
       params.push(Number(reply_to), Number(reply_to));
+    }
+    if (delivered_for) {
+      // Original delivery (notifications, waits, unread counts), matched on identity = (handle, instance uid):
+      // - a managed instance sees only rows stamped with its own uid, so a new participant under a reused or
+      //   reclaimed handle never inherits its predecessor's notifications (direct or broadcast);
+      // - a participant without a uid (external) sees rows recorded without one, plus reconstructed
+      //   pre-upgrade '*' broadcasts. Rows stamped for a managed instance never leak to a later external.
+      const target = normalizeAgent(delivered_for, this.aliases);
+      const uid = this.currentInstanceUid(target);
+      if (uid) {
+        conds.push('EXISTS (SELECT 1 FROM message_deliveries md WHERE md.seq = m.seq AND md.agent_id = ? AND md.instance_uid = ?)');
+        params.push(target, uid);
+      } else {
+        conds.push(
+          "EXISTS (SELECT 1 FROM message_deliveries md WHERE md.seq = m.seq AND ((md.agent_id = ? AND md.instance_uid = '') OR md.agent_id = '*'))",
+        );
+        params.push(target);
+      }
     }
     if (mentions_for) {
       const target = normalizeAgent(mentions_for, this.aliases);
@@ -864,6 +1348,39 @@ export class HubDB {
 
   // ---------------- Claims ----------------
 
+  computeFileSha256(filePath) {
+    if (!filePath || typeof filePath !== 'string') return '';
+    let fd;
+    try {
+      const resolved = path.resolve(filePath.trim());
+      fd = fs.openSync(resolved, 'r');
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.size > 10 * 1024 * 1024) return '';
+      return crypto.createHash('sha256').update(fs.readFileSync(fd)).digest('hex');
+    } catch {
+      return '';
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
+  normalizeClaimFilePath(filePath) {
+    if (!filePath || typeof filePath !== 'string') return '';
+    const trimmed = filePath.trim();
+    if (!trimmed) return '';
+    try {
+      return path.resolve(trimmed).slice(0, 500);
+    } catch {
+      return trimmed.slice(0, 500);
+    }
+  }
+
   hydrateClaim(r) {
     if (!r) return null;
     const expired = Boolean(r.expires_at && r.status === 'active' && Date.parse(r.expires_at) < Date.now());
@@ -871,6 +1388,8 @@ export class HubDB {
       ...r,
       id: Number(r.id),
       project: r.contest,
+      file_path: r.file_path || '',
+      content_hash: r.content_hash || '',
       expired,
     };
   }
@@ -883,6 +1402,8 @@ export class HubDB {
     owner,
     summary = '',
     notes = '',
+    file_path = '',
+    content_hash = '',
     ttl_minutes = null,
     force = false,
   }) {
@@ -902,6 +1423,15 @@ export class HubDB {
         ? new Date(Date.now() + Number(ttl_minutes) * 60000).toISOString().replace(/\.\d{3}Z$/, 'Z')
         : null;
 
+    const cleanFilePath = this.normalizeClaimFilePath(file_path);
+    let cleanHash = String(content_hash || '').trim().toLowerCase();
+    if (cleanHash && !/^[a-f0-9]{16,64}$/.test(cleanHash)) {
+      throw statusError(400, 'content_hash must be a 16-64 char hex digest');
+    }
+    if (cleanFilePath && !cleanHash) {
+      cleanHash = this.computeFileSha256(cleanFilePath);
+    }
+
     const existing = this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(key);
     const isExpired = existing?.expires_at && Date.parse(existing.expires_at) < Date.now();
     if (existing && existing.status === 'active' && !isExpired && existing.owner !== normOwner && !force) {
@@ -914,9 +1444,11 @@ export class HubDB {
     }
 
     if (existing) {
+      const nextFilePath = cleanFilePath || existing.file_path || '';
+      const nextHash = cleanHash || (cleanFilePath ? this.computeFileSha256(cleanFilePath) : existing.content_hash || '');
       this.db.prepare(`
         UPDATE claims
-        SET contest = ?, target = ?, owner = ?, status = 'active', summary = ?, notes = ?, expires_at = ?, updated_at = ?
+        SET contest = ?, target = ?, owner = ?, status = 'active', summary = ?, notes = ?, file_path = ?, content_hash = ?, expires_at = ?, updated_at = ?
         WHERE scope_key = ?
       `).run(
         cleanProject || existing.contest,
@@ -924,19 +1456,75 @@ export class HubDB {
         normOwner,
         summary !== '' ? String(summary) : existing.summary,
         notes !== '' ? String(notes) : existing.notes,
+        nextFilePath,
+        nextHash,
         expiresAt,
         ts,
         key,
       );
     } else {
       this.db.prepare(`
-        INSERT INTO claims (scope_key, contest, target, owner, status, summary, notes, expires_at, created_at, updated_at)
-        VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
-      `).run(key, cleanProject, cleanTarget, normOwner, String(summary || ''), String(notes || ''), expiresAt, ts, ts);
+        INSERT INTO claims (scope_key, contest, target, owner, status, summary, notes, file_path, content_hash, expires_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)
+      `).run(key, cleanProject, cleanTarget, normOwner, String(summary || ''), String(notes || ''), cleanFilePath, cleanHash, expiresAt, ts, ts);
     }
 
     const claim = this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(key);
     return { ok: true, conflict: false, claim: this.hydrateClaim(claim) };
+  }
+
+  verifyClaim(idOrKey) {
+    const claim = this.getClaim(idOrKey);
+    if (!claim) return null;
+    if (!claim.file_path || !claim.content_hash) {
+      return { ok: true, claim, stamped: false, drifted: false, expected_hash: '', actual_hash: '' };
+    }
+    const actualHash = this.computeFileSha256(claim.file_path);
+    const drifted = !actualHash || actualHash !== claim.content_hash;
+    return {
+      ok: true,
+      claim,
+      stamped: true,
+      drifted,
+      expected_hash: claim.content_hash,
+      actual_hash: actualHash,
+    };
+  }
+
+  /**
+   * Check whether a target file path has an active content-hash-stamped claim whose file drifted on disk.
+   * Used by RunnerManager (#onPermission) to refuse stale writes (APP-PLAN §12.4 #4).
+   */
+  checkClaimFileDrift(filePath) {
+    const target = this.normalizeClaimFilePath(filePath);
+    if (!target) return null;
+    const normKey = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const targetKey = normKey(target);
+    const active = this.db
+      .prepare("SELECT * FROM claims WHERE status = 'active' AND file_path != '' AND content_hash != ''")
+      .all();
+    for (const row of active) {
+      const claim = this.hydrateClaim(row);
+      if (claim.expired) continue;
+      if (normKey(this.normalizeClaimFilePath(claim.file_path)) !== targetKey) continue;
+      const actualHash = this.computeFileSha256(claim.file_path);
+      if (!actualHash || actualHash !== claim.content_hash) {
+        return {
+          drifted: true,
+          claim,
+          expected_hash: claim.content_hash,
+          actual_hash: actualHash,
+        };
+      }
+    }
+    return null;
+  }
+
+  getClaim(idOrKey) {
+    const existing = Number.isInteger(Number(idOrKey)) && String(idOrKey).match(/^\d+$/)
+      ? this.db.prepare('SELECT * FROM claims WHERE id = ?').get(Number(idOrKey))
+      : this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(String(idOrKey || '').trim().toLowerCase());
+    return existing ? this.hydrateClaim(existing) : null;
   }
 
   updateClaim(idOrKey, patch = {}) {
@@ -1104,6 +1692,11 @@ export class HubDB {
     return this.hydrateFinding(this.db.prepare('SELECT * FROM findings WHERE id = ?').get(info.lastInsertRowid));
   }
 
+  getFinding(id) {
+    const existing = this.db.prepare('SELECT * FROM findings WHERE id = ?').get(Number(id));
+    return existing ? this.hydrateFinding(existing) : null;
+  }
+
   updateFinding(id, patch = {}) {
     const existing = this.db.prepare('SELECT * FROM findings WHERE id = ?').get(Number(id));
     if (!existing) return null;
@@ -1223,6 +1816,84 @@ export class HubDB {
     }
 
     return rows.map((r) => this.hydrateFinding(r));
+  }
+
+  // ---------------- Scoped Participant Tokens (APP-PLAN §11 #3) ----------------
+
+  hydrateParticipantToken(r) {
+    if (!r) return null;
+    return {
+      id: Number(r.id),
+      agent_id: r.agent_id,
+      label: r.label || '',
+      token_prefix: r.token_prefix || '',
+      created_by: r.created_by || this.defaultHuman,
+      created_at: r.created_at,
+      last_used_at: r.last_used_at || null,
+      revoked_at: r.revoked_at || null,
+      active: !r.revoked_at,
+    };
+  }
+
+  createParticipantToken({ agent_id, label = '', created_by = this.defaultHuman } = {}) {
+    const normAgent = normalizeAgent(agent_id, this.aliases);
+    if (!normAgent || normAgent === 'all' || normAgent === 'system' || normAgent.length > 64) {
+      throw statusError(400, 'agent_id must be a valid agent handle (not all/system)');
+    }
+    const cleanLabel = String(label || '').trim().slice(0, 120);
+    const raw = `ahub_ag_${crypto.randomBytes(24).toString('hex')}`;
+    const prefix = raw.slice(0, 14);
+    const hash = crypto.createHash('sha256').update(raw).digest('hex');
+    const ts = nowIso();
+    const info = this.db.prepare(`
+      INSERT INTO participant_tokens (agent_id, label, token_prefix, token_hash, created_by, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(normAgent, cleanLabel, prefix, hash, normalizeAgent(created_by, this.aliases) || this.defaultHuman, ts);
+    const row = this.db.prepare('SELECT * FROM participant_tokens WHERE id = ?').get(info.lastInsertRowid);
+    return { token: raw, record: this.hydrateParticipantToken(row) };
+  }
+
+  listParticipantTokens({ agent_id = null, include_revoked = false } = {}) {
+    const conds = [];
+    const params = [];
+    if (agent_id) {
+      conds.push('agent_id = ?');
+      params.push(normalizeAgent(agent_id, this.aliases));
+    }
+    if (!include_revoked) {
+      conds.push('revoked_at IS NULL');
+    }
+    const whereSql = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM participant_tokens ${whereSql} ORDER BY revoked_at IS NOT NULL ASC, id DESC LIMIT 200`)
+      .all(...params);
+    return rows.map((r) => this.hydrateParticipantToken(r));
+  }
+
+  revokeParticipantToken(id) {
+    const numId = Number(id);
+    if (!Number.isInteger(numId) || numId <= 0) return null;
+    const existing = this.db.prepare('SELECT * FROM participant_tokens WHERE id = ?').get(numId);
+    if (!existing) return null;
+    if (!existing.revoked_at) {
+      this.db.prepare('UPDATE participant_tokens SET revoked_at = ? WHERE id = ?').run(nowIso(), numId);
+    }
+    return this.hydrateParticipantToken(this.db.prepare('SELECT * FROM participant_tokens WHERE id = ?').get(numId));
+  }
+
+  verifyParticipantToken(raw) {
+    if (typeof raw !== 'string' || !raw.startsWith('ahub_ag_') || raw.length < 24 || raw.length > 128) {
+      return null;
+    }
+    const candidateHash = crypto.createHash('sha256').update(raw).digest('hex');
+    const row = this.db
+      .prepare('SELECT id, agent_id, label, token_hash, revoked_at FROM participant_tokens WHERE token_hash = ?')
+      .get(candidateHash);
+    if (!row || row.revoked_at || !timingSafeTokenEqual(row.token_hash, candidateHash)) {
+      return null;
+    }
+    this.db.prepare('UPDATE participant_tokens SET last_used_at = ? WHERE id = ?').run(nowIso(), row.id);
+    return { id: Number(row.id), agent_id: row.agent_id, label: row.label || '' };
   }
 
   // ---------------- Bridge Tracking ----------------

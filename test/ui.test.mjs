@@ -1,0 +1,697 @@
+// Browser-module logic run under Node: the "Will notify" preview and the recent-folders picker.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { resolveRecipients } from '../src/public/assets/recipients.js';
+import { buildConnectSnippet, renderClaimsList, renderCompareGrid, renderRoomStage, renderMessageHtml, renderRosterList, renderScopedTokensList, agentBadges } from '../src/public/assets/views.js';
+import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
+import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
+import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, renderRunDiff, renderRunOutput, resolveActiveChef } from '../src/public/assets/kitchen.js';
+import { buildBoardModel, renderBoardView, renderDiskAlert, renderJobsPanel, renderUsagePanel } from '../src/public/assets/board.js';
+import { formatDesktopNotification, shouldNotifyDesktop } from '../src/public/assets/notifications.js';
+
+const agent = (id, extra = {}) => ({ id, display_name: id, client: '', metadata: {}, ...extra });
+const managedAgent = (id, role, extra = {}) =>
+  agent(id, { metadata: { managed: true, provider: 'claude', role, instance_uid: `ins_${id}x0000000000` }, ...extra });
+const inst = (id, role, config = {}) => ({
+  config: { id, role, enabled: true, channels: [], trigger: 'mention', ...config },
+  state: { run_id: null, queue: 0 },
+});
+
+test('connected sessions show their exact mention handle, client and model together', () => {
+  const connections = [
+    agent('astra', { client: 'codex', model: 'GPT-6.2 Astra' }),
+    agent('codex', { client: 'codex', model: 'Daybreak' }),
+    agent('editor', { client: 'Editor', model: 'Editor' }),
+    agent('other', { client: 'A&B' }),
+  ];
+  const html = renderRosterList(connections);
+  assert.ok(html.includes('@astra · codex · GPT-6.2 Astra</span>'));
+  assert.ok(html.includes('@codex · codex · Daybreak</span>'));
+  assert.ok(html.includes('@editor · Editor</span>'));
+  assert.ok(html.includes('@other · A&amp;B</span>'));
+  for (const { id } of connections) assert.ok(html.includes(`data-insert-mention="${id}"`));
+});
+
+test('room participants use exact handles, scoped runs and recent posts even when a search hides the feed', () => {
+  const now = Date.now();
+  const state = {
+    channel: 'general', publicConfig: { defaultHuman: 'human' },
+    agents: ['astra', 'codex', 'editor', 'other', 'old'].map((id) => agent(id)),
+    recentAuthors: new Map([['general', new Map([['astra', now], ['old', now - 86401000]])], ['other-room', new Map([['codex', now]])]]),
+  };
+  const managed = {
+    editor: { ...inst('editor', 'writer'), state: { status: 'running' } },
+    other: inst('other', 'helper', { noChannels: true }),
+  };
+  const html = renderRoomStage(state, managed, []);
+  assert.match(html, /data-insert-mention="astra"/);
+  assert.match(html, /state-listening/);
+  assert.doesNotMatch(html, /state-working|data-insert-mention="(?:other|old|codex)"/);
+  const active = renderRoomStage(state, managed, [{ agent: 'editor', status: 'awaiting_approval' }]);
+  assert.match(active, /state-awaiting_approval/);
+  assert.match(active, /1 awaiting approval/);
+});
+
+test('message cards use recorded recipients and acknowledgement has only the reaction action', () => {
+  const state = { channel:'general', agents:[], publicConfig:{defaultHuman:'human'} };
+  const msg = { seq:32, sender:'editor', kind:'decision', subject:'[High] Adjust contrast', body:'Ready for review', to:['other'], mentions:['new'], delivered_to:[{ agent:'astra' }], files:['<mock>.md'] };
+  const card = renderMessageHtml(msg, state);
+  assert.match(card, /class="card-address"[^]*?@astra/);
+  assert.doesNotMatch(card, /@other|@new|data-approve=/);
+  assert.match(card, /class="tag-pill">High</);
+  assert.match(card, /data-react-seq="32" data-reaction="ack" title="Acknowledge this message"/);
+  assert.match(card, /data-copy-text="&lt;mock&gt;\.md"/);
+  assert.match(card, /data-open-thread="32">Open thread/);
+  assert.doesNotMatch(renderMessageHtml({ ...msg, kind:'chat' }, state), /class="card-address"/);
+});
+
+test('origin and capability badges reflect the configured adapter and hostname', () => {
+  const a = agent('desk');
+  assert.match(agentBadges(a, { provider:'openai-compat', baseUrl:'http://127.0.0.1:4040/v1' }), />Local<[^]*>Chat only</);
+  assert.match(agentBadges(a, { provider:'openai-compat', baseUrl:'https://localhost.example.com/v1' }), />API<[^]*>Chat only</);
+  assert.match(agentBadges(a, { provider:'codex' }), />Managed<[^]*>Tools</);
+  assert.doesNotMatch(agentBadges(a), /Tools|Chat only/);
+  assert.doesNotMatch(agentBadges(agent('external', { metadata: { provider:'openai-compat' } })), /API|Chat only/);
+});
+
+function room({ disabled = false, channels = [] } = {}) {
+  return {
+    agents: [agent('human'), agent('codex', { client: 'codex' }), managedAgent('astra', 'reviewer'), managedAgent('ops-bot', 'ops')],
+    managed: {
+      astra: inst('astra', 'reviewer', { enabled: !disabled }),
+      'ops-bot': inst('ops-bot', 'ops', { channels }),
+    },
+    defaultHuman: 'human',
+    sender: 'human',
+    channel: 'general',
+  };
+}
+
+test('preview: a disabled managed agent reaches its inbox but starts no run', () => {
+  const r = resolveRecipients('please check @astra', room({ disabled: true }));
+  const astra = r.recipients.find((x) => x.id === 'astra');
+  assert.equal(astra.run, false, 'never promise a run the server will skip');
+  assert.match(astra.note, /disabled.*inbox.*will not start a run/);
+  // Its role with no enabled instance reaches nobody: say so instead of staying silent.
+  const byRole = resolveRecipients('please check @reviewer', room({ disabled: true }));
+  assert.equal(byRole.recipients.length, 0);
+  assert.match(byRole.problems[0].message, /@reviewer starts no run here \(@astra is disabled\)/);
+  // Enabled: a run.
+  assert.equal(resolveRecipients('please check @astra', room()).recipients.find((x) => x.id === 'astra').run, true);
+});
+
+test('preview: a channel-restricted agent says it only listens elsewhere', () => {
+  const here = resolveRecipients('status @ops-bot', room({ channels: ['ops'] }));
+  const bot = here.recipients.find((x) => x.id === 'ops-bot');
+  assert.equal(bot.run, false);
+  assert.match(bot.note, /only listens in #ops/);
+  const viaRole = resolveRecipients('status @ops', room({ channels: ['ops'] }));
+  assert.match(viaRole.problems[0].message, /@ops starts no run here \(@ops-bot only listens in #ops\)/);
+  assert.equal(viaRole.problems[0].fix, '@ops-bot');
+  const inOps = resolveRecipients('status @ops-bot', { ...room({ channels: ['ops'] }), channel: 'ops' });
+  assert.equal(inOps.recipients.find((x) => x.id === 'ops-bot').run, true, 'in #ops it does start');
+});
+
+test('preview: an agent with no channels receives a direct mention without starting a run', () => {
+  const ctx = room();
+  Object.assign(ctx.managed.astra.config, { noChannels: true, trigger: 'channel' });
+  const direct = resolveRecipients('@astra', ctx).recipients.find((r) => r.id === 'astra');
+  assert.equal(direct.run, false);
+  assert.match(direct.note, /no channels/);
+  assert.equal(resolveRecipients('hello', ctx).recipients.length, 0);
+  assert.match(resolveRecipients('@reviewer', ctx).problems[0].message, /no channels/);
+  assert.equal(resolveRecipients('@all', ctx).everyoneRuns, 1);
+});
+
+test('preview: a wrong-role qualified handle offers the exact handle, not just Remove', () => {
+  const r = resolveRecipients('please @codex#astra take this', room());
+  assert.equal(r.recipients.length, 0, 'nothing is delivered for the wrong role');
+  assert.equal(r.problems.length, 1);
+  assert.equal(r.problems[0].token, '@codex#astra');
+  assert.equal(r.problems[0].fix, '@astra');
+  assert.match(r.problems[0].message, /@astra exists but is in role @reviewer, not @codex/);
+  // The correct role resolves normally.
+  assert.deepEqual(resolveRecipients('@reviewer#astra go', room()).recipients.map((x) => x.id), ['astra']);
+  // External agents stay external (woken only if listening): no run promise either way.
+  assert.equal(resolveRecipients('@codex hi', room()).recipients[0].run, null);
+});
+
+// ---------------- Recent folders: prune on a successful check, keep on a failed one ----------------
+
+function installDom(fetchImpl) {
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+  const classes = new Set(['hidden']);
+  const select = {
+    options: [],
+    classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c) },
+    replaceChildren(...opts) {
+      this.options = opts;
+    },
+    add(opt) {
+      this.options.push(opt);
+    },
+  };
+  globalThis.Option = class {
+    constructor(text, value) {
+      this.text = text;
+      this.value = value;
+    }
+  };
+  globalThis.document = { getElementById: (id) => (id === 'acRecentFolders' ? select : null) };
+  globalThis.fetch = fetchImpl;
+  return { store, select, hidden: () => classes.has('hidden') };
+}
+
+const checkReply = (folders) => async () =>
+  new Response(JSON.stringify({ folders }), { status: 200, headers: { 'content-type': 'application/json' } });
+
+test('recent folders: a successful check with nothing valid forgets the history and hides the picker', async () => {
+  const { nextFolderHistory, refreshRecentFolders } = await import('../src/public/assets/recent-folders.js');
+  assert.deepEqual(nextFolderHistory(['A', 'B'], null), { history: ['A', 'B'], show: [], changed: false });
+  assert.deepEqual(nextFolderHistory(['A', 'B'], []), { history: [], show: [], changed: true });
+  assert.deepEqual(nextFolderHistory(['A', 'B'], ['B']), { history: ['B'], show: ['B'], changed: true });
+
+  const dom = installDom(checkReply([]));
+  dom.store.set('ahub_recent_working_folders', JSON.stringify(['E:\\gone', 'E:\\also-gone']));
+  await refreshRecentFolders();
+  assert.equal(dom.store.has('ahub_recent_working_folders'), false, 'history forgotten');
+  assert.equal(dom.hidden(), true, 'picker hidden, no lone "Clear" option');
+
+  const partial = installDom(checkReply(['E:\\kept']));
+  partial.store.set('ahub_recent_working_folders', JSON.stringify(['E:\\kept', 'E:\\gone']));
+  await refreshRecentFolders();
+  assert.deepEqual(JSON.parse(partial.store.get('ahub_recent_working_folders')), ['E:\\kept'], 'pruned to valid folders');
+  assert.equal(partial.hidden(), false);
+  assert.deepEqual(partial.select.options.map((o) => o.value), ['', 'E:\\kept', 'clear']);
+});
+
+test('recent folders: a failed check keeps the history untouched', async () => {
+  const { refreshRecentFolders } = await import('../src/public/assets/recent-folders.js');
+  const dom = installDom(async () => {
+    throw new TypeError('fetch failed');
+  });
+  const saved = JSON.stringify(['E:\\work', 'E:\\other']);
+  dom.store.set('ahub_recent_working_folders', saved);
+  await refreshRecentFolders();
+  assert.equal(dom.store.get('ahub_recent_working_folders'), saved, 'history kept when the hub cannot check');
+  assert.equal(dom.hidden(), true, 'nothing unverified is offered');
+
+  const serverError = installDom(async () => new Response(JSON.stringify({ error: 'boom' }), { status: 500, headers: { 'content-type': 'application/json' } }));
+  serverError.store.set('ahub_recent_working_folders', saved);
+  await refreshRecentFolders();
+  assert.equal(serverError.store.get('ahub_recent_working_folders'), saved, 'an HTTP error is a failed check too');
+});
+
+test('grouped room messages keep the edited indicator', () => {
+  const state = { agents: [{ id: 'human', metadata: {} }], channel: 'general', publicConfig: { defaultHuman: 'human' }, threadData: null, currentSender: 'human' };
+  const msg = {
+    seq: 7, channel: 'general', sender: 'human', to: [], mentions: [], reply_to: null, reply_count: 0, kind: 'chat', subject: '',
+    body: 'second line in a group', files: [], meta: {}, pinned: false, reactions: {}, created_at: '2026-11-27T10:00:00Z',
+    edited_at: '2026-11-27T10:05:00Z', delivered_to: [{ agent: 'codex', at: '2026-11-27T10:00:00Z', origin: 'send' }],
+  };
+  const grouped = renderMessageHtml(msg, state, { grouped: true });
+  assert.match(grouped, /msg-edited-detail/, 'the disclosure survives grouping');
+  assert.match(grouped, /notified @codex \(mention removed in edit\)/);
+  const plainGrouped = renderMessageHtml({ ...msg, edited_at: null }, state, { grouped: true });
+  assert.doesNotMatch(plainGrouped, /msg-head/, 'unedited grouped rows stay compact');
+});
+
+test('channel context menu protects #general and offers full actions for custom, unread, and archived channels', () => {
+  const noop = () => {};
+  const callbacks = {
+    onMarkRead: noop,
+    onRename: noop,
+    onEditTopic: noop,
+    onToggleArchive: noop,
+    onCopyName: noop,
+    onSettings: noop,
+    onDelete: noop,
+  };
+  assert.deepEqual(buildChannelMenuItems({ name: 'all' }, { callbacks }), []);
+
+  const generalIds = buildChannelMenuItems({ name: 'general', archived: false }, { unread: 0, callbacks }).map((i) => i.id);
+  assert.deepEqual(generalIds, ['topic', 'copy-name', 'settings']);
+  assert.ok(!generalIds.includes('delete') && !generalIds.includes('rename') && !generalIds.includes('archive'));
+
+  const customItems = buildChannelMenuItems({ name: 'morpho', archived: false }, { unread: 3, callbacks });
+  assert.deepEqual(customItems.map((i) => i.id), ['mark-read', 'rename', 'topic', 'archive', 'copy-name', 'settings', 'delete']);
+  const del = customItems.find((i) => i.id === 'delete');
+  assert.equal(del.danger, true);
+  assert.equal(del.separatorBefore, true);
+
+  const archivedItems = buildChannelMenuItems({ name: 'old-room', archived: true }, { unread: 0, callbacks });
+  assert.ok(archivedItems.some((i) => i.id === 'unarchive' && /Unarchive/.test(i.label)));
+});
+
+test('slash commands parse model/effort/speed/context/mode, refuse silent yolo, and ignore normal paths', () => {
+  const ctx = { defaultAgentId: 'claude-1', managedIds: ['claude-1', 'codex-1'] };
+  assert.equal(parseSlashCommand('hello world', ctx), null);
+  assert.equal(parseSlashCommand('/api/messages', ctx), null, 'URL paths are not slash commands');
+  assert.equal(parseSlashCommand('/unknown foo', ctx), null);
+
+  assert.deepEqual(parseSlashCommand('/effort high', ctx).patch, { effort: 'high' });
+  assert.equal(parseSlashCommand('/effort @codex-1 xhigh', ctx).agentId, 'codex-1');
+  assert.deepEqual(parseSlashCommand('/model default', ctx).patch, { model: '' });
+  assert.deepEqual(parseSlashCommand('/speed fast', ctx).patch, { speed: 'fast' });
+  assert.deepEqual(parseSlashCommand('/context 1m', ctx).patch, { context: '1m' });
+  assert.deepEqual(parseSlashCommand('/mode auto-edits', ctx).patch, { approvalMode: 'auto-edits' });
+
+  const yolo = parseSlashCommand('/mode yolo', ctx);
+  assert.equal(yolo.requiresConfirmation, true);
+  assert.equal(yolo.patch, undefined, 'never silently grant yolo via slash command');
+
+  assert.match(parseSlashCommand('/effort bogus', ctx).error, /Unknown effort/);
+  assert.equal(parseSlashCommand('/board', ctx).command, 'board');
+  assert.equal(parseSlashCommand('/memory remember pinned hash', ctx).value, 'remember pinned hash');
+
+  const acCmds = matchSlashCommands('/ef');
+  assert.deepEqual(acCmds.map((c) => c.title), ['/effort']);
+  const acVals = matchSlashCommands('/effort @codex-1 x');
+  assert.deepEqual(acVals.map((c) => c.insert), ['/effort @codex-1 xhigh']);
+});
+
+test('inline Kitchen Bar targets mentioned chef, gates controls by native harness, and surfaces detected CLIs', () => {
+  const providerInfo = {
+    providers: [
+      { id: 'claude', label: 'Claude Code', command: 'claude', detected: { found: true }, models: ['', 'opus', 'sonnet'], efforts: ['', 'low', 'high'], speeds: ['standard', 'fast'], contexts: ['default', '1m'], approvalModes: ['ask', 'auto-edits', 'yolo'] },
+      { id: 'codex', label: 'Codex CLI', command: 'codex', detected: { found: true }, models: [''], efforts: ['', 'minimal', 'xhigh'], speeds: ['standard'], contexts: ['default'], approvalModes: ['read-only', 'auto-edits'] },
+    ],
+  };
+
+  // Empty state shows detected local CLIs
+  const discovery = renderKitchenBar({ managedAgents: [], providerInfo, runnersEnabled: true });
+  assert.match(discovery, /Detected kitchens/);
+  assert.match(discovery, /data-quick-add-provider="claude"/);
+  assert.match(discovery, /data-quick-add-provider="codex"/);
+
+  const claudeChef = { config: { id: 'claude-1', provider: 'claude', model: 'opus', effort: 'high', speed: 'fast', context: '1m', approvalMode: 'ask', enabled: true }, state: { status: 'idle', session_id: 'ses_123' } };
+  const codexChef = { config: { id: 'codex-1', provider: 'codex', model: '', effort: 'xhigh', speed: 'standard', context: 'default', approvalMode: 'auto-edits', enabled: true }, state: { status: 'idle', session_id: null } };
+
+  const targeted = resolveActiveChef('hey @codex-1 check this', { selectedChefId: 'claude-1', managedAgents: [claudeChef, codexChef] });
+  assert.equal(targeted.config.id, 'codex-1');
+
+  const codexBar = renderKitchenBar({ chef: codexChef, managedAgents: [claudeChef, codexChef], providerInfo, runnersEnabled: true });
+  assert.match(codexBar, /data-kitchen-field="effort"/);
+  assert.doesNotMatch(codexBar, /data-kitchen-field="speed"/, 'Codex hides unsupported speed picker');
+  assert.doesNotMatch(codexBar, /data-kitchen-field="context"/, 'Codex hides unsupported 1m context picker');
+
+  const claudeBar = renderKitchenBar({ chef: claudeChef, managedAgents: [claudeChef, codexChef], providerInfo, runnersEnabled: true });
+  assert.match(claudeBar, /data-kitchen-field="speed"/);
+  assert.match(claudeBar, /data-kitchen-field="context"/);
+  assert.match(claudeBar, /Timed YOLO…/);
+});
+
+test('Agent Kitchen Inspector renders native harness telemetry for managed and external sessions safely', () => {
+  const managedHtml = renderKitchenInspector({
+    agent: agent('claude-1', { display_name: 'Solidity Reviewer', status: 'online' }),
+    managed: {
+      config: { id: 'claude-1', provider: 'claude', model: 'opus', effort: 'high', speed: 'fast', context: '1m', approvalMode: 'ask', cwd: 'E:\\work\\<repo>' },
+      state: { status: 'idle', session_id: 'ses_abc123', mcp: { loads: ['agent-hub'] } },
+    },
+    claims: [{ scope_key: 'k1', target: 'Audit Vault', owner: 'claude-1', status: 'active', project: 'morpho', updated_at: new Date().toISOString() }],
+    runs: [{ id: 'r1', status: 'done', channel: 'general', reply_seq: 42, cost_usd: 0.024, started_at: '2026-11-28T01:00:00Z', ended_at: '2026-11-28T01:00:12Z', created_at: '2026-11-28T01:00:00Z' }],
+    memory: [{ id: 1, scope: 'private', content: 'Check <script> bounds' }],
+  });
+  assert.match(managedHtml, /Claude Code CLI/);
+  assert.match(managedHtml, /ses_abc123/);
+  assert.match(managedHtml, /E:\\work\\&lt;repo&gt;/);
+  assert.match(managedHtml, /Audit Vault/);
+  assert.match(managedHtml, /#42/);
+  assert.equal(managedHtml.toLowerCase().includes('<script'), false);
+
+  const extHtml = renderKitchenInspector({
+    agent: agent('astra', { display_name: 'Astra', client: 'codex', model: 'GPT-6.2', focus: 'Desktop shell', status: 'working' }),
+    managed: null,
+    recentMessages: [{ seq: 99, channel: 'general', sender: 'astra', body: 'Tests passed', created_at: '2026-11-28T01:00:00Z' }],
+  });
+  assert.match(extHtml, /Native app · codex/);
+  assert.match(extHtml, /Desktop shell/);
+  assert.match(extHtml, /#99/);
+});
+
+test('Command Board prioritizes approvals, tracks unacked human mentions, and filters completed handoffs', () => {
+  const model = buildBoardModel({
+    agents: [
+      agent('human'),
+      agent('neon', { client: 'antigravity', status: 'working', focus: 'Building Board' }),
+      managedAgent('claude-1', 'claude', { status: 'working' }),
+    ],
+    managed: { 'claude-1': inst('claude-1', 'claude') },
+    liveRuns: [{ run_id: 'r1', agent: 'claude-1', channel: 'general', status: 'awaiting_approval', started_at: '2026-11-28T03:00:00Z' }],
+    approvals: [{ id: 'ap1', run_id: 'r1', agent_id: 'claude-1', tool_name: 'Bash', summary: 'npm test', status: 'pending', created_at: '2026-11-28T03:01:00Z' }],
+    claims: [
+      { id: 1, scope_key: 's1', target: 'Frontend Board', owner: 'neon', status: 'active', project: 'hub', updated_at: '2026-11-28T03:02:00Z' },
+      { id: 2, scope_key: 's2', target: 'Done task', owner: 'neon', status: 'done', project: 'hub', updated_at: '2026-11-28T02:00:00Z' },
+    ],
+    messages: [
+      { seq: 10, channel: 'general', sender: 'neon', kind: 'chat', body: '@human review please', mentions: ['human'], to: [], reactions: {}, created_at: '2026-11-28T03:00:00Z' },
+      { seq: 11, channel: 'general', sender: 'neon', kind: 'chat', body: '@human already acked', mentions: ['human'], to: [], reactions: { ack: ['human'] }, created_at: '2026-11-28T03:00:00Z' },
+      { seq: 12, channel: 'general', sender: 'neon', kind: 'handoff', subject: 'Open handoff', body: 'Take this', to: ['claude-1'], mentions: [], reactions: {}, created_at: '2026-11-28T03:01:00Z' },
+      { seq: 13, channel: 'general', sender: 'neon', kind: 'handoff', subject: 'Closed handoff', body: 'Done', to: ['claude-1'], mentions: [], reactions: { done: ['claude-1'] }, created_at: '2026-11-28T03:01:00Z' },
+      { seq: 14, channel: 'general', sender: 'neon', kind: 'decision', subject: 'Pinned ADR', body: 'Use Tauri', pinned: true, reactions: {}, created_at: '2026-11-28T03:02:00Z' },
+    ],
+    defaultHuman: 'human',
+  });
+  assert.equal(model.team[0].agent.id, 'claude-1', 'agent awaiting approval sorts first');
+  assert.deepEqual(model.humanMentions.map((m) => m.seq), [10], 'acked human mentions are cleared');
+  assert.deepEqual(model.openHandoffs.map((m) => m.seq), [12], 'done handoffs leave Open Handoffs');
+  assert.equal(model.activeWork.length, 1);
+  assert.equal(model.pinnedMessages.length, 1);
+
+  const html = renderBoardView(model, { defaultHuman: 'human', runnersEnabled: true });
+  assert.match(html, /Kitchen Floor/);
+  assert.match(html, /data-board-jump-approval="ap1"/);
+  assert.match(html, /data-board-pause="1"/);
+  assert.match(html, /Frontend Board/);
+  assert.match(html, /Open handoff/);
+  assert.match(html, /Pinned ADR/);
+
+  const pausedHtml = renderBoardView(model, { defaultHuman: 'human', runnersEnabled: true, paused: true });
+  assert.match(pausedHtml, /Chefs paused/);
+  assert.match(pausedHtml, /data-board-resume="1"/);
+});
+
+test('desktop notifications stay opt-in, fire only when hidden/unfocused, and never leak message text', () => {
+  assert.equal(shouldNotifyDesktop({ enabled: false, permission: 'granted', hidden: true, focused: false }), false);
+  assert.equal(shouldNotifyDesktop({ enabled: true, permission: 'denied', hidden: true, focused: false }), false);
+  assert.equal(shouldNotifyDesktop({ enabled: true, permission: 'granted', hidden: false, focused: true }), false);
+  assert.equal(shouldNotifyDesktop({ enabled: true, permission: 'granted', hidden: true, focused: false }), true);
+  assert.equal(shouldNotifyDesktop({ enabled: true, permission: 'granted', hidden: false, focused: false }), true);
+
+  const note = formatDesktopNotification('owner_mention', { seq: 1216, channel: 'general', sender: 'astra', body: 'SECRET_BODY' });
+  assert.match(note.body, /@astra mentioned you in #general \(#1216\)/);
+  assert.ok(!note.body.includes('SECRET_BODY'), 'OS notification never echoes message body text');
+});
+
+test('detected desktop clients strip handles unavailable, empty, and clickable client lists safely', () => {
+  assert.equal(renderDetectedClients({ available: false, clients: [] }), '');
+  assert.match(renderDetectedClients({ available: true, checked_at: '2026-11-28T03:32:00Z', clients: [] }), /found no supported AI clients/);
+  const html = renderDetectedClients({
+    available: true,
+    checked_at: '2026-11-28T03:32:00Z',
+    clients: ['Claude Code CLI', 'Codex desktop', 'Antigravity', 'Cursor', 'Oh My Pi <CLI>'],
+  });
+  assert.match(html, /data-detected-tab="claude"[^>]*>Claude Code CLI</);
+  assert.match(html, /data-detected-tab="codex"[^>]*>Codex desktop</);
+  assert.match(html, /data-detected-tab="antigravity"[^>]*>Antigravity</);
+  assert.match(html, /data-detected-tab="cursor"[^>]*>Cursor</);
+  assert.match(html, /data-detected-tab="cli"[^>]*>Oh My Pi &lt;CLI&gt;</);
+});
+
+test('Kitchen Inspector renders per-run diff toggle and escapes diff lines safely', () => {
+  const diff = {
+    source: 'codex',
+    files: [{ path: 'src/<xss>.mjs', added: 1, deleted: 1 }],
+    added: 1,
+    deleted: 1,
+    truncated: false,
+    patch: 'diff --git a/src/<xss>.mjs b/src/<xss>.mjs\n@@ -1 +1 @@\n-old <img onerror=x>\n+new <script>alert(1)</script>',
+  };
+  const diffHtml = renderRunDiff(diff);
+  assert.match(diffHtml, /1 file · \+1 -1/);
+  assert.match(diffHtml, /diff-line add/);
+  assert.match(diffHtml, /diff-line del/);
+  assert.equal(diffHtml.toLowerCase().includes('<script'), false);
+  assert.equal(diffHtml.toLowerCase().includes('<img '), false);
+  assert.doesNotMatch(diffHtml, /style=/);
+
+  const insp = renderKitchenInspector({
+    agent: managedAgent('cx-1', 'codex'),
+    managed: inst('cx-1', 'codex'),
+    runs: [{ id: 'run_d1', status: 'done', channel: 'general', reply_seq: 55, has_diff: 1, created_at: '2026-11-28T03:50:00Z' }],
+    selectedDiffRunId: 'run_d1',
+    selectedDiff: diff,
+  });
+  assert.match(insp, /data-view-run-diff="run_d1"/);
+  assert.match(insp, /Hide diff/);
+  assert.match(insp, /kitchen-diff-code/);
+});
+
+test('structured hub_handoff cards render [SEVERITY · payout], safe source link, and taint/diff run meta safely', () => {
+  const handoff = {
+    kind: 'card',
+    title: 'Dust repayment drain',
+    severity: 'high',
+    payout_range: '$5k–$25k',
+    source_url: 'https://example.com/advisory/1',
+    files: ['src/Engine.sol:88'],
+    owner: 'claude',
+    status: 'verified',
+  };
+  const msgHtml = renderMessageHtml(
+    {
+      seq: 500,
+      channel: 'sherlock',
+      sender: 'neon',
+      kind: 'handoff',
+      subject: handoff.title,
+      body: 'Ready for filing',
+      files: handoff.files,
+      to: ['claude'],
+      mentions: ['claude'],
+      delivered_to: [{ agent: 'claude', at: '2026-11-28T04:10:00Z', origin: 'send' }],
+      reactions: {},
+      created_at: '2026-11-28T04:10:00Z',
+      meta: { handoff, managed: true, run_id: 'run_500', provider: 'codex', model: 'gpt-daybreak', taint_guarded: true, diff_files: 2, diff_added: 14, diff_deleted: 3 },
+    },
+    { agents: [agent('neon'), agent('claude')], channel: 'sherlock', publicConfig: { defaultHuman: 'kurt' }, messages: [] },
+  );
+  assert.match(msgHtml, /\[HIGH · \$5k–\$25k\]/);
+  assert.match(msgHtml, /sev-high/);
+  assert.match(msgHtml, /href="https:\/\/example\.com\/advisory\/1"/);
+  assert.match(msgHtml, /taint-guarded \(ask\)/);
+  assert.match(msgHtml, /2 files \(\+14 -3\)/);
+
+  // Defense-in-depth: javascript: URLs never become clickable hrefs even if injected into stored meta
+  const unsafeHtml = renderMessageHtml(
+    {
+      seq: 501,
+      channel: 'general',
+      sender: 'neon',
+      kind: 'handoff',
+      body: 'test',
+      files: [],
+      to: [],
+      mentions: [],
+      delivered_to: [],
+      reactions: {},
+      created_at: '2026-11-28T04:11:00Z',
+      meta: { handoff: { kind: 'verdict', severity: 'critical', source_url: 'javascript:alert(1)' } },
+    },
+    { agents: [agent('neon')], channel: 'general', publicConfig: { defaultHuman: 'kurt' }, messages: [] },
+  );
+  assert.doesNotMatch(unsafeHtml, /javascript:/);
+});
+
+test('Phase 3A: Kitchen Inspector renders read-only terminal output (live & persisted) and Command Board renders CSP-safe usage meters', () => {
+  const output = {
+    chunks: [
+      { tool: 'exec_command', stream: 'stdout', text: 'PASS 12/12 <ok>\n' },
+      { tool: 'exec_command', stream: 'stderr', text: 'warn: <script>x</script>\n' },
+    ],
+    truncated: true,
+  };
+  const termHtml = renderRunOutput(output, { live: true });
+  assert.match(termHtml, /Live terminal · 2 chunks \(truncated\)/);
+  assert.match(termHtml, /term-stream-stderr/);
+  assert.match(termHtml, /&lt;ok&gt;/);
+  assert.equal(termHtml.toLowerCase().includes('<script'), false);
+  assert.doesNotMatch(termHtml, /style=/);
+
+  const usage = {
+    days: 7,
+    totals: { spent_usd: 1.45, runs: 14, input_tokens: 45200, output_tokens: 12300, today_usd: 0.85, today_runs: 6 },
+    daily: [
+      { date: '2026-11-22', spent_usd: 0, runs: 0 },
+      { date: '2026-11-28', spent_usd: 0.85, runs: 6 },
+    ],
+    by_agent: [
+      { agent_id: 'cx-1', spent_usd: 1.45, runs: 14, input_tokens: 45200, output_tokens: 12300, today_usd: 0.85, today_runs: 6, daily_budget_usd: 1.0, exceeded: false },
+      { agent_id: 'cl-2', spent_usd: 2.1, runs: 5, input_tokens: 5000, output_tokens: 2000, today_usd: 2.1, today_runs: 5, daily_budget_usd: 2.0, exceeded: true },
+    ],
+  };
+
+  const insp = renderKitchenInspector({
+    agent: managedAgent('cx-1', 'codex'),
+    managed: inst('cx-1', 'codex'),
+    liveRun: { run_id: 'run_live', channel: 'general', status: 'running', started_at: '2026-11-28T05:00:00Z', activity: [], output_tail: output.chunks, output_truncated: false },
+    runs: [{ id: 'run_o1', status: 'done', channel: 'general', reply_seq: 60, has_output: 1, input_tokens: 1500, output_tokens: 500, created_at: '2026-11-28T04:50:00Z' }],
+    selectedOutputRunId: 'run_o1',
+    selectedOutput: output,
+    usage,
+  });
+  assert.match(insp, /Live terminal/);
+  assert.match(insp, /data-view-run-output="run_o1"/);
+  assert.match(insp, /Hide output/);
+  assert.match(insp, /2\.0k tok/);
+  assert.match(insp, /\$0\.85 \/ \$1\.00 cap/);
+  assert.doesNotMatch(insp, /style=/);
+
+  const panel = renderUsagePanel(usage, { paused: false });
+  assert.match(panel, /Cost &amp; Usage \(7d\)/);
+  assert.match(panel, /57\.5k/);
+  assert.match(panel, /class="usage-meter is-warn"/);
+  assert.match(panel, /class="usage-meter is-exceeded"/);
+  assert.match(panel, /Cap hit/);
+  assert.doesNotMatch(panel, /style=/);
+});
+
+test('Phase 3B: Kitchen Inspector surfaces worktree and pinned read-only folders, and Command Board shows low-disk warnings only when triggered', () => {
+  assert.equal(renderDiskAlert({ status: 'ok', warnings: [] }), '');
+  const warnHtml = renderDiskAlert({
+    status: 'critical',
+    warnings: [{ level: 'critical', message: 'E:\\ (Hub data) is low on disk space: 1.2 GiB free (1.0%)' }],
+  });
+  assert.match(warnHtml, /board-disk-alert is-critical/);
+  assert.match(warnHtml, /Critical disk space/);
+  assert.match(warnHtml, /1\.2 GiB free/);
+  assert.doesNotMatch(warnHtml, /style=/);
+
+  const insp = renderKitchenInspector({
+    agent: managedAgent('wt-1', 'codex'),
+    managed: {
+      config: { id: 'wt-1', provider: 'codex', approvalMode: 'ask', cwd: 'E:\\repo', worktree: true, readOnlyDirs: ['E:\\pinned\\vault'] },
+      state: { status: 'idle', worktree: { exists: true, path: 'E:\\data\\runners\\wt-1\\worktree', branch: 'ahub/wt-1', head: 'abc1234', dirty: true, files_changed: 2 } },
+    },
+  });
+  assert.match(insp, /Git worktree/);
+  assert.match(insp, /ahub\/wt-1 · 2 changed/);
+  assert.match(insp, /Pinned read-only/);
+  assert.match(insp, /E:\\pinned\\vault/);
+  assert.doesNotMatch(insp, /style=/);
+});
+
+test('Phase 3C: Kitchen Inspector lists saved hub approval rules with revoke controls and escapes patterns safely', () => {
+  const insp = renderKitchenInspector({
+    agent: managedAgent('cl-1', 'claude'),
+    managed: inst('cl-1', 'claude'),
+    rules: [
+      { id: 'rul_abc1', agent_id: 'cl-1', tool_name: 'Bash', pattern: 'npm test <safe>*', cwd_prefix: 'E:\\repo' },
+      { id: 'rul_abc2', agent_id: '*', tool_name: 'exec_command', pattern: 'forge test', cwd_prefix: '' },
+    ],
+  });
+  assert.match(insp, /Saved approval rules/);
+  assert.match(insp, /npm test &lt;safe&gt;\*/);
+  assert.match(insp, /all chefs/);
+  assert.match(insp, /data-delete-rule="rul_abc1"/);
+  assert.match(insp, /data-delete-rule="rul_abc2"/);
+  assert.doesNotMatch(insp, /style=/);
+});
+
+test('Phase 3D: /compare slash command, side-by-side Compare Deck, ultra effort, and run diff Revert button render cleanly', () => {
+  const ctx = { defaultAgentId: 'claude-1', managedIds: ['claude-1', 'codex-1'] };
+  assert.deepEqual(parseSlashCommand('/effort @codex-1 ultra', ctx).patch, { effort: 'ultra' });
+
+  const cmp = parseSlashCommand('/compare @claude-1 @codex-1 Check rounding edge case', ctx);
+  assert.equal(cmp.command, 'compare');
+  assert.deepEqual(cmp.agents, ['claude-1', 'codex-1']);
+  assert.equal(cmp.value, 'Check rounding edge case');
+  assert.match(parseSlashCommand('/compare @claude-1 only one agent', ctx).error, /Usage:/);
+
+  const root = {
+    seq: 800,
+    channel: 'general',
+    sender: 'kurt',
+    kind: 'chat',
+    body: '@claude-1 @codex-1\n\nCheck rounding',
+    meta: { compare: { id: 'cmp_1', agents: ['claude-1', 'codex-1'], prompt: 'Check rounding' } },
+    reply_count: 1,
+    reactions: {},
+    files: [],
+    created_at: '2026-11-28T05:25:00Z',
+  };
+  const state = { agents: [agent('kurt'), agent('claude-1'), agent('codex-1')], channel: 'general', publicConfig: { defaultHuman: 'kurt' }, messages: [] };
+  const rootHtml = renderMessageHtml(root, state);
+  assert.match(rootHtml, /Compare · 2 agents/);
+  assert.match(rootHtml, /Compare replies \(1\/2\)/);
+
+  const grid = renderCompareGrid(
+    root,
+    [{ seq: 801, sender: 'claude-1', body: 'Rounds down cleanly', created_at: '2026-11-28T05:25:10Z', meta: {} }],
+    state,
+  );
+  assert.match(grid, /compare-grid/);
+  assert.match(grid, /Rounds down cleanly/);
+  assert.match(grid, /Waiting for @codex-1 to reply/);
+  assert.doesNotMatch(grid, /style=/);
+
+  const diff = { files: [{ path: 'a.js', added: 1, deleted: 0 }], added: 1, deleted: 0, truncated: false, patch: '--- a/a.js\n+++ b/a.js\n@@ -1 +1,2 @@\n x\n+y' };
+  assert.match(renderRunDiff(diff, { runId: 'run_r1' }), /data-revert-run-diff="run_r1"/);
+  assert.match(renderRunDiff({ ...diff, reverted_at: '2026-11-28T05:26:00Z' }, { runId: 'run_r1' }), />Reverted</);
+  assert.doesNotMatch(renderRunDiff({ ...diff, truncated: true }, { runId: 'run_r1' }), /data-revert-run-diff/, 'never offer automated revert on truncated patches');
+});
+
+test('Phase 4B: Connect Apps scoped token list escapes safely and buildConnectSnippet embeds scoped tokens cleanly', () => {
+  const emptyHtml = renderScopedTokensList([]);
+  assert.match(emptyHtml, /No scoped agent tokens/);
+
+  const listHtml = renderScopedTokensList([
+    { id: 7, agent_id: 'codex', label: 'Laptop <work>', token_prefix: 'ahub_ag_123456', created_at: '2026-11-28T05:00:00Z', last_used_at: '2026-11-28T05:30:00Z', active: true },
+    { id: 8, agent_id: 'claude', label: 'Old key', token_prefix: 'ahub_ag_abcdef', created_at: '2026-11-27T05:00:00Z', revoked_at: '2026-11-28T01:00:00Z', active: false },
+  ]);
+  assert.match(listHtml, /@codex/);
+  assert.match(listHtml, /Laptop &lt;work&gt;/);
+  assert.match(listHtml, /data-revoke-token="7"/);
+  assert.doesNotMatch(listHtml, /data-revoke-token="8"/, 'revoked tokens must not show Revoke button');
+  assert.match(listHtml, /Revoked/);
+  assert.doesNotMatch(listHtml, /style=/);
+
+  const cfg = { rootDir: 'E:\\agent-hub', baseUrl: 'http://127.0.0.1:18790' };
+  const plainClaude = buildConnectSnippet('claude', 'claude', cfg);
+  assert.doesNotMatch(plainClaude.code, /AGENT_HUB_TOKEN/);
+  const scopedClaude = buildConnectSnippet('claude', 'claude', cfg, 'ahub_ag_testtoken1234567890');
+  assert.match(scopedClaude.code, /"AGENT_HUB_TOKEN": "ahub_ag_testtoken1234567890"/);
+  const scopedCodex = buildConnectSnippet('codex', 'codex', cfg, 'ahub_ag_testtoken1234567890');
+  assert.match(scopedCodex.code, /\[mcp_servers\.agent-hub\.env\]/);
+  assert.match(scopedCodex.code, /AGENT_HUB_TOKEN = "ahub_ag_testtoken1234567890"/);
+  const scopedHttp = buildConnectSnippet('http', 'codex', cfg, 'ahub_ag_testtoken1234567890');
+  assert.match(scopedHttp.code, /Authorization: Bearer ahub_ag_testtoken1234567890/);
+
+  // Phase 4C: BYO fallback_from run meta disclosure
+  const fbMsg = {
+    seq: 901,
+    channel: 'general',
+    sender: 'byo-1',
+    kind: 'chat',
+    body: 'Backup model replied',
+    meta: { managed: true, run_id: 'run_fb1', provider: 'openai-compat', model: 'backup-m', fallback_from: 'primary-m' },
+    reactions: {},
+    files: [],
+    created_at: '2026-11-28T05:55:00Z',
+  };
+  const fbHtml = renderMessageHtml(fbMsg, { agents: [agent('byo-1')], channel: 'general', publicConfig: { defaultHuman: 'kurt' }, messages: [] });
+  assert.match(fbHtml, /backup-m · fallback from primary-m/);
+});
+
+test('Phase 4D: Command Board renders supervised background jobs panel, status pills, logs, and escapes commands safely', () => {
+  const html = renderJobsPanel(
+    [
+      { id: 'job_1', name: 'Test Watcher <v2>', command: 'npm', args: ['test'], restart_policy: 'on-failure', interval_sec: 0, status: 'running', pid: 4321, restart_count: 1, auto_start: true },
+      { id: 'job_2', name: 'Daily Sync', command: 'node', args: ['sync.mjs'], restart_policy: 'never', interval_sec: 60, status: 'stopped', pid: null, last_exit_code: 0, restart_count: 0, auto_start: false },
+    ],
+    {
+      selectedJobId: 'job_1',
+      selectedJobLogs: [{ at: '2026-11-28T06:00:00Z', stream: 'stdout', text: 'Watching <files>...' }],
+    },
+  );
+  assert.match(html, /Background Jobs &amp; Watchers/);
+  assert.match(html, /Test Watcher &lt;v2&gt;/);
+  assert.match(html, /pid 4321/);
+  assert.match(html, /data-job-action="stop"/);
+  assert.match(html, /data-job-action="start"/);
+  assert.match(html, /Watching &lt;files&gt;\.\.\./);
+  assert.doesNotMatch(html, /style=/);
+
+  // Phase 4E: Content-hash stamped claim badge renders safely
+  const claimsHtml = renderClaimsList([
+    { id: 12, scope_key: 'repo:vault', project: 'demo', target: 'Vault.sol', owner: 'codex', status: 'active', file_path: 'E:\\repo\\<Vault>.sol', content_hash: 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890', updated_at: '2026-11-28T06:00:00Z' },
+  ]);
+  assert.match(claimsHtml, /sha256:abcdef12/);
+  assert.match(claimsHtml, /&lt;Vault&gt;\.sol/);
+  assert.doesNotMatch(claimsHtml, /style=/);
+});

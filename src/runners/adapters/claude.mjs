@@ -1,0 +1,368 @@
+// Claude Code adapter: one long-lived `claude -p` process per managed agent, speaking stream-json.
+//
+// Protocol (verified against Claude Code 2.1.331, see docs/APP-PLAN.md §3):
+//   stdin  <- {"type":"user","message":{"role":"user","content":[...]}}         one line per turn
+//   stdin  <- {"type":"control_response","response":{"subtype":"success","request_id":..,"response":{behavior,...}}}
+//   stdin  <- {"type":"control_request","request_id":..,"request":{"subtype":"interrupt"}}
+//   stdout -> {"type":"system","subtype":"init","session_id":..}
+//   stdout -> {"type":"stream_event","event":{content_block_delta/text_delta ...}}   (--include-partial-messages)
+//   stdout -> {"type":"assistant"|"user", message:{content:[tool_use|tool_result|text]}}
+//   stdout -> {"type":"control_request","request_id":..,"request":{"subtype":"can_use_tool",tool_name,input,...}}
+//   stdout -> {"type":"result", is_error, result, total_cost_usd, usage, session_id}
+// Approval prompts only reach the host when `--permission-prompt-tool stdio` is passed; without it the
+// CLI silently denies ("This command requires approval").
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import readline from 'node:readline';
+import { killTree } from '../env.mjs';
+import { claudeProtectedDenyRules } from '../protected.mjs';
+import { claudeReadOnlyDenyRules } from '../workspace.mjs';
+import { summarizeToolInput } from './summaries.mjs';
+
+const PERMISSION_MODE = {
+  ask: 'default',
+  'auto-edits': 'acceptEdits',
+  auto: 'auto',
+  plan: 'plan',
+  'read-only': 'dontAsk',
+  yolo: 'bypassPermissions',
+};
+
+export function claudePermissionMode(approvalMode) {
+  return PERMISSION_MODE[approvalMode] || 'default';
+}
+
+export function claudeModelArg(config) {
+  const model = String(config.model || '').trim();
+  if (!model) return null;
+  if (config.context === '1m' && !/\[1m\]$/i.test(model)) return `${model}[1m]`;
+  return model;
+}
+
+/**
+ * Build the CLI argument list for a Claude managed agent.
+ * The appended system prompt is fixed at a session's first request (later resumes replay it), so the
+ * runner starts a new session when it changes.
+ */
+export function buildClaudeArgs(config, { resumeSessionId = null, systemPrompt = '', mcpConfigFile = null, readOnlyDirs = [] } = {}) {
+  const args = [
+    '-p',
+    '--input-format', 'stream-json',
+    '--output-format', 'stream-json',
+    '--verbose',
+    '--include-partial-messages',
+    '--permission-prompt-tool', 'stdio',
+    '--permission-mode', claudePermissionMode(config.approvalMode),
+  ];
+  const model = claudeModelArg(config);
+  if (model) args.push('--model', model);
+  if (config.effort) args.push('--effort', config.effort);
+  if (config.speed === 'fast') {
+    args.push('--settings', JSON.stringify({ fastMode: true, fastModePerSessionOptIn: true }));
+  }
+  if (config.approvalMode === 'yolo') args.push('--allow-dangerously-skip-permissions');
+  if (config.autocompact) args.push('--autocompact', String(config.autocompact));
+  if (systemPrompt) args.push('--append-system-prompt', systemPrompt);
+  if (mcpConfigFile) args.push('--mcp-config', mcpConfigFile);
+  if (!config.inheritUserMcp) args.push('--strict-mcp-config');
+  const allowed = [...(config.allowedTools || [])];
+  if (mcpConfigFile && config.hubTools) allowed.push('mcp__agent-hub');
+  if (allowed.length) args.push('--allowedTools', allowed.join(','));
+  // In modes where the CLI decides on its own, protected actions are denied outright (deny rules win).
+  // Pinned read-only folders are always denied for Edit/Write in every mode (APP-PLAN §11 #9).
+  const denied = [...(config.disallowedTools || []), ...claudeReadOnlyDenyRules(readOnlyDirs.length ? readOnlyDirs : config.readOnlyDirs || [])];
+  if (config.approvalMode === 'yolo' || config.approvalMode === 'auto') denied.push(...claudeProtectedDenyRules());
+  if (denied.length) args.push('--disallowedTools', [...new Set(denied)].join(','));
+  for (const d of config.addDirs || []) args.push('--add-dir', d);
+  if (config.maxBudgetUsd) args.push('--max-budget-usd', String(config.maxBudgetUsd));
+  if (resumeSessionId) args.push('--resume', resumeSessionId);
+  return args;
+}
+
+/**
+ * Events emitted:
+ *   session {sessionId, model, tools}
+ *   text {delta}
+ *   tool {id, name, input, summary}
+ *   tool_result {id, ok, summary}
+ *   permission {requestId, toolName, input, summary, reason, suggestions, toolUseId}
+ *   turn_end {ok, resultText, costUsd, usage, sessionId, error, denials}
+ *   log {stream, text}
+ *   exit {code, signal}
+ */
+export class ClaudeSession extends EventEmitter {
+  constructor({ config, command, cwd, env, resumeSessionId = null, systemPrompt = '', mcpConfigFile = null, readOnlyDirs = [] }) {
+    super();
+    this.persistent = true;
+    this.config = config;
+    this.command = command; // { file, prefixArgs }
+    this.cwd = cwd || process.cwd();
+    this.env = env;
+    this.sessionId = resumeSessionId;
+    this.systemPrompt = systemPrompt;
+    this.mcpConfigFile = mcpConfigFile;
+    this.readOnlyDirs = readOnlyDirs || [];
+    this.child = null;
+    this.busy = false;
+    this.exited = false;
+    this.pendingPermissions = new Map();
+    this.toolNames = new Map();
+    this.textSeenForMessage = new Set();
+    this.currentMessageId = null;
+    this.emittedText = false;
+    this.lastEmittedTool = false;
+  }
+
+  get alive() {
+    return Boolean(this.child) && !this.exited;
+  }
+
+  start() {
+    if (this.alive) return;
+    const args = [
+      ...this.command.prefixArgs,
+      ...buildClaudeArgs(this.config, {
+        resumeSessionId: this.sessionId,
+        systemPrompt: this.systemPrompt,
+        mcpConfigFile: this.mcpConfigFile,
+        readOnlyDirs: this.readOnlyDirs,
+      }),
+    ];
+    this.exited = false;
+    const child = spawn(this.command.file, args, {
+      cwd: this.cwd,
+      env: this.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    this.child = child;
+    child.stdin.on('error', () => {});
+    const rl = readline.createInterface({ input: child.stdout });
+    rl.on('line', (line) => this.#onLine(line));
+    child.stderr.on('data', (d) => this.emit('log', { stream: 'stderr', text: String(d).slice(0, 4000) }));
+    child.on('error', (err) => {
+      this.emit('log', { stream: 'spawn', text: err.message });
+      this.#onExit(null, null, err.message);
+    });
+    // 'close' fires once stdout has drained, so a final `result` line is never lost. If a grandchild keeps
+    // the pipe open after the CLI exited, fall back to the exit event shortly after.
+    child.on('close', (code, signal) => this.#onExit(code, signal));
+    child.on('exit', (code, signal) => {
+      const t = setTimeout(() => this.#onExit(code, signal), 2000);
+      t.unref?.();
+    });
+  }
+
+  sendTurn(text) {
+    if (!this.alive) this.start();
+    this.busy = true;
+    this.emittedText = false;
+    this.lastEmittedTool = false;
+    this.#write({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'text', text }] },
+      parent_tool_use_id: null,
+      session_id: this.sessionId || undefined,
+    });
+  }
+
+  respondPermission(requestId, decision) {
+    const req = this.pendingPermissions.get(requestId);
+    if (!req) return false;
+    this.pendingPermissions.delete(requestId);
+    let response;
+    if (decision.behavior === 'allow') {
+      response = { behavior: 'allow', updatedInput: decision.updatedInput || req.input };
+      if (decision.always && Array.isArray(req.suggestions) && req.suggestions.length) {
+        // Session-scoped "always allow": reuse the CLI's own suggested rule, but never persist to disk.
+        response.updatedPermissions = req.suggestions.map((s) => ({ ...s, destination: 'session' }));
+      }
+    } else {
+      response = { behavior: 'deny', message: decision.message || 'Denied by the human in Agent Hub.' };
+      if (decision.interrupt) response.interrupt = true;
+    }
+    this.#write({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
+    return true;
+  }
+
+  interrupt() {
+    if (!this.alive) return false;
+    // Deny anything still waiting so the CLI can unwind.
+    for (const id of [...this.pendingPermissions.keys()]) {
+      this.respondPermission(id, { behavior: 'deny', message: 'Interrupted by the human.', interrupt: true });
+    }
+    this.#write({ type: 'control_request', request_id: crypto.randomUUID(), request: { subtype: 'interrupt' } });
+    return true;
+  }
+
+  /** Close stdin, kill after a grace period; resolves once the process has exited. */
+  stop() {
+    if (!this.child || this.exited) return Promise.resolve();
+    const c = this.child;
+    const exited = new Promise((resolve) => c.once('close', resolve));
+    try {
+      c.stdin.end();
+    } catch {
+      /* ignore */
+    }
+    const t = setTimeout(() => {
+      if (!this.exited) killTree(c); // the CLI and every tool process it started
+    }, 1500);
+    t.unref?.();
+    return Promise.race([exited, new Promise((r) => setTimeout(r, 4000).unref?.())]).finally(() => clearTimeout(t));
+  }
+
+  #write(obj) {
+    if (!this.child || this.exited) return;
+    try {
+      this.child.stdin.write(`${JSON.stringify(obj)}\n`);
+    } catch (err) {
+      this.emit('log', { stream: 'stdin', text: err.message });
+    }
+  }
+
+  #emitText(delta) {
+    if (!delta) return;
+    if (this.lastEmittedTool && this.emittedText) this.emit('text', { delta: '\n\n' });
+    this.lastEmittedTool = false;
+    this.emittedText = true;
+    this.emit('text', { delta });
+  }
+
+  #onLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let ev;
+    try {
+      ev = JSON.parse(trimmed);
+    } catch {
+      this.emit('log', { stream: 'stdout', text: trimmed.slice(0, 2000) });
+      return;
+    }
+    switch (ev.type) {
+      case 'system':
+        if (ev.subtype === 'init') {
+          this.sessionId = ev.session_id || this.sessionId;
+          this.emit('session', {
+            sessionId: this.sessionId,
+            model: ev.model || '',
+            tools: ev.tools || [],
+            inventory: {
+              version: ev.claude_code_version || '',
+              model: ev.model || '',
+              cwd: ev.cwd || '',
+              permissionMode: ev.permissionMode || '',
+              tools: ev.tools || [],
+              mcpServers: (ev.mcp_servers || []).map((m) => ({ name: m.name, status: m.status })),
+              skills: ev.skills || [],
+              plugins: (ev.plugins || []).map((p) => p.name || p),
+              agents: ev.agents || [],
+              memory: ev.memory_paths || null,
+              at: new Date().toISOString(),
+            },
+          });
+        }
+        return;
+      case 'stream_event': {
+        const e = ev.event || {};
+        if (e.type === 'message_start') this.currentMessageId = e.message?.id || null;
+        if (e.type === 'content_block_delta' && e.delta?.type === 'text_delta') {
+          if (this.currentMessageId) this.textSeenForMessage.add(this.currentMessageId);
+          this.#emitText(e.delta.text);
+        }
+        return;
+      }
+      case 'assistant': {
+        const msg = ev.message || {};
+        for (const block of msg.content || []) {
+          if (block.type === 'text' && !this.textSeenForMessage.has(msg.id)) {
+            this.#emitText(block.text);
+          } else if (block.type === 'tool_use') {
+            this.lastEmittedTool = true;
+            if (block.id && block.name) this.toolNames.set(block.id, block.name);
+            this.emit('tool', { id: block.id, name: block.name, input: block.input, summary: summarizeToolInput(block.name, block.input) });
+          }
+        }
+        return;
+      }
+      case 'user': {
+        for (const block of ev.message?.content || []) {
+          if (block && block.type === 'tool_result') {
+            const content = Array.isArray(block.content)
+              ? block.content.filter((c) => c.type === 'text').map((c) => c.text).join('\n')
+              : String(block.content ?? '');
+            if (content) {
+              this.emit('output', {
+                id: block.tool_use_id || '',
+                tool: this.toolNames.get(block.tool_use_id) || 'tool',
+                stream: block.is_error ? 'stderr' : 'stdout',
+                text: content,
+              });
+            }
+            this.emit('tool_result', { id: block.tool_use_id, ok: !block.is_error, summary: content.slice(0, 300) });
+          }
+        }
+        return;
+      }
+      case 'control_request': {
+        const req = ev.request || {};
+        if (req.subtype === 'can_use_tool') {
+          const record = {
+            requestId: ev.request_id,
+            toolName: req.tool_name,
+            input: req.input || {},
+            suggestions: req.permission_suggestions || [],
+            reason: req.decision_reason || req.description || '',
+            toolUseId: req.tool_use_id || null,
+          };
+          this.pendingPermissions.set(ev.request_id, record);
+          this.emit('permission', { ...record, summary: summarizeToolInput(req.tool_name, req.input) });
+        } else {
+          // Unknown host callbacks (hooks, SDK MCP): answer so the CLI never hangs.
+          this.#write({
+            type: 'control_response',
+            response: { subtype: 'error', request_id: ev.request_id, error: `Agent Hub does not handle '${req.subtype}'` },
+          });
+        }
+        return;
+      }
+      case 'result':
+        this.busy = false;
+        this.sessionId = ev.session_id || this.sessionId;
+        this.textSeenForMessage.clear();
+        this.toolNames.clear();
+        this.emit('turn_end', {
+          ok: !ev.is_error,
+          resultText: typeof ev.result === 'string' ? ev.result : '',
+          costUsd: Number(ev.total_cost_usd || 0),
+          usage: ev.usage || null,
+          sessionId: this.sessionId,
+          error: ev.is_error ? String(ev.result || ev.subtype || 'error') : null,
+          denials: ev.permission_denials || [],
+        });
+        return;
+      default:
+        return;
+    }
+  }
+
+  #onExit(code, signal, errMessage = null) {
+    if (this.exited) return;
+    this.exited = true;
+    this.pendingPermissions.clear();
+    if (this.busy) {
+      this.busy = false;
+      this.emit('turn_end', {
+        ok: false,
+        resultText: '',
+        costUsd: 0,
+        usage: null,
+        sessionId: this.sessionId,
+        error: errMessage || `claude exited (code ${code ?? 'null'}${signal ? `, ${signal}` : ''})`,
+        denials: [],
+      });
+    }
+    this.emit('exit', { code, signal });
+  }
+}

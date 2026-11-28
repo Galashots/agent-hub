@@ -10,6 +10,153 @@ import { createHubServer } from '../src/server.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STDIO_SCRIPT = path.resolve(__dirname, '..', 'mcp-stdio.mjs');
 
+test('owner notifications only accompany new, direct, non-silent room messages', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-owner-mention-'));
+  const token = 'fixture-token';
+  const owner = 'fixtureowner';
+  const hub = createHubServer({ host: '127.0.0.1', port: 0, dataDir, token, defaultHuman: owner, aliases: { boss: owner }, seed: false, bridgeEnabled: false, runnersEnabled: false });
+  const stop = new AbortController();
+  try {
+    const { url } = await hub.listen();
+    const auth = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+    async function post(body, options = {}) {
+      const response = await fetch(url + '/api/messages', { method: 'POST', headers: auth, body: JSON.stringify({ body, sender: 'teammate', ...options }) });
+      assert.equal(response.status, 201);
+      return (await response.json()).message.seq;
+    }
+    await post('hello', { sender: owner });
+    await post('@boss older mention');
+    const login = await fetch(url + '/api/auth/login', { method: 'POST', headers: auth, body: JSON.stringify({ token }) });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(8000)]);
+    const streams = await Promise.all([{ Cookie: cookie }, auth].map(headers => fetch(url + '/events?since_seq=0', { headers, signal })));
+    const direct = await post('@boss private words');
+    const addressed = await post('separate private words', { to: [owner] });
+    await post('@all room announcement');
+    await post('@boss silent mention', { wake: false });
+    await post('@boss note to myself', { sender: owner });
+    const edit = await post('ordinary text');
+    const updated = await fetch(`${url}/api/messages/${edit}`, { method: 'PATCH', headers: auth, body: JSON.stringify({ body: '@boss edited words' }) });
+    assert.ok(updated.ok);
+    const end = await post('end of test');
+    const notifications = await Promise.all(streams.map(async stream => {
+      assert.ok(stream.ok);
+      const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
+      let text = '';
+      while (!text.includes(`id: ${end}\nevent: message\n`)) {
+        const { value, done } = await reader.read();
+        assert.equal(done, false);
+        text += value;
+      }
+      return [...text.matchAll(/^event: owner_mention\ndata: (.+)$/gm)].map(match => JSON.parse(match[1]));
+    }));
+    assert.deepEqual(notifications, [[direct, addressed].map(seq => ({ seq, channel: 'general', sender: 'teammate' })), []]);
+  } finally {
+    stop.abort();
+    await hub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('signed-in users can see the desktop scan time and app names when managed agents are disabled', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-client-list-'));
+  const desktopInventoryFile = path.join(dataDir, 'fixture-inventory.json');
+  const token = 'fixture-token';
+  const hub = createHubServer({ host: '127.0.0.1', port: 0, dataDir, desktopInventoryFile, token, seed: false, bridgeEnabled: false, runnersEnabled: false });
+  try {
+    const { url } = await hub.listen();
+    const endpoint = url + '/api/runner/detected-clients';
+    assert.equal((await fetch(endpoint)).status, 401);
+    assert.equal((await fetch(endpoint, { headers: { Authorization: `Bearer ${token}` } })).status, 403);
+    const login = await fetch(url + '/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
+    const headers = { Cookie: login.headers.get('set-cookie').split(';')[0] };
+    assert.deepEqual(await (await fetch(endpoint, { headers })).json(), { available: false, checked_at: null, clients: [] });
+    const now = Date.now();
+    for (const clients of [['Codex desktop', 'Oh My Pi CLI'], []]) {
+      fs.writeFileSync(desktopInventoryFile, JSON.stringify({ checked_at_ms: now, clients }));
+      assert.deepEqual(await (await fetch(endpoint, { headers })).json(), { available: true, checked_at: new Date(now).toISOString(), clients });
+    }
+    fs.writeFileSync(desktopInventoryFile, '{');
+    assert.equal((await fetch(endpoint, { headers })).status, 503);
+  } finally {
+    await hub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('screenshots stay private, survive restarts, and are exported before deleting their channel', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-image-'));
+  const fixtures = [
+    { mime: 'image/png', base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aS7sAAAAASUVORK5CYII=' },
+    { mime: 'image/gif', base64: 'R0lGODdhAgACAIEAAAAA/wAAAAAAAAAAACwAAAAAAgACAAAIBgABCAQQEAA7' },
+    { mime: 'image/webp', base64: 'UklGRjoAAABXRUJQVlA4IC4AAACQAQCdASoCAAIAAUAmJaACdLoAA5gA/vtV4/+lwf/S4P/pcH/pcH8bss4bpAAA' },
+  ];
+  const options = { host: '127.0.0.1', port: 0, dataDir, token: 'fixture-token', seed: false, bridgeEnabled: false, runnersEnabled: false };
+  const headers = { Authorization: 'Bearer fixture-token', 'Content-Type': 'application/json', 'X-Hub-Screenshot': '1' };
+  let hub = createHubServer(options);
+  try {
+    let { url } = await hub.listen();
+    const submit = (image) => fetch(`${url}/api/messages`, { method: 'POST', headers, body: JSON.stringify({ channel: 'sketches', screenshot: image }) });
+    assert.equal((await submit('YWJj')).status, 400);
+    const saved = [];
+    const imageUrl = (seq) => `${url}/api/messages/${seq}/screenshot`;
+    for (const fixture of fixtures) {
+      const truncated = Buffer.from(fixture.base64, 'base64').subarray(0, -1).toString('base64');
+      assert.equal((await submit(truncated)).status, 400);
+      const response = await submit(fixture.base64);
+      assert.equal(response.status, 201);
+      const { message } = await response.json();
+      assert.equal(message.meta.screenshot, true);
+      assert.equal(message.body, 'Screenshot');
+      assert.ok(!JSON.stringify(message).includes(fixture.base64));
+      assert.equal((await fetch(imageUrl(message.seq))).status, 401);
+      saved.push({ seq: message.seq, ...fixture });
+    }
+    await hub.close();
+    hub = createHubServer(options);
+    ({ url } = await hub.listen());
+    for (const { seq, mime, base64 } of saved) {
+      const image = await fetch(imageUrl(seq), { headers });
+      assert.equal(image.headers.get('content-type'), mime);
+      assert.deepEqual(Buffer.from(await image.arrayBuffer()), Buffer.from(base64, 'base64'));
+    }
+    const login = await fetch(url + '/api/auth/login', { method: 'POST', headers, body: JSON.stringify({ token: options.token }) });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const deletion = await fetch(url + '/api/channels/sketches', { method: 'DELETE', headers: { Cookie: cookie } });
+    assert.equal(deletion.status, 200);
+    const { export_path } = await deletion.json();
+    assert.deepEqual(JSON.parse(fs.readFileSync(export_path, 'utf8')).screenshots, saved);
+    for (const { seq } of saved) assert.equal((await fetch(imageUrl(seq), { headers })).status, 404);
+  } finally {
+    await hub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('browser sessions are stable across restarts and distinct for each Hub data directory', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-cookie-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  async function cookieFor(directory) {
+    const hub = createHubServer({ host: '127.0.0.1', port: 0, dataDir: path.join(root, directory),
+      token: 'fixture-token', seed: false, bridgeEnabled: false, runnersEnabled: false });
+    try {
+      const { url } = await hub.listen();
+      const response = await fetch(`${url}/api/auth/login`, { method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: 'ahub_session=live-fixture' },
+        body: JSON.stringify({ token: 'fixture-token' }) });
+      assert.equal(response.status, 200);
+      const [cookie] = response.headers.getSetCookie();
+      assert.match(cookie, /^ahub_session_[a-f0-9]{20}=/);
+      return cookie.split(';')[0];
+    } finally {
+      await hub.close();
+    }
+  }
+  const first = await cookieFor('one');
+  assert.equal(await cookieFor('one'), first);
+  assert.notEqual(await cookieFor('two'), first);
+});
+
 test('Full E2E: auth, security headers, REST CRUD, SSE replay, abortable wait, bridge, and concurrent MCP', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-e2e-'));
   const busDir = path.join(tmpDir, 'bus');
@@ -63,6 +210,12 @@ test('Full E2E: auth, security headers, REST CRUD, SSE replay, abortable wait, b
     assert.equal(jsRes.status, 200);
     const favRes = await fetch(`${url}/favicon.svg`);
     assert.equal(favRes.status, 200);
+    const manRes = await fetch(`${url}/manifest.webmanifest`);
+    assert.equal(manRes.status, 200);
+    assert.match(manRes.headers.get('content-type') || '', /application\/manifest\+json/i);
+    const manifest = await manRes.json();
+    assert.equal(manifest.display, 'standalone');
+    assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 2);
 
     // Path traversal blocked (both normalized and encoded)
     const travRes = await fetch(`${url}/assets/%2e%2e/server.mjs`, { headers });
@@ -71,14 +224,23 @@ test('Full E2E: auth, security headers, REST CRUD, SSE replay, abortable wait, b
     assert.equal(travRes2.status, 403, `Encoded traversal inside /assets must return 403, got ${travRes2.status}`);
 
     // 2. One-click login cookie & logout
+    const expiredLink = await fetch(`${url}/?token=expired`, { redirect: 'manual' });
+    assert.equal(expiredLink.status, 302);
+    assert.equal(expiredLink.headers.get('location'), '/');
+    assert.equal(expiredLink.headers.get('set-cookie'), null);
     const loginRedirect = await fetch(`${url}/?token=${token}`, { redirect: 'manual' });
     assert.equal(loginRedirect.status, 302);
     const setCookie = loginRedirect.headers.get('set-cookie') || '';
-    assert.match(setCookie, /ahub_session=/);
+    assert.match(setCookie, /^ahub_session_[a-f0-9]{20}=/);
     assert.match(setCookie, /HttpOnly/i);
     assert.match(setCookie, /SameSite=Strict/i);
     const cookieHeader = setCookie.split(';')[0];
     assert.equal((await fetch(`${url}/api/overview`, { headers: { Cookie: cookieHeader } })).status, 200);
+    const [cookieName, value] = cookieHeader.split('=');
+    const legacy = `ahub_session=${value}`;
+    assert.equal((await fetch(`${url}/api/overview`, { headers: { Cookie: legacy } })).status, 401);
+    const logout = await fetch(`${url}/api/auth/logout`, { method:'POST', headers:{ Cookie: `${legacy}; ${cookieHeader}` } });
+    assert.equal(logout.headers.get('set-cookie').split(';')[0], `${cookieName}=`);
 
     // 3. Messages, Threads, Pagination, Reactions, Pins, Edit, Delete
     const post1 = await (
@@ -300,8 +462,333 @@ test('Full E2E: auth, security headers, REST CRUD, SSE replay, abortable wait, b
     assert.equal(stdioEvents.received[0].msg.id, 21, 'Concurrent ping must not be head-of-line blocked by hub_wait');
     assert.equal(stdioEvents.received[1].msg.id, 20);
     assert.equal(stdioEvents.received[1].msg.result.structuredContent.woke, true);
+
+    // 9. Structured handoff card via MCP hub_handoff (APP-PLAN §11 #13)
+    const handoffRes = await (
+      await fetch(`${url}/mcp?agent=neon`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 30,
+          method: 'tools/call',
+          params: {
+            name: 'hub_handoff',
+            arguments: {
+              channel: 'work',
+              to: ['claude'],
+              kind: 'card',
+              title: 'Rounding dust liquidation candidate',
+              severity: 'high',
+              payout_range: '$5k–$25k',
+              source_url: 'https://github.com/org/repo/blob/main/src/Vault.sol#L42',
+              files: ['src/Vault.sol:42'],
+              status: 'needs-review',
+              body: '@claude please verify PoC.',
+            },
+          },
+        }),
+      })
+    ).json();
+    assert.equal(handoffRes.result.isError, false);
+    assert.equal(handoffRes.result.structuredContent.handoff.severity, 'high');
+    assert.equal(handoffRes.result.structuredContent.message.meta.handoff.payout_range, '$5k–$25k');
+    assert.equal(handoffRes.result.structuredContent.message.kind, 'handoff');
+
+    // Unsafe non-http(s) source_url is refused
+    const badUrlRes = await (
+      await fetch(`${url}/mcp?agent=neon`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 31,
+          method: 'tools/call',
+          params: {
+            name: 'hub_handoff',
+            arguments: { title: 'Bad link', source_url: 'javascript:alert(1)' },
+          },
+        }),
+      })
+    ).json();
+    assert.equal(badUrlRes.result.isError, true);
   } finally {
     await hub.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 4B: Per-participant scoped MCP/API tokens bind identity, prevent spoofing, hash at rest, and revoke cleanly', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-scoped-tokens-'));
+  const masterToken = 'ahub_master_token_0123456789abcdef0123456789abcdef';
+  const hub = createHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir,
+    token: masterToken,
+    defaultHuman: 'kurt',
+    seed: false,
+    bridgeEnabled: false,
+    runnersEnabled: false,
+  });
+
+  try {
+    const { url } = await hub.listen();
+    const masterHeaders = { Authorization: `Bearer ${masterToken}`, 'Content-Type': 'application/json' };
+
+    // 1. Token management is strictly owner-only (unauth 401, master API bearer 403, owner cookie 200/201)
+    assert.equal((await fetch(`${url}/api/tokens`)).status, 401);
+    assert.equal((await fetch(`${url}/api/tokens`, { headers: masterHeaders })).status, 403);
+    assert.equal(
+      (await fetch(`${url}/api/tokens`, {
+        method: 'POST',
+        headers: masterHeaders,
+        body: JSON.stringify({ agent_id: 'codex', label: 'blocked' }),
+      })).status,
+      403,
+    );
+
+    const loginRes = await fetch(`${url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: masterToken }),
+    });
+    assert.equal(loginRes.status, 200);
+    const ownerCookie = loginRes.headers.get('set-cookie').split(';')[0];
+    const ownerHeaders = { Cookie: ownerCookie, 'Content-Type': 'application/json' };
+
+    // 2. Owner mints a scoped token for @codex
+    const mintRes = await fetch(`${url}/api/tokens`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ agent_id: 'codex', label: 'Laptop Codex' }),
+    });
+    assert.equal(mintRes.status, 201);
+    const minted = await mintRes.json();
+    assert.match(minted.token, /^ahub_ag_[a-f0-9]{48}$/);
+    assert.equal(minted.record.agent_id, 'codex');
+    assert.equal(minted.record.label, 'Laptop Codex');
+    assert.equal(minted.record.active, true);
+    assert.equal(minted.record.last_used_at, null);
+
+    // Plaintext is NEVER echoed in GET /api/tokens or stored in SQLite
+    const listRes = await (await fetch(`${url}/api/tokens`, { headers: ownerHeaders })).json();
+    assert.equal(listRes.tokens.length, 1);
+    assert.ok(!JSON.stringify(listRes).includes(minted.token), 'Plaintext token must never appear in GET /api/tokens');
+    const rawRow = hub.db.db.prepare('SELECT * FROM participant_tokens WHERE id = ?').get(minted.record.id);
+    assert.ok(rawRow.token_hash && rawRow.token_hash !== minted.token, 'DB must store SHA-256 hash only');
+    assert.ok(!JSON.stringify(rawRow).includes(minted.token), 'Plaintext token must never be stored in DB');
+
+    // Scoped token CANNOT be saved into memory (secret redaction / secret guard catches ahub_ag_*)
+    assert.equal(
+      (await fetch(`${url}/api/memory`, {
+        method: 'POST',
+        headers: ownerHeaders,
+        body: JSON.stringify({ scope: 'room', channel: 'general', content: `Leaked ${minted.token}` }),
+      })).status,
+      400,
+    );
+
+    // Scoped token CANNOT log into owner browser session
+    assert.equal(
+      (await fetch(`${url}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: minted.token }),
+      })).status,
+      401,
+    );
+    const qLogin = await fetch(`${url}/?token=${minted.token}`, { redirect: 'manual' });
+    assert.equal(qLogin.headers.get('set-cookie'), null, 'Scoped token must not grant browser cookie');
+
+    // Seed a message and claim owned by @claude via master token so we can test cross-agent tampering
+    const claudeMsg = await (
+      await fetch(`${url}/api/messages`, {
+        method: 'POST',
+        headers: masterHeaders,
+        body: JSON.stringify({ channel: 'general', sender: 'claude', body: 'Claude baseline message' }),
+      })
+    ).json();
+    const claudeClaim = await (
+      await fetch(`${url}/api/claims`, {
+        method: 'POST',
+        headers: masterHeaders,
+        body: JSON.stringify({ scope_key: 'repo:claude-file', target: 'src/claude.mjs', owner: 'claude' }),
+      })
+    ).json();
+    assert.equal(claudeClaim.ok, true);
+
+    const codexHeaders = { Authorization: `Bearer ${minted.token}`, 'Content-Type': 'application/json' };
+
+    // 3. Scoped token WORKS seamlessly for @codex over REST & MCP
+    const codexReg = await fetch(`${url}/api/agents`, {
+      method: 'POST',
+      headers: codexHeaders,
+      body: JSON.stringify({ status: 'working', focus: 'scoped token smoke' }),
+    });
+    assert.equal(codexReg.status, 200);
+    assert.equal((await codexReg.json()).agent.id, 'codex');
+
+    const codexPost = await fetch(`${url}/api/messages`, {
+      method: 'POST',
+      headers: codexHeaders,
+      body: JSON.stringify({ channel: 'general', body: 'Hello from scoped @codex' }),
+    });
+    assert.equal(codexPost.status, 201);
+    const codexMsg = (await codexPost.json()).message;
+    assert.equal(codexMsg.sender, 'codex');
+    assert.equal(codexMsg.meta.scoped_token, true);
+
+    // Can edit its own message
+    assert.equal(
+      (await fetch(`${url}/api/messages/${codexMsg.seq}`, {
+        method: 'PATCH',
+        headers: codexHeaders,
+        body: JSON.stringify({ body: 'Edited by @codex' }),
+      })).status,
+      200,
+    );
+
+    // Can claim & release its own scope
+    const ownClaim = await fetch(`${url}/api/claims`, {
+      method: 'POST',
+      headers: codexHeaders,
+      body: JSON.stringify({ scope_key: 'repo:codex-file', target: 'src/codex.mjs' }),
+    });
+    assert.equal(ownClaim.status, 200);
+    assert.equal((await ownClaim.json()).claim.owner, 'codex');
+
+    // Can read its own memory (defaulting agent to boundAgent)
+    assert.equal((await fetch(`${url}/api/memory`, { headers: codexHeaders })).status, 200);
+
+    // 4. Spoofing another handle over REST is strictly BLOCKED (403)
+    assert.equal(
+      (await fetch(`${url}/api/messages`, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({ channel: 'general', sender: 'claude', body: 'Spoofed!' }),
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await fetch(`${url}/api/agents`, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({ agent: 'claude', status: 'offline' }),
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await fetch(`${url}/api/claims`, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({ scope_key: 'repo:spoof', target: 'x', owner: 'claude' }),
+      })).status,
+      403,
+    );
+    assert.equal((await fetch(`${url}/api/wait?agent=claude&timeout=1`, { headers: codexHeaders })).status, 403);
+    assert.equal((await fetch(`${url}/api/memory?agent=claude`, { headers: codexHeaders })).status, 403);
+    assert.equal(
+      (await fetch(`${url}/api/messages/${claudeMsg.message.seq}`, {
+        method: 'PATCH',
+        headers: codexHeaders,
+        body: JSON.stringify({ body: 'Hijacked!' }),
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await fetch(`${url}/api/messages/${claudeMsg.message.seq}`, {
+        method: 'DELETE',
+        headers: codexHeaders,
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await fetch(`${url}/api/claims/release`, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({ scope_key: 'repo:claude-file', status: 'released' }),
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await fetch(`${url}/api/claims/repo:claude-file`, {
+        method: 'DELETE',
+        headers: codexHeaders,
+      })).status,
+      403,
+    );
+    assert.equal((await fetch(`${url}/api/tokens`, { headers: codexHeaders })).status, 403);
+
+    // 5. Streamable HTTP MCP enforces identity binding on query param AND tool arguments
+    assert.equal(
+      (await fetch(`${url}/mcp?agent=claude`, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: {} }),
+      })).status,
+      403,
+    );
+    const mcpPostOk = await (
+      await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'hub_post', arguments: { channel: 'general', body: 'MCP post as bound codex' } },
+        }),
+      })
+    ).json();
+    assert.equal(mcpPostOk.result.isError, false);
+    assert.equal(mcpPostOk.result.structuredContent.message.sender, 'codex');
+
+    const mcpPostSpoof = await (
+      await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'hub_post', arguments: { channel: 'general', from: 'claude', body: 'Spoof MCP' } },
+        }),
+      })
+    ).json();
+    assert.equal(mcpPostSpoof.result.isError, true);
+    assert.match(mcpPostSpoof.result.content[0].text, /Scoped token for @codex cannot act as @claude/);
+
+    const mcpEditSpoof = await (
+      await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: { name: 'hub_edit', arguments: { seq: claudeMsg.message.seq, body: 'Tamper' } },
+        }),
+      })
+    ).json();
+    assert.equal(mcpEditSpoof.result.isError, true);
+    assert.match(mcpEditSpoof.result.content[0].text, /cannot edit or delete @claude/);
+
+    // 6. last_used_at is stamped and revocation immediately invalidates the token while master token still works
+    const afterUse = await (await fetch(`${url}/api/tokens`, { headers: ownerHeaders })).json();
+    assert.ok(afterUse.tokens[0].last_used_at, 'last_used_at must be updated on token use');
+
+    const revokeRes = await fetch(`${url}/api/tokens/${minted.record.id}`, {
+      method: 'DELETE',
+      headers: ownerHeaders,
+    });
+    assert.equal(revokeRes.status, 200);
+    assert.equal((await revokeRes.json()).record.active, false);
+
+    assert.equal((await fetch(`${url}/api/overview`, { headers: codexHeaders })).status, 401);
+    assert.equal((await fetch(`${url}/api/overview`, { headers: masterHeaders })).status, 200);
+  } finally {
+    await hub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

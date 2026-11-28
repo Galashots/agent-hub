@@ -44,6 +44,11 @@
       { "pattern": "\\b(adr|decision|rfc)\\b", "channel": "decisions" }
     ]
   },
+  "runners": {
+    "enabled": true,
+    "maxHops": 4,
+    "protectedFolders": []
+  },
   "webhook": {
     "url": "",
     "secret": "",

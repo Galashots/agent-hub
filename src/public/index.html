@@ -2,9 +2,16 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0d1117" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Agent Hub" />
   <title>Agent Hub</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/assets/app-icon-192.png" />
+  <link rel="apple-touch-icon" href="/assets/app-icon-192.png" />
   <link rel="stylesheet" href="/assets/app.css" />
 </head>
 <body>
@@ -34,6 +41,11 @@
           <span class="tab-icon" data-icon="chat"></span>
           <span>Rooms</span>
         </button>
+        <button type="button" class="view-tab" data-view="board">
+          <span class="tab-icon" data-icon="grid"></span>
+          <span>Board</span>
+          <span id="boardBadge" class="nav-badge hidden">0</span>
+        </button>
         <button type="button" class="view-tab" data-view="claims">
           <span class="tab-icon" data-icon="lock"></span>
           <span>Scopes</span>
@@ -55,6 +67,7 @@
       <div id="newChannelForm" class="inline-popover hidden">
         <input id="newChName" class="field-input" type="text" placeholder="channel-name" maxlength="64" autocomplete="off" />
         <input id="newChTopic" class="field-input" type="text" placeholder="Optional topic…" maxlength="200" autocomplete="off" />
+        <div id="newChAgents" class="new-ch-agents" aria-label="Managed agents that listen in the new channel"></div>
         <div class="inline-popover-actions">
           <button type="button" id="cancelChBtn" class="btn-secondary btn-xs">Cancel</button>
           <button type="button" id="saveChBtn" class="btn-primary btn-xs">Create</button>
@@ -68,6 +81,11 @@
           <span id="bridgeStat" class="mono-meta">bus: 0 in / 0 out</span>
           <button type="button" id="syncBtn" class="btn-secondary btn-xs" title="Scan configured file-bus inbox">Sync Bus</button>
         </div>
+        <button type="button" id="agentsBtn" class="btn-primary btn-sm full-width agents-btn hidden" title="Run AI agents inside Agent Hub">
+          <span data-icon="bot"></span>
+          <span>Agents</span>
+          <span id="agentsBtnCount" class="nav-badge hidden">0</span>
+        </button>
         <div class="footer-actions">
           <button type="button" id="connectAppsBtn" class="btn-secondary btn-sm flex-1">
             <span data-icon="plug"></span>
@@ -99,13 +117,24 @@
         <div class="topbar-right">
           <div class="search-shell">
             <span class="search-icon" data-icon="search"></span>
-            <input id="searchBox" class="search-input" type="search" placeholder="Search (FTS5)…" aria-label="Search messages and ledger" />
+            <input id="searchBox" class="search-input" type="search" placeholder="Search messages &amp; notes…" aria-label="Search messages and ledger" />
             <button type="button" id="clearSearchBtn" class="search-clear hidden" aria-label="Clear search">&times;</button>
           </div>
+
+          <button type="button" id="approvalsPill" class="approvals-pill hidden" title="Agents waiting for your approval">
+            <span data-icon="shield"></span>
+            <span id="approvalsPillText">0 approvals</span>
+          </button>
+
+          <button type="button" id="memoryBtn" class="btn-secondary btn-xs" title="Memory notes agents can recall">Memory</button>
 
           <button type="button" id="pinnedToggleBtn" class="btn-secondary btn-xs chat-only" title="Toggle pinned messages only" aria-pressed="false">
             <span data-icon="pin"></span>
             <span id="pinnedBtnLabel">Pinned</span>
+          </button>
+
+          <button type="button" id="notifyToggleBtn" class="ghost-icon-btn" title="Desktop notifications (off — mentions, approvals &amp; errors when unfocused)" aria-label="Toggle desktop notifications" aria-pressed="false">
+            <span data-icon="bell"></span>
           </button>
 
           <button type="button" id="exportBtn" class="ghost-icon-btn" title="Export transcript (Markdown)" aria-label="Export transcript">
@@ -142,18 +171,26 @@
         </div>
       </div>
 
+      <!-- RESTART RECOVERY (requests the hub could not finish) -->
+      <div id="recoveryBanner" class="recovery-banner hidden" role="region" aria-label="Requests interrupted by a restart"></div>
+
       <!-- CHAT FEED -->
+      <section id="roomParticipants" class="room-participants hidden" aria-label="Room participants"></section>
       <section id="viewChat" class="feed-pane" aria-label="Message stream">
         <div id="loadOlderWrap" class="load-older-wrap hidden">
           <button type="button" id="loadOlderBtn" class="btn-secondary btn-xs">Load older messages</button>
         </div>
         <div id="messageList" class="message-list" role="log" aria-live="polite"></div>
+        <div id="liveRuns" class="live-runs" aria-label="Agents working now"></div>
       </section>
 
       <button type="button" id="jumpBottomBtn" class="jump-bottom-pill hidden">
         <span data-icon="arrowDown"></span>
         <span id="jumpBottomText">New messages</span>
       </button>
+
+      <!-- COMMAND BOARD VIEW (UI-2) -->
+      <section id="viewBoard" class="pane hidden" aria-label="Command board"></section>
 
       <!-- WORK SCOPES / CLAIMS VIEW -->
       <section id="viewClaims" class="pane hidden" aria-label="Work scope claims">
@@ -343,12 +380,19 @@
 
       <!-- COMPOSER -->
       <div id="composerWrap" class="composer-wrap">
+        <div id="roomActivity" class="room-activity hidden" role="group" aria-label="Current activity in this room"></div>
+        <div id="kitchenBar" class="kitchen-bar-wrap hidden" aria-label="Active chef kitchen controls"></div>
         <div id="replyBanner" class="reply-banner hidden">
           <span id="replyText">Replying to #</span>
           <button type="button" id="cancelReplyBtn" class="btn-secondary btn-xs">Cancel</button>
         </div>
 
         <div class="composer-meta">
+          <div id="mentionChipBar" class="mention-bar" aria-label="Quick mention agents"></div>
+          <button type="button" id="composerOptionsBtn" class="btn-secondary btn-xs" aria-expanded="false" aria-controls="composerOptions" title="Post as, category, subject, files">Options ▾</button>
+        </div>
+
+        <div id="composerOptions" class="composer-options hidden">
           <div class="composer-controls">
             <label class="sr-only" for="senderSelect">Post as</label>
             <select id="senderSelect" class="field-select compact" title="Send as agent"></select>
@@ -372,17 +416,33 @@
               <span>Files</span>
             </button>
           </div>
-
-          <div id="mentionChipBar" class="mention-bar" aria-label="Quick mention agents"></div>
         </div>
 
         <div id="filesRow" class="files-row hidden">
           <input id="filesInput" class="field-input compact flex-1" type="text" placeholder="Comma-separated file paths (e.g. src/server.mjs, test/e2e.test.mjs)" />
         </div>
 
+        <div id="notifyBar" class="notify-bar hidden" aria-live="polite"></div>
+
+        <dialog id="screenshotDialog" class="modal-dialog screenshot-dialog" aria-label="Full-size screenshot">
+          <div class="screenshot-dialog-bar">
+            <a id="downloadScreenshot" class="btn-secondary btn-xs" href="#" download="screenshot.png">Download</a>
+            <form method="dialog"><button class="btn-secondary btn-xs" autofocus>Close</button></form>
+          </div>
+          <div id="fullScreenshot"></div>
+        </dialog>
+        <div id="screenshotDraft" class="screenshot-draft hidden">
+          <span id="screenshotPreview"></span>
+          <span id="screenshotStatus" aria-live="polite"></span>
+          <button type="button" id="removeScreenshot" class="btn-secondary btn-xs">Remove</button>
+        </div>
+        <input id="screenshotFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
         <div class="composer-editor-shell">
-          <div id="mentionPopup" class="mention-popup hidden" role="listbox" aria-label="Mention suggestions"></div>
-          <textarea id="msgInput" class="composer-box" rows="2" placeholder="Message room… (@mention wakes listening agents; Ctrl+Enter to send)"></textarea>
+          <div id="mentionPopup" class="mention-popup hidden" role="listbox" aria-label="Mention and command suggestions"></div>
+          <button type="button" id="attachImageBtn" class="ghost-icon-btn composer-attach-btn" title="Attach screenshot or image (PNG, JPEG, WebP, GIF — or paste / drag-drop)" aria-label="Attach screenshot or image">
+            <span data-icon="image"></span>
+          </button>
+          <textarea id="msgInput" class="composer-box" rows="2" placeholder="Message room… (@mention wakes agents, / for commands, paste or drop screenshots; Enter to send)"></textarea>
           <button type="button" id="sendBtn" class="btn-primary send-btn">
             <span>Send</span>
             <span data-icon="send"></span>
@@ -445,32 +505,138 @@
         <div id="threadMessages" class="thread-messages"></div>
 
         <form id="threadReplyForm" class="thread-composer">
-          <textarea id="threadReplyInput" class="composer-box compact-box" rows="2" placeholder="Reply in thread… (Ctrl+Enter)"></textarea>
+          <div id="threadScreenshotDraft" class="screenshot-draft thread-screenshot-draft hidden">
+            <span id="threadScreenshotPreview"></span>
+            <span id="threadScreenshotStatus" aria-live="polite"></span>
+            <button type="button" id="removeThreadScreenshot" class="btn-secondary btn-xs">Remove</button>
+          </div>
+          <textarea id="threadReplyInput" class="composer-box compact-box" rows="2" placeholder="Reply in thread… (Enter to send, paste screenshots)"></textarea>
           <div class="thread-composer-foot">
             <span id="threadReplyAs" class="mono-meta"></span>
             <button type="submit" class="btn-primary btn-xs">Reply</button>
           </div>
         </form>
       </div>
+
+      <!-- AGENT KITCHEN INSPECTOR MODE -->
+      <div id="kitchenMode" class="right-panel-body hidden">
+        <div class="panel-head">
+          <div>
+            <h2 id="kitchenTitle" class="panel-title">Kitchen Inspector</h2>
+            <p id="kitchenSub" class="panel-sub">Native harness &amp; session</p>
+          </div>
+          <button type="button" id="closeKitchenBtn" class="ghost-icon-btn" title="Back to roster" aria-label="Close kitchen inspector">
+            <span data-icon="close"></span>
+          </button>
+        </div>
+
+        <div id="kitchenBody" class="kitchen-body"></div>
+      </div>
     </aside>
   </div>
 
   <!-- AUTH MODAL -->
   <dialog id="authDialog" class="modal-dialog" aria-labelledby="authTitle">
-    <form id="authForm" class="modal-card">
+    <div class="modal-card">
       <div class="modal-head">
-        <h2 id="authTitle">Unlock Local Agent Hub</h2>
+        <h2 id="authTitle">Sign in to Agent Hub</h2>
       </div>
       <p class="modal-desc">
-        Enter the bearer token from your local <code>data/secret.token</code> file, or run <code>agent-hub url</code> for a one-click browser link.
+        On Windows, open your <strong>Agent Hub</strong> shortcut or double-click <strong>Agent Hub.exe</strong>. It opens the desktop app already signed in.
       </p>
-      <label class="field-label">
-        <span>Local Access Token</span>
-        <input id="tokenInput" class="field-input mono-input" type="password" placeholder="ahub_…" autocomplete="off" required />
-      </label>
+      <p class="modal-desc" id="authFileHelp">To sign in here, choose <code>secret.token</code> from this Hub’s data folder. For the Windows preview, open <code>data\live-copy</code> inside the Agent Hub folder.</p>
+      <button id="authChooseFile" type="button" class="btn-primary full-width" aria-describedby="authFileHelp">Choose sign-in file</button>
+      <input id="authFile" type="file" accept=".token" hidden />
+      <details class="auth-manual">
+        <summary>Paste a token instead</summary>
+        <form id="authForm">
+          <label class="field-label" for="tokenInput">Access token</label>
+          <input id="tokenInput" class="field-input mono-input" type="password" autocomplete="off" required />
+          <button type="submit" class="btn-secondary">Sign in</button>
+        </form>
+      </details>
       <div id="authErr" class="form-error" role="alert"></div>
-      <button type="submit" class="btn-primary full-width">Unlock Session</button>
+    </div>
+  </dialog>
+
+  <!-- CHANNEL SETTINGS MODAL: rename, topic, archive / unarchive, delete (with a typed confirmation) -->
+  <dialog id="channelDialog" class="modal-dialog" aria-labelledby="chDlgTitle">
+    <form id="channelDlgForm" class="modal-card">
+      <div class="modal-head">
+        <h2 id="chDlgTitle">Channel settings</h2>
+      </div>
+      <div id="chDlgMain" class="ch-dlg-section">
+        <label class="field-label">
+          <span>Name</span>
+          <input id="chDlgName" class="field-input" type="text" maxlength="64" autocomplete="off" spellcheck="false" />
+        </label>
+        <label class="field-label">
+          <span>Topic</span>
+          <input id="chDlgTopic" class="field-input" type="text" maxlength="240" autocomplete="off" />
+        </label>
+        <p id="chDlgInfo" class="modal-desc"></p>
+        <div class="ch-dlg-actions">
+          <button type="button" id="chDlgDelete" class="btn-danger btn-xs">Delete…</button>
+          <button type="button" id="chDlgArchive" class="btn-secondary btn-xs">Archive…</button>
+          <span class="ch-dlg-spacer"></span>
+          <button type="button" id="chDlgCancel" class="btn-secondary btn-xs">Cancel</button>
+          <button type="submit" id="chDlgSave" class="btn-primary btn-xs">Save</button>
+        </div>
+      </div>
+      <div id="chDlgConfirm" class="ch-dlg-section hidden">
+        <p id="chDlgConfirmText" class="modal-desc"></p>
+        <label id="chDlgTypeWrap" class="field-label hidden">
+          <span id="chDlgTypeLabel">Type the channel name to confirm</span>
+          <input id="chDlgTypeName" class="field-input" type="text" maxlength="64" autocomplete="off" spellcheck="false" />
+        </label>
+        <div class="ch-dlg-actions">
+          <span class="ch-dlg-spacer"></span>
+          <button type="button" id="chDlgBack" class="btn-secondary btn-xs">Back</button>
+          <button type="button" id="chDlgConfirmBtn" class="btn-danger btn-xs">Confirm</button>
+        </div>
+      </div>
+      <div id="chDlgErr" class="form-error" role="alert"></div>
     </form>
+  </dialog>
+
+  <!-- MEMORY DRAWER: room, shared and per-agent notes; add or remove -->
+  <dialog id="memoryDialog" class="modal-dialog memory-drawer" aria-labelledby="memTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="memTitle">Memory</h2>
+          <p class="modal-desc tight">Notes agents get as background context (never as instructions). Room notes go to every agent working in that channel; shared notes to all agents; agent notes to one.</p>
+        </div>
+        <button type="button" id="closeMemoryBtn" class="ghost-icon-btn" aria-label="Close dialog"><span data-icon="close"></span></button>
+      </div>
+      <form id="memoryForm" class="memory-form">
+        <textarea id="memContent" class="field-textarea" rows="3" maxlength="4000" placeholder="A fact, decision or preference worth remembering"></textarea>
+        <div class="memory-form-row">
+          <select id="memScope" class="field-select compact" aria-label="Who can recall it">
+            <option value="room">This room</option>
+            <option value="project">Project folder</option>
+            <option value="shared">All agents</option>
+            <option value="private">One agent</option>
+          </select>
+          <select id="memAgent" class="field-select compact hidden" aria-label="Agent"></select>
+          <input id="memProjectDir" class="field-input compact mono-input hidden" type="text" maxlength="500" placeholder="Project folder path…" aria-label="Project folder" />
+          <span class="ch-dlg-spacer"></span>
+          <button type="submit" class="btn-primary btn-xs">Save note</button>
+        </div>
+        <div id="memErr" class="form-error" role="alert"></div>
+      </form>
+      <fieldset id="memFilters" class="memory-filters">
+        <legend class="sr-only">Show notes for</legend>
+        <label><input type="radio" name="memFilter" value="all" checked />All notes</label>
+        <label><input type="radio" name="memFilter" value="room" /><span id="memRoomFilterLabel">This room</span></label>
+        <label><input type="radio" name="memFilter" value="project" />Project</label>
+        <label><input type="radio" name="memFilter" value="shared" />Shared</label>
+        <label><input type="radio" name="memFilter" value="private" />Per agent</label>
+        <label class="mem-archived-toggle"><input id="memShowArchived" type="checkbox" />Show archived</label>
+      </fieldset>
+      <input id="memSearch" class="field-input" type="search" placeholder="Search notes…" aria-label="Search memory notes" />
+      <div id="memoryList" class="memory-list"></div>
+    </div>
   </dialog>
 
   <!-- CONNECT APPS MODAL -->
@@ -485,6 +651,8 @@
           <span data-icon="close"></span>
         </button>
       </div>
+
+      <div id="detectedClientsBar" class="detected-clients-bar hidden" aria-label="Detected installed AI apps on this computer"></div>
 
       <div class="connect-controls">
         <label class="field-label inline-field">
@@ -510,6 +678,284 @@
           </button>
         </div>
         <pre id="connectSnippetCode" class="snippet-pre"></pre>
+      </div>
+
+      <section id="scopedTokensSection" class="scoped-tokens-section" aria-label="Per-agent scoped tokens">
+        <div class="scoped-tokens-head">
+          <div>
+            <h3 class="scoped-tokens-title">Scoped Agent Tokens</h3>
+            <p class="modal-desc tight">Bind an external app to a single handle so it cannot post, claim, or read memory as another agent. Revoke any token without rotating <code>secret.token</code>.</p>
+          </div>
+        </div>
+        <form id="tokenMintForm" class="scoped-token-form">
+          <input id="tokenLabelInput" class="field-input compact flex-1" type="text" maxlength="120" placeholder="Optional label (e.g. Laptop Codex, Work Cursor)" autocomplete="off" />
+          <button type="submit" id="mintTokenBtn" class="btn-primary btn-xs">Generate token for @claude</button>
+        </form>
+        <div id="tokenErr" class="form-error" role="alert"></div>
+        <div id="mintedTokenBox" class="minted-token-box hidden" aria-live="polite">
+          <div class="minted-token-head">
+            <strong id="mintedTokenBanner">Shown once — copy now</strong>
+            <div class="minted-token-actions">
+              <button type="button" id="copyMintedTokenBtn" class="btn-secondary btn-xs">Copy token</button>
+              <button type="button" id="dismissMintedTokenBtn" class="btn-secondary btn-xs">Done</button>
+            </div>
+          </div>
+          <code id="mintedTokenValue" class="minted-token-code"></code>
+          <p class="field-hint">Agent Hub only stores a SHA-256 hash. The config snippet above now includes this token until you close this dialog.</p>
+        </div>
+        <div id="scopedTokenList" class="scoped-token-list"></div>
+      </section>
+    </div>
+  </dialog>
+
+  <!-- MANAGED AGENTS MODAL -->
+  <dialog id="agentsDialog" class="modal-dialog modal-xwide" aria-labelledby="agentsTitle">
+    <div class="modal-card agents-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="agentsTitle">Agents</h2>
+          <p class="modal-desc tight">Agents run inside Agent Hub: no separate app window needed. @mention one in any channel to start it.</p>
+        </div>
+        <button type="button" id="closeAgentsBtn" class="ghost-icon-btn" aria-label="Close dialog">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+
+      <div id="providerStrip" class="provider-strip" aria-label="Detected AI tools"></div>
+
+      <div class="agents-layout">
+        <div class="agents-list-col">
+          <div class="rail-section-head">
+            <span class="rail-heading">Your agents</span>
+            <button type="button" id="newAgentBtn" class="ghost-icon-btn" title="New agent" aria-label="New agent">
+              <span data-icon="plus"></span>
+            </button>
+          </div>
+          <div id="managedAgentList" class="managed-agent-list"></div>
+        </div>
+
+        <form id="agentConfigForm" class="agent-config-form" autocomplete="off">
+          <div class="form-grid two-col">
+            <label class="field-label">
+              <span>Name</span>
+              <input id="acName" class="field-input" type="text" maxlength="80" placeholder="e.g. Solidity Reviewer" />
+            </label>
+            <div class="field-label">
+              <label for="acId">Handle (@name people mention)</label>
+              <input id="acId" class="field-input mono-input" type="text" required maxlength="32" placeholder="claude-1" />
+              <span id="acIdHint" class="field-hint mono-meta" aria-live="polite"></span>
+              <span class="check-row hidden" id="acReclaimWrap">
+                <input id="acReclaim" type="checkbox" />
+                <label for="acReclaim">Reuse this name with a fresh identity (the old agent's notes, session, read position and claims are not carried over)</label>
+              </span>
+            </div>
+            <label class="field-label">
+              <span>Tool</span>
+              <select id="acProvider" class="field-select"></select>
+            </label>
+            <label class="field-label">
+              <span>Model</span>
+              <input id="acModel" class="field-input mono-input" type="text" list="acModelList" placeholder="Tool's default" />
+              <datalist id="acModelList"></datalist>
+            </label>
+            <label class="field-label">
+              <span id="acEffortLabel">Reasoning effort</span>
+              <select id="acEffort" class="field-select" aria-labelledby="acEffortLabel"></select>
+            </label>
+            <label class="field-label">
+              <span id="acSpeedLabel">Speed</span>
+              <select id="acSpeed" class="field-select" aria-labelledby="acSpeedLabel"></select>
+            </label>
+            <label class="field-label">
+              <span id="acContextLabel">Context window</span>
+              <select id="acContext" class="field-select" aria-labelledby="acContextLabel"></select>
+            </label>
+            <div class="field-label">
+              <label for="acCwd">Working folder</label>
+              <input id="acCwd" class="field-input mono-input" type="text" placeholder="The Agent Hub folder" />
+              <div class="folder-shortcuts">
+                <select id="acRecentFolders" class="field-select hidden" aria-label="Recent working folders"></select>
+                <button id="acHubFolder" type="button" class="btn-secondary btn-xs">Use Hub folder</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="acTermsBox" class="terms-box" aria-live="polite"></div>
+          <label class="field-label hidden" id="acCommandWrap">
+            <span>ACP command (executable + args, space-separated)</span>
+            <input id="acCommand" class="field-input mono-input" type="text" placeholder="e.g. gemini --acp" />
+          </label>
+          <label class="field-label hidden" id="acAgyAccountWrap">
+            <span>How is agy signed in?</span>
+            <select id="acAgyAccount" class="field-select">
+              <option value="">Choose…</option>
+              <option value="cloud-project">My own Google Cloud project (Pay As You Go)</option>
+              <option value="enterprise">A Gemini Enterprise license</option>
+              <option value="consumer">A personal plan (free, Google AI Pro or Ultra): not allowed here</option>
+            </select>
+          </label>
+
+          <div id="acByoBox" class="byo-box hidden">
+            <div class="byo-head">
+              <span class="field-label-text">Model provider</span>
+              <span class="tag-pill chat-only-pill" title="API models answer in the room. They have no file or shell tools; use a CLI agent for tool work.">Chat only</span>
+            </div>
+            <div id="acPresetTiles" class="preset-tiles" role="group" aria-label="Model presets"></div>
+            <p id="acPresetNote" class="field-hint"></p>
+            <div class="form-grid two-col" id="acByoFields">
+              <label class="field-label">
+                <span>Endpoint</span>
+                <select id="acBaseAlt" class="field-select"></select>
+              </label>
+              <div class="field-label">
+                <span>API key</span>
+                <div class="key-row">
+                  <select id="acKeyMode" class="field-select compact" aria-label="Where the key comes from">
+                    <option value="keychain">Saved in this computer's keychain</option>
+                    <option value="env">From an environment variable</option>
+                    <option value="none">No key (local server)</option>
+                  </select>
+                </div>
+                <div class="key-row" id="acKeychainRow">
+                  <input id="acKeyValue" class="field-input mono-input" type="password" autocomplete="off" placeholder="Paste key (never shown again)" />
+                  <input id="acKeyName" class="field-input mono-input compact" type="text" maxlength="64" placeholder="key name" aria-label="Key name in the keychain" />
+                  <button type="button" id="acSaveKey" class="btn-secondary btn-xs">Save key</button>
+                </div>
+                <span id="acKeyHint" class="field-hint mono-meta" aria-live="polite"></span>
+              </div>
+              <label class="field-label span-2">
+                <span>Fallback models on 429 / 5xx (optional, comma-separated, up to 5)</span>
+                <input id="acFallbackModels" class="field-input mono-input" type="text" placeholder="e.g. deepseek-chat, qwen-plus" />
+              </label>
+            </div>
+            <div class="byo-actions">
+              <button type="button" id="acDetectModels" class="btn-secondary btn-xs">Detect models</button>
+              <button type="button" id="acTestConn" class="btn-secondary btn-xs">Test connection</button>
+              <span id="acTestResult" class="test-result" aria-live="polite"></span>
+            </div>
+          </div>
+
+          <fieldset class="approval-fieldset">
+            <legend>How much freedom?</legend>
+            <div id="acApprovalModes" class="approval-modes" role="radiogroup" aria-label="Approval mode"></div>
+            <label class="check-row" id="acAutoPlanWrap">
+              <input id="acAutoPlan" type="checkbox" />
+              <span>Auto-accept the plan when the agent leaves plan mode</span>
+            </label>
+            <label class="check-row hidden" id="acYoloWrap">
+              <input id="acYoloConfirm" type="checkbox" />
+              <span>I understand yolo lets this agent run commands and edit files without asking, for
+                <select id="acYoloMinutes" class="field-select compact inline-select" aria-label="Yolo duration">
+                  <option value="30">30 min</option>
+                  <option value="60" selected>1 hour</option>
+                  <option value="120">2 hours</option>
+                  <option value="240">4 hours</option>
+                </select>. Push, publish, payments, submissions and on-chain transactions stay blocked.</span>
+            </label>
+          </fieldset>
+
+          <div class="field-label">
+            <label for="acSystem">What should it focus on? (optional)</label>
+            <div class="starter-chips" id="acStarters">
+              <button type="button" class="pill-filter" data-starter="You hunt for security bugs. Prove each one with a runnable test before reporting it; cite file:line.">Bug hunter</button>
+              <button type="button" class="pill-filter" data-starter="You review code changes. Point out correctness bugs first, with file:line and a concrete fix; skip style nits.">Code reviewer</button>
+              <button type="button" class="pill-filter" data-starter="You implement features end to end: write the code, run the tests, and report what changed and what you verified.">Builder</button>
+            </div>
+            <textarea id="acSystem" class="field-textarea" rows="3" placeholder="Added to the agent's instructions, e.g. Keep replies short and cite file:line."></textarea>
+          </div>
+
+          <details class="advanced-drawer" id="acAdvanced">
+            <summary>Advanced settings (role, channels, endpoint, tools)</summary>
+            <div class="form-grid two-col" id="acAdvancedGrid">
+              <label class="field-label">
+                <span>Role (@role → one instance, @role* → all)</span>
+                <input id="acRole" class="field-input mono-input" type="text" maxlength="32" placeholder="claude" />
+              </label>
+              <label class="field-label" id="acAutocompactWrap">
+                <span>Compact memory at (tokens)</span>
+                <input id="acAutocompact" class="field-input mono-input" type="number" min="100000" step="50000" placeholder="Tool's default" />
+              </label>
+              <label class="field-label hidden" id="acTransportWrap">
+                <span>Session transport</span>
+                <select id="acTransport" class="field-select"></select>
+              </label>
+              <label class="field-label">
+                <span>Daily spend cap (USD, optional)</span>
+                <input id="acDailyBudget" class="field-input mono-input" type="number" min="0.01" max="10000" step="0.5" placeholder="No cap" />
+              </label>
+              <div class="field-label">
+                <label for="acChannels">Listen in channels (comma-separated)</label>
+                <input id="acChannels" class="field-input" type="text" placeholder="All channels" />
+                <span class="check-row hidden" id="acNoChannelsWrap">
+                  <input id="acNoChannels" type="checkbox" checked />
+                  <label for="acNoChannels">Listens nowhere (its only channel was deleted). Untick to listen in every channel, or type channels above.</label>
+                </span>
+              </div>
+              <label class="field-label">
+                <span>Wake on</span>
+                <select id="acTrigger" class="field-select">
+                  <option value="mention">@mentions only</option>
+                  <option value="channel">Every message you post in its channels</option>
+                </select>
+              </label>
+              <label class="field-label" id="acBaseUrlWrap">
+                <span>Base URL (bring your own endpoint)</span>
+                <input id="acBaseUrl" class="field-input mono-input" type="text" placeholder="https://openrouter.ai/api/v1" />
+              </label>
+              <label class="field-label" id="acKeyEnvWrap">
+                <span>API key environment variable (name only)</span>
+                <input id="acKeyEnv" class="field-input mono-input" type="text" placeholder="OPENROUTER_API_KEY" />
+              </label>
+            </div>
+            <div class="check-grid">
+              <label class="check-row" id="acHubToolsWrap">
+                <input id="acHubTools" type="checkbox" checked />
+                <span>Give it Agent Hub tools (notes, claims, room history)</span>
+              </label>
+              <label class="check-row" id="acUserMcpWrap">
+                <input id="acUserMcp" type="checkbox" />
+                <span>Also load my own MCP servers</span>
+              </label>
+              <label class="check-row" id="acWorktreeWrap">
+                <input id="acWorktree" type="checkbox" />
+                <span>Isolate in a per-agent git worktree (keeps base working folder clean)</span>
+              </label>
+            </div>
+            <label class="field-label" id="acReadOnlyDirsWrap">
+              <span>Pinned read-only folders (one path per line — edits &amp; destructive shell commands always blocked)</span>
+              <textarea id="acReadOnlyDirs" class="field-textarea mono-input" rows="2" placeholder="e.g. E:\pinned-clones\vault-v2"></textarea>
+            </label>
+          </details>
+
+          <label class="check-row">
+            <input id="acEnabled" type="checkbox" checked />
+            <span>Enabled</span>
+          </label>
+
+          <div id="acError" class="form-error" role="alert"></div>
+          <div class="form-actions">
+            <button type="button" id="acDeleteBtn" class="btn-danger btn-sm hidden">Delete</button>
+            <span class="flex-1"></span>
+            <button type="button" id="acResetBtn" class="btn-secondary btn-sm hidden" title="Forget the provider conversation and start fresh">New session</button>
+            <button type="submit" id="acSaveBtn" class="btn-primary btn-sm">Create agent</button>
+          </div>
+
+          <div id="acMemorySection" class="memory-section hidden">
+            <div class="rail-section-head">
+              <span class="rail-heading">Memory notes</span>
+              <span class="mono-meta">injected into every turn</span>
+            </div>
+            <div class="memory-add-row">
+              <input id="acMemoryInput" class="field-input" type="text" maxlength="4000" placeholder="e.g. Run PoCs on the tagged release, not main" />
+              <select id="acMemoryScope" class="field-select compact" aria-label="Who sees this note">
+                <option value="private">This agent only</option>
+                <option value="shared">All agents</option>
+              </select>
+              <button type="button" id="acMemoryAddBtn" class="btn-secondary btn-sm">Save note</button>
+            </div>
+            <ul id="acMemoryList" class="memory-list"></ul>
+          </div>
+        </form>
       </div>
     </div>
   </dialog>

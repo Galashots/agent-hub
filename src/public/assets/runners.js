@@ -1,0 +1,1301 @@
+// Managed agents UI: live run cards (streaming text, tool activity, inline approvals), the Agents
+// setup dialog (per-agent model / effort / speed / context / approval mode), and memory notes.
+import { api, showToast } from './api.js';
+import { iconSvg } from './icons.js';
+import { escHtml, renderMarkdown } from './markdown.js';
+import { agentHueClass, avatar, agentBadges, formatRelativeTime, renderRoomStage } from './views.js';
+import { bindRecentFolders, refreshRecentFolders, rememberWorkingFolder } from './recent-folders.js';
+
+const $ = (id) => document.getElementById(id);
+
+const MODE_LABELS = {
+  ask: 'Ask me first',
+  'auto-edits': 'Auto-edit files',
+  auto: 'Provider decides',
+  plan: 'Plan first',
+  'read-only': 'Read-only',
+  yolo: 'Timed full auto',
+};
+const OPTION_LABELS = { '': "Tool's default", standard: 'Standard', fast: 'Fast', default: "Model's default", '1m': 'Extended (1M tokens)', xhigh: 'Extra high', ultra: 'Ultra' };
+
+const rs = {
+  enabled: false,
+  paused: false,
+  info: null, // providers + approval modes
+  agents: [], // [{config, state}]
+  live: new Map(), // run_id -> run view
+  approvals: new Map(), // id -> approval (pending only)
+  editingId: null,
+  dirty: new Set(),
+  frame: 0,
+  ctx: null,
+  recovery: [],
+  openSteps: new Set(),
+  eventVersion: 0,
+  loadedStream: null,
+  tick: 0,
+};
+
+function loadDismissed() {
+  try {
+    return new Set(JSON.parse(localStorage.getItem('ahub_recovery_dismissed') || '[]'));
+  } catch {
+    return new Set();
+  }
+}
+
+function saveDismissed(set) {
+  try {
+    localStorage.setItem('ahub_recovery_dismissed', JSON.stringify([...set].slice(-200)));
+  } catch {
+    /* per-viewer convenience only */
+  }
+}
+
+function fmtElapsed(startIso) {
+  const sec = Math.max(0, Math.floor((Date.now() - Date.parse(startIso)) / 1000));
+  return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, '0')}s`;
+}
+
+export function managedAgentStates() {
+  const map = Object.create(null);
+  for (const a of rs.agents) map[a.config.id] = a;
+  return map;
+}
+
+export function runnerSnapshot() {
+  return {
+    enabled: rs.enabled,
+    paused: rs.paused,
+    info: rs.info,
+    agents: rs.agents,
+    live: [...rs.live.values()],
+    approvals: [...rs.approvals.values()],
+    recovery: rs.recovery,
+  };
+}
+
+export async function togglePauseRunners(pause, { interrupt = false } = {}) {
+  const endpoint = pause ? '/api/runner/pause' : '/api/runner/resume';
+  const res = await api(endpoint, { method: 'POST', body: JSON.stringify(pause ? { interrupt } : {}) });
+  rs.paused = Boolean(res.paused);
+  notifyRunnerChange();
+  return res;
+}
+
+function notifyRunnerChange() {
+  rs.ctx?.onRunnerStateChanged?.();
+}
+
+export async function openAgentsModal(agentId = null, quickProvider = null) {
+  await openAgentsDialog(agentId, quickProvider);
+}
+
+export async function patchManagedAgent(id, patch) {
+  const res = await api(`/api/runner/agents/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+  const saved = res.agent;
+  const idx = rs.agents.findIndex((a) => a.config.id === saved.config.id);
+  if (idx >= 0) rs.agents[idx] = saved;
+  else rs.agents.push(saved);
+  updateAgentsBadge();
+  rs.ctx?.renderRoster?.();
+  notifyRunnerChange();
+  rs.ctx?.afterAgentsChanged?.();
+  return saved;
+}
+
+export async function resetManagedAgent(id) {
+  await api(`/api/runner/agents/${encodeURIComponent(id)}/reset`, { method: 'POST' });
+  const fresh = await api(`/api/runner/agents/${encodeURIComponent(id)}`).catch(() => null);
+  if (fresh?.agent) {
+    const idx = rs.agents.findIndex((a) => a.config.id === id);
+    if (idx >= 0) rs.agents[idx] = fresh.agent;
+  }
+  notifyRunnerChange();
+}
+
+export async function interruptManagedAgent(id) {
+  await api(`/api/runner/agents/${encodeURIComponent(id)}/interrupt`, { method: 'POST' });
+  notifyRunnerChange();
+}
+
+export function jumpToApprovalById(approvalId) {
+  const target = approvalId ? rs.approvals.get(approvalId) : null;
+  if (!target) return jumpToFirstApproval();
+  const run = rs.live.get(target.run_id);
+  if (run) rs.ctx.openChannel(run.channel);
+  requestAnimationFrame(() => {
+    const el = document.querySelector(`[data-approval-id="${CSS.escape(target.id)}"]`);
+    el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    el?.querySelector('button')?.focus();
+  });
+}
+
+export function initRunners(ctx) {
+  rs.ctx = ctx;
+  bindDialog();
+  $('roomActivity').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-view-run]');
+    if (!chip) return;
+    const card = $('liveRuns').querySelector(`[data-run-id="${CSS.escape(chip.dataset.viewRun)}"]`);
+    const target = card?.querySelector('.approval-card[data-approval-id]') || card;
+    if (!target) return;
+    target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: 'center', behavior: 'instant' });
+  });
+  $('liveRuns').addEventListener('click', onLiveClick);
+  $('liveRuns').addEventListener('keydown', (e) => {
+    const note = e.target.closest?.('[data-deny-note]');
+    if (note && e.key === 'Enter') {
+      e.preventDefault();
+      decide(note.dataset.denyNote, 'deny', note.value.trim());
+    }
+  });
+  $('approvalsPill').addEventListener('click', jumpToFirstApproval);
+  $('recoveryBanner').addEventListener('click', onRecoveryClick);
+  $('liveRuns').addEventListener(
+    'toggle',
+    (e) => {
+      const d = e.target.closest?.('details[data-steps-run]');
+      if (!d) return;
+      if (d.open) rs.openSteps.add(d.dataset.stepsRun);
+      else rs.openSteps.delete(d.dataset.stepsRun);
+    },
+    true,
+  );
+  $('acStarters').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-starter]');
+    if (!chip) return;
+    const box = $('acSystem');
+    box.value = box.value.trim() ? `${box.value.trim()}\n${chip.dataset.starter}` : chip.dataset.starter;
+    box.focus();
+  });
+  rs.tick = setInterval(() => {
+    document.querySelectorAll('.run-elapsed[data-started]').forEach((el) => {
+      el.textContent = fmtElapsed(el.dataset.started);
+    });
+  }, 1000);
+  $('agentsBtn').addEventListener('click', () => openAgentsDialog());
+  $('rosterList').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-config-agent]');
+    if (btn) openAgentsDialog(btn.dataset.configAgent);
+  });
+}
+
+async function loadRunners(source) {
+  if (source !== rs.ctx.state.es) return;
+  rs.enabled = Boolean(rs.ctx.state.publicConfig.runnersEnabled);
+  $('agentsBtn').classList.toggle('hidden', !rs.enabled);
+  if (!rs.enabled) return;
+  const version = rs.eventVersion;
+  const [agents, live, approvals] = await Promise.all([
+    api('/api/runner/agents'),
+    api('/api/runner/live'),
+    api('/api/runner/approvals?status=pending'),
+  ]);
+  if (source !== rs.ctx.state.es) return;
+  // A stream event can overtake these requests. Keep it and get a consistent snapshot once the stream settles.
+  if (version !== rs.eventVersion) {
+    setTimeout(() => refreshRunnerSnapshot(source), 1000);
+    return;
+  }
+  rs.agents = agents.agents || [];
+  rs.paused = Boolean(agents.paused);
+  rs.live = new Map((live.runs || []).map((r) => [r.run_id, r]));
+  rs.approvals = new Map((approvals.approvals || []).map((a) => [a.id, a]));
+  rs.loadedStream = source;
+  for (const run of rs.live.values()) {
+    run.approvals = (run.approvals || []).map((a) => rs.approvals.get(a.id) || a);
+  }
+  updateAgentsBadge();
+  rs.ctx.renderRoster(); // managed badges and groups need the runner list
+  renderLiveRuns();
+  updateApprovalsPill();
+  await loadRecovery();
+  if (!rs.info) {
+    loadProviders().then(() => notifyRunnerChange()).catch(() => {});
+  }
+  notifyRunnerChange();
+}
+
+// ---------------- Restart recovery ----------------
+
+async function loadRecovery() {
+  try {
+    const { runs } = await api('/api/runner/runs?limit=100');
+    const dismissed = loadDismissed();
+    rs.recovery = (runs || []).filter((r) => (r.status === 'not_started' || r.status === 'interrupted') && !dismissed.has(r.id));
+  } catch {
+    rs.recovery = [];
+  }
+  renderRecovery();
+}
+
+function renderRecovery() {
+  const el = $('recoveryBanner');
+  if (!rs.recovery.length) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    return;
+  }
+  const n = rs.recovery.length;
+  const items = rs.recovery
+    .map((r) => {
+      const where = r.trigger_seq ? `<button type="button" class="tag-pill clickable" data-recovery-jump="${r.trigger_seq}">#${r.trigger_seq}</button>` : '';
+      const what =
+        r.status === 'not_started'
+          ? '<span>never started</span>'
+          : '<span class="recovery-warn">stopped mid-run, so it may already have changed files</span>';
+      const retry =
+        r.status === 'not_started'
+          ? `<button type="button" class="btn-primary btn-xs" data-recovery-retry="${escHtml(r.id)}">Retry now</button>`
+          : `<button type="button" class="btn-secondary btn-xs" data-recovery-retry="${escHtml(r.id)}" data-confirm="1">Retry anyway</button>`;
+      return `<li><strong>@${escHtml(r.agent_id)}</strong> in #${escHtml(r.channel)} ${where} ${what} ${retry}
+        <button type="button" class="ghost-icon-btn" data-recovery-dismiss="${escHtml(r.id)}" aria-label="Dismiss">${iconSvg('close')}</button></li>`;
+    })
+    .join('');
+  el.innerHTML = `<div class="recovery-head"><strong>The hub restarted while ${n} ${n === 1 ? 'request was' : 'requests were'} unfinished</strong>
+      <button type="button" class="btn-secondary btn-xs" data-recovery-dismiss-all="1">Dismiss all</button></div><ul>${items}</ul>`;
+  el.classList.remove('hidden');
+}
+
+async function onRecoveryClick(e) {
+  const jump = e.target.closest('[data-recovery-jump]');
+  if (jump) return rs.ctx.jumpToMessage(Number(jump.dataset.recoveryJump));
+  const dismissAll = e.target.closest('[data-recovery-dismiss-all]');
+  const dismissOne = e.target.closest('[data-recovery-dismiss]');
+  if (dismissAll || dismissOne) {
+    const set = loadDismissed();
+    for (const r of dismissAll ? rs.recovery : rs.recovery.filter((x) => x.id === dismissOne.dataset.recoveryDismiss)) set.add(r.id);
+    saveDismissed(set);
+    rs.recovery = rs.recovery.filter((r) => !set.has(r.id));
+    return renderRecovery();
+  }
+  const retry = e.target.closest('[data-recovery-retry]');
+  if (!retry) return;
+  const confirmNeeded = retry.dataset.confirm === '1';
+  if (confirmNeeded && !window.confirm('This request was stopped mid-run and may already have changed files. Check its work first. Retry anyway?')) return;
+  retry.disabled = true;
+  try {
+    await api(`/api/runner/runs/${encodeURIComponent(retry.dataset.recoveryRetry)}/retry`, { method: 'POST', body: JSON.stringify({ confirm: confirmNeeded }) });
+    rs.recovery = rs.recovery.filter((r) => r.id !== retry.dataset.recoveryRetry);
+    renderRecovery();
+    showToast('Requeued', 'success', 1800);
+  } catch (err) {
+    showToast(err.message, 'error');
+    if (retry.isConnected) retry.disabled = false;
+  }
+}
+
+function refreshRunnerSnapshot(es) {
+  loadRunners(es).catch(() => {
+    if (es === rs.ctx.state.es && !$('authDialog').open) setTimeout(() => refreshRunnerSnapshot(es), 5000);
+  });
+}
+
+export function attachRunnerSSE(es) {
+  es.addEventListener('ready', () => refreshRunnerSnapshot(es));
+  const on = (name, fn) =>
+    es.addEventListener(name, (ev) => {
+      try {
+        rs.eventVersion++;
+        fn(JSON.parse(ev.data));
+      } catch {
+        /* ignore malformed */
+      }
+    });
+  on('run_started', ({ run }) => {
+    rs.live.set(run.run_id, { ...run, approvals: run.approvals || [], activity: run.activity || [] });
+    renderLiveRuns({ scroll: true });
+    notifyRunnerChange();
+  });
+  on('run_delta', ({ run_id, delta }) => {
+    const run = rs.live.get(run_id);
+    if (!run) return;
+    const wasEmpty = !run.text;
+    run.text = (run.text || '') + delta;
+    if (wasEmpty && run.text) renderRoomIndicators();
+    scheduleText(run_id);
+  });
+  on('run_activity', ({ run_id, activity }) => {
+    const run = rs.live.get(run_id);
+    if (!run) return;
+    run.activity = activity;
+    patchCard(run_id);
+    notifyRunnerChange();
+  });
+  on('run_diff', ({ run_id, files, added, deleted, truncated, source }) => {
+    const run = rs.live.get(run_id);
+    if (run) {
+      run.diff_summary = { files: files || [], added: Number(added || 0), deleted: Number(deleted || 0), truncated: Boolean(truncated), source };
+      patchCard(run_id);
+    }
+    notifyRunnerChange();
+  });
+  on('run_output', ({ run_id, chunk, truncated }) => {
+    const run = rs.live.get(run_id);
+    if (!run || !chunk) return;
+    run.output_tail = [...(run.output_tail || []), chunk].slice(-120);
+    run.output_truncated = Boolean(truncated);
+    notifyRunnerChange();
+  });
+  on('run_status', ({ run_id, status }) => {
+    const run = rs.live.get(run_id);
+    if (!run) return;
+    run.status = status;
+    patchCard(run_id);
+    notifyRunnerChange();
+  });
+  on('approval_requested', ({ approval }) => {
+    rs.approvals.set(approval.id, approval);
+    const run = rs.live.get(approval.run_id);
+    if (run) {
+      const pane = $('viewChat');
+      const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 200;
+      run.approvals = [...(run.approvals || []).filter((a) => a.id !== approval.id), approval];
+      run.status = 'awaiting_approval';
+      patchCard(approval.run_id);
+      if (nearBottom) pane.scrollTop = pane.scrollHeight;
+    }
+    updateApprovalsPill();
+    notifyApproval(approval);
+    notifyRunnerChange();
+  });
+  on('approval_resolved', ({ approval }) => {
+    rs.approvals.delete(approval.id);
+    const run = rs.live.get(approval.run_id);
+    if (run) {
+      run.approvals = (run.approvals || []).map((a) => (a.id === approval.id ? approval : a));
+      patchCard(approval.run_id);
+    }
+    updateApprovalsPill();
+    notifyRunnerChange();
+  });
+  on('run_finished', ({ run_id }) => {
+    rs.live.delete(run_id);
+    for (const [id, a] of rs.approvals) if (a.run_id === run_id) rs.approvals.delete(id);
+    renderLiveRuns();
+    updateApprovalsPill();
+    notifyRunnerChange();
+  });
+  on('runners_updated', ({ agents, paused }) => {
+    rs.agents = agents || [];
+    if (paused !== undefined) rs.paused = Boolean(paused);
+    updateAgentsBadge();
+    rs.ctx.renderRoster();
+    if ($('agentsDialog').open) renderManagedList();
+    notifyRunnerChange();
+  });
+}
+
+// ---------------- Live run cards ----------------
+
+function visibleRuns() {
+  const { state } = rs.ctx;
+  if (state.view !== 'chat') return [];
+  return [...rs.live.values()]
+    .filter((r) => state.channel === 'all' || r.channel === state.channel)
+    .sort((a, b) => String(a.started_at).localeCompare(String(b.started_at)));
+}
+
+// Keep button nodes (and keyboard focus) in place when a stream event leaves the controls unchanged.
+const indicatorMarkup = new WeakMap();
+function updateIndicator(el, html, key) {
+  if (indicatorMarkup.get(el) === html) return;
+  const focused = el.contains(document.activeElement) ? document.activeElement.getAttribute(key) : null;
+  el.innerHTML = html;
+  el.classList.toggle('hidden', !html);
+  indicatorMarkup.set(el, html);
+  if (focused) el.querySelector(`[${key}="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+}
+
+export function renderRoomIndicators() {
+  const { state } = rs.ctx;
+  const current = state.roomConnected && (!state.publicConfig.runnersEnabled || rs.loadedStream === state.es);
+  const runs = current ? visibleRuns() : [];
+  const stage = current && state.view === 'chat' ? renderRoomStage(state, managedAgentStates(), runs) : '';
+  updateIndicator($('roomParticipants'), stage, 'data-insert-mention');
+  const chips = runs.map((r) => {
+    const approval = r.approvals?.some((a) => a.status === 'pending');
+    const step = r.activity?.findLast((a) => a.status === 'running');
+    const label = approval ? 'Needs approval' : step ? step.name : r.text ? 'Writing a reply' : r.status === 'queued' ? 'Queued' : 'Working';
+    return `<button type="button" class="activity-chip ${agentHueClass(r.agent)}${approval ? ' needs-approval' : ''}" data-view-run="${escHtml(r.run_id)}" title="${approval ? 'View pending approval' : 'View live activity'}">
+      ${iconSvg(approval ? 'shield' : 'chat')}<strong>@${escHtml(r.agent)}</strong> <span>${escHtml(label)}</span>
+      <span class="run-elapsed" data-started="${escHtml(r.started_at)}"></span></button>`;
+  }).join('');
+  updateIndicator($('roomActivity'), chips, 'data-view-run');
+}
+
+export function renderLiveRuns({ scroll = false } = {}) {
+  const el = $('liveRuns');
+  if (!el) return;
+  const runs = visibleRuns();
+  const pane = $('viewChat');
+  const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 160;
+  el.innerHTML = runs.map(cardHtml).join('');
+  renderRoomIndicators();
+  if (scroll && nearBottom) pane.scrollTop = pane.scrollHeight;
+}
+
+function knownAgents() {
+  return rs.ctx.state.agents.map((a) => a.id);
+}
+
+function statusPill(status) {
+  const label = { running: 'working', awaiting_approval: 'needs approval', queued: 'queued' }[status] || status;
+  const cls = status === 'awaiting_approval' ? 'presence-idle' : 'presence-working';
+  return `<span class="presence-pill ${cls}"><span class="p-dot" aria-hidden="true"></span><span>${escHtml(label)}</span></span>`;
+}
+
+function activityHtml(activity = [], runId = '') {
+  if (!activity.length) return '';
+  const row = (a) => `<li class="run-act run-act-${escHtml(a.status)}">
+        <span class="run-act-dot" aria-hidden="true"></span>
+        <span class="run-act-name">${escHtml(a.name)}</span>
+        <span class="run-act-sum">${escHtml(a.summary || '')}</span>
+      </li>`;
+  const last = activity[activity.length - 1];
+  const earlier = activity.slice(0, -1).slice(-30);
+  const fold = earlier.length
+    ? `<details class="run-steps" data-steps-run="${escHtml(runId)}" ${rs.openSteps.has(runId) ? 'open' : ''}><summary>${earlier.length} earlier ${earlier.length === 1 ? 'step' : 'steps'}</summary><ul class="run-activity">${earlier.map(row).join('')}</ul></details>`
+    : '';
+  return `<div class="run-activity-wrap">${fold}<ul class="run-activity" aria-label="Current step">${row(last)}</ul></div>`;
+}
+
+function approvalHtml(a) {
+  if (a.status !== 'pending') {
+    const verdict = a.status === 'allowed' ? 'Allowed' : a.status === 'denied' ? 'Denied' : 'Expired';
+    return `<div class="approval-card resolved approval-${escHtml(a.status)}">
+      <span class="approval-tool">${escHtml(a.tool_name)}</span>
+      <span class="approval-sum">${escHtml(a.summary || '')}</span>
+      <span class="tag-pill">${verdict}${a.decided_by ? ` · @${escHtml(a.decided_by)}` : ''}</span>
+    </div>`;
+  }
+  const isPlan = a.tool_name === 'ExitPlanMode';
+  const isQuestion = a.tool_name === 'AskUserQuestion';
+  let detail = '';
+  if (isPlan && a.input?.plan) {
+    detail = `<div class="approval-plan msg-body">${renderMarkdown(String(a.input.plan).slice(0, 12000), knownAgents())}</div>`;
+  } else if (isQuestion) {
+    const qs = (a.input?.questions || []).map((q) => `<li>${escHtml(q.question || '')}</li>`).join('');
+    detail = `<ul class="approval-questions">${qs}</ul><p class="approval-hint">Type your answer below and press Enter; it is sent back as your reply.</p>`;
+  } else {
+    const input = JSON.stringify(a.input || {}, null, 2);
+    detail = `<details class="approval-input"><summary>Full input</summary><pre>${escHtml(input.slice(0, 6000))}</pre></details>`;
+  }
+  const title = isPlan
+    ? 'Approve this plan?'
+    : isQuestion
+      ? 'The agent has a question'
+      : a.protected
+        ? `Protected action: allow ${escHtml(a.tool_name)} once?`
+        : `Allow ${escHtml(a.tool_name)}?`;
+  return `<div class="approval-card ${a.protected ? 'approval-protected' : ''}" data-approval-id="${escHtml(a.id)}">
+    <div class="approval-head">
+      ${iconSvg('shield')}
+      <strong>${title}</strong>
+      ${isPlan || isQuestion ? '' : `<code class="approval-sum">${escHtml(a.summary || '')}</code>`}
+    </div>
+    ${a.reason && !isPlan && !isQuestion ? `<p class="approval-reason">${escHtml(a.reason)}</p>` : ''}
+    ${detail}
+    <div class="approval-actions">
+      ${isQuestion ? '' : `<button type="button" class="btn-primary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow">${isPlan ? 'Approve plan' : 'Allow once'}</button>`}
+      ${a.can_always && !a.protected && !isPlan && !isQuestion ? `<button type="button" class="btn-secondary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow_always" title="Allow this exact rule for the rest of this agent session">Always allow (session)</button>` : ''}
+      ${!a.protected && !isPlan && !isQuestion ? `<button type="button" class="btn-secondary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow" data-save-rule="1" title="Allow and save a persistent Agent Hub rule for this exact command in this folder">Save rule</button>` : ''}
+      <input type="text" class="field-input compact flex-1" data-deny-note="${escHtml(a.id)}" placeholder="${isQuestion ? 'Your answer…' : 'Optional: tell the agent what to do instead…'}" maxlength="2000" />
+      <button type="button" class="btn-danger btn-xs" data-approve="${escHtml(a.id)}" data-decision="deny">${isQuestion ? 'Send answer' : 'Deny'}</button>
+    </div>
+  </div>`;
+}
+
+function cardHtml(run) {
+  const hue = agentHueClass(run.agent);
+  const meta = [run.provider, run.model || 'default model', MODE_LABELS[run.approvalMode] || run.approvalMode].filter(Boolean).join(' · ');
+  const yolo = run.approvalMode === 'yolo' ? '<span class="tag-pill yolo-pill">YOLO</span>' : '';
+  const waiting = run.status === 'awaiting_approval' ? 'Waiting for your approval' : 'Thinking';
+  const text = run.text ? renderMarkdown(run.text, knownAgents()) : `<span class="run-thinking">${waiting}…</span>`;
+  return `<article class="run-card ${hue} ${run.status === 'awaiting_approval' ? 'needs-approval' : ''}" data-run-id="${escHtml(run.run_id)}">
+    <div class="msg-avatar-col">${avatar({ id: run.agent }, { provider: run.provider, preset: managedAgentStates()[run.agent]?.config.preset }, run.status === 'running' ? 'working' : run.status, rs.ctx.state.publicConfig.defaultHuman)}</div>
+    <div class="run-main">
+      <div class="msg-head">
+        <span class="msg-sender">@${escHtml(run.agent)}</span>
+        ${statusPill(run.status)}
+        <span class="run-elapsed mono-meta" data-started="${escHtml(run.started_at)}" title="Time since it started">${fmtElapsed(run.started_at)}</span>
+        ${yolo}
+        <span class="mono-meta">${escHtml(meta)}</span>
+        ${run.reply_to ? `<button type="button" class="tag-pill clickable" data-jump-seq="${run.reply_to}">↳ #${run.reply_to}</button>` : ''}
+        <span class="flex-1"></span>
+        <button type="button" class="btn-secondary btn-xs" data-stop-agent="${escHtml(run.agent)}" title="Interrupt this agent">${iconSvg('stop')}<span>Stop</span></button>
+      </div>
+      ${activityHtml(run.activity, run.run_id)}
+      <div class="msg-body run-text">${text}</div>
+      <div class="run-approvals">${(run.approvals || []).map(approvalHtml).join('')}</div>
+    </div>
+  </article>`;
+}
+
+function patchCard(runId) {
+  const run = rs.live.get(runId);
+  const el = document.querySelector(`.run-card[data-run-id="${CSS.escape(runId)}"]`);
+  if (!run || !el) return renderLiveRuns();
+  renderRoomIndicators();
+  // Keep a half-typed deny note across re-renders.
+  const notes = {};
+  el.querySelectorAll('[data-deny-note]').forEach((n) => (notes[n.dataset.denyNote] = n.value));
+  const focused = document.activeElement?.dataset?.denyNote || null;
+  el.outerHTML = cardHtml(run);
+  const fresh = document.querySelector(`.run-card[data-run-id="${CSS.escape(runId)}"]`);
+  fresh?.querySelectorAll('[data-deny-note]').forEach((n) => {
+    if (notes[n.dataset.denyNote]) n.value = notes[n.dataset.denyNote];
+    if (focused === n.dataset.denyNote) n.focus();
+  });
+}
+
+function scheduleText(runId) {
+  rs.dirty.add(runId);
+  if (rs.frame) return;
+  rs.frame = requestAnimationFrame(() => {
+    rs.frame = 0;
+    const pane = $('viewChat');
+    const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 160;
+    for (const id of rs.dirty) {
+      const run = rs.live.get(id);
+      const el = document.querySelector(`.run-card[data-run-id="${CSS.escape(id)}"] .run-text`);
+      if (run && el) el.innerHTML = renderMarkdown(run.text || '', knownAgents());
+    }
+    rs.dirty.clear();
+    if (nearBottom) pane.scrollTop = pane.scrollHeight;
+  });
+}
+
+async function decide(id, decision, message = '', { saveRule = false } = {}) {
+  try {
+    const res = await api(`/api/runner/approvals/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body: JSON.stringify({
+        decision,
+        message,
+        by: rs.ctx.state.currentSender || rs.ctx.state.publicConfig.defaultHuman,
+        ...(saveRule ? { save_rule: true } : {}),
+      }),
+    });
+    if (res?.saved_rule) showToast(`Allowed & saved hub rule (${res.saved_rule.pattern})`, 'success', 2600);
+    return true;
+  } catch (err) {
+    showToast(err.message, 'error');
+    return false;
+  }
+}
+
+async function onLiveClick(e) {
+  const approve = e.target.closest('[data-approve]');
+  if (approve) {
+    const id = approve.dataset.approve;
+    const note = document.querySelector(`[data-deny-note="${CSS.escape(id)}"]`)?.value.trim() || '';
+    approve.disabled = true;
+    const ok = await decide(id, approve.dataset.decision, approve.dataset.decision === 'deny' ? note : '', {
+      saveRule: approve.dataset.saveRule === '1',
+    });
+    if (!ok && approve.isConnected) approve.disabled = false; // let the owner try again
+    return;
+  }
+  const stop = e.target.closest('[data-stop-agent]');
+  if (stop) {
+    stop.disabled = true;
+    try {
+      await api(`/api/runner/agents/${encodeURIComponent(stop.dataset.stopAgent)}/interrupt`, { method: 'POST' });
+      showToast(`Interrupting @${stop.dataset.stopAgent}…`, 'info', 1800);
+    } catch (err) {
+      showToast(err.message, 'error');
+      if (stop.isConnected) stop.disabled = false;
+    }
+    return;
+  }
+  const jump = e.target.closest('[data-jump-seq]');
+  if (jump) rs.ctx.jumpToMessage(Number(jump.dataset.jumpSeq));
+}
+
+function updateApprovalsPill() {
+  const n = rs.approvals.size;
+  $('approvalsPill').classList.toggle('hidden', n === 0);
+  $('approvalsPillText').textContent = `${n} ${n === 1 ? 'approval' : 'approvals'}`;
+  document.title = n ? `(${n}) ${rs.ctx.state.publicConfig.hubName || 'Agent Hub'}` : rs.ctx.state.publicConfig.hubName || 'Agent Hub';
+}
+
+function jumpToFirstApproval() {
+  const first = [...rs.approvals.values()].sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))[0];
+  if (!first) return;
+  const run = rs.live.get(first.run_id);
+  if (run) rs.ctx.openChannel(run.channel);
+  requestAnimationFrame(() => {
+    const el = document.querySelector(`[data-approval-id="${CSS.escape(first.id)}"]`);
+    el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    el?.querySelector('button')?.focus();
+  });
+}
+
+function notifyApproval(a) {
+  if (document.visibilityState === 'visible') {
+    showToast(`@${a.agent_id} needs approval: ${a.tool_name}`, 'info', 3200);
+  }
+}
+
+function updateAgentsBadge() {
+  const busy = rs.agents.filter((a) => a.state.status === 'running' || a.state.status === 'awaiting_approval').length;
+  $('agentsBtnCount').textContent = String(busy);
+  $('agentsBtnCount').classList.toggle('hidden', busy === 0);
+}
+
+// ---------------- Agents dialog ----------------
+
+async function loadProviders(refresh = false) {
+  rs.info = await api(`/api/runner/providers${refresh ? '?refresh=true' : ''}`);
+  try {
+    rs.presets = await api('/api/runner/presets');
+  } catch {
+    rs.presets = { presets: [], terms: {} };
+  }
+  return rs.info;
+}
+
+// ---------- Accounts & terms, and the BYO model panel ----------
+
+function renderTermsBox(pid, cfg = {}) {
+  const t = rs.presets?.terms?.[pid];
+  if (!t) {
+    $('acTermsBox').innerHTML = '';
+    return;
+  }
+  const lines = [`<span class="terms-ok">${escHtml(t.signIn)}</span>`];
+  const agent = rs.agents.find((a) => a.config.id === rs.editingId);
+  const block = agent?.state?.terms?.block || (pid === 'antigravity' && !['cloud-project', 'enterprise'].includes($('acAgyAccount').value) ? t.forbidden[0] : '');
+  if (block) lines.push(`<span class="terms-block">Will not start: ${escHtml(block)}</span>`);
+  for (const w of t.warnings || []) lines.push(`<span class="terms-warn">${escHtml(w)}</span>`);
+  const linkLabel = (u) => {
+    const x = new URL(u);
+    const tail = x.pathname.split('/').filter(Boolean).pop() || '';
+    return `${x.host}${tail ? `/…/${tail}` : ''}`;
+  };
+  if (t.sources?.length) lines.push(`<span>Terms: ${t.sources.map((u) => `<a href="${escHtml(u)}" target="_blank" rel="noopener noreferrer">${escHtml(linkLabel(u))}</a>`).join(' · ')}</span>`);
+  $('acTermsBox').innerHTML = lines.join('');
+}
+
+function presetFor(id) {
+  return (rs.presets?.presets || []).find((p) => p.id === id) || null;
+}
+
+function renderPresetTiles(selected) {
+  const presets = rs.presets?.presets || [];
+  const tile = (p) => `<button type="button" class="preset-tile" data-preset="${escHtml(p.id)}" aria-pressed="${p.id === selected}">${escHtml(p.label)}</button>`;
+  const group = (label, items) => items.length
+    ? `<fieldset class="preset-group"><legend>${label}</legend>${items.map(tile).join('')}</fieldset>`
+    : '';
+  const hosted = presets.filter((p) => p.group !== 'local');
+  const local = presets.filter((p) => p.group === 'local');
+  const gallery = $('acPresetTiles');
+  const restoreFocus = gallery.contains(document.activeElement);
+  gallery.innerHTML = group('API providers', hosted) + group('Local servers', local) + tile({ id: '', label: 'Custom endpoint' });
+  if (restoreFocus) gallery.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+}
+
+let probeVersion = 0;
+
+function resetProviderTest() {
+  ++probeVersion;
+  const result = $('acTestResult');
+  result.textContent = '';
+  result.className = 'test-result';
+}
+
+function applyPreset(id, cfg = {}) {
+  resetProviderTest();
+  $('acKeyValue').value = '';
+  $('acKeyEnv').value = cfg.apiKeyEnv || '';
+  const p = presetFor(id);
+  renderPresetTiles(id);
+  const urls = p ? [{ label: p.label, baseUrl: p.baseUrl }, ...(p.altBaseUrls || [])] : [];
+  const current = cfg.baseUrl || p?.baseUrl || $('acBaseUrl').value;
+  const opts = urls.map((u) => `<option value="${escHtml(u.baseUrl)}">${escHtml(u.label)} · ${escHtml(u.baseUrl)}</option>`);
+  if (current && !urls.some((u) => u.baseUrl === current)) opts.push(`<option value="${escHtml(current)}">${escHtml(current)}</option>`);
+  opts.push('<option value="__custom">Other URL…</option>');
+  $('acBaseAlt').innerHTML = opts.join('');
+  $('acBaseAlt').value = current || '__custom';
+  $('acBaseUrl').value = current || '';
+  $('acBaseUrlWrap').classList.toggle('hidden', $('acBaseAlt').value !== '__custom' && Boolean(p));
+  $('acModelList').innerHTML = (p?.models || []).map((m) => `<option value="${escHtml(m)}"></option>`).join('');
+  if (!cfg.model && p?.models?.length && !$('acModel').value) $('acModel').value = p.models[0];
+  $('acPresetNote').textContent = [p?.note, p ? `Models checked ${rs.presets.checked}; Detect models asks the server for its current list.` : 'Any OpenAI-compatible endpoint: base URL ending in /v1 (or the provider\'s equivalent).'].filter(Boolean).join(' ');
+  const keyMode = cfg.apiKeyRef ? 'keychain' : cfg.apiKeyEnv ? 'env' : p?.group === 'local' ? 'none' : 'keychain';
+  $('acKeyMode').value = keyMode;
+  $('acKeyName').value = cfg.apiKeyRef ? cfg.apiKeyRef.slice(9) : p?.id || '';
+  if (!cfg.apiKeyEnv && p?.keyEnv) $('acKeyEnv').placeholder = p.keyEnv;
+  rs.preset = id || '';
+  syncKeyMode();
+}
+
+function syncKeyMode() {
+  const mode = $('acKeyMode').value;
+  $('acKeychainRow').classList.toggle('hidden', mode !== 'keychain');
+  $('acKeyEnvWrap').classList.toggle('hidden', mode !== 'env');
+  const known = (rs.keys || []).some((k) => k.name === $('acKeyName').value.trim());
+  $('acKeyHint').textContent =
+    mode === 'keychain'
+      ? known
+        ? `Key "${$('acKeyName').value.trim()}" is saved in ${rs.presets?.keyStore || 'the keychain'}. Paste a new one to replace it.`
+        : `Paste the key and press Save key. It goes to ${rs.presets?.keyStore || 'the OS keychain'} and is never shown again.`
+      : mode === 'env'
+        ? 'Name of an environment variable set before Agent Hub starts.'
+        : 'Local servers usually need no key.';
+}
+
+async function loadKeys() {
+  try {
+    rs.keys = (await api('/api/runner/keys')).keys || [];
+  } catch {
+    rs.keys = [];
+  }
+}
+
+function byoKeyFields() {
+  const mode = $('acKeyMode').value;
+  if (mode === 'keychain') return { apiKeyRef: `keychain:${$('acKeyName').value.trim()}`, apiKeyEnv: '' };
+  if (mode === 'env') return { apiKeyEnv: $('acKeyEnv').value.trim(), apiKeyRef: '' };
+  return { apiKeyEnv: '', apiKeyRef: '' };
+}
+
+function bindByo() {
+  for (const id of ['acBaseUrl', 'acModel', 'acKeyName', 'acKeyValue', 'acKeyEnv']) {
+    $(id).addEventListener('input', resetProviderTest);
+  }
+  $('agentsDialog').addEventListener('close', () => {
+    $('acKeyValue').value = '';
+    resetProviderTest();
+  });
+  $('acPresetTiles').addEventListener('click', (e) => {
+    const t = e.target.closest('[data-preset]');
+    if (!t || t.dataset.preset === rs.preset) return;
+    $('acModel').value = '';
+    applyPreset(t.dataset.preset, {});
+  });
+  $('acBaseAlt').addEventListener('change', () => {
+    resetProviderTest();
+    const v = $('acBaseAlt').value;
+    $('acBaseUrlWrap').classList.toggle('hidden', v !== '__custom');
+    if (v !== '__custom') $('acBaseUrl').value = v;
+    else $('acBaseUrl').focus();
+  });
+  $('acKeyMode').addEventListener('change', () => {
+    resetProviderTest();
+    $('acKeyValue').value = '';
+    syncKeyMode();
+  });
+  $('acKeyName').addEventListener('input', syncKeyMode);
+  $('acAgyAccount').addEventListener('change', () => renderTermsBox($('acProvider').value));
+  $('acSaveKey').addEventListener('click', async () => {
+    resetProviderTest();
+    const preset = rs.preset;
+    const name = $('acKeyName').value.trim();
+    const value = $('acKeyValue').value;
+    if (!name || !value) {
+      $('acKeyHint').textContent = 'Give the key a name and paste the key.';
+      return;
+    }
+    try {
+      await api(`/api/runner/keys/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify({ value, provider: rs.preset || 'custom' }) });
+      if (rs.preset === preset && $('acKeyName').value.trim() === name && $('acKeyValue').value === value) {
+        $('acKeyValue').value = '';
+        resetProviderTest();
+      }
+      await loadKeys();
+      syncKeyMode();
+      showToast(`Key "${name}" saved to ${rs.presets?.keyStore || 'the keychain'}`, 'success');
+    } catch (err) {
+      $('acKeyHint').textContent = err.message;
+    }
+  });
+  const probe = async (kind) => {
+    const version = ++probeVersion;
+    const out = $('acTestResult');
+    out.className = 'test-result';
+    if ($('acKeyMode').value === 'keychain' && $('acKeyValue').value) {
+      out.textContent = 'Save the new key before testing this connection.';
+      return;
+    }
+    out.textContent = kind === 'test' ? 'Testing…' : 'Asking for models…';
+    try {
+      const body = { baseUrl: $('acBaseUrl').value.trim(), model: $('acModel').value.trim(), ...byoKeyFields() };
+      if (!body.apiKeyRef) delete body.apiKeyRef;
+      if (!body.apiKeyEnv) delete body.apiKeyEnv;
+      const r = await api(`/api/runner/providers/${kind === 'test' ? 'test' : 'models'}`, { method: 'POST', body: JSON.stringify(body) });
+      if (version !== probeVersion) return;
+      if (kind === 'models') {
+        if (r.models?.length) {
+          $('acModelList').innerHTML = r.models.map((m) => `<option value="${escHtml(m)}"></option>`).join('');
+          out.className = 'test-result ok';
+          out.textContent = `${r.models.length} models found: pick one in Model.`;
+        } else {
+          out.className = 'test-result bad';
+          out.textContent = `No model list: ${r.error || 'empty'}. Type the model id.`;
+        }
+        return;
+      }
+      if (r.ok) {
+        out.className = 'test-result ok';
+        out.textContent = `Connected: the model replied "${r.reply}" in ${r.ms} ms (chat only).`;
+      } else {
+        out.className = 'test-result bad';
+        out.textContent = `${r.blocked ? 'Not allowed' : 'Failed'}: ${r.error}`;
+      }
+    } catch (err) {
+      if (version !== probeVersion) return;
+      out.className = 'test-result bad';
+      out.textContent = err.message;
+    }
+  };
+  $('acTestConn').addEventListener('click', () => probe('test'));
+  $('acDetectModels').addEventListener('click', () => probe('models'));
+}
+
+function provider(id) {
+  return rs.info?.providers.find((p) => p.id === id) || null;
+}
+
+async function openAgentsDialog(agentId = null, quickProvider = null) {
+  if (!rs.enabled) return;
+  $('newAgentBtn').disabled = true;
+  $('agentConfigForm').inert = true;
+  $('agentsDialog').showModal();
+  try {
+    if (!rs.info) {
+      $('providerStrip').innerHTML = '<span class="mono-meta">Detecting installed AI tools…</span>';
+      await loadProviders();
+    }
+    await loadKeys();
+    renderProviderStrip();
+    renderManagedList();
+    if (quickProvider) {
+      fillForm(null, quickProvider);
+    } else {
+      const existing = agentId ? rs.agents.find((a) => a.config.id === agentId) : rs.agents[0];
+      fillForm(existing ? existing.config : null);
+    }
+    $('newAgentBtn').disabled = false;
+    $('agentConfigForm').inert = false;
+  } catch (err) {
+    $('providerStrip').innerHTML = `<span class="form-error">${escHtml(err.message)}</span>`;
+  }
+}
+
+function renderProviderStrip() {
+  const chips = rs.info.providers
+    .map((p) => {
+      const d = p.detected || {};
+      const state = !p.command ? 'byo' : d.found ? 'found' : 'missing';
+      const ver = d.version ? ` ${d.version.replace(/\(.*\)/, '').trim()}` : '';
+      const label = state === 'byo'
+        ? (p.id === 'acp' ? 'Any ACP v1 CLI command' : 'DeepSeek, Qwen, Kimi, GLM, OpenRouter, Gemini, local…')
+        : state === 'found' ? `found${ver}` : 'not installed';
+      return `<button type="button" class="provider-chip provider-${state}" data-quick-provider="${escHtml(p.id)}" ${state === 'missing' ? 'disabled' : ''} title="${escHtml(p.notes)}">
+        <span class="provider-name">${escHtml(p.label)}</span>
+        <span class="mono-meta">${escHtml(label)}${p.status === 'experimental' ? ' · experimental' : ''}</span>
+        ${state !== 'missing' ? `<span class="provider-add">${iconSvg('plus')} Add</span>` : ''}
+      </button>`;
+    })
+    .join('');
+  $('providerStrip').innerHTML = `${chips}<button type="button" class="ghost-icon-btn" data-refresh-providers="1" title="Detect again" aria-label="Detect installed tools again">${iconSvg('refresh')}</button>`;
+}
+
+function renderManagedList() {
+  const list = $('managedAgentList');
+  if (!rs.agents.length) {
+    list.innerHTML = `<div class="empty-state compact"><p>No agents yet. Pick a detected tool above to add one in one click.</p></div>`;
+    return;
+  }
+  list.innerHTML = rs.agents
+    .map(({ config: c, state: s }) => {
+      const active = c.id === rs.editingId;
+      return `<button type="button" class="managed-row ${agentHueClass(c.id)} ${active ? 'active' : ''}" data-edit-agent="${escHtml(c.id)}">
+        ${avatar({ id: c.id }, c, s.status === 'running' ? 'working' : s.status, rs.ctx.state.publicConfig.defaultHuman)}
+        <span class="managed-row-main">
+          <span class="managed-row-title">@${escHtml(c.id)} <span class="mono-meta">role @${escHtml(c.role)} · ${escHtml(provider(c.provider)?.label || c.provider)}</span></span>
+          <span class="agent-origins">${agentBadges({ id: c.id }, c, rs.ctx.state.publicConfig.defaultHuman)}</span>
+          <span class="mono-meta">${escHtml(c.model || 'default')}${c.effort ? ` · ${escHtml(c.effort)}` : ''} · ${escHtml(MODE_LABELS[c.approvalMode] || c.approvalMode)}${yoloLeft(c)}${s.queue ? ` · ${s.queue} queued` : ''}</span>
+        </span>
+        ${s.terms?.block ? '<span class="terms-flag" title="Blocked by the provider\'s terms; open to see why">blocked</span>' : ''}
+        <span class="tag-pill">${escHtml(s.status === 'awaiting_approval' ? 'approval' : s.status)}</span>
+      </button>`;
+    })
+    .join('');
+}
+
+function yoloLeft(c) {
+  if (c.approvalMode !== 'yolo' || !c.yoloExpiresAt) return '';
+  const mins = Math.max(0, Math.round((Date.parse(c.yoloExpiresAt) - Date.now()) / 60000));
+  return ` (${mins} min left)`;
+}
+
+let handleTimer = 0;
+async function checkHandleField() {
+  const hint = $('acIdHint');
+  const handle = $('acId').value.trim().toLowerCase().replace(/^@/, '');
+  if (rs.editingId || !handle) {
+    hint.textContent = '';
+    hint.className = 'field-hint mono-meta';
+    return null;
+  }
+  try {
+    const r = await api(`/api/runner/handles/${encodeURIComponent(handle)}?base=${encodeURIComponent($('acRole').value.trim() || handle)}`);
+    hint.textContent = r.free ? `@${r.handle} is free` : `${r.detail}. Try @${r.suggestion}`;
+    hint.className = `field-hint mono-meta ${r.free ? 'hint-ok' : 'hint-bad'}`;
+    // A retired name can be reused explicitly, always with a fresh identity.
+    $('acReclaimWrap').classList.toggle('hidden', r.kind !== 'retired');
+    if (r.kind !== 'retired') $('acReclaim').checked = false;
+    return r;
+  } catch {
+    return null;
+  }
+}
+
+function setOptions(select, values, current) {
+  select.disabled = values.length <= 1;
+  select.replaceChildren(...values.map((value) => {
+    const label = OPTION_LABELS[value] ?? value.charAt(0).toUpperCase() + value.slice(1);
+    return new Option(select.disabled ? `${label} (fixed)` : label, value);
+  }));
+  select.value = values.includes(current) ? current : values[0];
+}
+
+function applyProviderToForm(pid, cfg = {}) {
+  const p = provider(pid);
+  if (!p) return;
+  resetProviderTest();
+  $('acKeyValue').value = '';
+  $('acKeyName').value = '';
+  $('acKeyMode').value = 'none';
+  $('acKeyEnv').value = cfg.apiKeyEnv || '';
+  $('acBaseUrl').value = cfg.baseUrl || '';
+  setOptions($('acEffort'), p.efforts, cfg.effort ?? '');
+  setOptions($('acSpeed'), p.speeds, cfg.speed ?? 'standard');
+  setOptions($('acContext'), p.contexts, cfg.context ?? 'default');
+  $('acModelList').innerHTML = (p.models || []).filter(Boolean).map((m) => `<option value="${escHtml(m)}"></option>`).join('');
+  const mode = p.approvalModes.includes(cfg.approvalMode) ? cfg.approvalMode : p.approvalModes[0];
+  $('acApprovalModes').innerHTML = p.approvalModes
+    .map(
+      (m) => `<label class="mode-option ${m === 'yolo' ? 'mode-danger' : ''}">
+        <input type="radio" name="acMode" value="${escHtml(m)}" ${m === mode ? 'checked' : ''} />
+        <span class="mode-title">${escHtml(MODE_LABELS[m] || m)}</span>
+        <span class="mode-desc">${escHtml(rs.info.approvalModes[m] || '')}</span>
+      </label>`,
+    )
+    .join('');
+  const isClaude = pid === 'claude';
+  const isByo = pid === 'openai-compat';
+  const isOmp = pid === 'omp';
+  const isAcp = pid === 'acp';
+  $('acAutocompactWrap').classList.toggle('hidden', !isClaude);
+  $('acAutoPlanWrap').classList.toggle('hidden', !p.approvalModes.includes('plan') || !isClaude);
+  const mcpCapable = isClaude || pid === 'codex' || pid === 'antigravity' || isOmp || isAcp;
+  $('acHubToolsWrap').classList.toggle('hidden', !mcpCapable);
+  $('acUserMcpWrap').classList.toggle('hidden', !(isClaude || pid === 'codex' || pid === 'antigravity'));
+  $('acWorktreeWrap').classList.toggle('hidden', isByo);
+  $('acReadOnlyDirsWrap').classList.toggle('hidden', isByo);
+  $('acCommandWrap').classList.toggle('hidden', !isAcp);
+  $('acCommand').required = isAcp;
+  const transportOpts = pid === 'codex'
+    ? [['', 'App-server (interactive approvals)'], ['exec', 'Legacy exec (per-turn)']]
+    : pid === 'antigravity'
+      ? [['', 'Auto (ACP for Ask, per-turn otherwise)'], ['acp', 'ACP (interactive approvals)'], ['per-turn', 'Per-turn stream-json']]
+      : [];
+  $('acTransportWrap').classList.toggle('hidden', !transportOpts.length);
+  if (transportOpts.length) {
+    $('acTransport').replaceChildren(...transportOpts.map(([v, l]) => new Option(l, v)));
+    $('acTransport').value = transportOpts.some(([v]) => v === (cfg.transport || '')) ? (cfg.transport || '') : '';
+  }
+  const showEndpoint = isByo || isClaude || isOmp || isAcp;
+  $('acBaseUrlWrap').classList.toggle('hidden', !showEndpoint);
+  $('acKeyEnvWrap').classList.toggle('hidden', !showEndpoint);
+  $('acBaseUrl').placeholder = isByo ? 'https://openrouter.ai/api/v1' : isOmp ? 'Optional: local Ollama/LM Studio URL' : 'Optional: custom gateway URL';
+  $('acKeyEnv').placeholder = isByo ? 'OPENROUTER_API_KEY' : isOmp ? 'Required unless local base URL (e.g. OPENAI_API_KEY)' : 'Optional: env var holding the key';
+  // BYO models: endpoint and key move into the Model provider panel; others keep them under Advanced.
+  $('acByoBox').classList.toggle('hidden', !isByo);
+  const home = isByo ? $('acByoFields') : $('acAdvancedGrid');
+  home.append($('acBaseUrlWrap'), $('acKeyEnvWrap'));
+  if (isByo) applyPreset(cfg.preset ?? rs.preset ?? 'deepseek', cfg);
+  $('acAgyAccountWrap').classList.toggle('hidden', pid !== 'antigravity');
+  if (pid === 'antigravity') $('acAgyAccount').value = cfg.agyAccount || '';
+  renderTermsBox(pid, cfg);
+  updateYoloVisibility(cfg.approvalMode);
+}
+
+function updateYoloVisibility(prevMode) {
+  const selected = document.querySelector('input[name="acMode"]:checked')?.value;
+  const needConfirm = selected === 'yolo' && prevMode !== 'yolo';
+  $('acYoloWrap').classList.toggle('hidden', !needConfirm);
+  if (!needConfirm) $('acYoloConfirm').checked = false;
+}
+
+function fillForm(cfg, quickProvider = null) {
+  rs.editingId = cfg?.id || null;
+  const pid = cfg?.provider || quickProvider || 'claude';
+  const p = provider(pid);
+  const role = cfg?.role || p?.defaultRole || pid;
+  $('acRole').value = role;
+  $('acId').value = cfg?.id || `${role}-1`;
+  $('acId').disabled = Boolean(cfg);
+  if (!cfg) {
+    // Ask the server for a handle nobody holds (managed or connected), e.g. claude-1, claude-2…
+    checkHandleField().then((r) => {
+      if (r && !r.free && r.kind !== 'retired' && r.suggestion) {
+        $('acId').value = r.suggestion;
+        checkHandleField();
+      }
+    });
+  } else {
+    $('acIdHint').textContent = `instance ${cfg.uid || ''}`;
+    $('acIdHint').className = 'field-hint mono-meta';
+  }
+  $('acName').value = cfg?.display_name && cfg.display_name !== cfg.id ? cfg.display_name : '';
+  $('acProvider').innerHTML = rs.info.providers.map((p) => `<option value="${escHtml(p.id)}">${escHtml(p.label)}</option>`).join('');
+  $('acProvider').value = pid;
+  $('acProvider').disabled = Boolean(cfg);
+  $('acModel').value = cfg?.model || '';
+  if ($('acFallbackModels')) $('acFallbackModels').value = (cfg?.fallbackModels || []).join(', ');
+  $('acAutocompact').value = cfg?.autocompact || '';
+  $('acCommand').value = Array.isArray(cfg?.command) ? cfg.command.join(' ') : '';
+  $('acDailyBudget').value = cfg?.dailyBudgetUsd ?? '';
+  $('acCwd').value = cfg?.cwd || '';
+  refreshRecentFolders();
+  $('acChannels').value = (cfg?.channels || []).join(', ');
+  $('acNoChannels').checked = Boolean(cfg?.noChannels);
+  $('acNoChannelsWrap').classList.toggle('hidden', !cfg?.noChannels);
+  $('acChannels').placeholder = cfg?.noChannels ? 'No channels: listens nowhere' : 'All channels';
+  $('acTrigger').value = cfg?.trigger || 'mention';
+  $('acBaseUrl').value = cfg?.baseUrl || '';
+  $('acKeyEnv').value = cfg?.apiKeyEnv || '';
+  $('acSystem').value = cfg?.systemPrompt || '';
+  $('acHubTools').checked = cfg ? cfg.hubTools !== false : true;
+  $('acUserMcp').checked = Boolean(cfg?.inheritUserMcp);
+  $('acWorktree').checked = Boolean(cfg?.worktree);
+  $('acReadOnlyDirs').value = (cfg?.readOnlyDirs || []).join('\n');
+  $('acEnabled').checked = cfg ? cfg.enabled !== false : true;
+  $('acAutoPlan').checked = Boolean(cfg?.autoAcceptPlan);
+  applyProviderToForm(pid, cfg || {});
+  $('acAdvanced').open = Boolean(
+    pid === 'omp' ||
+      (cfg &&
+        (cfg.channels?.length ||
+          cfg.trigger !== 'mention' ||
+          cfg.baseUrl ||
+          cfg.apiKeyEnv ||
+          cfg.autocompact ||
+          cfg.dailyBudgetUsd ||
+          cfg.transport ||
+          cfg.worktree ||
+          cfg.readOnlyDirs?.length ||
+          cfg.inheritUserMcp ||
+          cfg.noChannels ||
+          cfg.hubTools === false ||
+          (cfg.role && cfg.role !== provider(cfg.provider)?.defaultRole))),
+  );
+  $('acSaveBtn').textContent = cfg ? 'Save changes' : 'Create agent';
+  $('acDeleteBtn').classList.toggle('hidden', !cfg);
+  $('acResetBtn').classList.toggle('hidden', !cfg);
+  $('acMemorySection').classList.toggle('hidden', !cfg);
+  $('acError').textContent = '';
+  renderManagedList();
+  if (cfg) loadMemory(cfg.id);
+}
+
+function readForm() {
+  const pid = $('acProvider').value;
+  const body = {
+    id: $('acId').value.trim().toLowerCase().replace(/^@/, ''),
+    role: $('acRole').value.trim().toLowerCase().replace(/^@/, ''),
+    display_name: $('acName').value.trim(),
+    provider: pid,
+    model: $('acModel').value.trim(),
+    effort: $('acEffort').value,
+    speed: $('acSpeed').value,
+    context: $('acContext').value,
+    approvalMode: document.querySelector('input[name="acMode"]:checked')?.value,
+    autoAcceptPlan: $('acAutoPlan').checked,
+    cwd: $('acCwd').value.trim(),
+    channels: $('acChannels').value.split(',').map((s) => s.trim().replace(/^#/, '')).filter(Boolean),
+    noChannels: !$('acNoChannelsWrap').classList.contains('hidden') && $('acNoChannels').checked,
+    trigger: $('acTrigger').value,
+    systemPrompt: $('acSystem').value,
+    hubTools: $('acHubTools').checked,
+    inheritUserMcp: $('acUserMcp').checked,
+    worktree: pid !== 'openai-compat' && $('acWorktree').checked,
+    readOnlyDirs: pid !== 'openai-compat' ? $('acReadOnlyDirs').value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [],
+    enabled: $('acEnabled').checked,
+    baseUrl: $('acBaseUrl').value.trim(),
+    apiKeyEnv: $('acKeyEnv').value.trim(),
+  };
+  if (pid === 'openai-compat') {
+    Object.assign(body, byoKeyFields(), {
+      preset: rs.preset || '',
+      fallbackModels: ($('acFallbackModels')?.value || '').split(',').map((s) => s.trim()).filter(Boolean),
+    });
+  }
+  else if (rs.agents.some(a => a.config.id === rs.editingId && a.config.provider !== pid)) body.apiKeyRef = '';
+  if (pid === 'antigravity') body.agyAccount = $('acAgyAccount').value;
+  if (pid === 'claude') body.autocompact = $('acAutocompact').value ? Number($('acAutocompact').value) : null;
+  if (pid === 'acp') {
+    const parts = $('acCommand').value.trim().split(/\s+/).filter(Boolean);
+    if (parts.length) body.command = parts;
+  }
+  if (!$('acTransportWrap').classList.contains('hidden')) body.transport = $('acTransport').value;
+  body.dailyBudgetUsd = $('acDailyBudget').value ? Number($('acDailyBudget').value) : null;
+  if (!rs.editingId && $('acReclaim').checked) body.reclaim = true;
+  if ($('acYoloConfirm').checked) {
+    body.confirmYolo = true;
+    body.yoloMinutes = Number($('acYoloMinutes').value) || 60;
+  }
+  return body;
+}
+
+async function saveForm(e) {
+  e.preventDefault();
+  $('acError').textContent = '';
+  const body = readForm();
+  const editing = rs.editingId;
+  if (body.approvalMode === 'yolo' && !$('acYoloWrap').classList.contains('hidden') && !body.confirmYolo) {
+    $('acError').textContent = 'Tick the yolo confirmation to save this mode.';
+    return;
+  }
+  try {
+    const res = editing
+      ? await api(`/api/runner/agents/${encodeURIComponent(editing)}`, { method: 'PATCH', body: JSON.stringify(body) })
+      : await api('/api/runner/agents', { method: 'POST', body: JSON.stringify(body) });
+    const saved = res.agent;
+    const idx = rs.agents.findIndex((a) => a.config.id === saved.config.id);
+    if (idx >= 0) rs.agents[idx] = saved;
+    else rs.agents.push(saved);
+    showToast(editing ? `Saved @${saved.config.id}` : `@${saved.config.id} is ready. Mention it in any channel.`, 'success');
+    if (res.agent.warning) showToast(res.agent.warning, 'info', 6000);
+    fillForm(saved.config);
+    rememberWorkingFolder(saved.config.cwd);
+    rs.ctx.afterAgentsChanged();
+  } catch (err) {
+    $('acError').textContent = err.message;
+    if (err.data?.suggestion && !editing) {
+      $('acId').value = err.data.suggestion;
+      checkHandleField();
+    }
+  }
+}
+
+async function loadMemory(id) {
+  try {
+    const { memory } = await api(`/api/runner/agents/${encodeURIComponent(id)}/memory`);
+    $('acMemoryList').innerHTML = memory.length
+      ? memory
+          .map(
+            (m) => `<li class="memory-item">
+              <span class="memory-text">${m.scope === 'shared' ? '<span class="tag-pill">shared</span> ' : ''}${escHtml(m.content)}</span>
+              <span class="mono-meta">${escHtml(formatRelativeTime(m.created_at))}${m.source ? ` · ${escHtml(m.source)}` : ''}</span>
+              <button type="button" class="ghost-icon-btn" data-del-memory="${m.id}" aria-label="Delete note">${iconSvg('trash')}</button>
+            </li>`,
+          )
+          .join('')
+      : '<li class="mono-meta">No notes yet. Agents with hub tools can also save their own.</li>';
+  } catch (err) {
+    $('acMemoryList').innerHTML = `<li class="form-error">${escHtml(err.message)}</li>`;
+  }
+}
+
+function bindDialog() {
+  bindRecentFolders();
+  bindByo();
+  $('closeAgentsBtn').addEventListener('click', () => $('agentsDialog').close());
+  $('agentConfigForm').addEventListener('submit', saveForm);
+  $('acProvider').addEventListener('change', () => {
+    $('acModel').value = ''; // a model id belongs to one tool
+    applyProviderToForm($('acProvider').value, {});
+  });
+  const debouncedCheck = () => {
+    clearTimeout(handleTimer);
+    handleTimer = setTimeout(checkHandleField, 250);
+  };
+  $('acId').addEventListener('input', debouncedCheck);
+  $('acRole').addEventListener('input', debouncedCheck);
+  $('acApprovalModes').addEventListener('change', () => {
+    const cfg = rs.agents.find((a) => a.config.id === rs.editingId)?.config;
+    updateYoloVisibility(cfg?.approvalMode);
+  });
+  $('newAgentBtn').addEventListener('click', () => fillForm(null));
+  $('managedAgentList').addEventListener('click', (e) => {
+    const row = e.target.closest('[data-edit-agent]');
+    if (!row) return;
+    const found = rs.agents.find((a) => a.config.id === row.dataset.editAgent);
+    if (found) fillForm(found.config);
+  });
+  $('providerStrip').addEventListener('click', async (e) => {
+    if (e.target.closest('[data-refresh-providers]')) {
+      $('providerStrip').innerHTML = '<span class="mono-meta">Detecting…</span>';
+      await loadProviders(true);
+      renderProviderStrip();
+      return;
+    }
+    const chip = e.target.closest('[data-quick-provider]');
+    if (chip) {
+      fillForm(null, chip.dataset.quickProvider);
+      $('acModel').focus();
+    }
+  });
+  $('acDeleteBtn').addEventListener('click', async () => {
+    const id = rs.editingId;
+    if (!id || !window.confirm(`Delete managed agent @${id}? Its messages stay in the room.`)) return;
+    try {
+      await api(`/api/runner/agents/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      rs.agents = rs.agents.filter((a) => a.config.id !== id);
+      fillForm(rs.agents[0]?.config || null);
+      rs.ctx.afterAgentsChanged();
+    } catch (err) {
+      $('acError').textContent = err.message;
+    }
+  });
+  $('acResetBtn').addEventListener('click', async () => {
+    const id = rs.editingId;
+    if (!id) return;
+    try {
+      await api(`/api/runner/agents/${encodeURIComponent(id)}/reset`, { method: 'POST' });
+      showToast(`@${id} will start a fresh conversation next time`, 'success');
+    } catch (err) {
+      $('acError').textContent = err.message;
+    }
+  });
+  $('acMemoryAddBtn').addEventListener('click', async () => {
+    const id = rs.editingId;
+    const content = $('acMemoryInput').value.trim();
+    if (!id || !content) return;
+    try {
+      await api(`/api/runner/agents/${encodeURIComponent(id)}/memory`, { method: 'POST', body: JSON.stringify({ content, scope: $('acMemoryScope').value }) });
+      $('acMemoryInput').value = '';
+      loadMemory(id);
+    } catch (err) {
+      $('acError').textContent = err.message;
+    }
+  });
+  $('acMemoryInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      $('acMemoryAddBtn').click();
+    }
+  });
+  $('acMemoryList').addEventListener('click', async (e) => {
+    const del = e.target.closest('[data-del-memory]');
+    if (!del || !rs.editingId) return;
+    try {
+      await api(`/api/runner/memory/${del.dataset.delMemory}`, { method: 'DELETE' });
+      loadMemory(rs.editingId);
+    } catch (err) {
+      $('acError').textContent = err.message;
+    }
+  });
+}

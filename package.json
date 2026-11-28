@@ -28,6 +28,7 @@
     "src/",
     "scripts/",
     "docs/",
+    "test/fixtures/",
     "LICENSE",
     "README.md",
     "SECURITY.md"
@@ -36,9 +37,14 @@
     "start": "node --no-warnings src/server.mjs",
     "demo": "node --no-warnings scripts/demo.mjs",
     "cli": "node --no-warnings cli.mjs",
-    "test": "node --no-warnings --test test/unit.test.mjs test/cli.test.mjs test/e2e.test.mjs",
-    "test:unit": "node --no-warnings --test test/unit.test.mjs test/cli.test.mjs",
-    "test:e2e": "node --no-warnings --test test/e2e.test.mjs"
+    "test": "node --no-warnings --test test/unit.test.mjs test/cli.test.mjs test/e2e.test.mjs test/runners.test.mjs test/conformance.test.mjs test/ui.test.mjs",
+    "test:unit": "node --no-warnings --test test/unit.test.mjs test/cli.test.mjs test/ui.test.mjs",
+    "test:e2e": "node --no-warnings --test test/e2e.test.mjs",
+    "test:runners": "node --no-warnings --test test/runners.test.mjs",
+    "test:conformance": "node --no-warnings --test test/conformance.test.mjs",
+    "demo:agents": "node --no-warnings scripts/demo-agents.mjs",
+    "test:real-claude": "node --no-warnings scripts/test-real-claude.mjs",
+    "build:app": "node scripts/build-desktop.mjs"
   },
   "keywords": [
     "mcp",

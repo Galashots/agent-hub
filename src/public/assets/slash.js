@@ -1,0 +1,176 @@
+// Pure composer slash-command registry, parser, and autocomplete matcher.
+// Keeps common chef/kitchen actions one keystroke away without opening modals.
+
+export const SLASH_COMMANDS = [
+  { name: 'model', usage: '/model [@agent] <model-id>', desc: 'Switch the active chef’s model (or "default")' },
+  { name: 'effort', usage: '/effort [@agent] <low|medium|high|xhigh|ultra|max>', desc: 'Change reasoning effort' },
+  { name: 'speed', usage: '/speed [@agent] <standard|fast>', desc: 'Toggle standard vs fast speed' },
+  { name: 'context', usage: '/context [@agent] <default|1m>', desc: 'Toggle default vs 1M context window' },
+  { name: 'mode', usage: '/mode [@agent] <ask|auto-edits|auto|plan|read-only>', desc: 'Change approval mode' },
+  { name: 'compare', usage: '/compare @a @b [@c] <prompt>', desc: 'Run the same prompt on 2+ agents side by side' },
+  { name: 'new', usage: '/new [@agent]', desc: 'Start a fresh native session for the chef' },
+  { name: 'stop', usage: '/stop [@agent]', desc: 'Interrupt a running agent' },
+  { name: 'inspect', usage: '/inspect [@agent]', desc: 'Open the Agent Kitchen Inspector drawer' },
+  { name: 'board', usage: '/board', desc: 'Open the Command Board view' },
+  { name: 'claim', usage: '/claim <target>', desc: 'Open Claim Scope pre-filled with target' },
+  { name: 'memory', usage: '/memory <note>', desc: 'Save a room memory note in this channel' },
+  { name: 'help', usage: '/help', desc: 'List available slash commands' },
+];
+
+const VALUE_SUGGESTIONS = {
+  effort: ['low', 'medium', 'high', 'xhigh', 'ultra', 'max', 'minimal', 'default'],
+  speed: ['standard', 'fast'],
+  context: ['default', '1m'],
+  mode: ['ask', 'auto-edits', 'auto', 'plan', 'read-only'],
+};
+
+const VALID_EFFORTS = new Set(['', 'default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ultra', 'max']);
+const VALID_SPEEDS = new Set(['standard', 'fast']);
+const VALID_CONTEXTS = new Set(['default', '1m']);
+const VALID_MODES = new Set(['ask', 'auto-edits', 'auto', 'plan', 'read-only', 'yolo']);
+
+/**
+ * Return autocomplete candidates when the composer input begins with `/`.
+ * Supports completing both command names (`/ef`) and known enum values (`/effort h`).
+ */
+export function matchSlashCommands(rawInput) {
+  const text = String(rawInput || '');
+  if (!text.startsWith('/') || text.includes('\n')) return [];
+  const rest = text.slice(1);
+  if (!/\s/.test(rest)) {
+    const q = rest.toLowerCase();
+    return SLASH_COMMANDS.filter((c) => c.name.startsWith(q)).map((c) => ({
+      insert: `/${c.name} `,
+      title: `/${c.name}`,
+      hint: c.desc,
+      usage: c.usage,
+    }));
+  }
+  const parts = rest.split(/\s+/);
+  const cmd = parts[0].toLowerCase();
+  const options = VALUE_SUGGESTIONS[cmd];
+  if (!options) return [];
+  // Allow `/effort @claude-1 hi` or `/effort hi`
+  const hasAgent = parts.length >= 2 && parts[1].startsWith('@');
+  const valIdx = hasAgent ? 2 : 1;
+  if (parts.length > valIdx + 1) return [];
+  const prefix = (parts[valIdx] || '').toLowerCase();
+  const lead = hasAgent ? `/${cmd} ${parts[1]} ` : `/${cmd} `;
+  return options
+    .filter((v) => v.startsWith(prefix))
+    .map((v) => ({
+      insert: `${lead}${v}`,
+      title: `${lead}${v}`,
+      hint: `Set ${cmd} to ${v}`,
+      usage: `${lead}${v}`,
+    }));
+}
+
+/**
+ * Parse a composer input line into a structured slash-command intent, or null if normal chat text.
+ * Never silently grants `yolo`: returns `{ requiresConfirmation: true }` so the UI opens confirmation.
+ */
+export function parseSlashCommand(rawInput, { defaultAgentId = null, managedIds = [] } = {}) {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed.startsWith('/')) return null;
+  // Ignore URL paths or multi-line messages that happen to start with a path like `/api/...`
+  if (trimmed.includes('\n') || /^\/[a-z0-9_-]+\//i.test(trimmed)) return null;
+
+  const match = /^\/([a-z]+)(?:\s+(.*))?$/i.exec(trimmed);
+  if (!match) return null;
+  const command = match[1].toLowerCase();
+  const known = SLASH_COMMANDS.some((c) => c.name === command);
+  if (!known) return null;
+
+  const rawArgs = (match[2] || '').trim();
+  const tokens = rawArgs ? rawArgs.split(/\s+/) : [];
+
+  if (command === 'board' || command === 'help') {
+    return { command, agentId: null, value: '', args: rawArgs };
+  }
+  if (command === 'claim' || command === 'memory') {
+    if (!rawArgs) return { command, error: `Usage: /${command} <text>` };
+    return { command, agentId: null, value: rawArgs, args: rawArgs };
+  }
+  if (command === 'compare') {
+    const agents = [];
+    let i = 0;
+    while (i < tokens.length && tokens[i].startsWith('@')) {
+      const h = tokens[i].slice(1).toLowerCase().replace(/[^a-z0-9_-]/g, '');
+      if (h && !agents.includes(h)) agents.push(h);
+      i++;
+    }
+    const prompt = tokens.slice(i).join(' ').trim();
+    if (agents.length < 2 || !prompt) {
+      return { command, error: 'Usage: /compare @agent1 @agent2 [@agent3] <prompt>' };
+    }
+    if (agents.length > 6) {
+      return { command, error: 'Compare supports up to 6 agents at once.' };
+    }
+    return { command, agentId: null, agents, value: prompt, args: rawArgs };
+  }
+
+  // Remaining commands optionally accept `@agent` as first token.
+  let agentId = defaultAgentId || managedIds[0] || null;
+  let restTokens = tokens;
+  if (tokens[0] && tokens[0].startsWith('@')) {
+    agentId = tokens[0].slice(1).toLowerCase();
+    restTokens = tokens.slice(1);
+  }
+
+  if (command === 'inspect') {
+    return { command, agentId, value: '', args: restTokens.join(' ') };
+  }
+  if (command === 'new' || command === 'stop') {
+    if (!agentId) return { command, error: 'No managed agent selected. Pass @handle or add an agent first.' };
+    return { command, agentId, value: '', args: restTokens.join(' ') };
+  }
+
+  const valueRaw = restTokens.join(' ').trim();
+  if (!agentId) return { command, error: 'No managed agent selected. Pass @handle or add an agent first.' };
+  if (!valueRaw) return { command, error: `Usage: /${command} [@agent] <value>` };
+
+  if (command === 'model') {
+    const normalized = valueRaw.toLowerCase() === 'default' ? '' : valueRaw;
+    return { command, agentId, value: normalized, patch: { model: normalized } };
+  }
+  if (command === 'effort') {
+    const v = valueRaw.toLowerCase();
+    if (!VALID_EFFORTS.has(v)) {
+      return { command, error: `Unknown effort "${valueRaw}". Try: low, medium, high, xhigh, max, default.` };
+    }
+    const normalized = v === 'default' ? '' : v;
+    return { command, agentId, value: normalized, patch: { effort: normalized } };
+  }
+  if (command === 'speed') {
+    const v = valueRaw.toLowerCase();
+    if (!VALID_SPEEDS.has(v)) {
+      return { command, error: `Unknown speed "${valueRaw}". Use standard or fast.` };
+    }
+    return { command, agentId, value: v, patch: { speed: v } };
+  }
+  if (command === 'context') {
+    const v = valueRaw.toLowerCase();
+    if (!VALID_CONTEXTS.has(v)) {
+      return { command, error: `Unknown context "${valueRaw}". Use default or 1m.` };
+    }
+    return { command, agentId, value: v, patch: { context: v } };
+  }
+  if (command === 'mode') {
+    const v = valueRaw.toLowerCase();
+    if (!VALID_MODES.has(v)) {
+      return { command, error: `Unknown mode "${valueRaw}". Try: ask, auto-edits, auto, plan, read-only.` };
+    }
+    if (v === 'yolo') {
+      return {
+        command,
+        agentId,
+        value: 'yolo',
+        requiresConfirmation: true,
+        error: null,
+      };
+    }
+    return { command, agentId, value: v, patch: { approvalMode: v } };
+  }
+  return null;
+}
