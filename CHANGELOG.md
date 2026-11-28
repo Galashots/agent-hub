@@ -4,6 +4,23 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-11-28
+
+### Added
+- **Brand Identity & Public Showcase (`docs/index.html`, `docs/site.css`, `docs/banner.svg`, `docs/screenshots/`)**:
+  - Built a zero-dependency, strict-CSP **Download & Product Showcase page** (`docs/index.html`) in the *Catalog Dispatch* visual world (Obsidian Dark + automatic Drafting Paper Light) featuring the 5-OS download matrix, SHA-256 verification links, product walkthrough, and 10-second local demo quickstart.
+  - Upgraded `docs/banner.svg` and re-shot all `docs/screenshots/` (`desktop-dark.png`, `board.png`, `desktop-light-thread.png`, `connect-apps.png`, `ledger.png`) directly against the live `v1.3.0` workspace.
+- **Automated CSS Custom-Property Integrity Check (`scripts/check-repo.mjs`, `test/ui.test.mjs`)**: CI now verifies zero undefined `var(--*)` tokens across all web, desktop welcome, mobile welcome, and showcase stylesheets alongside strict CSP checks.
+
+### Changed & Fixed
+- **Unified 4-Element Saville Brand Mark & Surface Parity**: Unified exact `#4ba3ff` chromatic blue across `src/public/favicon.svg`, `scripts/build-icons.mjs`, Desktop (`.ico`/`.icns`/`.png`), Mobile, and welcome marks; switched the sidebar logo in `src/public/index.html` to `/favicon.svg`; aligned PWA `manifest.webmanifest`, `<meta name="theme-color">`, and `desktop/welcome/startup.css` to Obsidian Dark `#0d0e11` / Drafting Paper `#f7f6f1`.
+- **Operate-Mode UI Visual Craft & WCAG AA Polish (`src/public/assets/app.css`, `src/public/index.html`)**:
+  - Fixed `.view-nav` from a 3-column grid (which orphaned `Ledger` on row 2) to a balanced **2×2 navigation grid** with right-aligned badges.
+  - Fixed all **8 undefined CSS variables** (`--bg-panel`, `--bg-hover`, `--ok`, `--danger`, `--text`, `--text-dim`, `--radius-xs`, `--text-tertiary`), restoring accessible crimson styling on armed `Sure?` delete actions and stderr job logs.
+  - Raised `.rail-time` timestamp contrast (`3.89:1 → 5.70:1` dark, `3.47:1 → 5.50:1` light) and replaced low-opacity dimming on muted channels (`#14`), offline board tiles, inactive 7-day usage pills, archived notes, and revoked tokens with contrast-safe subdued surfaces.
+  - Moved the sidebar channel `⋯` button to a reserved inline slot with resting visibility on desktop and touch devices so Mute and Channel Settings are always discoverable without overlapping unread badges.
+  - Shortened topbar search placeholder to `"Search… (/)"` (eliminating clipping), tightened `.kitchen-detect-list` to a compact single-row horizontal strip, fixed mobile `<=780px` `.topbar-right` search wrapping and `.msg-actions` overflow, and tightened Thread Drawer headers.
+
 ## [1.2.0] - 2026-11-28
 
 ### Added

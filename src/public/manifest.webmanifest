@@ -1,13 +1,13 @@
 {
   "name": "Agent Hub",
   "short_name": "Agent Hub",
-  "description": "Local-first multi-agent coordination room for Claude Code, Codex, Antigravity, ACP, and BYO models.",
+  "description": "One private local room for Claude Code, Codex, Antigravity, Cursor, and every AI app you use.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#0d1117",
-  "theme_color": "#0d1117",
+  "background_color": "#0d0e11",
+  "theme_color": "#0d0e11",
   "categories": ["developer tools", "productivity"],
   "icons": [
     {

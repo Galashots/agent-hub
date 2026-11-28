@@ -93,13 +93,35 @@ function checkLinksAndAnchors() {
 }
 
 function checkHtmlStrictCsp() {
-  const htmlFiles = ['src/public/index.html', 'mobile/welcome/index.html', 'desktop/welcome/index.html'];
+  const htmlFiles = ['src/public/index.html', 'mobile/welcome/index.html', 'desktop/welcome/index.html', 'docs/index.html'];
   for (const rel of htmlFiles) {
     const full = path.join(ROOT, rel);
     if (!fs.existsSync(full)) continue;
     const html = fs.readFileSync(full, 'utf8');
     if (/\sstyle=/i.test(html)) errors.push(`${rel}: inline style= attribute violates strict CSP`);
     if (/\son[a-z]+=/i.test(html)) errors.push(`${rel}: inline on*= event handler violates strict CSP`);
+  }
+}
+
+function checkCssVariables() {
+  const cssFiles = [
+    'src/public/assets/app.css',
+    'desktop/welcome/startup.css',
+    'mobile/welcome/welcome.css',
+    'docs/site.css',
+  ];
+  for (const rel of cssFiles) {
+    const full = path.join(ROOT, rel);
+    if (!fs.existsSync(full)) continue;
+    const css = fs.readFileSync(full, 'utf8');
+    const defs = new Set([...css.matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((m) => m[1]));
+    for (const m of css.matchAll(/var\((--[a-z0-9-]+)(?:,[^)]+)?\)/gi)) {
+      const name = m[1];
+      if (!defs.has(name)) {
+        const line = css.slice(0, m.index).split('\n').length;
+        errors.push(`${rel}:${line}: undefined CSS custom property ${name}`);
+      }
+    }
   }
 }
 
@@ -127,6 +149,7 @@ function checkVersionParity() {
 
 checkLinksAndAnchors();
 checkHtmlStrictCsp();
+checkCssVariables();
 checkVersionParity();
 
 if (errors.length) {
@@ -134,4 +157,4 @@ if (errors.length) {
   for (const e of errors) console.error(`  - ${e}`);
   process.exit(1);
 }
-console.log('Repository integrity check OK (links, README anchors, strict CSP HTML, 6-file version parity).');
+console.log('Repository integrity check OK (links, README anchors, strict CSP HTML, CSS tokens, 6-file version parity).');

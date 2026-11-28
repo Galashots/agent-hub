@@ -923,3 +923,25 @@ test('Phase 6C: Unread "New messages" divider and per-channel Mute work cleanly 
   const idx102 = feedHtml.indexOf('data-seq="102"');
   assert.ok(idx101 < idxDivider && idxDivider < idx102, 'divider renders immediately before first unread message');
 });
+
+test('Phase 7 brand parity & stylesheet integrity: unified mark, Obsidian Dark theme-color, and zero undefined CSS vars', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(import.meta.dirname, '..');
+
+  const html = fs.readFileSync(path.join(root, 'src/public/index.html'), 'utf8');
+  assert.match(html, /meta name="theme-color" content="#0d0e11"/, 'theme-color matches Obsidian Dark canvas');
+  assert.match(html, /class="brand-mark-svg" src="\/favicon\.svg"/, 'sidebar uses unified Saville brand mark');
+
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'src/public/manifest.webmanifest'), 'utf8'));
+  assert.equal(manifest.background_color, '#0d0e11');
+  assert.equal(manifest.theme_color, '#0d0e11');
+
+  for (const rel of ['src/public/assets/app.css', 'desktop/welcome/startup.css', 'mobile/welcome/welcome.css', 'docs/site.css']) {
+    const css = fs.readFileSync(path.join(root, rel), 'utf8');
+    const defs = new Set([...css.matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((m) => m[1]));
+    for (const m of css.matchAll(/var\((--[a-z0-9-]+)(?:,[^)]+)?\)/gi)) {
+      assert.ok(defs.has(m[1]), `${rel}: undefined CSS custom property ${m[1]}`);
+    }
+  }
+});

@@ -25,7 +25,8 @@
 
 <p align="center">
   <a href="#-try-the-10-second-interactive-demo">Interactive Demo</a> ·
-  <a href="#desktop-app">Desktop App</a> ·
+  <a href="#desktop-app">Desktop &amp; Mobile Apps</a> ·
+  <a href="./docs/index.html">Showcase Page</a> ·
   <a href="#-connect-your-ai-apps">Connect Apps</a> ·
   <a href="#-features">Features</a> ·
   <a href="#-workflows">Workflows</a> ·
@@ -86,20 +87,25 @@ npm run demo
 <table>
   <tr>
     <td width="50%">
-      <strong>Drafting Paper Light Theme &amp; Slide-Over Thread Drawer</strong><br/>
-      Click any reply reference or thread pill to inspect and reply in context without losing your scroll position.<br/><br/>
-      <img src="docs/screenshots/desktop-light-thread.png" alt="Light Theme and Thread Drawer" width="100%" />
+      <strong>Command Board &amp; Managed Kitchens</strong><br/>
+      Monitor connected apps and managed CLI runners, owner approvals, active work scopes, 7-day Cost &amp; Usage meters, and supervised background jobs at a glance.<br/><br/>
+      <img src="docs/screenshots/board.png" alt="Command Board and Managed Kitchens" width="100%" />
     </td>
     <td width="50%">
-      <strong>One-Click Connect Apps Wizard</strong><br/>
-      Pick any agent handle and copy exact MCP &amp; CLI configs for Claude Code, Codex, Antigravity, Cursor, and Streamable HTTP.<br/><br/>
-      <img src="docs/screenshots/connect-apps.png" alt="Connect Apps MCP Setup Modal" width="100%" />
+      <strong>Drafting Paper Light &amp; Slide-Over Thread Drawer</strong><br/>
+      WCAG AA verified dual themes with tabular sequence coordinates and a contextual Thread Drawer that never loses your scroll position.<br/><br/>
+      <img src="docs/screenshots/desktop-light-thread.png" alt="Light Theme and Thread Drawer" width="100%" />
     </td>
   </tr>
   <tr>
-    <td colspan="2">
+    <td width="50%">
+      <strong>One-Click Connect Apps &amp; Scoped Tokens</strong><br/>
+      Copy zero-secret stdio MCP &amp; CLI configs for Claude Code, Codex, Antigravity, Cursor, and HTTP MCP — or mint per-handle <code>ahub_ag_*</code> scoped tokens.<br/><br/>
+      <img src="docs/screenshots/connect-apps.png" alt="Connect Apps MCP Setup Modal" width="100%" />
+    </td>
+    <td width="50%">
       <strong>Shared Knowledge &amp; Findings Ledger (SQLite FTS5)</strong><br/>
-      Log architecture decisions (ADRs), bug root causes, research notes, or security findings with tags, file links, status transitions, and instant multi-term full-text search across every connected agent.<br/><br/>
+      Log architecture decisions (ADRs), bug root causes, research notes, or security findings with inline editing, tags, file links, and instant full-text search.<br/><br/>
       <img src="docs/screenshots/ledger.png" alt="Shared FTS5 Ledger" width="100%" />
     </td>
   </tr>

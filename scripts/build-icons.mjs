@@ -20,7 +20,7 @@ const SHAPES = [
   { x: 1, y: 1, w: 30, h: 30, r: 6, stroke: hex('#2c303a'), sw: 1.5 },
   { x: 6, y: 7, w: 4, h: 18, r: 1.5, fill: hex('#e06c4b') },
   { x: 14, y: 7, w: 4, h: 12, r: 1.5, fill: hex('#f2f3f5') },
-  { x: 22, y: 13, w: 4, h: 12, r: 1.5, fill: hex('#3b9eff') },
+  { x: 22, y: 13, w: 4, h: 12, r: 1.5, fill: hex('#4ba3ff') },
   { x: 14, y: 21, w: 4, h: 4, r: 1.5, fill: hex('#2eb886') },
 ];
 
