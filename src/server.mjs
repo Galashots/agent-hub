@@ -88,15 +88,18 @@ function decodeScreenshot(base64) {
 }
 
 function parseCookies(header) {
-  const out = {};
+  const out = Object.create(null);
   if (!header) return out;
   for (const part of header.split(';')) {
     const idx = part.indexOf('=');
     if (idx > 0) {
+      const key = part.slice(0, idx).trim();
+      if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      const rawVal = part.slice(idx + 1).trim();
       try {
-        out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+        out[key] = decodeURIComponent(rawVal);
       } catch {
-        out[part.slice(0, idx).trim()] = part.slice(idx + 1).trim();
+        out[key] = rawVal;
       }
     }
   }
@@ -513,12 +516,26 @@ export function createHubServer(options = {}) {
     if (!fullPath.startsWith(`${publicRoot}${path.sep}`)) {
       return sendJson(res, 403, { error: 'Forbidden path' });
     }
-    if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+    let content;
+    let fd;
+    try {
+      fd = fs.openSync(fullPath, 'r');
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) return sendJson(res, 404, { error: 'Asset not found' });
+      content = fs.readFileSync(fd);
+    } catch {
       return sendJson(res, 404, { error: 'Asset not found' });
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          /* ignore */
+        }
+      }
     }
     const ext = path.extname(fullPath).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-    const content = fs.readFileSync(fullPath);
     res.writeHead(200, {
       ...BASE_SECURITY_HEADERS,
       'Content-Type': contentType,

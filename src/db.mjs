@@ -1350,13 +1350,23 @@ export class HubDB {
 
   computeFileSha256(filePath) {
     if (!filePath || typeof filePath !== 'string') return '';
+    let fd;
     try {
       const resolved = path.resolve(filePath.trim());
-      const st = fs.statSync(resolved);
+      fd = fs.openSync(resolved, 'r');
+      const st = fs.fstatSync(fd);
       if (!st.isFile() || st.size > 10 * 1024 * 1024) return '';
-      return crypto.createHash('sha256').update(fs.readFileSync(resolved)).digest('hex');
+      return crypto.createHash('sha256').update(fs.readFileSync(fd)).digest('hex');
     } catch {
       return '';
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          /* ignore */
+        }
+      }
     }
   }
 

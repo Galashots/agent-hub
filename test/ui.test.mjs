@@ -322,7 +322,7 @@ test('Agent Kitchen Inspector renders native harness telemetry for managed and e
   assert.match(managedHtml, /E:\\work\\&lt;repo&gt;/);
   assert.match(managedHtml, /Audit Vault/);
   assert.match(managedHtml, /#42/);
-  assert.doesNotMatch(managedHtml, /<script>/);
+  assert.equal(managedHtml.toLowerCase().includes('<script'), false);
 
   const extHtml = renderKitchenInspector({
     agent: agent('astra', { display_name: 'Astra', client: 'codex', model: 'GPT-6.2', focus: 'Desktop shell', status: 'working' }),
@@ -416,8 +416,8 @@ test('Kitchen Inspector renders per-run diff toggle and escapes diff lines safel
   assert.match(diffHtml, /1 file · \+1 -1/);
   assert.match(diffHtml, /diff-line add/);
   assert.match(diffHtml, /diff-line del/);
-  assert.doesNotMatch(diffHtml, /<script>/);
-  assert.doesNotMatch(diffHtml, /<img /);
+  assert.equal(diffHtml.toLowerCase().includes('<script'), false);
+  assert.equal(diffHtml.toLowerCase().includes('<img '), false);
   assert.doesNotMatch(diffHtml, /style=/);
 
   const insp = renderKitchenInspector({
@@ -500,7 +500,7 @@ test('Phase 3A: Kitchen Inspector renders read-only terminal output (live & pers
   assert.match(termHtml, /Live terminal · 2 chunks \(truncated\)/);
   assert.match(termHtml, /term-stream-stderr/);
   assert.match(termHtml, /&lt;ok&gt;/);
-  assert.doesNotMatch(termHtml, /<script>/);
+  assert.equal(termHtml.toLowerCase().includes('<script'), false);
   assert.doesNotMatch(termHtml, /style=/);
 
   const usage = {
