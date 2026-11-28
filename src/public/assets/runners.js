@@ -1063,6 +1063,7 @@ function fillForm(cfg, quickProvider = null) {
   $('acProvider').value = pid;
   $('acProvider').disabled = Boolean(cfg);
   $('acModel').value = cfg?.model || '';
+  if ($('acFallbackModels')) $('acFallbackModels').value = (cfg?.fallbackModels || []).join(', ');
   $('acAutocompact').value = cfg?.autocompact || '';
   $('acCommand').value = Array.isArray(cfg?.command) ? cfg.command.join(' ') : '';
   $('acDailyBudget').value = cfg?.dailyBudgetUsd ?? '';
@@ -1135,7 +1136,12 @@ function readForm() {
     baseUrl: $('acBaseUrl').value.trim(),
     apiKeyEnv: $('acKeyEnv').value.trim(),
   };
-  if (pid === 'openai-compat') Object.assign(body, byoKeyFields(), { preset: rs.preset || '' });
+  if (pid === 'openai-compat') {
+    Object.assign(body, byoKeyFields(), {
+      preset: rs.preset || '',
+      fallbackModels: ($('acFallbackModels')?.value || '').split(',').map((s) => s.trim()).filter(Boolean),
+    });
+  }
   else if (rs.agents.some(a => a.config.id === rs.editingId && a.config.provider !== pid)) body.apiKeyRef = '';
   if (pid === 'antigravity') body.agyAccount = $('acAgyAccount').value;
   if (pid === 'claude') body.autocompact = $('acAutocompact').value ? Number($('acAutocompact').value) : null;

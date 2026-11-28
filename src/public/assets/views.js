@@ -430,6 +430,7 @@ export function renderCompareGrid(root, replies = [], state = {}) {
 
 function renderRunMeta(meta) {
   const parts = [meta.provider, meta.model || 'default model'];
+  if (meta.fallback_from) parts.push(`fallback from ${meta.fallback_from}`);
   const tools = Array.isArray(meta.tools) ? meta.tools : [];
   if (tools.length) parts.push(`${tools.length} ${tools.length === 1 ? 'tool' : 'tools'}`);
   if (meta.approvals) parts.push(`${meta.approvals} ${meta.approvals === 1 ? 'approval' : 'approvals'}`);

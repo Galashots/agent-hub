@@ -1334,7 +1334,7 @@ export class RunnerManager {
       run_id: ctx.run_id,
       hop: ctx.hop + 1,
       provider: c.provider,
-      model: c.model || '',
+      model: r.model || c.model || '',
       status,
       duration_ms: Date.now() - ctx.started,
       cost_usd: r.costUsd || 0,
@@ -1343,6 +1343,7 @@ export class RunnerManager {
       approvals: ctx.approvals.length,
       memory_used: ctx.memoryUsed || 0,
       ...(ctx.taintGuarded ? { taint_guarded: true } : {}),
+      ...(r.fallbackFrom ? { fallback_from: r.fallbackFrom, fallback_reason: r.fallbackReason || '' } : {}),
       ...(finalDiff ? { diff_files: finalDiff.files.length, diff_added: finalDiff.added, diff_deleted: finalDiff.deleted } : {}),
     };
     let posted = null;

@@ -214,6 +214,12 @@ export function normalizeAgentConfig(input = {}, existing = null) {
 
   const model = String(merged.model ?? '').trim();
   if (!MODEL_RE.test(model)) throw new Error('invalid model name');
+  const fallbackModels =
+    providerId === 'openai-compat'
+      ? cleanList(merged.fallbackModels, MODEL_RE, 'fallbackModels', 20)
+          .filter((m, i, arr) => m !== model && arr.indexOf(m) === i)
+          .slice(0, 5)
+      : [];
 
   const approvalMode = pickEnum(merged.approvalMode, p.approvalModes, p.approvalModes[0], 'approvalMode');
   const prevMode = existing?.approvalMode;
@@ -311,6 +317,7 @@ export function normalizeAgentConfig(input = {}, existing = null) {
     addDirs: cleanList(merged.addDirs, /^.{1,500}$/, 'addDirs', 10),
     readOnlyDirs: cleanPathList(merged.readOnlyDirs, 'readOnlyDirs', 10),
     model,
+    fallbackModels,
     effort: pickEnum(merged.effort, p.efforts, '', 'effort'),
     speed: pickEnum(merged.speed, p.speeds, 'standard', 'speed'),
     context: pickEnum(merged.context, p.contexts, 'default', 'context'),

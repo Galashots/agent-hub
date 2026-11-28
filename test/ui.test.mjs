@@ -651,4 +651,19 @@ test('Phase 4B: Connect Apps scoped token list escapes safely and buildConnectSn
   assert.match(scopedCodex.code, /AGENT_HUB_TOKEN = "ahub_ag_testtoken1234567890"/);
   const scopedHttp = buildConnectSnippet('http', 'codex', cfg, 'ahub_ag_testtoken1234567890');
   assert.match(scopedHttp.code, /Authorization: Bearer ahub_ag_testtoken1234567890/);
+
+  // Phase 4C: BYO fallback_from run meta disclosure
+  const fbMsg = {
+    seq: 901,
+    channel: 'general',
+    sender: 'byo-1',
+    kind: 'chat',
+    body: 'Backup model replied',
+    meta: { managed: true, run_id: 'run_fb1', provider: 'openai-compat', model: 'backup-m', fallback_from: 'primary-m' },
+    reactions: {},
+    files: [],
+    created_at: '2026-11-28T05:55:00Z',
+  };
+  const fbHtml = renderMessageHtml(fbMsg, { agents: [agent('byo-1')], channel: 'general', publicConfig: { defaultHuman: 'kurt' }, messages: [] });
+  assert.match(fbHtml, /backup-m · fallback from primary-m/);
 });

@@ -2251,3 +2251,138 @@ test('Phase 4A: Memory supports project_dir scoping, supersedes_id conflict arch
     fs.rmSync(projB, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
+
+test('Phase 4C: BYO OpenAI-compatible 429/5xx model fallback chains fail over pre-delta, refuse mid-stream/4xx switch, and record meta.fallback_from', async () => {
+  const http = await import('node:http');
+  const { OpenAICompatSession } = await import('../src/runners/adapters/openai-compat.mjs');
+
+  // 1. Schema validation: deduplicates, strips primary, caps at 5, refuses secrets
+  const norm = normalizeAgentConfig({
+    id: 'byo-fb',
+    provider: 'openai-compat',
+    baseUrl: 'http://127.0.0.1:9999/v1',
+    model: 'primary-m',
+    fallbackModels: ['primary-m', 'backup-1', 'backup-2', 'backup-1', 'backup-3', 'backup-4', 'backup-5', 'backup-6'],
+  });
+  assert.deepEqual(norm.fallbackModels, ['backup-1', 'backup-2', 'backup-3', 'backup-4', 'backup-5']);
+  assert.throws(() => normalizeAgentConfig({
+    id: 'byo-sec',
+    provider: 'openai-compat',
+    baseUrl: 'http://127.0.0.1:9999/v1',
+    model: 'primary-m',
+    fallbackModels: ['sk-abcdefghijklmnopqrstuvwxyz123456'],
+  }), /looks like a secret/);
+
+  // 2. Local mock OpenAI-compatible server testing 429 -> 503 -> 200, 401 no-fallback, and mid-stream no-fallback
+  let mode = 'chain';
+  const seenModels = [];
+  const mockApi = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    seenModels.push(body.model);
+    if (mode === 'chain') {
+      if (body.model === 'primary-m') {
+        res.writeHead(429, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: { message: 'rate limited' } }));
+      }
+      if (body.model === 'backup-1') {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: { message: 'overloaded' } }));
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Recovered via backup-2!' }, finish_reason: 'stop' }], usage: { prompt_tokens: 12, completion_tokens: 5 } })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      return res.end();
+    }
+    if (mode === 'auth-fail') {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ error: { message: 'invalid api key' } }));
+    }
+    if (mode === 'mid-stream') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Partial ' } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ error: { message: 'stream broke mid-reply' } })}\n\n`);
+      return res.end();
+    }
+  });
+  await new Promise((r) => mockApi.listen(0, '127.0.0.1', r));
+  const apiUrl = `http://127.0.0.1:${mockApi.address().port}/v1`;
+
+  let cleanup = null;
+  let sse = null;
+  try {
+    const started = await startHub({ runnerApiAdmin: false });
+    cleanup = started.cleanup;
+    const { url, call, owner } = started;
+    sse = sseCollector(url);
+    await sse.ready;
+
+    // 2a. Unit-level session fallback across 429 -> 503 -> 200
+    const s = new OpenAICompatSession({
+      config: { baseUrl: apiUrl, model: 'primary-m', fallbackModels: ['backup-1', 'backup-2'] },
+      fallbackDelayMs: 0,
+    });
+    const logs = [];
+    s.on('log', (l) => logs.push(l));
+    const end1 = await new Promise((resolve) => {
+      s.once('turn_end', resolve);
+      s.sendTurn('hello');
+    });
+    assert.equal(end1.ok, true);
+    assert.equal(end1.model, 'backup-2');
+    assert.equal(end1.fallbackFrom, 'primary-m');
+    assert.equal(end1.resultText, 'Recovered via backup-2!');
+    assert.deepEqual(seenModels, ['primary-m', 'backup-1', 'backup-2']);
+    assert.equal(logs.length, 2);
+
+    // 2b. 401 does NOT fall back
+    mode = 'auth-fail';
+    seenModels.length = 0;
+    const end401 = await new Promise((resolve) => {
+      s.once('turn_end', resolve);
+      s.sendTurn('hello');
+    });
+    assert.equal(end401.ok, false);
+    assert.deepEqual(seenModels, ['primary-m'], 'non-retryable 401 must not trigger fallback');
+
+    // 2c. Mid-stream error after delta does NOT fall back
+    mode = 'mid-stream';
+    seenModels.length = 0;
+    const endMid = await new Promise((resolve) => {
+      s.once('turn_end', resolve);
+      s.sendTurn('hello');
+    });
+    assert.equal(endMid.ok, false);
+    assert.deepEqual(seenModels, ['primary-m'], 'mid-stream error after delta must never stitch two models');
+
+    // 3. Full E2E through RunnerManager: posted Hub reply carries meta.model & meta.fallback_from
+    mode = 'chain';
+    seenModels.length = 0;
+    const created = await owner('POST', '/api/runner/agents', {
+      id: 'byo-fb',
+      provider: 'openai-compat',
+      baseUrl: apiUrl,
+      model: 'primary-m',
+      fallbackModels: ['backup-1', 'backup-2'],
+      contextMessages: 0,
+    });
+    assert.equal(created.status, 201);
+    assert.deepEqual(created.json.agent.config.fallbackModels, ['backup-1', 'backup-2']);
+
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@byo-fb ping' });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'byo-fb', 15000, 'byo-fb done');
+
+    const msgs = (await call('GET', '/api/messages?channel=general&limit=20')).json.messages;
+    const reply = msgs.find((m) => m.sender === 'byo-fb');
+    assert.ok(reply, 'byo-fb reply posted');
+    assert.equal(reply.body, 'Recovered via backup-2!');
+    assert.equal(reply.meta.model, 'backup-2');
+    assert.equal(reply.meta.fallback_from, 'primary-m');
+    assert.match(reply.meta.fallback_reason, /HTTP 503/);
+  } finally {
+    sse?.close();
+    if (cleanup) await cleanup();
+    await new Promise((r) => mockApi.close(r));
+  }
+});

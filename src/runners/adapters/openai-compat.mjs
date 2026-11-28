@@ -9,6 +9,27 @@
 import { EventEmitter } from 'node:events';
 
 const MAX_HISTORY_TURNS = 20;
+const FALLBACK_RETRY_STATUSES = new Set([429, 502, 503, 504, 529]);
+
+export function isFallbackRetryableStatus(status) {
+  return FALLBACK_RETRY_STATUSES.has(Number(status));
+}
+
+function sleepAbortable(ms, signal) {
+  if (!ms || ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error('aborted'));
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(new Error('aborted'));
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
 
 /** The provider's error text in any of the shapes seen in OpenAI-compatible APIs, or null. */
 export function providerError(j) {
@@ -32,7 +53,7 @@ function messageText(content) {
 }
 
 export class OpenAICompatSession extends EventEmitter {
-  constructor({ config, env = process.env, apiKey = '', systemPrompt = '', fetchImpl = globalThis.fetch }) {
+  constructor({ config, env = process.env, apiKey = '', systemPrompt = '', fetchImpl = globalThis.fetch, fallbackDelayMs = 150 }) {
     super();
     this.persistent = false;
     this.config = config;
@@ -40,6 +61,7 @@ export class OpenAICompatSession extends EventEmitter {
     this.apiKey = apiKey;
     this.systemPrompt = systemPrompt;
     this.fetchImpl = fetchImpl;
+    this.fallbackDelayMs = Math.max(0, Number(fallbackDelayMs ?? 150));
     this.history = [];
     this.busy = false;
     this.abort = null;
@@ -58,14 +80,15 @@ export class OpenAICompatSession extends EventEmitter {
   }
 
   /**
-   * One request. Resolves { text, usage, finishReason } or throws with the provider's error.
+   * One request. Resolves { text, usage, finishReason, model } or throws with the provider's error.
    * `onDelta` receives streamed text.
    */
-  async request(messages, { onDelta = () => {}, signal, maxTokens } = {}) {
+  async request(messages, { onDelta = () => {}, signal, maxTokens, modelOverride } = {}) {
+    const reqModel = modelOverride || this.config.model;
     const headers = { 'content-type': 'application/json', accept: 'text/event-stream' };
     const key = this.#key();
     if (key) headers.authorization = `Bearer ${key}`;
-    const body = { model: this.config.model, messages, stream: true };
+    const body = { model: reqModel, messages, stream: true };
     if (this.config.effort) body.reasoning_effort = this.config.effort;
     if (maxTokens) body.max_tokens = maxTokens;
     const url = `${String(this.config.baseUrl || '').replace(/\/+$/, '')}/chat/completions`;
@@ -79,7 +102,11 @@ export class OpenAICompatSession extends EventEmitter {
       } catch {
         /* not JSON */
       }
-      throw new Error(`HTTP ${res.status}${detail ? `: ${detail}` : ''}`);
+      const err = new Error(`HTTP ${res.status}${detail ? `: ${detail}` : ''}`);
+      err.httpStatus = res.status;
+      const ra = Number(res.headers?.get?.('retry-after'));
+      if (Number.isFinite(ra) && ra > 0) err.retryAfterMs = Math.min(ra * 1000, 2000);
+      throw err;
     }
     let text = '';
     let usage = null;
@@ -139,7 +166,7 @@ export class OpenAICompatSession extends EventEmitter {
     if (!text.trim()) {
       throw new Error(`The model sent an empty reply${finishReason ? ` (finish_reason: ${finishReason})` : ''}. Check the model id and the account's quota.`);
     }
-    return { text, usage, finishReason };
+    return { text, usage, finishReason, model: reqModel };
   }
 
   async sendTurn(text) {
@@ -154,18 +181,54 @@ export class OpenAICompatSession extends EventEmitter {
       this.emit('turn_end', { ok: false, resultText: '', costUsd: 0, usage: null, sessionId: null, error: `environment variable ${this.config.apiKeyEnv} is not set`, denials: [] });
       return;
     }
+    const chain = [this.config.model, ...(Array.isArray(this.config.fallbackModels) ? this.config.fallbackModels : [])]
+      .filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
     let full = '';
+    let lastReason = '';
     try {
-      const r = await this.request(messages, {
-        signal: ac.signal,
-        onDelta: (delta) => {
-          full += delta;
-          this.emit('text', { delta });
-        },
-      });
+      let r = null;
+      let usedIdx = 0;
+      for (let i = 0; i < chain.length; i++) {
+        let emittedDelta = false;
+        try {
+          r = await this.request(messages, {
+            signal: ac.signal,
+            modelOverride: chain[i],
+            onDelta: (delta) => {
+              emittedDelta = true;
+              full += delta;
+              this.emit('text', { delta });
+            },
+          });
+          usedIdx = i;
+          break;
+        } catch (err) {
+          const canFallback =
+            !ac.signal.aborted &&
+            !emittedDelta &&
+            i + 1 < chain.length &&
+            isFallbackRetryableStatus(err?.httpStatus);
+          if (!canFallback) throw err;
+          lastReason = `${chain[i]} returned HTTP ${err.httpStatus}`;
+          this.emit('log', { stream: 'fallback', text: `${lastReason}; switching to ${chain[i + 1]}` });
+          const baseDelay = err.retryAfterMs ?? this.fallbackDelayMs;
+          const jitter = baseDelay > 0 ? Math.floor(Math.random() * Math.min(80, Math.ceil(baseDelay / 2))) : 0;
+          await sleepAbortable(baseDelay + jitter, ac.signal);
+        }
+      }
       this.history.push({ role: 'user', content: text }, { role: 'assistant', content: r.text });
       this.busy = false;
-      this.emit('turn_end', { ok: true, resultText: r.text, costUsd: 0, usage: r.usage, sessionId: null, error: null, denials: [] });
+      this.emit('turn_end', {
+        ok: true,
+        resultText: r.text,
+        costUsd: 0,
+        usage: r.usage,
+        sessionId: null,
+        error: null,
+        denials: [],
+        model: r.model,
+        ...(usedIdx > 0 ? { fallbackFrom: chain[0], fallbackReason: lastReason } : {}),
+      });
     } catch (err) {
       this.busy = false;
       const msg = ac.signal.aborted ? 'Interrupted by the human.' : err.message;
