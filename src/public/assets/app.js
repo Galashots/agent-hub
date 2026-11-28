@@ -1,4 +1,5 @@
 import { api, copyToClipboard, setUnauthorizedHandler, showToast } from './api.js';
+import { bindChannelMenu } from './channel-menu.js';
 import { hydrateIcons, iconSvg } from './icons.js';
 import { escHtml } from './markdown.js';
 import {
@@ -178,6 +179,7 @@ function populateChannelAndProjectSelects() {
 // ---------------- Rendering ----------------
 
 function updateHeader() {
+  clearScreenshotForOtherChannel();
   const labels = state.publicConfig.labels || {};
   const isChat = state.view === 'chat';
   $('chatFilterBar').classList.toggle('hidden', !isChat);
@@ -210,7 +212,7 @@ function syncArchivedComposer() {
   const ch = state.view === 'chat' && state.channel !== 'all' ? state.channels.find((c) => c.name === state.channel) : null;
   const archived = Boolean(ch?.archived);
   $('msgInput').disabled = archived;
-  $('sendBtn').disabled = archived;
+  $('sendBtn').disabled = archived || sendingMessage;
   let note = document.getElementById('archivedNote');
   if (archived && !note) {
     note = document.createElement('div');
@@ -896,19 +898,69 @@ function connectSSE() {
 
 // ---------------- Composer & @Mention Autocomplete ----------------
 
+let screenshotDraft = null;
+let sendingMessage = false;
+
+function clearScreenshot() {
+  screenshotDraft = null;
+  $('screenshotDraft').classList.add('hidden');
+  $('screenshotPreview').replaceChildren();
+  $('screenshotStatus').textContent = '';
+}
+
+function clearScreenshotForOtherChannel() {
+  if (screenshotDraft && screenshotDraft.channel !== composerChannel()) clearScreenshot();
+}
+
+function pasteScreenshot(event) {
+  const images = Array.from(event.clipboardData?.files || []).filter((file) => file.type.startsWith('image/'));
+  if (!images.length) return;
+  event.preventDefault();
+  const file = images[0];
+  if (sendingMessage || screenshotDraft || images.length > 1) return showToast('Send or remove one screenshot at a time.', 'info');
+  if (!['image/png', 'image/jpeg'].includes(file.type)) return showToast('Paste a PNG or JPEG screenshot.', 'error');
+  if (!file.size || file.size > 8 * 1024 * 1024) return showToast('Choose a screenshot up to 8 MB.', 'error');
+  const reader = new FileReader();
+  const draft = { channel: composerChannel(), data: null };
+  screenshotDraft = draft;
+  $('screenshotDraft').classList.remove('hidden');
+  $('screenshotStatus').textContent = 'Reading screenshot…';
+  reader.onload = () => {
+    if (screenshotDraft !== draft) return;
+    draft.data = reader.result.split(',')[1];
+    const preview = new Image();
+    preview.alt = 'Screenshot ready to send';
+    preview.src = reader.result;
+    $('screenshotPreview').replaceChildren(preview);
+    $('screenshotStatus').textContent = `Screenshot ready for #${draft.channel}`;
+  };
+  reader.onerror = () => {
+    if (screenshotDraft !== draft) return;
+    clearScreenshot();
+    showToast('Could not read this screenshot. Paste it again.', 'error');
+  };
+  reader.readAsDataURL(file);
+}
+
 async function sendCurrentMessage() {
+  if (sendingMessage || $('msgInput').disabled) return;
+  clearScreenshotForOtherChannel();
+  const draft = screenshotDraft;
+  if (draft && !draft.data) return showToast('Reading screenshot. Send when the preview is ready.', 'info');
   const body = $('msgInput').value.trim();
-  if (!body) return;
+  if (!body && !draft) return;
   const channel = state.channel === 'all' ? $('postChannelSelect').value || 'general' : state.channel;
   const files = $('filesInput')
     .value.split(',')
     .map((s) => s.trim())
     .filter(Boolean);
 
+  sendingMessage = true;
   $('sendBtn').disabled = true;
   try {
     await api('/api/messages', {
       method: 'POST',
+      ...(draft ? { headers: { 'Content-Type': 'application/json', 'X-Hub-Screenshot': '1' } } : {}),
       body: JSON.stringify({
         channel,
         sender: $('senderSelect').value,
@@ -917,9 +969,12 @@ async function sendCurrentMessage() {
         reply_to: state.replyTo,
         files,
         body,
+        ...(draft ? { screenshot: draft.data } : {}),
         wake: true,
       }),
     });
+    if (draft && screenshotDraft === draft) clearScreenshot();
+    if (channel !== composerChannel() || $('msgInput').value.trim() !== body) return;
     $('msgInput').value = '';
     $('subjectInput').value = '';
     updateNotifyBar();
@@ -931,7 +986,8 @@ async function sendCurrentMessage() {
   } catch (err) {
     showToast(err.message, 'error');
   } finally {
-    $('sendBtn').disabled = false;
+    sendingMessage = false;
+    syncArchivedComposer();
     $('msgInput').focus();
   }
 }
@@ -1121,11 +1177,12 @@ function bindEvents() {
   $('channelList').addEventListener('toggle', (e) => {
     if (e.target.id === 'archivedChannels') state.archivedOpen = e.target.open;
   }, true);
-  $('channelList').addEventListener('contextmenu', (e) => {
-    const btn = e.target.closest('[data-ch]');
-    if (!btn || btn.dataset.ch === 'all') return;
-    e.preventDefault();
-    openChannelDialog(btn.dataset.ch);
+  bindChannelMenu($('channelList'), {
+    onSettings: openChannelDialog,
+    onDelete(name) {
+      openChannelDialog(name);
+      if (chDlg.name === name && $('channelDialog').open) showChannelConfirm('delete');
+    },
   });
   $('channelList').addEventListener('click', (e) => {
     const more = e.target.closest('[data-ch-menu]');
@@ -1442,6 +1499,22 @@ function bindEvents() {
   });
 
   $('sendBtn').addEventListener('click', sendCurrentMessage);
+  $('msgInput').addEventListener('paste', pasteScreenshot);
+  document.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-view-screenshot]');
+    if (!button) return;
+    const image = new Image();
+    image.alt = button.querySelector('img').alt;
+    image.src = '/api/messages/' + button.dataset.viewScreenshot + '/screenshot';
+    $('fullScreenshot').replaceChildren(image);
+    $('screenshotDialog').showModal();
+  });
+  $('screenshotDialog').addEventListener('close', () => $('fullScreenshot').replaceChildren());
+  $('removeScreenshot').addEventListener('click', () => {
+    clearScreenshot();
+    $('msgInput').focus();
+  });
+  $('postChannelSelect').addEventListener('change', clearScreenshotForOtherChannel);
   $('msgInput').addEventListener('input', () => {
     updateMentionAutocomplete();
     updateNotifyBar();

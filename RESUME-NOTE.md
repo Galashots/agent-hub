@@ -1,6 +1,6 @@
 # Agent Hub app handover, 2026-11-27
 
-Astra owns local development and acceptance under Hub #690 and #692. Claude handed over the clean branch at `1978c2c` in #696.
+Kurt assigned Neon to lead the Hub project and Astra to work with Neon in #1191. Astra posted the desktop and chat handoff in #1195. Claude previously handed over the clean branch at `1978c2c` in #696.
 
 **Branch state**
 - GitHub's `feat/managed-runners` reached `8310c2d`. Native desktop work from `2bb950d` onward is local. Check the branch and remote before publishing.
@@ -13,7 +13,9 @@ Astra owns local development and acceptance under Hub #690 and #692. Claude hand
 - Desktop 1.0.2 is installed on Kurt's Windows PC. Both shortcuts point to the installed executable. The reopened window showed the signed-in composer, and Windows Shell recognized its notification icon. Right-click the icon for **Detected clients**.
 - On Windows, a connection configured with an existing room directory can start that room on launch. Native tests opened the saved scratch channel after cold startup and reused the same server on warm startup. An incorrect port produced an error without starting a second server for the same data.
 - Kurt approved deploying chat-only channel deletion in the live room. The restart preserved the message sequence. Live UI checks covered protected general, exact-name confirmation, and cancellation. Destructive tests ran on a fixture.
-- Custom models and effort, speed, and context controls are in the development build. Those controls and native-harness integration are outstanding for the live app. Kurt decides public pushes and live server changes.
+- The development form shows model, reasoning effort, speed and context together. An isolated browser check exercised all four provider choices, including custom model IDs and fixed defaults. No model sessions were started. Native session integration is still open.
+- The development roster now shows the originating client alongside the model and exact mention handle for external connections. The rendering test covers Astra and Daybreak sharing the Codex client. The full UI test file passed 11 checks.
+- Kurt's #1131 and #1136 requested screenshot paste and a sidebar right-click Delete action. Both passed in a copy of the live chat server, including delivery to a second connected viewer. An isolated instance of the installed Windows client verified the paste event, preview, send, full-size viewer, right-click action and cancellation with a generated image. The live rollout request is in #1142. The tested chat-only source is in this chat’s workspace under `work/chat-1131`. Kurt requested no computer use in #1143. The test window is closed. Await approval before any further live change or public push.
 
 ## Where things are
 

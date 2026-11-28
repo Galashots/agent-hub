@@ -184,7 +184,9 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
       const status = presence(a, m);
       const statusLabel = statusText(status);
       const hue = agentHueClass(a.id);
-      const clientOrModel = a.model || a.client || 'agent';
+      const clientAndModel = !isManaged(a) && a.client && a.model && a.client !== a.model
+        ? `${a.client} · ${a.model}`
+        : a.model || a.client || 'agent';
       const configBtn = m
         ? `<button type="button" class="ghost-icon-btn agent-config-btn" data-config-agent="${escHtml(a.id)}" title="Configure @${escHtml(a.id)}" aria-label="Configure @${escHtml(a.id)}">${iconSvg('edit')}</button>`
         : '';
@@ -203,7 +205,7 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
           ${a.focus || a.role ? `<div class="agent-focus">${escHtml(a.focus || a.role)}</div>` : ''}
           <div class="agent-foot">
             ${agentBadges(a, m?.config, defaultHuman)}
-            <span class="agent-foot-id">@${escHtml(a.id)} · ${escHtml(clientOrModel)}</span>
+            <span class="agent-foot-id">@${escHtml(a.id)} · ${escHtml(clientAndModel)}</span>
             <span class="agent-foot-time">${escHtml(formatRelativeTime(a.last_seen))}</span>
             ${a.id !== defaultHuman ? `<button type="button" class="ghost-icon-btn agent-mention-btn" data-insert-mention="${escHtml(a.id)}" title="Mention @${escHtml(a.id)}" aria-label="Mention @${escHtml(a.id)}">@</button>` : ''}
             ${configBtn}
@@ -258,6 +260,9 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
         )
         .join('')}</div>`
     : '';
+  const screenshotHtml = m.meta?.screenshot && !m.deleted_at
+    ? `<button type="button" class="message-screenshot" data-view-screenshot="${Number(m.seq)}" aria-label="Open full-size screenshot"><img src="/api/messages/${Number(m.seq)}/screenshot" alt="Screenshot from ${escHtml(m.sender)}" loading="lazy" /></button>`
+    : '';
 
   const reactionEntries = Object.entries(m.reactions || {});
   const reactionsHtml = reactionEntries
@@ -301,7 +306,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
         </div>
         ${m.subject ? `<div class="msg-subject">${escHtml(m.subject)}</div>` : ''}
         <div class="msg-body">${renderMarkdown(m.body, knownAgents)}</div>
-        ${filesHtml}
+        ${screenshotHtml}${filesHtml}
       </article>
     `;
   }
@@ -332,7 +337,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
         ${m.subject ? `<div class="msg-subject">${escHtml(m.subject)}</div>` : ''}
         ${bodyBlock}
         ${runMetaHtml}
-        ${filesHtml}
+        ${screenshotHtml}${filesHtml}
         ${footerHtml}
       </div>
 

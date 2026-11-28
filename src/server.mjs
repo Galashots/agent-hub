@@ -19,6 +19,7 @@ import { executeTool, handleMcpRpc } from './mcp-core.mjs';
 import { RunnerManager } from './runners/manager.mjs';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
 const MCP_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
 const MIME_TYPES = {
@@ -57,6 +58,22 @@ class HttpError extends Error {
   }
 }
 
+function decodeScreenshot(base64) {
+  if (typeof base64 !== 'string' || !base64.length) throw new HttpError(400, 'Missing screenshot data');
+  if (base64.length > 4 * Math.ceil(MAX_SCREENSHOT_BYTES / 3)) throw new HttpError(413, 'Screenshot exceeds 8 MB');
+  const image = Buffer.from(base64, 'base64');
+  if (image.length > MAX_SCREENSHOT_BYTES) throw new HttpError(413, 'Screenshot exceeds 8 MB');
+  if (image.toString('base64') !== base64) throw new HttpError(400, 'Invalid screenshot data');
+  if (image.length >= 45 && image.readUInt32BE(0) === 0x89504e47 && image.readUInt32BE(4) === 0x0d0a1a0a &&
+      image.toString('ascii', 12, 16) === 'IHDR' && image.toString('ascii', image.length - 8, image.length - 4) === 'IEND') {
+    return { mime: 'image/png', image };
+  }
+  if (image.length >= 4 && image[0] === 0xff && image[1] === 0xd8 && image[2] === 0xff && image.readUInt16BE(image.length - 2) === 0xffd9) {
+    return { mime: 'image/jpeg', image };
+  }
+  throw new HttpError(400, 'Paste a PNG or JPEG screenshot');
+}
+
 function parseCookies(header) {
   const out = {};
   if (!header) return out;
@@ -73,7 +90,7 @@ function parseCookies(header) {
   return out;
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, limit = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -81,7 +98,7 @@ function readJsonBody(req) {
     req.on('data', (chunk) => {
       if (failed) return;
       total += chunk.length;
-      if (total > MAX_BODY_BYTES) {
+      if (total > limit) {
         failed = true;
         reject(new HttpError(413, 'Request body too large'));
         req.resume();
@@ -858,8 +875,24 @@ export function createHubServer(options = {}) {
         return sendJson(res, 200, data);
       }
 
+      const screenshotMatch = /^\/api\/messages\/(\d+)\/screenshot$/.exec(pathname);
+      if (req.method === 'GET' && screenshotMatch) {
+        const screenshot = db.getScreenshot(Number(screenshotMatch[1]));
+        if (!screenshot) throw new HttpError(404, 'Screenshot unavailable');
+        res.writeHead(200, { ...BASE_SECURITY_HEADERS, 'Content-Type': screenshot.mime,
+          'Cache-Control': 'private, no-store', 'Content-Security-Policy': "default-src 'none'; sandbox" });
+        return res.end(screenshot.image);
+      }
+
       if (req.method === 'POST' && pathname === '/api/messages') {
-        const body = await readJsonBody(req);
+        const hasScreenshot = req.headers['x-hub-screenshot'] === '1';
+        const body = await readJsonBody(req, hasScreenshot ? MAX_BODY_BYTES + 4 * Math.ceil(MAX_SCREENSHOT_BYTES / 3) : MAX_BODY_BYTES);
+        if (hasScreenshot && !body.screenshot) throw new HttpError(400, 'Missing screenshot');
+        const screenshot = body.screenshot === undefined ? null : decodeScreenshot(body.screenshot);
+        if (hasScreenshot) {
+          delete body.screenshot;
+          if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES) throw new HttpError(413, 'Message exceeds size limit');
+        }
         const sender = normalizeAgent(body.sender || body.from || config.defaultHuman, config.aliases);
         const result = postAndBroadcast({
           channel: normalizeChannel(body.channel || 'general'),
@@ -870,7 +903,8 @@ export function createHubServer(options = {}) {
           reply_to: body.reply_to ?? null,
           kind: body.kind || 'chat',
           subject: body.subject || '',
-          body: body.body,
+          body: screenshot && !String(body.body ?? '').trim() ? 'Screenshot' : body.body,
+          screenshot,
           files: body.files || [],
           wake: body.wake !== false,
           forceWake: Boolean(body.force_wake),

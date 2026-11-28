@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resolveRecipients } from '../src/public/assets/recipients.js';
-import { renderRoomStage, renderMessageHtml, agentBadges } from '../src/public/assets/views.js';
+import { renderRoomStage, renderMessageHtml, renderRosterList, agentBadges } from '../src/public/assets/views.js';
 
 const agent = (id, extra = {}) => ({ id, display_name: id, client: '', metadata: {}, ...extra });
 const managedAgent = (id, role, extra = {}) =>
@@ -10,6 +10,21 @@ const managedAgent = (id, role, extra = {}) =>
 const inst = (id, role, config = {}) => ({
   config: { id, role, enabled: true, channels: [], trigger: 'mention', ...config },
   state: { run_id: null, queue: 0 },
+});
+
+test('connected sessions show their exact mention handle, client and model together', () => {
+  const connections = [
+    agent('astra', { client: 'codex', model: 'GPT-6.2 Astra' }),
+    agent('codex', { client: 'codex', model: 'Daybreak' }),
+    agent('editor', { client: 'Editor', model: 'Editor' }),
+    agent('other', { client: 'A&B' }),
+  ];
+  const html = renderRosterList(connections);
+  assert.ok(html.includes('@astra · codex · GPT-6.2 Astra</span>'));
+  assert.ok(html.includes('@codex · codex · Daybreak</span>'));
+  assert.ok(html.includes('@editor · Editor</span>'));
+  assert.ok(html.includes('@other · A&amp;B</span>'));
+  for (const { id } of connections) assert.ok(html.includes(`data-insert-mention="${id}"`));
 });
 
 test('room participants use exact handles, scoped runs and recent posts even when a search hides the feed', () => {

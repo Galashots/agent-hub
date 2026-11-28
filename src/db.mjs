@@ -132,6 +132,11 @@ export class HubDB {
       );
 
       CREATE INDEX IF NOT EXISTS idx_messages_channel_seq ON messages(channel, seq);
+      CREATE TABLE IF NOT EXISTS message_screenshots (
+        seq INTEGER PRIMARY KEY REFERENCES messages(seq) ON DELETE CASCADE,
+        mime TEXT NOT NULL,
+        image BLOB NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS idx_messages_sender_seq ON messages(sender, seq);
       CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to);
       CREATE INDEX IF NOT EXISTS idx_messages_pinned ON messages(channel, pinned, seq);
@@ -220,6 +225,8 @@ export class HubDB {
     this.addColumnIfMissing('messages', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
     this.addColumnIfMissing('messages', 'edited_at', 'TEXT');
     this.addColumnIfMissing('messages', 'deleted_at', 'TEXT');
+    this.db.exec(`CREATE TRIGGER IF NOT EXISTS remove_deleted_screenshot AFTER UPDATE OF deleted_at ON messages
+      WHEN NEW.deleted_at IS NOT NULL BEGIN DELETE FROM message_screenshots WHERE seq = NEW.seq; END;`);
     this.addColumnIfMissing('claims', 'expires_at', 'TEXT');
     this.addColumnIfMissing('findings', 'kind', "TEXT NOT NULL DEFAULT 'note'");
     this.addColumnIfMissing('findings', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
@@ -705,6 +712,8 @@ export class HubDB {
       exported_at: nowIso(),
       channel,
       messages: this.db.prepare('SELECT * FROM messages WHERE channel = ? ORDER BY seq').all(ch),
+      screenshots: this.db.prepare(`SELECT seq, mime, image FROM message_screenshots WHERE seq IN (${seqs}) ORDER BY seq`).all(ch)
+        .map(({ seq, mime, image }) => ({ seq, mime, base64: Buffer.from(image).toString('base64') })),
       reactions: this.db.prepare(`SELECT * FROM message_reactions WHERE seq IN (${seqs}) ORDER BY seq`).all(ch),
       mentions: this.db.prepare(`SELECT * FROM message_mentions WHERE seq IN (${seqs}) ORDER BY seq`).all(ch),
       deliveries: this.db.prepare(`SELECT * FROM message_deliveries WHERE seq IN (${seqs}) ORDER BY seq`).all(ch),
@@ -923,6 +932,7 @@ export class HubDB {
     created_at = null,
     client = null,
     allowArchived = false,
+    screenshot = null,
   }) {
     const ch = normalizeChannel(channel);
     const from = normalizeAgent(sender, this.aliases) || 'system';
@@ -950,6 +960,7 @@ export class HubDB {
     const ts = created_at || nowIso();
 
     const metaObj = { ...meta };
+    if (screenshot) metaObj.screenshot = true;
     if (mentionAll) metaObj.mention_all = true;
     // Qualified @role#instance forms that matched nobody: delivered to no one, surfaced to the sender.
     if (unresolved && unresolved.length) metaObj.unresolved_mentions = unresolved;
@@ -976,6 +987,9 @@ export class HubDB {
     );
 
     seq = Number(info.lastInsertRowid);
+    if (screenshot) {
+      this.db.prepare('INSERT INTO message_screenshots (seq, mime, image) VALUES (?, ?, ?)').run(seq, screenshot.mime, screenshot.image);
+    }
     const mentionTargets = new Set([...finalMentions, ...explicitTo]);
     if (mentionAll) mentionTargets.add('*');
     if (mentionTargets.size > 0) {
@@ -1011,6 +1025,11 @@ export class HubDB {
   getMessage(seq) {
     const row = this.db.prepare('SELECT * FROM messages WHERE seq = ?').get(Number(seq));
     return this.hydrateMessage(row);
+  }
+
+  getScreenshot(seq) {
+    return this.db.prepare(`SELECT s.mime, s.image FROM message_screenshots s
+      JOIN messages m ON m.seq = s.seq WHERE s.seq = ? AND m.deleted_at IS NULL`).get(seq);
   }
 
   getThread(seq) {

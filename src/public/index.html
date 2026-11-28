@@ -406,6 +406,15 @@
 
         <div id="notifyBar" class="notify-bar hidden" aria-live="polite"></div>
 
+        <dialog id="screenshotDialog" class="modal-dialog screenshot-dialog" aria-label="Full-size screenshot">
+          <form method="dialog"><button class="btn-secondary btn-xs" autofocus>Close screenshot</button></form>
+          <div id="fullScreenshot"></div>
+        </dialog>
+        <div id="screenshotDraft" class="screenshot-draft hidden">
+          <span id="screenshotPreview"></span>
+          <span id="screenshotStatus" aria-live="polite"></span>
+          <button type="button" id="removeScreenshot" class="btn-secondary btn-xs">Remove screenshot</button>
+        </div>
         <div class="composer-editor-shell">
           <div id="mentionPopup" class="mention-popup hidden" role="listbox" aria-label="Mention suggestions"></div>
           <textarea id="msgInput" class="composer-box" rows="2" placeholder="Message room… (@mention wakes agents; Enter to send, Shift+Enter for a new line)"></textarea>
@@ -673,8 +682,16 @@
               <datalist id="acModelList"></datalist>
             </label>
             <label class="field-label">
-              <span>Depth (reasoning effort)</span>
-              <select id="acEffort" class="field-select"></select>
+              <span id="acEffortLabel">Reasoning effort</span>
+              <select id="acEffort" class="field-select" aria-labelledby="acEffortLabel"></select>
+            </label>
+            <label class="field-label">
+              <span id="acSpeedLabel">Speed</span>
+              <select id="acSpeed" class="field-select" aria-labelledby="acSpeedLabel"></select>
+            </label>
+            <label class="field-label">
+              <span id="acContextLabel">Context window</span>
+              <select id="acContext" class="field-select" aria-labelledby="acContextLabel"></select>
             </label>
             <div class="field-label">
               <label for="acCwd">Working folder</label>
@@ -763,19 +780,11 @@
           </div>
 
           <details class="advanced-drawer" id="acAdvanced">
-            <summary>Advanced settings (role, speed, context, channels, endpoint, tools)</summary>
+            <summary>Advanced settings (role, channels, endpoint, tools)</summary>
             <div class="form-grid two-col" id="acAdvancedGrid">
               <label class="field-label">
                 <span>Role (@role → one instance, @role* → all)</span>
                 <input id="acRole" class="field-input mono-input" type="text" maxlength="32" placeholder="claude" />
-              </label>
-              <label class="field-label">
-                <span>Speed</span>
-                <select id="acSpeed" class="field-select"></select>
-              </label>
-              <label class="field-label">
-                <span>Context window</span>
-                <select id="acContext" class="field-select"></select>
               </label>
               <label class="field-label" id="acAutocompactWrap">
                 <span>Compact memory at (tokens)</span>

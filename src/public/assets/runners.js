@@ -16,7 +16,7 @@ const MODE_LABELS = {
   'read-only': 'Read-only',
   yolo: 'Timed full auto',
 };
-const OPTION_LABELS = { '': "Tool's default", standard: 'Standard', fast: 'Fast', default: 'Standard', '1m': 'Extended (1M)' };
+const OPTION_LABELS = { '': "Tool's default", standard: 'Standard', fast: 'Fast', default: "Model's default", '1m': 'Extended (1M tokens)', xhigh: 'Extra high' };
 
 const rs = {
   enabled: false,
@@ -757,6 +757,8 @@ function provider(id) {
 
 async function openAgentsDialog(agentId = null) {
   if (!rs.enabled) return;
+  $('newAgentBtn').disabled = true;
+  $('agentConfigForm').inert = true;
   $('agentsDialog').showModal();
   try {
     if (!rs.info) {
@@ -768,6 +770,8 @@ async function openAgentsDialog(agentId = null) {
     renderManagedList();
     const existing = agentId ? rs.agents.find((a) => a.config.id === agentId) : rs.agents[0];
     fillForm(existing ? existing.config : null);
+    $('newAgentBtn').disabled = false;
+    $('agentConfigForm').inert = false;
   } catch (err) {
     $('providerStrip').innerHTML = `<span class="form-error">${escHtml(err.message)}</span>`;
   }
@@ -842,7 +846,11 @@ async function checkHandleField() {
 }
 
 function setOptions(select, values, current) {
-  select.innerHTML = values.map((v) => `<option value="${escHtml(v)}">${escHtml(OPTION_LABELS[v] ?? v)}</option>`).join('');
+  select.disabled = values.length <= 1;
+  select.replaceChildren(...values.map((value) => {
+    const label = OPTION_LABELS[value] ?? value.charAt(0).toUpperCase() + value.slice(1);
+    return new Option(select.disabled ? `${label} (fixed)` : label, value);
+  }));
   select.value = values.includes(current) ? current : values[0];
 }
 
@@ -945,8 +953,6 @@ function fillForm(cfg, quickProvider = null) {
         cfg.trigger !== 'mention' ||
         cfg.baseUrl ||
         cfg.apiKeyEnv ||
-        cfg.speed === 'fast' ||
-        cfg.context === '1m' ||
         cfg.autocompact ||
         cfg.inheritUserMcp ||
         cfg.noChannels ||
