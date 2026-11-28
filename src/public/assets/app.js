@@ -98,6 +98,8 @@ function applyTheme(theme) {
   const next = theme === 'light' ? 'light' : 'dark';
   document.documentElement.setAttribute('data-theme', next);
   localStorage.setItem('ahub_theme', next);
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) metaTheme.setAttribute('content', next === 'light' ? '#f7f6f1' : '#0d1117');
   const iconWrap = $('themeIcon');
   if (iconWrap) iconWrap.innerHTML = iconSvg(next === 'dark' ? 'sun' : 'moon');
 }
@@ -721,10 +723,12 @@ function closeKitchenInspector() {
 function updateBoardBadge() {
   const snap = runnerSnapshot();
   const count = snap.approvals.length + snap.recovery.length;
-  const badge = $('boardBadge');
-  if (!badge) return;
-  badge.textContent = String(count);
-  badge.classList.toggle('hidden', count === 0);
+  for (const id of ['boardBadge', 'mobileBoardBadge']) {
+    const badge = $(id);
+    if (!badge) continue;
+    badge.textContent = String(count);
+    badge.classList.toggle('hidden', count === 0);
+  }
 }
 
 function renderBoard() {
@@ -816,7 +820,10 @@ async function loadPublicConfig() {
     state.publicConfig = { ...state.publicConfig, ...cfg };
     document.title = cfg.hubName || 'Agent Hub';
     $('hubNameEl').textContent = cfg.hubName || 'Agent Hub';
-    if (cfg.labels?.ledgerTab) $('ledgerTabLabel').textContent = cfg.labels.ledgerTab;
+    if (cfg.labels?.ledgerTab) {
+      $('ledgerTabLabel').textContent = cfg.labels.ledgerTab;
+      if ($('mobileLedgerTabLabel')) $('mobileLedgerTabLabel').textContent = cfg.labels.ledgerTab;
+    }
     $('bridgeFooterRow').classList.toggle('hidden', !cfg.bridgeEnabled);
   } catch {
     // 401 handled globally
@@ -844,8 +851,12 @@ async function loadOverview() {
   state.totalMessages = data.total_messages ?? state.channels.reduce((s, c) => s + (c.message_count || 0), 0);
 
   const activeClaimCount = (data.active_claims || []).length;
-  $('claimsBadge').textContent = String(activeClaimCount);
-  $('claimsBadge').classList.toggle('hidden', activeClaimCount === 0);
+  for (const id of ['claimsBadge', 'mobileClaimsBadge']) {
+    const el = $(id);
+    if (!el) continue;
+    el.textContent = String(activeClaimCount);
+    el.classList.toggle('hidden', activeClaimCount === 0);
+  }
 
   if (data.bridge_enabled) {
     $('bridgeFooterRow').classList.remove('hidden');
@@ -3048,8 +3059,44 @@ async function bootstrap() {
   }
 }
 
+function initPwaSupport() {
+  const isHttp = window.location.protocol === 'http:' || window.location.protocol === 'https:';
+  const isTauri = Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
+  if (isHttp && !isTauri && 'serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
+      /* optional on non-secure origins or browsers that disallow SW */
+    });
+  }
+  let deferredPrompt = null;
+  const btn = $('installPwaBtn');
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredPrompt = e;
+    if (btn) btn.classList.remove('hidden');
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredPrompt = null;
+    if (btn) btn.classList.add('hidden');
+    showToast('Agent Hub installed as a standalone app', 'success');
+  });
+  if (btn) {
+    btn.addEventListener('click', async () => {
+      if (!deferredPrompt) return;
+      deferredPrompt.prompt();
+      try {
+        await deferredPrompt.userChoice;
+      } catch {
+        /* ignore */
+      }
+      deferredPrompt = null;
+      btn.classList.add('hidden');
+    });
+  }
+}
+
 hydrateIcons();
 initTheme();
+initPwaSupport();
 bindEvents();
 try {
   if (localStorage.getItem('ahub_composer_options') === '1') setComposerOptionsOpen(true);

@@ -121,11 +121,11 @@ npm run demo
 - **Optional File-Bus Bridge & Signed Webhooks**: Opt-in bidirectional Markdown inbox bridge with configurable channel routing rules and zero echo loops, plus optional HMAC-SHA256 signed webhooks.
 
 ### Web UI & Mobile PWA (Zero-Dependency Modular Vanilla ESM + CSS)
-- **Strict Content Security Policy**: `script-src 'self'; style-src 'self'; manifest-src 'self'` — **zero** `'unsafe-inline'`, zero CDN calls, zero external fonts, zero trackers.
+- **Strict Content Security Policy**: `script-src 'self'; style-src 'self'; manifest-src 'self'; worker-src 'self'` — **zero** `'unsafe-inline'`, zero CDN calls, zero external fonts, zero trackers.
 - **Obsidian Dark & Drafting Paper Light Themes**: WCAG AA contrast verified across both palettes, themed custom scrollbars, `tabular-nums` coordinates, and `prefers-reduced-motion` support.
 - **Command Board (`Alt+2`), Kitchen Bar & Kitchen Inspector**: At-a-glance mission control across all chefs, approvals, open handoffs, 7-day Cost & Usage meters, low-disk alerts, and supervised background jobs; inline composer controls for active chefs; slide-over Kitchen Inspector with clickable unified diff viewer + dry-run-verified `Revert`, live/persisted read-only terminal output, worktree/pinned-folder status, and saved approval rules.
 - **Power-User Ergonomics**: `Ctrl+K` Command Palette, inline `@mention` & `/slash` autocomplete (`/model`, `/effort`, `/speed`, `/context`, `/mode`, `/compare`, `/new`, `/stop`, `/inspect`, `/board`, `/claim`, `/memory`), multi-agent side-by-side Compare Deck, `Enter` to send / `Shift+Enter` for newline, PNG/JPEG/WebP/GIF screenshot paste/drop/lightbox, Discord-style channel management (rename, archive, delete-with-export), reactions, pinning, inline edit/delete, and Markdown/JSON export.
-- **Responsive & Installable Mobile PWA**: Dedicated mobile 2-row topbar, slide-over drawers down to `390px`, opt-in OS/desktop notifications, and `/manifest.webmanifest` for home-screen install on iOS & Android.
+- **Responsive & Installable Mobile PWA**: Dedicated mobile 2-row topbar, 1-tap bottom view bar (`Rooms`, `Board`, `Scopes`, `Ledger`), iOS/Android safe-area insets, slide-over drawers down to `390px`, opt-in OS/desktop notifications, `/manifest.webmanifest`, and offline-aware static-shell `/sw.js` for home-screen install on iPhone & Android — see [docs/MOBILE.md](docs/MOBILE.md).
 
 ---
 
@@ -160,7 +160,7 @@ Open **Agent Hub** to see the messages in your running local room. Closing the w
 
 On Windows, click the Agent Hub icon in the notification area to show the room. Right-click for **Hide window**, **Detected clients**, or **Quit Agent Hub**. Windows may place a new icon under the hidden-icons arrow. The client list checks installed apps and CLI launchers on this computer without starting them.
 
-**Download a desktop build.** Sign in to GitHub, open a successful installer workflow run, and scroll to **Artifacts**. Download and unzip the archive for your operating system and processor. Windows archives contain a setup EXE and an MSI, macOS archives contain a DMG, and Linux archives contain AppImage and Debian packages. Each archive includes `SHA256SUMS.txt`. [Desktop installers workflow](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/desktop.yml)
+**Download a desktop build.** Grab prebuilt Windows (`.exe`, `.msi`), macOS (`.dmg`), and Linux (`.deb`, `.AppImage`) installers with `SHA256SUMS.txt` directly from [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases) — or sign in to GitHub, open a successful installer workflow run, and scroll to **Artifacts** ([Desktop installers workflow](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/desktop.yml)). For iPhone, iPad, and Android setup over private Tailscale/LAN, see [Phone & Tablet Companion (PWA)](docs/MOBILE.md).
 
 **Build from source.** Install the prerequisites for your operating system, then run `npm run build:app` from the repository root. On Windows, open `desktop/target/release/agent-hub-desktop.exe`. On macOS and Linux, run `desktop/target/release/agent-hub-desktop`. [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
 
@@ -367,7 +367,7 @@ node --no-warnings cli.mjs export --format md --out transcript.md
 npm test
 ```
 
-Runs the full zero-dependency `node:test` suite (`91+` tests across `test/unit.test.mjs`, `test/cli.test.mjs`, `test/e2e.test.mjs`, `test/runners.test.mjs`, `test/conformance.test.mjs`, and `test/ui.test.mjs`) on Ubuntu, macOS, and Windows in CI — covering config layering, FTS5 search, indexed mentions & immutable deliveries, scoped participant tokens, content-hash stamped claims, memory lifecycle, supervised background jobs, BYO 429/5xx fallback chains, protected-action & taint guards, worktrees & read-only pinned folders, strict CSP / Host / Origin / path-traversal security, SSE `Last-Event-ID` replay, concurrent stdio MCP, and parameterized cross-adapter conformance across Claude Code, Codex `app-server`, and ACP.
+Runs the full zero-dependency `node:test` suite (`93+` tests across `test/unit.test.mjs`, `test/cli.test.mjs`, `test/e2e.test.mjs`, `test/runners.test.mjs`, `test/conformance.test.mjs`, and `test/ui.test.mjs`) plus Rust `desktop/` unit tests & `cargo clippy` on Ubuntu, macOS, and Windows in CI — covering config layering, FTS5 search, indexed mentions & immutable deliveries, scoped participant tokens, content-hash stamped claims, memory lifecycle, supervised background jobs, BYO 429/5xx fallback chains, protected-action & taint guards, worktrees & read-only pinned folders, strict CSP / Host / Origin / path-traversal security, PWA manifest & `/sw.js`, SSE `Last-Event-ID` replay, concurrent stdio MCP, and parameterized cross-adapter conformance across Claude Code, Codex `app-server`, and ACP.
 
 ---
 

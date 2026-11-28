@@ -220,6 +220,7 @@ svg.icon {
   display: grid;
   grid-template-columns: var(--rail-w) minmax(0, 1fr) var(--roster-w);
   height: 100vh;
+  height: 100dvh;
   width: 100vw;
   position: relative;
 }
@@ -2861,3 +2862,77 @@ svg.icon {
 }
 .job-log-line.is-stderr { color: var(--danger); }
 .job-log-line.is-system { color: var(--text-muted); font-style: italic; }
+
+/* Phase 5C: Phone & Tablet Companion (PWA) + Mobile Bottom Nav & Safe-Area Polish */
+.mobile-bottom-nav {
+  display: none;
+}
+
+.pwa-companion-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+.pwa-companion-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 780px) {
+  .app-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+  .topbar {
+    padding-top: max(8px, env(safe-area-inset-top));
+  }
+  .sidebar {
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .right-panel {
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .mobile-bottom-nav {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+    padding: 6px 8px max(6px, env(safe-area-inset-bottom));
+    background: var(--bg-rail);
+    border-top: 1px solid var(--border);
+    z-index: 20;
+  }
+  .mobile-nav-tab {
+    position: relative;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 6px 4px;
+    min-height: 44px;
+    font-size: 11px;
+    border-radius: var(--radius-sm);
+  }
+  .mobile-nav-tab .nav-badge {
+    position: absolute;
+    top: 3px;
+    right: 10px;
+    margin-left: 0;
+  }
+  .approval-actions button {
+    min-height: 40px;
+    padding-inline: 12px;
+  }
+  .toast-region {
+    bottom: calc(64px + env(safe-area-inset-bottom));
+    right: 12px;
+    left: 12px;
+  }
+  .toast { max-width: 100%; }
+}

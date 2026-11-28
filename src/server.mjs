@@ -49,6 +49,7 @@ const STRICT_HTML_CSP = [
   "img-src 'self' data:",
   "font-src 'self'",
   "manifest-src 'self'",
+  "worker-src 'self'",
   "base-uri 'none'",
   "form-action 'self'",
   "frame-ancestors 'none'",
@@ -88,18 +89,18 @@ function decodeScreenshot(base64) {
 }
 
 function parseCookies(header) {
-  const out = Object.create(null);
+  const out = new Map();
   if (!header) return out;
   for (const part of header.split(';')) {
     const idx = part.indexOf('=');
     if (idx > 0) {
       const key = part.slice(0, idx).trim();
-      if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      if (!key) continue;
       const rawVal = part.slice(idx + 1).trim();
       try {
-        out[key] = decodeURIComponent(rawVal);
+        out.set(key, decodeURIComponent(rawVal));
       } catch {
-        out[key] = rawVal;
+        out.set(key, rawVal);
       }
     }
   }
@@ -494,13 +495,14 @@ export function createHubServer(options = {}) {
       if (matched) return matched;
     }
     const cookies = parseCookies(req.headers.cookie || '');
-    if (cookies[cookieName] && timingSafeTokenEqual(cookies[cookieName], sessionSecret)) {
+    const sessionCookie = cookies.get(cookieName);
+    if (sessionCookie && timingSafeTokenEqual(sessionCookie, sessionSecret)) {
       return { method: 'cookie', actor: 'human', boundAgent: null, tokenId: null };
     }
     return null;
   }
 
-  function serveStaticAsset(res, relPath) {
+  function serveStaticAsset(res, relPath, extraHeaders = {}) {
     let decoded;
     try {
       decoded = decodeURIComponent(relPath);
@@ -540,6 +542,7 @@ export function createHubServer(options = {}) {
       ...BASE_SECURITY_HEADERS,
       'Content-Type': contentType,
       'Cache-Control': 'no-cache',
+      ...extraHeaders,
     });
     res.end(content);
   }
@@ -609,6 +612,10 @@ export function createHubServer(options = {}) {
 
       if (req.method === 'GET' && pathname === '/manifest.webmanifest') {
         return serveStaticAsset(res, 'manifest.webmanifest');
+      }
+
+      if (req.method === 'GET' && pathname === '/sw.js') {
+        return serveStaticAsset(res, 'sw.js', { 'Service-Worker-Allowed': '/' });
       }
 
       if (req.method === 'GET' && pathname.startsWith('/assets/')) {

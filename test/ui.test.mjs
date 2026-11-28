@@ -695,3 +695,22 @@ test('Phase 4D: Command Board renders supervised background jobs panel, status p
   assert.match(claimsHtml, /&lt;Vault&gt;\.sol/);
   assert.doesNotMatch(claimsHtml, /style=/);
 });
+
+test('Phase 5C: Mobile bottom nav, PWA companion markup, and strict CSP compliance in index.html & sw.js', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const html = fs.readFileSync(path.join(root, 'src/public/index.html'), 'utf8');
+  const sw = fs.readFileSync(path.join(root, 'src/public/sw.js'), 'utf8');
+
+  assert.match(html, /id="mobileBottomNav"/);
+  assert.match(html, /id="mobileBoardBadge"/);
+  assert.match(html, /id="mobileClaimsBadge"/);
+  assert.match(html, /id="installPwaBtn"/);
+  assert.match(html, /rel="manifest" href="\/manifest\.webmanifest"/);
+  assert.doesNotMatch(html, /\sstyle=/i, 'index.html must contain zero inline style attributes');
+  assert.doesNotMatch(html, /\son[a-z]+=/i, 'index.html must contain zero inline event handlers');
+  assert.match(sw, /isDynamicPath/);
+  assert.match(sw, /ahub-shell-/);
+});

@@ -533,6 +533,28 @@
         <div id="kitchenBody" class="kitchen-body"></div>
       </div>
     </aside>
+
+    <!-- MOBILE BOTTOM QUICK-VIEW BAR (<= 780px) -->
+    <nav id="mobileBottomNav" class="mobile-bottom-nav" aria-label="Mobile quick views">
+      <button type="button" class="view-tab mobile-nav-tab active" data-view="chat">
+        <span class="tab-icon" data-icon="chat"></span>
+        <span>Rooms</span>
+      </button>
+      <button type="button" class="view-tab mobile-nav-tab" data-view="board">
+        <span class="tab-icon" data-icon="grid"></span>
+        <span>Board</span>
+        <span id="mobileBoardBadge" class="nav-badge hidden">0</span>
+      </button>
+      <button type="button" class="view-tab mobile-nav-tab" data-view="claims">
+        <span class="tab-icon" data-icon="lock"></span>
+        <span>Scopes</span>
+        <span id="mobileClaimsBadge" class="nav-badge hidden">0</span>
+      </button>
+      <button type="button" class="view-tab mobile-nav-tab" data-view="findings">
+        <span class="tab-icon" data-icon="book"></span>
+        <span id="mobileLedgerTabLabel">Ledger</span>
+      </button>
+    </nav>
   </div>
 
   <!-- AUTH MODAL -->
@@ -704,6 +726,16 @@
           <p class="field-hint">Agent Hub only stores a SHA-256 hash. The config snippet above now includes this token until you close this dialog.</p>
         </div>
         <div id="scopedTokenList" class="scoped-token-list"></div>
+      </section>
+
+      <section id="pwaCompanionSection" class="pwa-companion-box" aria-label="Phone and mobile companion">
+        <div class="pwa-companion-head">
+          <div>
+            <h3 class="scoped-tokens-title">Phone &amp; Tablet Companion (PWA)</h3>
+            <p class="modal-desc tight">Install Agent Hub on iOS or Android over your private LAN or Tailscale mesh: open this Hub URL on your phone and choose <strong>Share → Add to Home Screen</strong> (iOS) or <strong>Install app</strong> (Android).</p>
+          </div>
+          <button type="button" id="installPwaBtn" class="btn-primary btn-xs hidden">Install app</button>
+        </div>
       </section>
     </div>
   </dialog>

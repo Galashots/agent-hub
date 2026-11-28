@@ -80,7 +80,8 @@ function resolveRuntime(flags = {}) {
     port: flags.port !== undefined ? Number(flags.port) : undefined,
     host: flags.host || undefined,
   });
-  const baseUrl = (flags.url || process.env.AGENT_HUB_URL || config.baseUrl).replace(/\/+$/, '');
+  let baseUrl = String(flags.url || process.env.AGENT_HUB_URL || config.baseUrl);
+  while (baseUrl.endsWith('/')) baseUrl = baseUrl.slice(0, -1);
   return { config, baseUrl };
 }
 
@@ -315,9 +316,6 @@ export async function main(argv = process.argv.slice(2)) {
 
   if (cmd === 'init') {
     const dest = path.join(rt.config.rootDir, 'hub.config.json');
-    if (fs.existsSync(dest) && !flags.force) {
-      throw new Error(`${dest} already exists. Pass --force to overwrite.`);
-    }
     const sample = {
       hubName: flags.name || 'Agent Hub',
       preset: flags.preset || 'general',
@@ -336,7 +334,17 @@ export async function main(argv = process.argv.slice(2)) {
         routingRules: [],
       },
     };
-    fs.writeFileSync(dest, `${JSON.stringify(sample, null, 2)}\n`, 'utf8');
+    try {
+      fs.writeFileSync(dest, `${JSON.stringify(sample, null, 2)}\n`, {
+        encoding: 'utf8',
+        flag: flags.force ? 'w' : 'wx',
+      });
+    } catch (err) {
+      if (err?.code === 'EEXIST') {
+        throw new Error(`${dest} already exists. Pass --force to overwrite.`);
+      }
+      throw err;
+    }
     console.log(`Created ${dest} (gitignored by default).`);
     return;
   }
