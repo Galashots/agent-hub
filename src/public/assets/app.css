@@ -2897,6 +2897,183 @@ svg.icon {
   flex-wrap: wrap;
 }
 
+/* Phase 6B: Human Daily-Driver UX (draft dots, @Mentions filter, thread actions, markdown polish, shortcuts dialog) */
+.rail-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.btn-ghost-xs {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+}
+.btn-ghost-xs:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+.channel-draft-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber, #d97706);
+  flex-shrink: 0;
+  margin-left: 4px;
+}
+.pill-mentions.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+.empty-state-actions {
+  margin-top: 10px;
+  display: flex;
+  justify-content: center;
+}
+.thread-item-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.thread-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: opacity 120ms var(--ease);
+}
+.thread-item:hover .thread-actions,
+.thread-item:focus-within .thread-actions {
+  opacity: 1;
+}
+.msg-act-btn.is-armed,
+.btn-danger.is-armed {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+  font-weight: 650;
+}
+.mention-tag {
+  cursor: pointer;
+}
+.mention-tag:hover {
+  text-decoration: underline;
+}
+.msg-body del {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+.md-hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 10px 0;
+}
+.md-task-list {
+  list-style: none;
+  padding-left: 2px;
+}
+.md-task {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  margin: 3px 0;
+}
+.md-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-inset);
+  font-size: 10px;
+  line-height: 1;
+  color: var(--accent-text);
+}
+.md-task.is-done .md-check {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+.md-task.is-done .md-task-text {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+.shortcuts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 12px;
+}
+.shortcuts-group h3 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+.shortcuts-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.shortcuts-list > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.shortcuts-list dt {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+.shortcuts-list dd {
+  margin: 0;
+  text-align: right;
+  color: var(--text-secondary);
+}
+.shortcuts-list kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-inset);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-primary);
+}
+@media (max-width: 780px) {
+  .shortcuts-grid {
+    grid-template-columns: 1fr;
+  }
+  .shortcuts-list > div {
+    flex-direction: column;
+    gap: 3px;
+  }
+  .shortcuts-list dd {
+    text-align: left;
+  }
+  .thread-actions {
+    opacity: 1;
+  }
+}
+
 @media (max-width: 780px) {
   .app-shell {
     grid-template-columns: minmax(0, 1fr);

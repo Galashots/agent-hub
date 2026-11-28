@@ -59,9 +59,12 @@
 
       <div class="rail-section-head">
         <span class="rail-heading">Channels</span>
-        <button type="button" id="newChannelBtn" class="ghost-icon-btn" title="New channel" aria-label="Create channel">
-          <span data-icon="plus"></span>
-        </button>
+        <div class="rail-head-actions">
+          <button type="button" id="markAllReadBtn" class="btn-ghost-xs hidden" title="Clear unread counts across all channels">Mark read</button>
+          <button type="button" id="newChannelBtn" class="ghost-icon-btn" title="New channel" aria-label="Create channel">
+            <span data-icon="plus"></span>
+          </button>
+        </div>
       </div>
 
       <div id="newChannelForm" class="inline-popover hidden">
@@ -93,6 +96,9 @@
           </button>
           <button type="button" id="cmdPaletteBtn" class="ghost-icon-btn" title="Command Palette (Ctrl+K)" aria-label="Open command palette">
             <span class="kbd-mini">⌘K</span>
+          </button>
+          <button type="button" id="shortcutsBtn" class="ghost-icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
+            <span class="kbd-mini">?</span>
           </button>
         </div>
       </div>
@@ -169,6 +175,7 @@
           <button type="button" class="pill-filter" data-kind="decision">Decisions</button>
           <button type="button" class="pill-filter" data-kind="alert">Alerts</button>
           <button type="button" class="pill-filter" data-kind="status">Status</button>
+          <button type="button" id="mentionsOnlyBtn" class="pill-filter pill-mentions" aria-pressed="false" title="Show only messages mentioning you">@Mentions</button>
         </div>
         <div class="filter-strip-right">
           <span id="feedStats" class="mono-meta"></span>
@@ -303,6 +310,7 @@
         </div>
 
         <form id="newFindingForm" class="create-panel hidden">
+          <input id="findingEditIdInput" type="hidden" value="" />
           <div class="form-grid">
             <label class="field-label span-2">
               <span>Title</span>
@@ -375,7 +383,7 @@
           </label>
           <div class="form-actions">
             <button type="button" id="cancelFindingFormBtn" class="btn-secondary btn-sm">Cancel</button>
-            <button type="submit" class="btn-primary btn-sm">Save Entry</button>
+            <button type="submit" id="findingSubmitBtn" class="btn-primary btn-sm">Save Entry</button>
           </div>
         </form>
 
@@ -1005,6 +1013,43 @@
         <span class="kbd-mini">ESC</span>
       </div>
       <div id="paletteList" class="palette-list" role="listbox"></div>
+    </div>
+  </dialog>
+
+  <!-- KEYBOARD SHORTCUTS & SLASH COMMANDS CHEATSHEET -->
+  <dialog id="shortcutsDialog" class="modal-dialog modal-wide" aria-labelledby="shortcutsTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="shortcutsTitle">Keyboard Shortcuts &amp; Commands</h2>
+          <p class="modal-desc tight">Navigate channels, jump to messages, edit fast, and control agents without leaving the keyboard.</p>
+        </div>
+        <button type="button" id="closeShortcutsBtn" class="ghost-icon-btn" aria-label="Close shortcuts">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+      <div class="shortcuts-grid">
+        <section class="shortcuts-group">
+          <h3>Navigation</h3>
+          <dl class="shortcuts-list">
+            <div><dt><kbd>Ctrl</kbd>+<kbd>K</kbd> / <kbd>⌘</kbd>+<kbd>K</kbd></dt><dd>Command palette (type <code>#123</code> to jump to a message)</dd></div>
+            <div><dt><kbd>/</kbd></dt><dd>Focus search box (when not typing)</dd></div>
+            <div><dt><kbd>Alt</kbd>+<kbd>1</kbd> .. <kbd>4</kbd></dt><dd>Switch views: Rooms, Board, Scopes, Ledger</dd></div>
+            <div><dt><kbd>?</kbd></dt><dd>Open this shortcuts guide</dd></div>
+            <div><dt><kbd>Esc</kbd></dt><dd>Close drawer, popup, or cancel inline edit</dd></div>
+          </dl>
+        </section>
+        <section class="shortcuts-group">
+          <h3>Messaging &amp; Threads</h3>
+          <dl class="shortcuts-list">
+            <div><dt><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></dt><dd>Send message / insert newline (drafts save per channel)</dd></div>
+            <div><dt><kbd>↑</kbd> (empty box)</dt><dd>Quick-edit your most recent message in this channel</dd></div>
+            <div><dt><kbd>Ctrl</kbd>+<kbd>Enter</kbd></dt><dd>Save inline message edit</dd></div>
+            <div><dt><code>@name</code></dt><dd>Autocomplete &amp; wake an agent (click any <code>@tag</code> to insert)</dd></div>
+            <div><dt><code>/help</code>, <code>/compare</code>, <code>/model</code></dt><dd>Slash commands for models, effort, compare, memory &amp; more</dd></div>
+          </dl>
+        </section>
+      </div>
     </div>
   </dialog>
 

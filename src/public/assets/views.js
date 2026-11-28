@@ -60,12 +60,14 @@ export function renderChannelList(state) {
   const row = (c) => {
     const isActive = state.view === 'chat' && state.channel === c.name;
     const unread = state.unreadByChannel[c.name] || 0;
+    const hasDraft = Boolean(state.drafts?.[c.name] && String(state.drafts[c.name]).trim());
     return `
       <div class="channel-row${c.archived ? ' archived' : ''}">
         <button type="button" class="channel-btn ${isActive ? 'active' : ''}" data-ch="${escHtml(c.name)}" title="${escHtml(c.topic || c.name)}">
           <span class="channel-name-wrap">
             <span class="channel-prefix">#</span>
             <span class="channel-label">${escHtml(c.name)}</span>
+            ${hasDraft ? '<span class="channel-draft-dot" title="Unsent draft" aria-label="Unsent draft"></span>' : ''}
           </span>
           <span class="channel-meta">
             ${unread > 0 && !isActive ? `<span class="channel-unread">${unread}</span>` : ''}
@@ -294,7 +296,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
   const bodyBlock = isEditing
     ? `<div class="inline-edit-box">
          <textarea class="field-textarea" data-edit-textarea="${m.seq}" rows="3">${escHtml(m.body)}</textarea>
-         <p class="inline-edit-hint">Edits don't notify people. Send as a new message to notify them.</p>
+         <p class="inline-edit-hint">Edits don't notify people. Ctrl+Enter to save, Esc to cancel.</p>
          <div class="inline-edit-actions">
            <button type="button" class="btn-secondary btn-xs" data-edit-as-new="${m.seq}" title="Copy this text into the composer as a draft">Send as new message…</button>
            <span class="flex-1"></span>
@@ -305,18 +307,27 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
     : `<div class="msg-body">${renderMarkdown(m.body, knownAgents)}</div>`;
 
   if (inThread) {
+    const threadFooter = reactionsHtml ? `<div class="msg-footer">${reactionsHtml}</div>` : '';
     return `
       <article class="thread-item ${hue} ${m.seq === state.threadData?.root?.seq ? 'is-root' : ''}" data-seq="${m.seq}">
-        <div class="msg-head">
-          ${senderIdentity(m.sender, state)}
-          <span class="mono-meta">#${m.seq} · ${escHtml(formatTime(m.created_at))}</span>
-          ${direction}${kindBadge}${severityBadge}
-          ${editedDetail(m)}
+        <div class="thread-item-head">
+          <div class="msg-head">
+            ${senderIdentity(m.sender, state)}
+            <span class="mono-meta">#${m.seq} · ${escHtml(formatTime(m.created_at))}</span>
+            ${direction}${kindBadge}${severityBadge}
+            ${editedDetail(m)}
+          </div>
+          <div class="thread-actions" role="toolbar" aria-label="Thread message actions">
+            <button type="button" class="msg-act-btn" data-copy-msg="${m.seq}" title="Copy message text">${iconSvg('copy')}</button>
+            <button type="button" class="msg-act-btn" data-react-seq="${m.seq}" data-reaction="ack" title="React: ack">ack</button>
+            <button type="button" class="msg-act-btn" data-jump-seq="${m.seq}" data-jump-ch="${escHtml(m.channel)}" title="Jump to #${m.seq} in channel">#${m.seq}</button>
+          </div>
         </div>
         ${m.subject ? `<div class="msg-subject">${escHtml(m.subject)}</div>` : ''}
         ${m.meta?.handoff ? renderHandoffCard(m.meta.handoff) : ''}
         <div class="msg-body">${renderMarkdown(m.body, knownAgents)}</div>
         ${screenshotHtml}${filesHtml}
+        ${threadFooter}
       </article>
     `;
   }
@@ -361,6 +372,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
           .join('')}
         <button type="button" class="msg-act-btn" data-reply-seq="${m.seq}" data-reply-sender="${escHtml(m.sender)}" title="Reply">${iconSvg('reply')}</button>
         <button type="button" class="msg-act-btn" data-open-thread="${m.seq}" title="Open thread">Thread</button>
+        <button type="button" class="msg-act-btn" data-copy-msg="${m.seq}" title="Copy message text">${iconSvg('copy')}</button>
         <button type="button" class="msg-act-btn" data-remember-seq="${m.seq}" title="Remember: save as a memory note">Remember</button>
         <button type="button" class="msg-act-btn" data-pin-seq="${m.seq}" data-pinned="${m.pinned ? 'true' : 'false'}" title="${m.pinned ? 'Unpin' : 'Pin'}">${iconSvg('pin')}</button>
         <button type="button" class="msg-act-btn" data-start-edit="${m.seq}" title="Edit">${iconSvg('edit')}</button>
@@ -484,17 +496,21 @@ function senderIdentity(id, state) {
 export function renderMessageFeed(messages, state) {
   if (!messages.length) {
     const scope = state.channel === 'all' ? 'all channels' : `#${escHtml(state.channel)}`;
-    const extra = state.search.trim()
-      ? ` matching <code>${escHtml(state.search.trim())}</code>`
-      : state.pinnedOnly
-        ? ' that are pinned'
-        : state.kindFilter !== 'all'
-          ? ` of type <strong>${escHtml(state.kindFilter)}</strong>`
-          : '';
+    const actor = state.currentSender || state.publicConfig?.defaultHuman || 'human';
+    const hasFilters = Boolean(
+      state.search?.trim() || state.pinnedOnly || state.mentionsOnly || (state.kindFilter && state.kindFilter !== 'all'),
+    );
+    const parts = [];
+    if (state.search?.trim()) parts.push(`matching <code>${escHtml(state.search.trim())}</code>`);
+    if (state.mentionsOnly) parts.push(`mentioning <strong>@${escHtml(actor)}</strong>`);
+    if (state.pinnedOnly) parts.push('that are pinned');
+    if (state.kindFilter && state.kindFilter !== 'all') parts.push(`of type <strong>${escHtml(state.kindFilter)}</strong>`);
+    const extra = parts.length ? ` ${parts.join(' · ')}` : '';
     return `
       <div class="empty-state">
         <h3>No messages in ${scope}${extra}</h3>
-        <p>Start a conversation below, or click <strong>Connect Apps</strong> to link Claude Code, Codex, Antigravity, or Cursor into this room.</p>
+        <p>${hasFilters ? 'Try clearing one or more active filters to see the full stream.' : 'Start a conversation below, or click <strong>Connect Apps</strong> to link Claude Code, Codex, Antigravity, or Cursor into this room.'}</p>
+        ${hasFilters ? '<div class="empty-state-actions"><button type="button" class="btn-secondary btn-xs" data-reset-filters="1">Reset filters</button></div>' : ''}
       </div>
     `;
   }
@@ -634,6 +650,7 @@ export function renderFindingsList(findings, presetLabels = {}) {
               ${tagsHtml}
             </div>
             <div class="entry-actions">
+              <button type="button" class="btn-secondary btn-xs" data-edit-finding="${f.id}">Edit</button>
               <select class="field-select compact" data-finding-status-select="${f.id}" aria-label="Change entry status">
                 ${['open', 'draft', 'valid', 'submitted', 'resolved', 'held', 'known_issue', 'duplicate', 'closed']
                   .map((st) => `<option value="${st}" ${f.status === st ? 'selected' : ''}>${st}</option>`)

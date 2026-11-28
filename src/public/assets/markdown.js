@@ -15,6 +15,36 @@ function escapeRegExp(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// Split trailing sentence punctuation from a bare URL without breaking balanced parens
+// like https://en.wikipedia.org/wiki/Foo_(bar). Linear scan (ReDoS-free).
+function splitBareUrlTrailing(rawUrl) {
+  let url = rawUrl;
+  let trail = '';
+  while (url.length > 8) {
+    const ch = url[url.length - 1];
+    if (ch === '.' || ch === ',' || ch === ';' || ch === ':' || ch === '!' || ch === '?') {
+      trail = ch + trail;
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (ch === ')') {
+      let opens = 0;
+      let closes = 0;
+      for (let i = 0; i < url.length; i++) {
+        if (url[i] === '(') opens++;
+        else if (url[i] === ')') closes++;
+      }
+      if (closes > opens) {
+        trail = ch + trail;
+        url = url.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return { url, trail };
+}
+
 function formatInline(raw, knownAgents = []) {
   // Split inline code spans first so formatting never mutates code content
   const segments = String(raw ?? '').split(/(`[^`\n]+`)/g);
@@ -36,13 +66,16 @@ function formatInline(raw, knownAgents = []) {
         return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
       });
 
-      // Bare URLs
-      out = out.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, (_m, lead, url) => {
-        return `${lead}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`;
+      // Bare URLs (trimming trailing sentence punctuation cleanly)
+      out = out.replace(/(^|[\s(])(https?:\/\/[^\s<]+)/g, (_m, lead, rawUrl) => {
+        const { url, trail } = splitBareUrlTrailing(rawUrl);
+        if (!url || url === 'http://' || url === 'https://') return `${lead}${rawUrl}`;
+        return `${lead}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>${trail}`;
       });
 
-      // Bold & italic
+      // Bold, strikethrough & italic
       out = out.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+      out = out.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
       out = out.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
 
       // Dynamic @mentions
@@ -88,6 +121,13 @@ function renderBlocks(text, knownAgents) {
       continue;
     }
 
+    // Horizontal rule (---, ***, ___)
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      html.push('<hr class="md-hr" />');
+      i++;
+      continue;
+    }
+
     // Headings (#, ##, ###)
     const hMatch = /^(#{1,3})\s+(.+)$/.exec(line);
     if (hMatch) {
@@ -120,14 +160,25 @@ function renderBlocks(text, knownAgents) {
       continue;
     }
 
-    // Unordered list
+    // Unordered list (with GitHub-style task checkboxes: - [x] / - [ ])
     if (/^\s*[-*]\s+/.test(line)) {
       const items = [];
+      let hasTask = false;
       while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-        items.push(`<li>${formatInline(lines[i].replace(/^\s*[-*]\s+/, ''), knownAgents)}</li>`);
+        const itemText = lines[i].replace(/^\s*[-*]\s+/, '');
+        const taskMatch = /^\[( |x|X)\]\s+(.*)$/.exec(itemText);
+        if (taskMatch) {
+          hasTask = true;
+          const checked = taskMatch[1].toLowerCase() === 'x';
+          items.push(
+            `<li class="md-task${checked ? ' is-done' : ''}"><span class="md-check" aria-hidden="true">${checked ? '✓' : ''}</span><span class="md-task-text">${formatInline(taskMatch[2], knownAgents)}</span></li>`,
+          );
+        } else {
+          items.push(`<li>${formatInline(itemText, knownAgents)}</li>`);
+        }
         i++;
       }
-      html.push(`<ul>${items.join('')}</ul>`);
+      html.push(`<ul${hasTask ? ' class="md-task-list"' : ''}>${items.join('')}</ul>`);
       continue;
     }
 
@@ -147,6 +198,7 @@ function renderBlocks(text, knownAgents) {
     while (
       i < lines.length &&
       lines[i].trim() &&
+      !/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(lines[i]) &&
       !/^(#{1,3})\s+/.test(lines[i]) &&
       !/^\s*[-*]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i]) &&

@@ -2,9 +2,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resolveRecipients } from '../src/public/assets/recipients.js';
-import { buildConnectSnippet, renderClaimsList, renderCompareGrid, renderRoomStage, renderMessageHtml, renderRosterList, renderScopedTokensList, agentBadges } from '../src/public/assets/views.js';
+import { buildConnectSnippet, renderChannelList, renderClaimsList, renderCompareGrid, renderFindingsList, renderMessageFeed, renderRoomStage, renderMessageHtml, renderRosterList, renderScopedTokensList, agentBadges } from '../src/public/assets/views.js';
 import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
 import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
+import {
+  computeTextareaRows,
+  findLastEditableSeq,
+  formatWindowTitle,
+  isEditableTarget,
+  loadDrafts,
+  messageMentionsActor,
+  parseSeqJumpQuery,
+  saveChannelDraft,
+} from '../src/public/assets/ux.js';
 import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, renderRunDiff, renderRunOutput, resolveActiveChef } from '../src/public/assets/kitchen.js';
 import { buildBoardModel, renderBoardView, renderDiskAlert, renderJobsPanel, renderUsagePanel } from '../src/public/assets/board.js';
 import { formatDesktopNotification, shouldNotifyDesktop } from '../src/public/assets/notifications.js';
@@ -714,4 +724,125 @@ test('Phase 5C: Mobile bottom nav, PWA companion markup, and strict CSP complian
   assert.doesNotMatch(html, /\son[a-z]+=/i, 'index.html must contain zero inline event handlers');
   assert.match(sw, /isDynamicPath/);
   assert.match(sw, /ahub-shell-/);
+});
+
+test('Phase 6B: Human daily-driver UX helpers (window title, drafts, auto-rows, ArrowUp edit, @mentions, #seq jump)', () => {
+  assert.equal(formatWindowTitle({ hubName: 'Agent Hub', approvals: 0, unread: 0 }), 'Agent Hub');
+  assert.equal(formatWindowTitle({ hubName: 'Agent Hub', approvals: 0, unread: 5 }), '(5) Agent Hub');
+  assert.equal(formatWindowTitle({ hubName: 'Agent Hub', approvals: 2, unread: 0 }), '(!2) Agent Hub');
+  assert.equal(formatWindowTitle({ hubName: 'Agent Hub', approvals: 2, unread: 5 }), '(!2 · 5) Agent Hub');
+
+  const backing = new Map();
+  const storage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => backing.set(k, String(v)),
+    removeItem: (k) => backing.delete(k),
+  };
+  assert.deepEqual(loadDrafts(storage), {});
+  saveChannelDraft(storage, 'general', 'Hey @claude check #42');
+  saveChannelDraft(storage, 'morpho', 'Draft note');
+  assert.deepEqual(loadDrafts(storage), { general: 'Hey @claude check #42', morpho: 'Draft note' });
+  saveChannelDraft(storage, 'general', '   ');
+  assert.deepEqual(loadDrafts(storage), { morpho: 'Draft note' });
+  saveChannelDraft(storage, 'morpho', '');
+  assert.equal(backing.size, 0, 'clearing last draft cleans up storage key');
+
+  assert.equal(computeTextareaRows(''), 2);
+  assert.equal(computeTextareaRows('line1\nline2\nline3\nline4'), 4);
+  assert.equal(computeTextareaRows('a\n'.repeat(20), { minRows: 2, maxRows: 8 }), 8);
+
+  const msgs = [
+    { seq: 10, sender: 'kurt', body: 'first' },
+    { seq: 11, sender: 'claude', body: 'reply' },
+    { seq: 12, sender: 'kurt', body: 'deleted one', deleted_at: '2026-11-28T00:00:00Z' },
+    { seq: 13, sender: 'kurt', body: 'latest' },
+  ];
+  assert.equal(findLastEditableSeq(msgs, 'kurt'), 13);
+  assert.equal(findLastEditableSeq(msgs.slice(0, 3), 'kurt'), 10);
+  assert.equal(findLastEditableSeq(msgs, 'nobody'), null);
+
+  assert.equal(messageMentionsActor({ mentions: ['kurt'], to: [], meta: {} }, 'kurt'), true);
+  assert.equal(messageMentionsActor({ mentions: [], to: ['kurt'], meta: {} }, 'kurt'), true);
+  assert.equal(messageMentionsActor({ mentions: [], to: [], meta: { mention_all: true } }, 'kurt'), true);
+  assert.equal(messageMentionsActor({ mentions: ['claude'], to: [], meta: {} }, 'kurt'), false);
+
+  assert.equal(parseSeqJumpQuery('#1342'), 1342);
+  assert.equal(parseSeqJumpQuery('# 42'), 42);
+  assert.equal(parseSeqJumpQuery('general'), null);
+  assert.equal(parseSeqJumpQuery('#abc'), null);
+
+  assert.equal(isEditableTarget({ tagName: 'TEXTAREA' }), true);
+  assert.equal(isEditableTarget({ tagName: 'INPUT' }), true);
+  assert.equal(isEditableTarget({ tagName: 'DIV', isContentEditable: true }), true);
+  assert.equal(isEditableTarget({ tagName: 'BODY' }), false);
+
+  assert.equal(parseSlashCommand('/keys', {}).command, 'keys');
+  assert.ok(matchSlashCommands('/ke').some((c) => c.title === '/keys'));
+});
+
+test('Phase 6B: Views render draft dot, copy msg, interactive thread actions, reset filters CTA, ledger edit & shortcuts modal', async () => {
+  const state = {
+    view: 'chat',
+    channel: 'general',
+    kindFilter: 'all',
+    pinnedOnly: false,
+    mentionsOnly: true,
+    search: '',
+    currentSender: 'kurt',
+    publicConfig: { defaultHuman: 'kurt' },
+    channels: [
+      { name: 'general', message_count: 10, archived: false },
+      { name: 'morpho', message_count: 4, archived: false },
+    ],
+    unreadByChannel: { morpho: 2 },
+    drafts: { morpho: 'unfinished thought' },
+    agents: [agent('kurt'), agent('claude')],
+    threadData: { root: { seq: 50, channel: 'general' }, replies: [] },
+  };
+
+  const chHtml = renderChannelList(state);
+  assert.match(chHtml, /channel-draft-dot/, 'channels with unsent drafts show draft dot');
+
+  const emptyMentions = renderMessageFeed([], state);
+  assert.match(emptyMentions, /mentioning <strong>@kurt<\/strong>/);
+  assert.match(emptyMentions, /data-reset-filters="1"/);
+
+  const msg = {
+    seq: 50,
+    channel: 'general',
+    sender: 'claude',
+    kind: 'chat',
+    body: 'See **details**',
+    reactions: { ack: ['kurt'] },
+    files: [],
+    meta: {},
+    created_at: '2026-11-28T08:00:00Z',
+  };
+  const feedCard = renderMessageHtml(msg, state);
+  assert.match(feedCard, /data-copy-msg="50"/, 'feed toolbar exposes 1-click Copy message');
+
+  const threadCard = renderMessageHtml(msg, state, { inThread: true });
+  assert.match(threadCard, /class="thread-actions"/);
+  assert.match(threadCard, /data-copy-msg="50"/);
+  assert.match(threadCard, /data-react-seq="50" data-reaction="ack"/);
+  assert.match(threadCard, /data-jump-seq="50" data-jump-ch="general"/);
+  assert.match(threadCard, /reaction-pill reacted/, 'thread cards show reactions');
+
+  const findingsHtml = renderFindingsList([
+    { id: 9, title: 'Fix CSP', project: 'hub', kind: 'decision', severity: 'high', status: 'open', owner: 'neon', tags: ['csp'], updated_at: '2026-11-28T08:00:00Z' },
+  ]);
+  assert.match(findingsHtml, /data-edit-finding="9"/);
+
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const html = fs.readFileSync(path.join(root, 'src/public/index.html'), 'utf8');
+  assert.match(html, /id="mentionsOnlyBtn"/);
+  assert.match(html, /id="markAllReadBtn"/);
+  assert.match(html, /id="shortcutsBtn"/);
+  assert.match(html, /id="shortcutsDialog"/);
+  assert.match(html, /id="findingEditIdInput"/);
+  assert.doesNotMatch(html, /\sstyle=/i);
+  assert.doesNotMatch(html, /\son[a-z]+=/i);
 });

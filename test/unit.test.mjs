@@ -302,3 +302,29 @@ test('HubDB upgrade: old rows get text-only mentions after their original delive
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
+
+test('renderMarkdown strips trailing punctuation on bare URLs and renders strikethrough, hr, and task checkboxes safely', () => {
+  const input = [
+    'See https://github.com/org/repo. Also (https://en.wikipedia.org/wiki/Foo_(bar)), and ~~deprecated~~.',
+    '',
+    '---',
+    '',
+    '- [x] Done item <script>x</script>',
+    '- [ ] Pending item',
+  ].join('\n');
+  const html = renderMarkdown(input, ['neon']);
+  assert.ok(
+    html.includes('href="https://github.com/org/repo" target="_blank" rel="noopener noreferrer">https://github.com/org/repo</a>.'),
+    'trailing period stays outside link',
+  );
+  assert.ok(
+    html.includes('href="https://en.wikipedia.org/wiki/Foo_(bar)" target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/Foo_(bar)</a>),'),
+    'balanced parens stay in link while outer paren and comma stay outside',
+  );
+  assert.ok(html.includes('<del>deprecated</del>'));
+  assert.ok(html.includes('<hr class="md-hr" />'));
+  assert.ok(html.includes('<ul class="md-task-list">'));
+  assert.ok(html.includes('<li class="md-task is-done">'));
+  assert.ok(html.includes('<li class="md-task">'));
+  assert.ok(!html.includes('<script>'));
+});
