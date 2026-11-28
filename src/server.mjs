@@ -1179,6 +1179,14 @@ export function createHubServer(options = {}) {
         return sendJson(res, result.ok ? 200 : 404, result);
       }
 
+      const claimVerifyMatch = /^\/api\/claims\/([^/]+)\/verify$/.exec(pathname);
+      if (claimVerifyMatch && req.method === 'GET') {
+        const idOrKey = decodeURIComponent(claimVerifyMatch[1]);
+        const result = db.verifyClaim(idOrKey);
+        if (!result) throw new HttpError(404, `Claim '${idOrKey}' not found`);
+        return sendJson(res, 200, result);
+      }
+
       const claimMatch = /^\/api\/claims\/([^/]+)$/.exec(pathname);
       if (claimMatch) {
         const idOrKey = decodeURIComponent(claimMatch[1]);

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resolveRecipients } from '../src/public/assets/recipients.js';
-import { buildConnectSnippet, renderCompareGrid, renderRoomStage, renderMessageHtml, renderRosterList, renderScopedTokensList, agentBadges } from '../src/public/assets/views.js';
+import { buildConnectSnippet, renderClaimsList, renderCompareGrid, renderRoomStage, renderMessageHtml, renderRosterList, renderScopedTokensList, agentBadges } from '../src/public/assets/views.js';
 import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
 import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
 import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, renderRunDiff, renderRunOutput, resolveActiveChef } from '../src/public/assets/kitchen.js';
@@ -686,4 +686,12 @@ test('Phase 4D: Command Board renders supervised background jobs panel, status p
   assert.match(html, /data-job-action="start"/);
   assert.match(html, /Watching &lt;files&gt;\.\.\./);
   assert.doesNotMatch(html, /style=/);
+
+  // Phase 4E: Content-hash stamped claim badge renders safely
+  const claimsHtml = renderClaimsList([
+    { id: 12, scope_key: 'repo:vault', project: 'demo', target: 'Vault.sol', owner: 'codex', status: 'active', file_path: 'E:\\repo\\<Vault>.sol', content_hash: 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890', updated_at: '2026-11-28T06:00:00Z' },
+  ]);
+  assert.match(claimsHtml, /sha256:abcdef12/);
+  assert.match(claimsHtml, /&lt;Vault&gt;\.sol/);
+  assert.doesNotMatch(claimsHtml, /style=/);
 });

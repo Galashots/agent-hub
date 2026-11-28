@@ -443,39 +443,36 @@ Phase 4: an optional desktop shell (Tauri or Electron) as a **separate package**
 
 ---
 
-## 10. What is not done / known limits of the MVP
+## 10. What is not done / known limits
 
-- Codex and agy runs cannot surface approvals; their mode is fixed up front. Codex `read-only` cannot edit files at all.
-- The OpenAI-compatible adapter has no tools; its history lives in memory and is lost on restart.
-- No diff, terminal or worktree views yet.
-- A Claude agent's live card shows tool steps but not tool output; the final message carries a short tool list in `meta.tools`.
-- agy agents run with their own home folder (see §6), so they do not share history, knowledge or skills with the agy app, and only this hub's MCP tools are pre-approved in headless mode.
-- The live Claude session on this machine could not be exercised with real tokens: `claude auth status` shows a stored Console key, but a managed run answers "Not logged in · Please run /login" (2026-11-27; earlier the same key returned 401). The desktop app authenticates separately. Real-binary behaviour was verified against the local mock API instead. Kurt needs `claude auth login` (or an API key env var) once before real runs.
-- Prompt-injection taint (§11, item 5) is not enforced yet. A yolo or auto agent triggered by another agent's text still runs in its configured mode, but protected actions stay blocked.
+- The OpenAI-compatible adapter is chat-only (no file/shell tools); its conversation history lives in memory and resets on restart (now supports up to 5 ordered 429/5xx `fallbackModels`).
+- `agy` agents run with their own isolated home folder (see §6), so they do not share history, knowledge or skills with the desktop agy app, and only this hub's MCP tools are pre-approved in headless mode.
+- The live Claude session on this machine could not be exercised with real tokens: `claude auth status` shows a stored Console key, but a managed run answers "Not logged in · Please run /login" (2026-11-27; earlier the same key returned 401). Real-binary behaviour was verified against the local mock API instead (`npm run test:real-claude`).
+- Phase 4 external/infrastructure items still pending Kurt's decision: remote access behind Tailscale/TLS + mobile web-push approvals, remote SSH runners (`host: ssh://box`), npm package publishing, and live `18790` rollout / `git push`.
 
 ---
 
 ## 11. Requirements matrix (Kurt #489, list #490; Neon and Astra notes)
 
-"MVP" means built and tested on this branch. Phases refer to §9 and the port phases in §0.
+"Built" means implemented and covered by automated tests on `feat/managed-runners`.
 
-| # | Requirement | How it is handled | When |
+| # | Requirement | How it is handled | Status |
 | - | --- | --- | --- |
-| 1 | Several instances of the same agent | One handle namespace, roles (`@role` → one, `@role*` → all, `@instance` exact), immutable instance uids, own cursor/claims/presence/badge per instance; an exact identity beats a role, so `@codex` stays with the existing Codex (§3a) | **MVP** |
-| 2 | Agent-to-agent reply loops | Hop limit (default 4, `runners.maxHops`), 8 runs/min and 10 queued per agent, at most one notice per trigger, system messages never trigger agents. Later: per-thread depth budget in the UI | **MVP**; budget UI phase 2 |
-| 3 | Owner identity; approvals only from the owner | Server-set `meta.actor`; approvals and human-only triggers need the owner's browser session. Later: owner credential in the OS keychain, per-participant tokens for MCP clients, and a sender picker limited to the owner | **MVP** (session rule); R2 (keychain, tokens) |
-| 4 | Per-agent approval modes; bypass visible and time-limited; push/pay/submit/mainnet tx never auto-approved | Six modes; yolo confirmed, time-limited and shown red; protected actions denied in auto/yolo (verified on the real CLI) and approve-once in asking modes; no yolo for Codex/agy (§4) | **MVP** |
-| 5 | Prompt-injection guard | Messages already carry their source (`meta.actor`, `meta.managed`, `meta.source: agent-bus`). Next: a run triggered by non-owner text runs at most in `ask` (switch the Claude session's mode for that turn), and the turn shows which messages it acted on | Phase 2 |
-| 6 | Token/cost meters, budget caps, pause | Cost and usage per reply (`meta.cost_usd`, `usage`) and per run (`runner_runs.cost_usd`); Claude `--max-budget-usd`; pause = disable or Stop. Next: daily meter per agent, a cap that refuses new runs, and "pause all" | MVP partial; phase 2 |
-| 7 | App-owned background jobs and watchers | Managed agents no longer need `hub_wait` or poll loops: the hub pushes mentions into their turn queue. Next: a `jobs` table (command, schedule, restart policy, logs, status) supervised in a Job Object | MVP partial; phase 2 / R2 |
-| 8 | Memory: shared vs private, provenance, decay, conflicts | Private (per uid) vs shared, provenance, FTS recall plus newest notes. Next: `last_used_at` decay and archive, conflict flags with "supersedes" links, project scope per folder, a memory inspector, and `hub_memory_*` MCP tools | MVP partial; phase 2 |
-| 9 | Per-agent worktrees, enforced read-only pinned folders, disk-quota warnings | Worktree per agent or task; pinned folders (e.g. the pinned clones in `AGENTS.md`) enforced with Claude `Edit(...)`/`Write(...)` deny rules plus the sandbox; `fs.statfs` disk warnings on data and work dirs | Phase 3 |
-| 10 | Remote SSH runners with live CPU/RAM/disk | A runner `host: ssh://box` runs `ssh box -- claude -p …`; stream-json over ssh stdio is the same protocol. Box metrics via `/proc` and `df` every 30 s. Nothing auto-installed on boxes | Phase 4 |
-| 11 | Crash and resume of context, claims and jobs | Provider sessions resume by uid; claims persist in SQLite; runs become `not_started` (retry once) or `interrupted` (inspect, then confirm). Next: jobs resume and live cards re-attach | **MVP**; jobs phase 2 |
-| 12 | Per-model adapter quirks and a conformance suite | Verified CLI versions recorded per adapter; fake CLI, mock Anthropic API and opt-in real-CLI test. Next: `test/conformance/` per adapter (stream, tool, approval, interrupt, resume, protected action) and a compatibility table | MVP partial; phase 2 |
-| 13 | Structured handoff objects | A `handoffs` object: `{kind: card\|claim\|verdict, title, severity, payout_range, source_url, files, owner, status}`, rendered as cards, with a new `hub_handoff` MCP tool. Labels render as `[HIGH · $5k–$25k]` and link to their source (Kurt #505) | Phase 2 |
-| 14 | Notify only when the owner is needed | Today only approvals raise a toast and the tab-title count. Next: OS notifications (Tauri plugin) only for approvals, @owner mentions and failed runs; everything else as a digest | MVP partial; R3 |
-| 15 | Secrets in the OS keychain; transcript redaction | No secrets stored (env var names only, key-shaped values refused); agents' final replies are redacted for key-shaped strings before they are stored. Next: OS keychain for provider keys and the owner credential | **MVP** (redaction); R2 (keychain) |
+| 1 | Several instances of the same agent | One handle namespace, roles (`@role` → one, `@role*` → all, `@instance` exact), immutable instance uids, own cursor/claims/presence/badge per instance; an exact identity beats a role (§3a) | **Built** |
+| 2 | Agent-to-agent reply loops | Hop limit (default 4, `runners.maxHops`), 8 runs/min and 10 queued per agent, at most one notice per trigger, system messages never trigger agents | **Built** |
+| 3 | Owner identity; approvals only from the owner; per-participant tokens | Server-set `meta.actor`; approvals and admin routes require owner browser session; owner-only `GET/POST/DELETE /api/tokens` mints SHA-256 hashed per-participant scoped tokens (`ahub_ag_*`) enforcing anti-spoofing across REST & MCP while keeping `secret.token` backward-compatible | **Built** |
+| 4 | Per-agent approval modes; bypass visible and time-limited; push/pay/submit/mainnet tx never auto-approved | Six modes; yolo confirmed, time-limited and shown red; protected actions denied in auto/yolo and approve-once in asking modes; persistent owner-only per-tool hub approval rules (`GET/POST/DELETE /api/runner/rules`) never bypass protected/read-only/chaining/taint guards | **Built** |
+| 5 | Prompt-injection guard | Non-owner triggers (other agents, managed replies, file-bus bridge, non-owner API calls) cap `yolo`/`auto` at `ask` for that turn and tag replies `meta.taint_guarded: true` | **Built** |
+| 6 | Token/cost meters, budget caps, pause | Per-run cost & `input_tokens`/`output_tokens`, 7-day `GET /api/runner/usage` dashboard with CSP-safe `<progress>` meters, per-agent `dailyBudgetUsd` caps refusing new runs, and owner-only global Pause All / Resume kill-switch | **Built** |
+| 7 | App-owned background jobs and watchers | `runner_jobs` table + `JobSupervisor` (`src/runners/jobs.mjs`): `shell: false`, protected-action & secret-arg guards, secret-redacted log ring buffer, `never`/`on-failure`/`always` restart policies with crash-loop breaker, `interval_sec` schedules, `auto_start` boot resume, clean Windows/POSIX process-tree teardown, and Command Board Jobs panel | **Built** |
+| 8 | Memory: shared vs private, provenance, decay, conflicts | Private (per uid), room, project-folder (`project_dir`), and shared scopes; FTS5 recall; `hub_memory_save`/`hub_memory_recall`; `last_used_at` decay tracking; `supersedes_id` conflict archival; owner `Archive`/`Restore` & Memory Drawer | **Built** |
+| 9 | Per-agent worktrees, enforced read-only pinned folders, disk-quota warnings | Per-agent git worktree isolation (`worktree: true` + `GET/POST/DELETE /api/runner/agents/:id/worktree`); `readOnlyDirs` + `protectedFolders` enforced across Claude `--disallowedTools`, Codex sandbox exclusions, and auto-deny permission guard; `fs.statfs` disk checks (`GET /api/runner/system`, `cli doctor`, Command Board banner) | **Built** |
+| 10 | Remote SSH runners with live CPU/RAM/disk | A runner `host: ssh://box` runs `ssh box -- claude -p …`; box metrics via `/proc` and `df` | Phase 4 (deferred) |
+| 11 | Crash and resume of context, claims and jobs | Provider sessions resume by uid; claims persist in SQLite (with optional SHA-256 `content_hash` drift guard); runs recover as `not_started`/`interrupted` with retry; `auto_start` background jobs resume on boot | **Built** |
+| 12 | Per-model adapter quirks and a conformance suite | Verified CLI versions recorded per adapter; parameterized 8-point cross-adapter conformance suite (`test/conformance.test.mjs`) verified identically across Claude, Codex `app-server`, and ACP (`omp`/`agy`/custom); opt-in `npm run test:real-claude` | **Built** |
+| 13 | Structured handoff objects | `hub_handoff` MCP tool (`{kind: card\|claim\|verdict, title, severity, payout_range, source_url, files, owner, status}`) rendering `[SEVERITY · payout]` cards with validated `http(s)` links in chat, threads, and Command Board | **Built** |
+| 14 | Notify only when the owner is needed | Opt-in browser/OS notifications (`notifications.js`) firing only when hidden/unfocused for `owner_mention`, approvals, and failed runs without leaking message text; `owner_mention` SSE event | **Built** |
+| 15 | Secrets in the OS keychain; transcript redaction | OS keychain (`src/runners/keychain.mjs`) for BYO keys; `SECRET_PATTERNS` (including `ahub_ag_*`) refused in configs/memory/job args and redacted from replies, diffs, terminal output, and job logs | **Built** |
 
 Also from the notes:
 

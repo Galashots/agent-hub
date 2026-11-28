@@ -2520,3 +2520,80 @@ test('Phase 4D: Hub-supervised background jobs enforce owner auth & protected gu
     fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
+
+test('Phase 4E: Content-hash stamped claims detect file drift and auto-deny stale managed file edits until refreshed', async () => {
+  const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
+  const workDir = fs.mkdtempSync(path.join(base, 'ahub-claim-hash-'));
+  const targetFile = path.join(workDir, 'vault.sol');
+  fs.writeFileSync(targetFile, 'contract Vault { uint256 x = 1; }\n', 'utf8');
+
+  const { url, call, owner, cleanup } = await startHub({ runnerApiAdmin: false });
+  const sse = sseCollector(url);
+  await sse.ready;
+  try {
+    // 1. Claim targetFile -> automatically stamps SHA-256 content_hash
+    const claimed = await call('POST', '/api/claims', {
+      scope_key: 'repo:vault-sol',
+      project: 'demo',
+      target: 'vault.sol',
+      owner: 'hashbot',
+      file_path: targetFile,
+    });
+    assert.equal(claimed.status, 200, JSON.stringify(claimed.json));
+    assert.match(claimed.json.claim.content_hash, /^[a-f0-9]{64}$/);
+
+    const v1 = await call('GET', `/api/claims/${claimed.json.claim.id}/verify`);
+    assert.equal(v1.status, 200);
+    assert.equal(v1.json.stamped, true);
+    assert.equal(v1.json.drifted, false);
+
+    // 2. Create managed agent targeting workDir
+    assert.equal((await owner('POST', '/api/runner/agents', {
+      id: 'hashbot',
+      provider: 'claude',
+      command: [process.execPath, FAKE_CLAUDE],
+      approvalMode: 'ask',
+      cwd: workDir,
+      hubTools: false,
+      contextMessages: 0,
+    })).status, 201);
+
+    // 3. Modify vault.sol externally so it drifts from stamped claim hash
+    fs.writeFileSync(targetFile, 'contract Vault { uint256 x = 999; }\n', 'utf8');
+    const v2 = await call('GET', `/api/claims/${claimed.json.claim.id}/verify`);
+    assert.equal(v2.json.drifted, true);
+    assert.notEqual(v2.json.actual_hash, v2.json.expected_hash);
+
+    // 4. Managed agent attempts EDIT_FILE:<targetFile> -> auto-denied immediately with ZERO approval card
+    let askedApproval = false;
+    const origWait = sse.events.length;
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: `@hashbot EDIT_FILE:${targetFile}` });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'hashbot', 15000, 'hashbot drift deny done');
+    askedApproval = sse.events.slice(origWait).some((e) => e.event === 'approval_requested' && e.data.approval?.agent_id === 'hashbot');
+    assert.equal(askedApproval, false, 'drifted file edit must be auto-denied without prompting');
+
+    const msgs1 = (await call('GET', '/api/messages?channel=general&limit=20')).json.messages;
+    const reply1 = msgs1.find((m) => m.sender === 'hashbot');
+    assert.match(reply1.body, /changed on disk since claim|Blocked by Agent Hub/i);
+
+    // 5. Refresh claim stamp via MCP hub_claim -> drift clears and edit reaches normal approval prompt
+    const mcpRefresh = await call('POST', '/mcp?agent=hashbot', {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'hub_claim', arguments: { scope_key: 'repo:vault-sol', target: 'vault.sol', file_path: targetFile } },
+    });
+    assert.equal(mcpRefresh.status, 200);
+    const v3 = await call('GET', `/api/claims/${claimed.json.claim.id}/verify`);
+    assert.equal(v3.json.drifted, false);
+
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: `@hashbot EDIT_FILE:${targetFile}` });
+    const apEv = await sse.waitFor((e) => e.event === 'approval_requested' && e.data.approval?.agent_id === 'hashbot', 15000, 'approval after claim refresh');
+    await owner('POST', `/api/runner/approvals/${apEv.data.approval.id}`, { decision: 'allow' });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'hashbot' && e.data.run_id === apEv.data.approval.run_id, 15000, 'hashbot allowed done');
+  } finally {
+    sse.close();
+    await cleanup();
+    fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});

@@ -244,6 +244,8 @@ export class HubDB {
     this.db.exec(`CREATE TRIGGER IF NOT EXISTS remove_deleted_screenshot AFTER UPDATE OF deleted_at ON messages
       WHEN NEW.deleted_at IS NOT NULL BEGIN DELETE FROM message_screenshots WHERE seq = NEW.seq; END;`);
     this.addColumnIfMissing('claims', 'expires_at', 'TEXT');
+    this.addColumnIfMissing('claims', 'file_path', "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing('claims', 'content_hash', "TEXT NOT NULL DEFAULT ''");
     this.addColumnIfMissing('findings', 'kind', "TEXT NOT NULL DEFAULT 'note'");
     this.addColumnIfMissing('findings', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
 
@@ -1346,6 +1348,29 @@ export class HubDB {
 
   // ---------------- Claims ----------------
 
+  computeFileSha256(filePath) {
+    if (!filePath || typeof filePath !== 'string') return '';
+    try {
+      const resolved = path.resolve(filePath.trim());
+      const st = fs.statSync(resolved);
+      if (!st.isFile() || st.size > 10 * 1024 * 1024) return '';
+      return crypto.createHash('sha256').update(fs.readFileSync(resolved)).digest('hex');
+    } catch {
+      return '';
+    }
+  }
+
+  normalizeClaimFilePath(filePath) {
+    if (!filePath || typeof filePath !== 'string') return '';
+    const trimmed = filePath.trim();
+    if (!trimmed) return '';
+    try {
+      return path.resolve(trimmed).slice(0, 500);
+    } catch {
+      return trimmed.slice(0, 500);
+    }
+  }
+
   hydrateClaim(r) {
     if (!r) return null;
     const expired = Boolean(r.expires_at && r.status === 'active' && Date.parse(r.expires_at) < Date.now());
@@ -1353,6 +1378,8 @@ export class HubDB {
       ...r,
       id: Number(r.id),
       project: r.contest,
+      file_path: r.file_path || '',
+      content_hash: r.content_hash || '',
       expired,
     };
   }
@@ -1365,6 +1392,8 @@ export class HubDB {
     owner,
     summary = '',
     notes = '',
+    file_path = '',
+    content_hash = '',
     ttl_minutes = null,
     force = false,
   }) {
@@ -1384,6 +1413,15 @@ export class HubDB {
         ? new Date(Date.now() + Number(ttl_minutes) * 60000).toISOString().replace(/\.\d{3}Z$/, 'Z')
         : null;
 
+    const cleanFilePath = this.normalizeClaimFilePath(file_path);
+    let cleanHash = String(content_hash || '').trim().toLowerCase();
+    if (cleanHash && !/^[a-f0-9]{16,64}$/.test(cleanHash)) {
+      throw statusError(400, 'content_hash must be a 16-64 char hex digest');
+    }
+    if (cleanFilePath && !cleanHash) {
+      cleanHash = this.computeFileSha256(cleanFilePath);
+    }
+
     const existing = this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(key);
     const isExpired = existing?.expires_at && Date.parse(existing.expires_at) < Date.now();
     if (existing && existing.status === 'active' && !isExpired && existing.owner !== normOwner && !force) {
@@ -1396,9 +1434,11 @@ export class HubDB {
     }
 
     if (existing) {
+      const nextFilePath = cleanFilePath || existing.file_path || '';
+      const nextHash = cleanHash || (cleanFilePath ? this.computeFileSha256(cleanFilePath) : existing.content_hash || '');
       this.db.prepare(`
         UPDATE claims
-        SET contest = ?, target = ?, owner = ?, status = 'active', summary = ?, notes = ?, expires_at = ?, updated_at = ?
+        SET contest = ?, target = ?, owner = ?, status = 'active', summary = ?, notes = ?, file_path = ?, content_hash = ?, expires_at = ?, updated_at = ?
         WHERE scope_key = ?
       `).run(
         cleanProject || existing.contest,
@@ -1406,19 +1446,68 @@ export class HubDB {
         normOwner,
         summary !== '' ? String(summary) : existing.summary,
         notes !== '' ? String(notes) : existing.notes,
+        nextFilePath,
+        nextHash,
         expiresAt,
         ts,
         key,
       );
     } else {
       this.db.prepare(`
-        INSERT INTO claims (scope_key, contest, target, owner, status, summary, notes, expires_at, created_at, updated_at)
-        VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
-      `).run(key, cleanProject, cleanTarget, normOwner, String(summary || ''), String(notes || ''), expiresAt, ts, ts);
+        INSERT INTO claims (scope_key, contest, target, owner, status, summary, notes, file_path, content_hash, expires_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)
+      `).run(key, cleanProject, cleanTarget, normOwner, String(summary || ''), String(notes || ''), cleanFilePath, cleanHash, expiresAt, ts, ts);
     }
 
     const claim = this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(key);
     return { ok: true, conflict: false, claim: this.hydrateClaim(claim) };
+  }
+
+  verifyClaim(idOrKey) {
+    const claim = this.getClaim(idOrKey);
+    if (!claim) return null;
+    if (!claim.file_path || !claim.content_hash) {
+      return { ok: true, claim, stamped: false, drifted: false, expected_hash: '', actual_hash: '' };
+    }
+    const actualHash = this.computeFileSha256(claim.file_path);
+    const drifted = !actualHash || actualHash !== claim.content_hash;
+    return {
+      ok: true,
+      claim,
+      stamped: true,
+      drifted,
+      expected_hash: claim.content_hash,
+      actual_hash: actualHash,
+    };
+  }
+
+  /**
+   * Check whether a target file path has an active content-hash-stamped claim whose file drifted on disk.
+   * Used by RunnerManager (#onPermission) to refuse stale writes (APP-PLAN §12.4 #4).
+   */
+  checkClaimFileDrift(filePath) {
+    const target = this.normalizeClaimFilePath(filePath);
+    if (!target) return null;
+    const normKey = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const targetKey = normKey(target);
+    const active = this.db
+      .prepare("SELECT * FROM claims WHERE status = 'active' AND file_path != '' AND content_hash != ''")
+      .all();
+    for (const row of active) {
+      const claim = this.hydrateClaim(row);
+      if (claim.expired) continue;
+      if (normKey(this.normalizeClaimFilePath(claim.file_path)) !== targetKey) continue;
+      const actualHash = this.computeFileSha256(claim.file_path);
+      if (!actualHash || actualHash !== claim.content_hash) {
+        return {
+          drifted: true,
+          claim,
+          expected_hash: claim.content_hash,
+          actual_hash: actualHash,
+        };
+      }
+    }
+    return null;
   }
 
   getClaim(idOrKey) {

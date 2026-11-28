@@ -1210,6 +1210,22 @@ export class RunnerManager {
       this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
       return;
     }
+    const editTargetRaw = p.input?.file_path || p.input?.path || p.input?.notebook_path || '';
+    if (editTargetRaw && /^(Edit|Write|MultiEdit|NotebookEdit|file_change|apply_patch|edit_file|write_file)$/i.test(String(p.toolName || ''))) {
+      const editResolved = path.isAbsolute(editTargetRaw) ? editTargetRaw : path.resolve(st.worktreePath || c.cwd || this.config.rootDir, editTargetRaw);
+      const drift = this.db.checkClaimFileDrift(editResolved);
+      if (drift?.drifted) {
+        const msg = `file '${editResolved}' changed on disk since claim '${drift.claim.scope_key}' was stamped (expected sha256 ${drift.expected_hash.slice(0, 12)}, found ${(drift.actual_hash || 'missing').slice(0, 12)}). Re-read and refresh the claim before editing.`;
+        st.session?.respondPermission(p.requestId, {
+          behavior: 'deny',
+          message: `Blocked by Agent Hub: ${msg}`,
+        });
+        if (ctx.activity.length >= MAX_ACTIVITY) ctx.activity.shift();
+        ctx.activity.push({ id: p.toolUseId || p.requestId, name: p.toolName, summary: `Blocked: claim hash drifted (${drift.claim.scope_key})`, status: 'error' });
+        this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
+        return;
+      }
+    }
     const guard = protectedReason(p.toolName, p.input);
     if (p.toolName === 'ExitPlanMode' && c.autoAcceptPlan) {
       st.session.respondPermission(p.requestId, { behavior: 'allow' });

@@ -181,6 +181,8 @@ export const MCP_TOOLS = [
         owner: { type: 'string', description: 'Claiming agent id. Defaults to connection agent.' },
         summary: { type: 'string', description: 'Short plan or status summary.' },
         notes: { type: 'string' },
+        file_path: { type: 'string', description: 'Optional absolute file path to stamp with a SHA-256 content_hash so stale edits are refused if the file drifts.' },
+        content_hash: { type: 'string', description: 'Optional explicit SHA-256 hex digest (auto-computed from file_path when omitted).' },
         ttl_minutes: { type: 'integer', description: 'Optional lease expiration in minutes (auto-expires if not renewed).' },
         force: { type: 'boolean', description: 'Force takeover if another agent holds an unexpired claim (default: false).' },
       },
@@ -518,6 +520,8 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         owner,
         summary: args.summary || '',
         notes: args.notes || '',
+        file_path: args.file_path || '',
+        content_hash: args.content_hash || '',
         ttl_minutes: args.ttl_minutes ?? null,
         force: Boolean(args.force),
       });

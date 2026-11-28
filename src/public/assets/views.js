@@ -547,6 +547,9 @@ export function renderClaimsList(claims) {
       const leaseTag = c.expires_at
         ? `<span class="tag-pill ${c.expired ? 'sev-critical' : ''}">${c.expired ? 'expired' : `lease ${formatTime(c.expires_at)}`}</span>`
         : '';
+      const hashTag = c.content_hash
+        ? `<span class="tag-pill mono-meta" title="Stamped SHA-256 for ${escHtml(c.file_path || c.target)}">sha256:${escHtml(c.content_hash.slice(0, 8))}</span>`
+        : '';
       return `
         <article class="entry-row ${hue}" data-claim-id="${c.id}" data-scope-key="${escHtml(c.scope_key)}">
           <div class="entry-head">
@@ -557,7 +560,7 @@ export function renderClaimsList(claims) {
               <span class="tag-pill">${escHtml(proj)}</span>
               <span class="tag-pill">@${escHtml(c.owner)}</span>
               <span class="tag-pill st-${escHtml(c.status)}">${escHtml(c.status)}</span>
-              ${leaseTag}
+              ${leaseTag}${hashTag}
             </div>
           </div>
           <div class="entry-body">
