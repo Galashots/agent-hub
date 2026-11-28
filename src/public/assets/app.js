@@ -32,6 +32,7 @@ import {
   renderRoomIndicators,
   resetManagedAgent,
   runnerSnapshot,
+  togglePauseRunners,
 } from './runners.js';
 import { describeParticipant, renderNotifyBar, resolveRecipients } from './recipients.js';
 
@@ -698,6 +699,7 @@ function renderBoard() {
   $('viewBoard').innerHTML = renderBoardView(model, {
     defaultHuman: state.publicConfig.defaultHuman || 'human',
     runnersEnabled: snap.enabled,
+    paused: snap.paused,
   });
 }
 
@@ -2213,6 +2215,28 @@ function bindEvents() {
 
   // Command Board interactions
   $('viewBoard').addEventListener('click', async (e) => {
+    const pauseBtn = e.target.closest('[data-board-pause]');
+    if (pauseBtn) {
+      try {
+        await togglePauseRunners(true);
+        showToast('All managed chefs paused (queues preserved)', 'info');
+        renderBoard();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const resumeBtn = e.target.closest('[data-board-resume]');
+    if (resumeBtn) {
+      try {
+        await togglePauseRunners(false);
+        showToast('Resumed managed chefs', 'success');
+        renderBoard();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
     const openAgents = e.target.closest('[data-open-agents]');
     if (openAgents) return openAgentsModal();
     const inspectBtn = e.target.closest('[data-inspect-agent]');

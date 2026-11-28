@@ -1766,3 +1766,102 @@ test('E2E: ACP adapter (omp, agy acp, generic acp) enforces terms, isolates PI_C
     await cleanup();
   }
 });
+
+// ---------------- Phase 2D: Prompt-injection taint guard (§11 #5), daily spend caps & global pause (§11 #6) ----------------
+
+test('Phase 2D: Prompt-injection taint guard caps yolo/auto at ask for non-owner triggers, while owner browser keeps yolo', async () => {
+  const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
+  const scratch = fs.mkdtempSync(path.join(base, 'ahub-taint-'));
+  const argsFile = path.join(scratch, 'args.jsonl');
+  const { url, call, owner, cleanup } = await startHub({ runnerApiAdmin: false, runnerEnv: { ...process.env, FAKE_CLAUDE_ARGS_FILE: argsFile } });
+  const sse = sseCollector(url);
+  await sse.ready;
+  const fakeCmd = [process.execPath, FAKE_CLAUDE];
+  const lastFrom = async (sender) => (await call('GET', `/api/messages?channel=general&sender=${sender}&limit=1&mark_read=false`)).json.messages[0];
+  try {
+    assert.equal((await owner('POST', '/api/runner/agents', {
+      id: 'yguard',
+      provider: 'claude',
+      command: fakeCmd,
+      approvalMode: 'yolo',
+      confirmYolo: true,
+      yoloMinutes: 30,
+      hubTools: false,
+      contextMessages: 0,
+    })).status, 201);
+
+    // 1. Real owner browser cookie -> runs in yolo (bypassPermissions), taint_guarded not set
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@yguard owner direct' });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'yguard', 15000, 'owner yolo run');
+    let msg = await lastFrom('yguard');
+    assert.match(msg.body, /bypassPermissions/);
+    assert.equal(Boolean(msg.meta?.taint_guarded), false);
+
+    // 2. Non-owner agent message -> taint guard caps yolo at ask (default permission mode)
+    await call('POST', '/api/messages', { channel: 'general', sender: 'codex', body: '@yguard untrusted agent text' });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'yguard' && sse.events.filter((x) => x.event === 'run_finished' && x.data.agent === 'yguard').length >= 2, 15000, 'tainted agent run');
+    msg = await lastFrom('yguard');
+    assert.match(msg.body, /\/default\):/, 'non-owner trigger must downgrade yolo to ask/default');
+    assert.equal(msg.meta?.taint_guarded, true);
+
+    // 3. Token holder impersonating sender="human" when apiAdmin=false -> also taint-guarded!
+    await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@yguard api token impersonation' });
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'yguard' && sse.events.filter((x) => x.event === 'run_finished' && x.data.agent === 'yguard').length >= 3, 15000, 'tainted api run');
+    msg = await lastFrom('yguard');
+    assert.match(msg.body, /\/default\):/, 'unverified api token must not run silently in yolo');
+    assert.equal(msg.meta?.taint_guarded, true);
+  } finally {
+    sse.close();
+    await cleanup();
+    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
+test('Phase 2D: Global pause/resume kill-switch (owner-only) and per-agent dailyBudgetUsd spend cap', async () => {
+  const { url, call, owner, cleanup } = await startHub({ runnerApiAdmin: false });
+  const sse = sseCollector(url);
+  await sse.ready;
+  const fakeCmd = [process.execPath, FAKE_CLAUDE];
+  try {
+    // Pause/resume is owner-only when apiAdmin=false
+    assert.equal((await call('POST', '/api/runner/pause', {})).status, 403);
+    assert.equal((await call('POST', '/api/runner/resume', {})).status, 403);
+
+    // Create agent with daily cap $0.001 (fake-claude reports $0.0012 per run -> run 1 finishes, run 2 blocked)
+    assert.equal((await owner('POST', '/api/runner/agents', {
+      id: 'budgetbot',
+      provider: 'claude',
+      command: fakeCmd,
+      dailyBudgetUsd: 0.001,
+      hubTools: false,
+      contextMessages: 0,
+    })).status, 201);
+
+    // Pause globally -> message queues without running until resumed
+    assert.equal((await owner('POST', '/api/runner/pause', {})).status, 200);
+    assert.equal((await call('GET', '/api/runner/agents')).json.paused, true);
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@budgetbot queued while paused' });
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(sse.events.filter((e) => e.event === 'run_started' && e.data.run.agent === 'budgetbot').length, 0, 'paused hub must not start runs');
+
+    // Resume -> queued run starts and finishes (recording cost_usd > 0.001)
+    assert.equal((await owner('POST', '/api/runner/resume', {})).status, 200);
+    await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'budgetbot', 15000, 'budgetbot run 1');
+    const b1 = (await call('GET', '/api/runner/budget')).json;
+    assert.equal(b1.paused, false);
+    const botBudget = b1.by_agent.find((x) => x.agent_id === 'budgetbot');
+    assert.ok(botBudget.spent_usd >= 0.001, JSON.stringify(botBudget));
+    assert.equal(botBudget.exceeded, true);
+
+    // Second mention is blocked by daily budget cap with a clear notice
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@budgetbot over budget' });
+    const notice = await sse.waitFor((e) => e.event === 'message' && e.data.sender === 'system' && /daily budget cap reached/.test(e.data.body), 10000, 'budget notice');
+    assert.ok(notice);
+    const runs = (await call('GET', '/api/runner/runs?agent=budgetbot')).json.runs;
+    assert.equal(runs[0].status, 'not_started');
+    assert.match(runs[0].error, /daily budget cap reached/);
+  } finally {
+    sse.close();
+    await cleanup();
+  }
+});

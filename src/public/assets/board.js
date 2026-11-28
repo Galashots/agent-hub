@@ -128,7 +128,7 @@ export function buildBoardModel({
   };
 }
 
-export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled = false } = {}) {
+export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled = false, paused = false } = {}) {
   const needsCount = model.pendingApprovals.length + model.recovery.length + model.humanMentions.length;
 
   const teamTiles = model.team.length
@@ -287,9 +287,12 @@ export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled 
   return `
     <div class="board-toolbar">
       <div class="board-toolbar-copy">
-        <span class="mono-meta">${model.team.length} chefs · ${model.activeWork.length} active scopes · ${needsCount} needing attention</span>
+        ${paused ? '<span class="tag-pill sev-medium">Chefs paused</span> ' : ''}<span class="mono-meta">${model.team.length} chefs · ${model.activeWork.length} active scopes · ${needsCount} needing attention</span>
       </div>
       <div class="board-toolbar-actions">
+        ${runnersEnabled ? (paused
+          ? `<button type="button" class="btn-primary btn-xs" data-board-resume="1">${iconSvg('zap')} Resume all</button>`
+          : `<button type="button" class="btn-danger btn-xs" data-board-pause="1" title="Pause all managed chefs (keeps queues intact)">${iconSvg('stop')} Pause all</button>`) : ''}
         ${runnersEnabled ? `<button type="button" class="btn-primary btn-xs" data-open-agents="1">${iconSvg('plus')} Add Chef</button>` : ''}
         <button type="button" class="btn-secondary btn-xs" data-board-action="claim">${iconSvg('lock')} Claim Scope</button>
         <button type="button" class="btn-secondary btn-xs" data-board-action="memory">Memory</button>

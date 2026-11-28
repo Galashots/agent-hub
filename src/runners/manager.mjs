@@ -74,6 +74,7 @@ export class RunnerManager {
     this.live = new Map(); // run_id -> live view
     this.pendingApprovals = new Map(); // approval id -> { agentId, requestId, timer }
     this.detectCache = null;
+    this.paused = false;
     this.closed = false;
     for (const cfg of this.store.listAgentConfigs()) {
       try {
@@ -107,7 +108,7 @@ export class RunnerManager {
 
   #broadcastAgents() {
     this.#broadcast('agents_updated', { agents: this.db.listAgents(this.runtime.getActiveWaiters()) });
-    this.#broadcast('runners_updated', { agents: this.listAgents() });
+    this.#broadcast('runners_updated', { agents: this.listAgents(), paused: this.paused });
   }
 
   #syncAgentRow(config, status) {
@@ -375,6 +376,56 @@ export class RunnerManager {
     return [...this.live.values()];
   }
 
+  pause({ interruptRunning = false } = {}) {
+    this.paused = true;
+    let interrupted = 0;
+    if (interruptRunning) {
+      for (const st of this.agents.values()) {
+        if (st.current) {
+          this.interrupt(st.config.id);
+          interrupted++;
+        }
+      }
+    }
+    this.#broadcastAgents();
+    return { ok: true, paused: true, interrupted };
+  }
+
+  resume() {
+    this.paused = false;
+    this.#broadcastAgents();
+    for (const st of this.agents.values()) {
+      if (!st.current && st.queue.length) setImmediate(() => this.#runNext(st));
+    }
+    return { ok: true, paused: false };
+  }
+
+  budgetSummary() {
+    const now = new Date();
+    const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
+    const rows = this.store.dailySpend(since);
+    const byId = new Map(rows.map((r) => [r.agent_id, { spent_usd: Number(r.spent_usd || 0), runs: Number(r.runs || 0) }]));
+    const by_agent = [];
+    for (const st of this.agents.values()) {
+      const id = st.config.id;
+      const rec = byId.get(id) || { spent_usd: 0, runs: 0 };
+      const cap = st.config.dailyBudgetUsd ?? null;
+      by_agent.push({
+        agent_id: id,
+        spent_usd: Number(rec.spent_usd.toFixed(6)),
+        runs: rec.runs,
+        daily_budget_usd: cap,
+        exceeded: cap != null && rec.spent_usd >= cap,
+      });
+      byId.delete(id);
+    }
+    for (const [id, rec] of byId.entries()) {
+      by_agent.push({ agent_id: id, spent_usd: Number(rec.spent_usd.toFixed(6)), runs: rec.runs, daily_budget_usd: null, exceeded: false });
+    }
+    const total_usd = Number(by_agent.reduce((s, x) => s + x.spent_usd, 0).toFixed(6));
+    return { paused: this.paused, since, total_usd, by_agent };
+  }
+
   decideApproval(approvalId, { decision, message = '', by = '' } = {}) {
     const pending = this.pendingApprovals.get(approvalId);
     const record = this.store.getApproval(approvalId);
@@ -525,8 +576,28 @@ export class RunnerManager {
 
   // ---------------- Running a turn ----------------
 
-  #ensureSession(st) {
-    const c = st.config;
+  /**
+   * Prompt-injection taint guard (APP-PLAN §11 #5): a managed agent in yolo/auto triggered by
+   * non-owner text (another agent, managed reply, file-bus bridge, or unverified API token when
+   * apiAdmin is off) runs capped at 'ask' for that turn so untrusted text never executes silently.
+   */
+  #effectiveApprovalMode(c, msg) {
+    if (c.approvalMode !== 'yolo' && c.approvalMode !== 'auto') {
+      return { approvalMode: c.approvalMode, taintGuarded: false };
+    }
+    const untrustedTrigger =
+      msg.sender !== this.config.defaultHuman ||
+      msg.meta?.managed === true ||
+      Boolean(msg.meta?.source) ||
+      (msg.meta?.actor !== 'human' && !this.config.runners?.apiAdmin);
+    if (untrustedTrigger) {
+      return { approvalMode: 'ask', taintGuarded: true };
+    }
+    return { approvalMode: c.approvalMode, taintGuarded: false };
+  }
+
+  #ensureSession(st, effectiveApprovalMode = st.config.approvalMode) {
+    const c = effectiveApprovalMode === st.config.approvalMode ? st.config : { ...st.config, approvalMode: effectiveApprovalMode };
     const systemPrompt = this.#systemPrompt(c);
     const promptHash = hash(systemPrompt);
     const key = hash({ ...c, enabled: undefined, display_name: undefined, channels: undefined, trigger: undefined, promptHash });
@@ -776,7 +847,7 @@ export class RunnerManager {
   }
 
   #runNext(st) {
-    if (this.closed || st.deleted || st.current || !st.queue.length) return;
+    if (this.closed || this.paused || st.deleted || st.current || !st.queue.length) return;
     if (st.config.provider === 'codex' && this.#codexSerial() && [...this.agents.values()].some((o) => o !== st && o.config.provider === 'codex' && o.current)) {
       return; // started when the running Codex turn ends (see #kickCodex)
     }
@@ -787,6 +858,19 @@ export class RunnerManager {
       setImmediate(() => this.#runNext(st));
       return;
     }
+    if (st.config.dailyBudgetUsd != null) {
+      const now = new Date();
+      const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
+      const { spent_usd } = this.store.agentDailySpend(st.config.id, since);
+      if (spent_usd >= st.config.dailyBudgetUsd) {
+        const errText = `daily budget cap reached ($${spent_usd.toFixed(4)} / $${st.config.dailyBudgetUsd.toFixed(2)})`;
+        this.store.updateRun(run.id, { status: 'not_started', error: errText, ended_at: nowIso() });
+        this.#notice(msg, `\`${st.config.id}\` did not start: ${errText}. Raise or clear its daily budget cap in Agents to continue.`, `${st.config.id}:budget`);
+        this.#broadcastAgents();
+        setImmediate(() => this.#runNext(st));
+        return;
+      }
+    }
     if (st.config.approvalMode === 'yolo' && st.config.yoloExpiresAt && Date.parse(st.config.yoloExpiresAt) <= Date.now()) {
       st.config = normalizeAgentConfig({ approvalMode: 'ask', id: st.config.id }, st.config);
       this.store.saveAgentConfig(st.config);
@@ -796,6 +880,7 @@ export class RunnerManager {
       this.#notice(msg, `Yolo mode for \`${st.config.id}\` expired; it is back to asking for approvals.`, `${st.config.id}:yolo`);
     }
     const c = st.config;
+    const { approvalMode: effectiveMode, taintGuarded } = this.#effectiveApprovalMode(c, msg);
     const ctx = {
       run_id: run.id,
       hop,
@@ -807,6 +892,8 @@ export class RunnerManager {
       started: Date.now(),
       session_id: null,
       interrupted: false,
+      taintGuarded,
+      effectiveMode,
     };
     st.current = ctx;
     const view = {
@@ -814,7 +901,8 @@ export class RunnerManager {
       agent: c.id,
       provider: c.provider,
       model: c.model,
-      approvalMode: c.approvalMode,
+      approvalMode: effectiveMode,
+      taintGuarded,
       channel: msg.channel,
       reply_to: msg.reply_to ?? msg.seq,
       trigger_seq: msg.seq,
@@ -831,7 +919,7 @@ export class RunnerManager {
     this.#broadcastAgents();
     let session;
     try {
-      session = this.#ensureSession(st);
+      session = this.#ensureSession(st, effectiveMode);
       session.sendTurn(this.#composeTurn(st, msg));
     } catch (err) {
       this.#onTurnEnd(st, { ok: false, resultText: '', costUsd: 0, usage: null, sessionId: null, error: err.message, denials: [] });
@@ -1004,6 +1092,7 @@ export class RunnerManager {
       tools: ctx.activity.slice(-20).map((a) => ({ name: a.name, summary: a.summary.slice(0, 120), status: a.status })),
       approvals: ctx.approvals.length,
       memory_used: ctx.memoryUsed || 0,
+      ...(ctx.taintGuarded ? { taint_guarded: true } : {}),
       ...(finalDiff ? { diff_files: finalDiff.files.length, diff_added: finalDiff.added, diff_deleted: finalDiff.deleted } : {}),
     };
     let posted = null;
@@ -1139,7 +1228,13 @@ export class RunnerManager {
       if (m === 'GET' && p === '/api/runner/providers') {
         return sendJson(res, 200, await this.describeProviders({ refresh: urlObj.searchParams.get('refresh') === 'true' })), true;
       }
-      if (m === 'GET' && p === '/api/runner/agents') return sendJson(res, 200, { agents: this.listAgents() }), true;
+      if (m === 'GET' && p === '/api/runner/agents') return sendJson(res, 200, { agents: this.listAgents(), paused: this.paused }), true;
+      if (m === 'GET' && p === '/api/runner/budget') return sendJson(res, 200, this.budgetSummary()), true;
+      if (m === 'POST' && p === '/api/runner/pause') {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, this.pause({ interruptRunning: Boolean(body.interrupt) })), true;
+      }
+      if (m === 'POST' && p === '/api/runner/resume') return sendJson(res, 200, this.resume()), true;
       if (m === 'POST' && p === '/api/runner/agents') return sendJson(res, 201, { agent: this.createAgent(await readJsonBody(req)) }), true;
       if (m === 'GET' && p === '/api/runner/live') return sendJson(res, 200, { runs: this.liveRuns() }), true;
       if (m === 'GET' && p === '/api/runner/runs') {

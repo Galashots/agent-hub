@@ -366,9 +366,14 @@ test('Command Board prioritizes approvals, tracks unacked human mentions, and fi
   const html = renderBoardView(model, { defaultHuman: 'human', runnersEnabled: true });
   assert.match(html, /Kitchen Floor/);
   assert.match(html, /data-board-jump-approval="ap1"/);
+  assert.match(html, /data-board-pause="1"/);
   assert.match(html, /Frontend Board/);
   assert.match(html, /Open handoff/);
   assert.match(html, /Pinned ADR/);
+
+  const pausedHtml = renderBoardView(model, { defaultHuman: 'human', runnersEnabled: true, paused: true });
+  assert.match(pausedHtml, /Chefs paused/);
+  assert.match(pausedHtml, /data-board-resume="1"/);
 });
 
 test('desktop notifications stay opt-in, fire only when hidden/unfocused, and never leak message text', () => {

@@ -259,6 +259,11 @@ export function normalizeAgentConfig(input = {}, existing = null) {
   if (maxBudgetUsd !== null && (!Number.isFinite(maxBudgetUsd) || maxBudgetUsd <= 0 || maxBudgetUsd > 1000)) {
     throw new Error('maxBudgetUsd must be a positive number up to 1000');
   }
+  const daily = merged.dailyBudgetUsd;
+  const dailyBudgetUsd = daily === undefined || daily === null || daily === '' ? null : Number(daily);
+  if (dailyBudgetUsd !== null && (!Number.isFinite(dailyBudgetUsd) || dailyBudgetUsd <= 0 || dailyBudgetUsd > 10000)) {
+    throw new Error('dailyBudgetUsd must be a positive number up to 10000');
+  }
 
   const ac = merged.autocompact;
   const autocompact = ac === undefined || ac === null || ac === '' || ac === 'auto' ? null : Number(ac);
@@ -312,6 +317,7 @@ export function normalizeAgentConfig(input = {}, existing = null) {
     inheritUserMcp: Boolean(merged.inheritUserMcp),
     contextMessages: Math.max(0, Math.min(Number(merged.contextMessages ?? 20) || 0, 100)),
     maxBudgetUsd,
+    dailyBudgetUsd,
     approvalTimeoutSec: Math.max(30, Math.min(Number(merged.approvalTimeoutSec ?? 900) || 900, 86400)),
     baseUrl,
     apiKeyEnv,

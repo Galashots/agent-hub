@@ -20,6 +20,7 @@ const OPTION_LABELS = { '': "Tool's default", standard: 'Standard', fast: 'Fast'
 
 const rs = {
   enabled: false,
+  paused: false,
   info: null, // providers + approval modes
   agents: [], // [{config, state}]
   live: new Map(), // run_id -> run view
@@ -65,12 +66,21 @@ export function managedAgentStates() {
 export function runnerSnapshot() {
   return {
     enabled: rs.enabled,
+    paused: rs.paused,
     info: rs.info,
     agents: rs.agents,
     live: [...rs.live.values()],
     approvals: [...rs.approvals.values()],
     recovery: rs.recovery,
   };
+}
+
+export async function togglePauseRunners(pause, { interrupt = false } = {}) {
+  const endpoint = pause ? '/api/runner/pause' : '/api/runner/resume';
+  const res = await api(endpoint, { method: 'POST', body: JSON.stringify(pause ? { interrupt } : {}) });
+  rs.paused = Boolean(res.paused);
+  notifyRunnerChange();
+  return res;
 }
 
 function notifyRunnerChange() {
@@ -194,6 +204,7 @@ async function loadRunners(source) {
     return;
   }
   rs.agents = agents.agents || [];
+  rs.paused = Boolean(agents.paused);
   rs.live = new Map((live.runs || []).map((r) => [r.run_id, r]));
   rs.approvals = new Map((approvals.approvals || []).map((a) => [a.id, a]));
   rs.loadedStream = source;
@@ -364,8 +375,9 @@ export function attachRunnerSSE(es) {
     updateApprovalsPill();
     notifyRunnerChange();
   });
-  on('runners_updated', ({ agents }) => {
+  on('runners_updated', ({ agents, paused }) => {
     rs.agents = agents || [];
+    if (paused !== undefined) rs.paused = Boolean(paused);
     updateAgentsBadge();
     rs.ctx.renderRoster();
     if ($('agentsDialog').open) renderManagedList();
@@ -868,7 +880,9 @@ function renderProviderStrip() {
       const d = p.detected || {};
       const state = !p.command ? 'byo' : d.found ? 'found' : 'missing';
       const ver = d.version ? ` ${d.version.replace(/\(.*\)/, '').trim()}` : '';
-      const label = state === 'byo' ? 'DeepSeek, Qwen, Kimi, GLM, OpenRouter, Gemini, local…' : state === 'found' ? `found${ver}` : 'not installed';
+      const label = state === 'byo'
+        ? (p.id === 'acp' ? 'Any ACP v1 CLI command' : 'DeepSeek, Qwen, Kimi, GLM, OpenRouter, Gemini, local…')
+        : state === 'found' ? `found${ver}` : 'not installed';
       return `<button type="button" class="provider-chip provider-${state}" data-quick-provider="${escHtml(p.id)}" ${state === 'missing' ? 'disabled' : ''} title="${escHtml(p.notes)}">
         <span class="provider-name">${escHtml(p.label)}</span>
         <span class="mono-meta">${escHtml(label)}${p.status === 'experimental' ? ' · experimental' : ''}</span>
@@ -964,16 +978,31 @@ function applyProviderToForm(pid, cfg = {}) {
     .join('');
   const isClaude = pid === 'claude';
   const isByo = pid === 'openai-compat';
+  const isOmp = pid === 'omp';
+  const isAcp = pid === 'acp';
   $('acAutocompactWrap').classList.toggle('hidden', !isClaude);
   $('acAutoPlanWrap').classList.toggle('hidden', !p.approvalModes.includes('plan') || !isClaude);
-  const mcpCapable = isClaude || pid === 'codex';
+  const mcpCapable = isClaude || pid === 'codex' || pid === 'antigravity' || isOmp || isAcp;
   $('acHubToolsWrap').classList.toggle('hidden', !mcpCapable);
-  $('acUserMcpWrap').classList.toggle('hidden', !mcpCapable);
-  $('acBaseUrlWrap').classList.toggle('hidden', !(isByo || isClaude));
-  $('acKeyEnvWrap').classList.toggle('hidden', !(isByo || isClaude));
-  $('acBaseUrl').placeholder = isByo ? 'https://openrouter.ai/api/v1' : 'Optional: Anthropic-compatible gateway';
-  $('acKeyEnv').placeholder = isByo ? 'OPENROUTER_API_KEY' : 'Optional: env var holding the key';
-  // BYO models: endpoint and key move into the Model provider panel; Claude keeps them under Advanced.
+  $('acUserMcpWrap').classList.toggle('hidden', !(isClaude || pid === 'codex' || pid === 'antigravity'));
+  $('acCommandWrap').classList.toggle('hidden', !isAcp);
+  $('acCommand').required = isAcp;
+  const transportOpts = pid === 'codex'
+    ? [['', 'App-server (interactive approvals)'], ['exec', 'Legacy exec (per-turn)']]
+    : pid === 'antigravity'
+      ? [['', 'Auto (ACP for Ask, per-turn otherwise)'], ['acp', 'ACP (interactive approvals)'], ['per-turn', 'Per-turn stream-json']]
+      : [];
+  $('acTransportWrap').classList.toggle('hidden', !transportOpts.length);
+  if (transportOpts.length) {
+    $('acTransport').replaceChildren(...transportOpts.map(([v, l]) => new Option(l, v)));
+    $('acTransport').value = transportOpts.some(([v]) => v === (cfg.transport || '')) ? (cfg.transport || '') : '';
+  }
+  const showEndpoint = isByo || isClaude || isOmp || isAcp;
+  $('acBaseUrlWrap').classList.toggle('hidden', !showEndpoint);
+  $('acKeyEnvWrap').classList.toggle('hidden', !showEndpoint);
+  $('acBaseUrl').placeholder = isByo ? 'https://openrouter.ai/api/v1' : isOmp ? 'Optional: local Ollama/LM Studio URL' : 'Optional: custom gateway URL';
+  $('acKeyEnv').placeholder = isByo ? 'OPENROUTER_API_KEY' : isOmp ? 'Required unless local base URL (e.g. OPENAI_API_KEY)' : 'Optional: env var holding the key';
+  // BYO models: endpoint and key move into the Model provider panel; others keep them under Advanced.
   $('acByoBox').classList.toggle('hidden', !isByo);
   const home = isByo ? $('acByoFields') : $('acAdvancedGrid');
   home.append($('acBaseUrlWrap'), $('acKeyEnvWrap'));
@@ -1017,6 +1046,8 @@ function fillForm(cfg, quickProvider = null) {
   $('acProvider').disabled = Boolean(cfg);
   $('acModel').value = cfg?.model || '';
   $('acAutocompact').value = cfg?.autocompact || '';
+  $('acCommand').value = Array.isArray(cfg?.command) ? cfg.command.join(' ') : '';
+  $('acDailyBudget').value = cfg?.dailyBudgetUsd ?? '';
   $('acCwd').value = cfg?.cwd || '';
   refreshRecentFolders();
   $('acChannels').value = (cfg?.channels || []).join(', ');
@@ -1033,16 +1064,19 @@ function fillForm(cfg, quickProvider = null) {
   $('acAutoPlan').checked = Boolean(cfg?.autoAcceptPlan);
   applyProviderToForm(pid, cfg || {});
   $('acAdvanced').open = Boolean(
-    cfg &&
-      (cfg.channels?.length ||
-        cfg.trigger !== 'mention' ||
-        cfg.baseUrl ||
-        cfg.apiKeyEnv ||
-        cfg.autocompact ||
-        cfg.inheritUserMcp ||
-        cfg.noChannels ||
-        cfg.hubTools === false ||
-        (cfg.role && cfg.role !== provider(cfg.provider)?.defaultRole)),
+    pid === 'omp' ||
+      (cfg &&
+        (cfg.channels?.length ||
+          cfg.trigger !== 'mention' ||
+          cfg.baseUrl ||
+          cfg.apiKeyEnv ||
+          cfg.autocompact ||
+          cfg.dailyBudgetUsd ||
+          cfg.transport ||
+          cfg.inheritUserMcp ||
+          cfg.noChannels ||
+          cfg.hubTools === false ||
+          (cfg.role && cfg.role !== provider(cfg.provider)?.defaultRole))),
   );
   $('acSaveBtn').textContent = cfg ? 'Save changes' : 'Create agent';
   $('acDeleteBtn').classList.toggle('hidden', !cfg);
@@ -1081,6 +1115,12 @@ function readForm() {
   else if (rs.agents.some(a => a.config.id === rs.editingId && a.config.provider !== pid)) body.apiKeyRef = '';
   if (pid === 'antigravity') body.agyAccount = $('acAgyAccount').value;
   if (pid === 'claude') body.autocompact = $('acAutocompact').value ? Number($('acAutocompact').value) : null;
+  if (pid === 'acp') {
+    const parts = $('acCommand').value.trim().split(/\s+/).filter(Boolean);
+    if (parts.length) body.command = parts;
+  }
+  if (!$('acTransportWrap').classList.contains('hidden')) body.transport = $('acTransport').value;
+  body.dailyBudgetUsd = $('acDailyBudget').value ? Number($('acDailyBudget').value) : null;
   if (!rs.editingId && $('acReclaim').checked) body.reclaim = true;
   if ($('acYoloConfirm').checked) {
     body.confirmYolo = true;

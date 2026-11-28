@@ -230,6 +230,19 @@ export class RunnerStore {
     return Number(r?.s || 0);
   }
 
+  dailySpend(sinceIso) {
+    return this.db
+      .prepare('SELECT agent_id, COALESCE(SUM(cost_usd), 0) AS spent_usd, COUNT(*) AS runs FROM runner_runs WHERE started_at >= ? GROUP BY agent_id')
+      .all(sinceIso);
+  }
+
+  agentDailySpend(agentId, sinceIso) {
+    const r = this.db
+      .prepare('SELECT COALESCE(SUM(cost_usd), 0) AS spent_usd, COUNT(*) AS runs FROM runner_runs WHERE agent_id = ? AND started_at >= ?')
+      .get(agentId, sinceIso);
+    return { spent_usd: Number(r?.spent_usd || 0), runs: Number(r?.runs || 0) };
+  }
+
   // ---------------- Approvals ----------------
 
   createApproval({ id, run_id, agent_id, instance_uid = '', reply_seq, tool_name, summary, input, reason, can_always, protectedAction = false }) {
