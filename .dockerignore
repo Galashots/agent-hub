@@ -1,0 +1,15 @@
+.git
+.github
+data
+desktop
+mobile
+docs
+test
+*.log
+*.db
+*.db*
+*.sqlite*
+node_modules
+hub.config.json
+.DS_Store
+Thumbs.db

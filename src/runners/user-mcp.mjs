@@ -221,6 +221,18 @@ export function planUserMcp(provider, { inherit = false, hubTools = true, env = 
     }
     if (hubTools) plan.loads.unshift('agent-hub (this hub)');
     plan.notes.push('own home folder: this agent keeps its own agy history and knowledge, apart from the agy app');
+  } else if (provider === 'openai-compat') {
+    if (hubTools) {
+      plan.loads.push('agent-hub (in-process MCP)');
+      plan.notes.push('in-process Agent Hub MCP tool loop (zero HTTP hop, bound to this agent)');
+    } else {
+      plan.notes.push('chat-only mode (hub tools disabled)');
+    }
+  } else if (provider === 'codebuddy') {
+    if (hubTools) {
+      plan.loads.push('agent-hub (this hub)');
+      plan.notes.push('--mcp-config passed directly to CodeBuddy CLI');
+    }
   }
   return plan;
 }

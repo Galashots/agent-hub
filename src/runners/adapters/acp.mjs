@@ -217,7 +217,7 @@ export class AcpSession extends EventEmitter {
         this.initResult = await this.#request('initialize', {
           protocolVersion: 1,
           clientCapabilities: {},
-          clientInfo: { name: 'agent-hub', version: '1.0.0' },
+          clientInfo: { name: 'agent-hub', version: '2.1.0' },
         });
         this.initialized = true;
       }

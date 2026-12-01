@@ -1,20 +1,24 @@
-// Per-turn process adapters: Codex (`codex exec --json`) and Antigravity (`agy -p --output-format stream-json`).
-// Each turn spawns one process that prints JSONL and exits; the conversation continues via the CLI's own
-// resume id. These CLIs cannot ask for approvals in headless mode, so the approval mode is applied as a
-// sandbox / mode flag up front (see docs/APP-PLAN.md §4).
+// Per-turn process adapters:
+//   - Codex (`codex exec --json`)
+//   - Antigravity (`agy -p --output-format stream-json`)
+//   - Chinese coding CLIs: Qwen Code (`qwen -p <text> -o stream-json`), Kimi Code (`kimi -p <text> --output-format stream-json`),
+//     CodeBuddy (`codebuddy -p <text> --output-format stream-json`), Qoder (`qodercli -p <text> --output-format json`),
+//     iFlow (`iflow -p <text>`).
 //
-// Event shapes verified 2026-11-27 against codex-cli 0.172.0 and agy 1.5.17:
-//   codex: thread.started{thread_id} turn.started item.started|item.completed{item{type,text,...}}
-//          turn.completed{usage} turn.failed{error} error{message}
-//   agy:   init{conversation_id} step_update{step_update{step_type,state,text_delta,usage}} result{result{status,response,usage}}
+// Each turn spawns one process that prints JSONL/JSON/text and exits; the conversation continues via
+// the CLI's own resume id when supported. These CLIs cannot ask for approvals in headless mode, so
+// the approval mode is applied as a sandbox / mode flag up front (see docs/APP-PLAN.md §4).
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
 import { killTree } from '../env.mjs';
+import { summarizeToolInput } from './summaries.mjs';
 
 const CODEX_SANDBOX = { 'read-only': 'read-only', 'auto-edits': 'workspace-write' };
 const AGY_MODE = { plan: 'plan', 'auto-edits': 'accept-edits', auto: 'auto' };
 const MAX_ARG_PROMPT = 24000; // stay well under the Windows 32k command-line limit
+
+export const CHINESE_CLI_PROVIDERS = Object.freeze(['qwen', 'kimi', 'codebuddy', 'qoder', 'iflow']);
 
 /** TOML literal string ('...') when possible, so Windows paths need no escaping. */
 function tomlString(s) {
@@ -77,6 +81,64 @@ export function buildAgyArgs(config, prompt, { resumeId = null, allowHubMcp = fa
   if (config.effort) args.push('--effort', config.effort);
   for (const d of config.addDirs || []) args.push('--add-dir', d);
   return args;
+}
+
+export function buildQwenArgs(config, prompt, { resumeId = null } = {}) {
+  const args = ['-p', prompt.slice(-MAX_ARG_PROMPT), '-o', 'stream-json'];
+  if (resumeId) args.push('--resume', resumeId);
+  const mode = config.approvalMode === 'auto-edits' ? 'auto-edit' : 'plan';
+  args.push('--approval-mode', mode);
+  if (config.model) args.push('--model', config.model);
+  return args;
+}
+
+export function buildKimiArgs(config, prompt) {
+  const args = ['-p', prompt.slice(-MAX_ARG_PROMPT), '--output-format', 'stream-json'];
+  if (config.model) args.push('-m', config.model);
+  return args;
+}
+
+export function buildCodebuddyArgs(config, prompt, { mcpConfigFile = null } = {}) {
+  const args = ['-p', prompt.slice(-MAX_ARG_PROMPT), '--output-format', 'stream-json'];
+  if (config.model) args.push('--model', config.model);
+  if (mcpConfigFile) {
+    args.push('--mcp-config', mcpConfigFile);
+    if (!config.inheritUserMcp) args.push('--strict-mcp-config');
+  }
+  return args;
+}
+
+export function buildQoderArgs(config, prompt) {
+  const args = ['-p', prompt.slice(-MAX_ARG_PROMPT), '--output-format', 'json'];
+  if (config.model) args.push('--model', config.model);
+  return args;
+}
+
+export function buildIflowArgs(config, prompt) {
+  const args = ['-p', prompt.slice(-MAX_ARG_PROMPT)];
+  if (config.model) args.push('--model', config.model);
+  return args;
+}
+
+export function buildPerTurnArgs(kind, config, prompt, opts = {}) {
+  switch (kind) {
+    case 'codex':
+      return buildCodexArgs(config, opts);
+    case 'antigravity':
+      return buildAgyArgs(config, prompt, opts);
+    case 'qwen':
+      return buildQwenArgs(config, prompt, opts);
+    case 'kimi':
+      return buildKimiArgs(config, prompt, opts);
+    case 'codebuddy':
+      return buildCodebuddyArgs(config, prompt, opts);
+    case 'qoder':
+      return buildQoderArgs(config, prompt, opts);
+    case 'iflow':
+      return buildIflowArgs(config, prompt, opts);
+    default:
+      return ['-p', prompt.slice(-MAX_ARG_PROMPT)];
+  }
 }
 
 function parseCodex(ev, emit, state) {
@@ -148,13 +210,132 @@ function parseAgy(ev, emit, state) {
   }
 }
 
+function extractBlocksText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((b) => {
+      if (typeof b === 'string') return b;
+      if (b && (b.type === 'text' || b.type === 'output_text') && typeof b.text === 'string') return b.text;
+      return '';
+    })
+    .join('');
+}
+
+/**
+ * Resilient parser for stream-json / JSON output emitted by Qwen Code, Kimi Code CLI,
+ * CodeBuddy CLI, and Qoder CLI.
+ */
+function parseStreamJsonCli(ev, emit, state) {
+  if (!ev || typeof ev !== 'object') return;
+  const sid = ev.session_id || ev.sessionId || ev.conversation_id || ev.thread_id;
+  if (sid && sid !== state.sessionId) {
+    state.sessionId = String(sid);
+    emit('session', { sessionId: state.sessionId });
+  }
+  const type = String(ev.type || ev.event || '').toLowerCase();
+  if (type === 'assistant' || type === 'message') {
+    const msg = ev.message || ev;
+    const content = msg.content;
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        if (!block || typeof block !== 'object') continue;
+        if ((block.type === 'text' || block.type === 'output_text') && block.text) {
+          emit('text', { delta: block.text });
+          state.wroteText = true;
+          state.resultText += block.text;
+        } else if (block.type === 'tool_use' || block.type === 'tool_call') {
+          const input = block.input && typeof block.input === 'object' ? block.input : {};
+          emit('tool', { id: block.id || '', name: block.name || 'tool', input, summary: summarizeToolInput(block.name || 'tool', input) });
+        }
+      }
+    } else {
+      const txt = extractBlocksText(content ?? msg.text);
+      if (txt) {
+        emit('text', { delta: txt });
+        state.wroteText = true;
+        state.resultText += txt;
+      }
+    }
+    return;
+  }
+  if (type === 'content_block_delta' || type === 'text' || type === 'delta' || type === 'chunk') {
+    const delta =
+      typeof ev.delta === 'string'
+        ? ev.delta
+        : typeof ev.delta?.text === 'string'
+          ? ev.delta.text
+          : typeof ev.text === 'string'
+            ? ev.text
+            : typeof ev.content === 'string'
+              ? ev.content
+              : '';
+    if (delta) {
+      emit('text', { delta });
+      state.wroteText = true;
+      state.resultText += delta;
+    }
+    return;
+  }
+  if (type === 'tool_use' || type === 'tool_call') {
+    const name = ev.name || ev.tool_name || ev.tool || 'tool';
+    const input = ev.input && typeof ev.input === 'object' ? ev.input : {};
+    emit('tool', { id: ev.id || ev.tool_use_id || '', name, input, summary: summarizeToolInput(name, input) });
+    return;
+  }
+  if (type === 'tool_result') {
+    const ok = ev.is_error !== true && ev.ok !== false && ev.status !== 'failed';
+    const summary = typeof ev.content === 'string' ? ev.content : extractBlocksText(ev.content) || String(ev.output || '');
+    emit('tool_result', { id: ev.tool_use_id || ev.id || '', ok, summary: summary.slice(0, 300) });
+    return;
+  }
+  if (type === 'result' || type === 'done' || type === 'completed') {
+    state.usage = ev.usage || ev.result?.usage || state.usage;
+    const text =
+      typeof ev.result === 'string'
+        ? ev.result
+        : extractBlocksText(ev.result?.response ?? ev.result?.text ?? ev.response ?? ev.text ?? ev.output ?? ev.message?.content);
+    if (text && !state.wroteText) {
+      emit('text', { delta: text });
+      state.wroteText = true;
+    }
+    if (text) state.resultText = text;
+    if (ev.is_error || ev.error || String(ev.status || '').toLowerCase() === 'error') {
+      state.error = typeof ev.error === 'string' ? ev.error : ev.error?.message || ev.result?.error || 'CLI returned an error';
+    } else {
+      state.ok = true;
+    }
+    return;
+  }
+  if (type === 'error') {
+    state.error = typeof ev.error === 'string' ? ev.error : ev.error?.message || ev.message || 'CLI error';
+    return;
+  }
+  // Single-object JSON payload (e.g. `qodercli -p <text> --output-format json`) without an explicit `type` field.
+  const fallbackText =
+    typeof ev.result === 'string'
+      ? ev.result
+      : extractBlocksText(ev.response ?? ev.text ?? ev.output ?? ev.content ?? ev.message?.content);
+  if (fallbackText) {
+    if (!state.wroteText) {
+      emit('text', { delta: fallbackText });
+      state.wroteText = true;
+    }
+    state.resultText = fallbackText;
+    state.usage = ev.usage || state.usage;
+    if (ev.error || ev.is_error) state.error = typeof ev.error === 'string' ? ev.error : ev.error?.message || 'CLI error';
+    else state.ok = true;
+  }
+}
+
 export class PerTurnSession extends EventEmitter {
-  constructor({ kind, config, command, cwd, env, resumeSessionId = null, codexMcp = {}, agyAllowHubMcp = false, systemPrompt = '' }) {
+  constructor({ kind, config, command, cwd, env, resumeSessionId = null, codexMcp = {}, agyAllowHubMcp = false, mcpConfigFile = null, systemPrompt = '' }) {
     super();
     this.persistent = false;
     this.agyAllowHubMcp = agyAllowHubMcp; // pre-approve this hub's own MCP server (see buildAgyArgs)
+    this.mcpConfigFile = mcpConfigFile; // e.g. CodeBuddy --mcp-config
     this.systemPrompt = systemPrompt;
-    this.kind = kind; // 'codex' | 'antigravity'
+    this.kind = kind; // 'codex' | 'antigravity' | 'qwen' | 'kimi' | 'codebuddy' | 'qoder' | 'iflow'
     this.codexMcp = codexMcp; // { disableMcp: [], hubMcp: {command, args} | null }
     this.config = config;
     this.command = command;
@@ -179,11 +360,23 @@ export class PerTurnSession extends EventEmitter {
       !this.sessionId && this.systemPrompt
         ? `<instructions>\n${this.systemPrompt}\n</instructions>\n\n${rawText}`
         : rawText;
-    const state = { sessionId: this.sessionId, ok: false, error: null, usage: null, resultText: '', wroteText: false, seenSteps: new Set() };
-    const args =
-      this.kind === 'codex'
-        ? buildCodexArgs(this.config, { resumeId: this.sessionId, ...this.codexMcp })
-        : buildAgyArgs(this.config, text, { resumeId: this.sessionId, allowHubMcp: this.agyAllowHubMcp });
+    const state = {
+      sessionId: this.sessionId,
+      ok: false,
+      error: null,
+      usage: null,
+      resultText: '',
+      wroteText: false,
+      seenSteps: new Set(),
+      parsedJson: false,
+      rawStdout: '',
+    };
+    const args = buildPerTurnArgs(this.kind, this.config, text, {
+      resumeId: this.sessionId,
+      allowHubMcp: this.agyAllowHubMcp,
+      mcpConfigFile: this.mcpConfigFile,
+      ...this.codexMcp,
+    });
     const child = spawn(this.command.file, [...this.command.prefixArgs, ...args], {
       cwd: this.cwd,
       env: this.env,
@@ -195,10 +388,20 @@ export class PerTurnSession extends EventEmitter {
     if (this.kind === 'codex') child.stdin.end(text);
     else child.stdin.end();
     const emit = (name, payload) => this.emit(name, payload);
+    const isPlainTextCli = this.kind === 'iflow';
+    const isChineseCli = CHINESE_CLI_PROVIDERS.includes(this.kind);
     const rl = readline.createInterface({ input: child.stdout });
     rl.on('line', (line) => {
+      if (isPlainTextCli) {
+        const chunk = (state.wroteText ? '\n' : '') + line;
+        state.wroteText = true;
+        state.resultText += chunk;
+        emit('text', { delta: chunk });
+        return;
+      }
       const t = line.trim();
       if (!t) return;
+      if (this.kind === 'qoder') state.rawStdout += `${line}\n`;
       let ev;
       try {
         ev = JSON.parse(t);
@@ -206,8 +409,10 @@ export class PerTurnSession extends EventEmitter {
         this.emit('log', { stream: 'stdout', text: t.slice(0, 1000) });
         return;
       }
+      state.parsedJson = true;
       if (this.kind === 'codex') parseCodex(ev, emit, state);
-      else parseAgy(ev, emit, state);
+      else if (this.kind === 'antigravity') parseAgy(ev, emit, state);
+      else parseStreamJsonCli(ev, emit, state);
       if (state.sessionId) this.sessionId = state.sessionId;
     });
     let stderrTail = '';
@@ -220,6 +425,23 @@ export class PerTurnSession extends EventEmitter {
       this.busy = false;
       this.child = null;
       clearTimeout(exitFallback);
+      // Multi-line JSON output (e.g. `qodercli --output-format json`) parsed as one object on EOF.
+      if (this.kind === 'qoder' && !state.parsedJson && state.rawStdout.trim()) {
+        try {
+          const obj = JSON.parse(state.rawStdout.trim());
+          parseStreamJsonCli(obj, emit, state);
+          if (state.sessionId) this.sessionId = state.sessionId;
+        } catch {
+          if (code === 0 && !state.wroteText) {
+            state.resultText = state.rawStdout.trim();
+            emit('text', { delta: state.resultText });
+            state.wroteText = true;
+          }
+        }
+      }
+      if (isChineseCli && code === 0 && !state.error && (state.wroteText || state.resultText.trim())) {
+        state.ok = true;
+      }
       const failed = this.interrupted || errMsg || (!state.ok && (state.error || code !== 0));
       this.emit('turn_end', {
         ok: !failed,

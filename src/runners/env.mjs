@@ -96,13 +96,18 @@ export function resolveCommand(name, { env = process.env, platform = process.pla
 
 function resolveWindowsShim(file, platform) {
   if (platform !== 'win32' || !/\.cmd$/i.test(file)) return { file, prefixArgs: [] };
-  // npm shim: ...node_modules\<pkg>\<entry>.js referenced as "%dp0%\node_modules\...".
+  // npm shim: ...node_modules\<pkg>\<entry>.js referenced as "%dp0%\node_modules\..." (or native .exe wrapper).
   try {
     const text = fs.readFileSync(file, 'utf8');
     const m = /"%(?:~?dp0|dp0)%\\([^"]+?\.(?:m?js|cjs))"/i.exec(text);
     if (m) {
       const script = path.join(path.dirname(file), m[1]);
       if (fs.existsSync(script)) return { file: process.execPath, prefixArgs: [script] };
+    }
+    const mExe = /"%(?:~?dp0|dp0)%\\([^"]+?\.exe)"/i.exec(text);
+    if (mExe) {
+      const exe = path.join(path.dirname(file), mExe[1]);
+      if (fs.existsSync(exe)) return { file: exe, prefixArgs: [] };
     }
   } catch {
     /* fall through */

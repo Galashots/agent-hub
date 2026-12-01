@@ -3,6 +3,8 @@
 // Configs live in SQLite (runner_agents.config_json). They must never contain secrets:
 // API keys are referenced by environment-variable NAME only (apiKeyEnv).
 
+import { acpPresetById } from './presets.mjs';
+
 export const PROVIDERS = {
   claude: {
     id: 'claude',
@@ -73,7 +75,77 @@ export const PROVIDERS = {
     approvalModes: ['ask', 'auto-edits', 'plan', 'read-only'],
     interactiveApprovals: true,
     defaultRole: 'acp',
-    notes: 'Generic Agent Client Protocol (ACP v1) stdio adapter for any compatible CLI (e.g. `gemini --acp`, `opencode acp`, `goose acp`). Set command to launch it.',
+    notes: 'Generic Agent Client Protocol (ACP v1) stdio adapter for Grok CLI (`grok agent stdio`), Mistral Vibe (`vibe-acp`), Gemini CLI (`gemini --acp`), OpenCode (`opencode acp`), Kiro, Goose, Copilot, Augment, Cline, Droid, or any ACP CLI.',
+  },
+  qwen: {
+    id: 'qwen',
+    label: 'Qwen Code CLI',
+    command: 'qwen',
+    status: 'experimental',
+    models: ['', 'qwen3-coder-plus', 'qwen3-coder-flash', 'qwen3.7-max'],
+    efforts: [''],
+    speeds: ['standard'],
+    contexts: ['default'],
+    approvalModes: ['plan', 'auto-edits'],
+    interactiveApprovals: false,
+    defaultRole: 'qwen',
+    notes: 'Per-turn headless Alibaba Qwen Code CLI (`qwen -p <text> -o stream-json`).',
+  },
+  kimi: {
+    id: 'kimi',
+    label: 'Kimi Code CLI',
+    command: 'kimi',
+    status: 'experimental',
+    models: ['', 'kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed'],
+    efforts: [''],
+    speeds: ['standard'],
+    contexts: ['default'],
+    approvalModes: ['read-only', 'auto-edits'],
+    interactiveApprovals: false,
+    defaultRole: 'kimi',
+    notes: 'Per-turn headless Moonshot Kimi Code CLI (`kimi -p <text> --output-format stream-json`).',
+  },
+  codebuddy: {
+    id: 'codebuddy',
+    label: 'CodeBuddy CLI',
+    command: 'codebuddy',
+    status: 'experimental',
+    models: [''],
+    efforts: [''],
+    speeds: ['standard'],
+    contexts: ['default'],
+    approvalModes: ['read-only', 'auto-edits'],
+    interactiveApprovals: false,
+    defaultRole: 'codebuddy',
+    notes: 'Per-turn headless Tencent CodeBuddy CLI (`codebuddy -p <text> --output-format stream-json`).',
+  },
+  qoder: {
+    id: 'qoder',
+    label: 'Qoder CLI',
+    command: 'qodercli',
+    status: 'experimental',
+    models: [''],
+    efforts: [''],
+    speeds: ['standard'],
+    contexts: ['default'],
+    approvalModes: ['read-only', 'auto-edits'],
+    interactiveApprovals: false,
+    defaultRole: 'qoder',
+    notes: 'Per-turn headless Alibaba Qoder CLI (`qodercli -p <text> --output-format json`).',
+  },
+  iflow: {
+    id: 'iflow',
+    label: 'iFlow CLI',
+    command: 'iflow',
+    status: 'experimental',
+    models: [''],
+    efforts: [''],
+    speeds: ['standard'],
+    contexts: ['default'],
+    approvalModes: ['read-only', 'auto-edits'],
+    interactiveApprovals: false,
+    defaultRole: 'iflow',
+    notes: 'Per-turn headless Alibaba iFlow CLI (`iflow -p <text>`).',
   },
   'openai-compat': {
     id: 'openai-compat',
@@ -87,7 +159,7 @@ export const PROVIDERS = {
     approvalModes: ['read-only'],
     interactiveApprovals: false,
     defaultRole: 'byo',
-    notes: 'Streams /chat/completions from any OpenAI-compatible server (OpenRouter, LM Studio, Ollama, vLLM, xAI…). Chat only: no tools.',
+    notes: 'Streams /chat/completions from 25+ global, Chinese & local providers (xAI Grok, Meta Llama, DeepSeek, Qwen, Kimi, GLM, MiniMax, Doubao, Mistral, Cohere, OpenRouter, Groq, Together, Fireworks, Ollama, LM Studio, llama.cpp/vLLM…). Supports autonomous in-process Agent Hub MCP tool calling when hubTools is enabled, with graceful chat-only fallback.',
   },
 };
 
@@ -260,6 +332,8 @@ export function normalizeAgentConfig(input = {}, existing = null) {
   const apiKeyEnv = String(merged.apiKeyEnv ?? '').trim();
   if (apiKeyEnv && !ENV_NAME_RE.test(apiKeyEnv)) throw new Error('apiKeyEnv must be an environment variable NAME (e.g. OPENROUTER_API_KEY), not the key itself');
 
+  const preset = /^[a-z0-9-]{1,32}$/.test(String(merged.preset || '')) ? String(merged.preset) : '';
+
   let command = merged.command ?? null;
   if (command !== null && command !== '') {
     const parts = Array.isArray(command) ? command : [command];
@@ -267,6 +341,10 @@ export function normalizeAgentConfig(input = {}, existing = null) {
     if (!command.length) command = null;
   } else {
     command = null;
+  }
+  if (providerId === 'acp' && !command && preset) {
+    const acpPreset = acpPresetById(preset);
+    if (acpPreset) command = [acpPreset.command, ...acpPreset.args];
   }
   if (providerId === 'acp' && !command) {
     throw new Error('command is required for generic acp agents');
@@ -351,7 +429,7 @@ export function normalizeAgentConfig(input = {}, existing = null) {
     apiKeyEnv,
     apiKeyRef,
     agyAccount,
-    preset: /^[a-z0-9-]{1,32}$/.test(String(merged.preset || '')) ? String(merged.preset) : '',
+    preset,
     env,
     enabled: merged.enabled !== false,
   };

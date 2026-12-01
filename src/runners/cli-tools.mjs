@@ -3,11 +3,13 @@
 // bounded output capture, secret redaction, and safe parsing.
 
 import { spawn } from 'node:child_process';
-import { buildChildEnv } from './env.mjs';
+import { buildChildEnv, resolveCommand } from './env.mjs';
 import { PROVIDERS, redactSecrets } from './schema.mjs';
 
 const MODEL_ID_RE = /^[A-Za-z0-9._:/@\-[\]]{1,120}$/;
 const ANSI_RE = /\x1B\[[0-9;]*[A-Za-z]/g;
+const BINARY_CACHE_TTL_MS = 60_000;
+const presetBinaryCache = new Map();
 
 export const CLI_TOOL_SPECS = Object.freeze({
   claude: Object.freeze({
@@ -39,7 +41,87 @@ export const CLI_TOOL_SPECS = Object.freeze({
     modelsArgs: null,
     updateNote: 'Update via your package manager.',
   }),
+  grok: Object.freeze({
+    id: 'grok',
+    label: 'Grok CLI',
+    updateArgs: null,
+    modelsArgs: Object.freeze(['models']),
+    updateNote: 'Update via your package manager; live models discovered via `grok models`.',
+  }),
+  qwen: Object.freeze({
+    id: 'qwen',
+    label: 'Qwen Code',
+    updateArgs: null,
+    modelsArgs: null,
+    updateNote: 'Update via `npm i -g @qwen-code/qwen-code`.',
+  }),
+  kimi: Object.freeze({
+    id: 'kimi',
+    label: 'Kimi Code CLI',
+    updateArgs: null,
+    modelsArgs: null,
+    updateNote: 'Update via `npm i -g @moonshot-ai/kimi-code`.',
+  }),
+  codebuddy: Object.freeze({
+    id: 'codebuddy',
+    label: 'CodeBuddy CLI',
+    updateArgs: null,
+    modelsArgs: null,
+    updateNote: 'Update via `npm i -g @tencent-ai/codebuddy-code`.',
+  }),
+  qoder: Object.freeze({
+    id: 'qoder',
+    label: 'Qoder CLI',
+    updateArgs: null,
+    modelsArgs: null,
+    updateNote: 'Update via `npm i -g @qoder-ai/qodercli`.',
+  }),
+  iflow: Object.freeze({
+    id: 'iflow',
+    label: 'iFlow CLI',
+    updateArgs: null,
+    modelsArgs: null,
+    updateNote: 'Update via `npm i -g @iflow-ai/iflow-cli`.',
+  }),
 });
+
+export function clearPresetBinaryCache() {
+  presetBinaryCache.clear();
+}
+
+/**
+ * Fast, cached, Windows `.cmd`-safe binary presence detector for `ACP_PRESETS` and `CLI_PRESETS`.
+ * Uses `resolveCommand` (sync PATH stat + npm shim resolution, zero shell execution, zero child spawns)
+ * with a 60s TTL cache so `/api/runner/presets` incurs zero startup or request slowdown.
+ */
+export function detectPresetBinaries(presets = [], { env = process.env, platform = process.platform, refresh = false, ttlMs = BINARY_CACHE_TTL_MS } = {}) {
+  const list = Array.isArray(presets) ? presets : [];
+  const pathVal = String(env?.PATH || env?.Path || '');
+  const key = `${platform}\0${pathVal}\0${list.map((p) => `${p.id}:${p.command}`).join(',')}`;
+  const now = Date.now();
+  const cached = presetBinaryCache.get(key);
+  if (!refresh && cached && now - cached.at < ttlMs) {
+    return cached.value;
+  }
+  const value = list.map((preset) => {
+    if (!preset?.command) {
+      return { ...preset, detected: { found: false, path: null } };
+    }
+    const resolved = resolveCommand(preset.command, { env, platform });
+    return {
+      ...preset,
+      detected: resolved
+        ? { found: true, path: resolved.prefixArgs[0] || resolved.file }
+        : { found: false, path: null },
+    };
+  });
+  presetBinaryCache.set(key, { at: now, value });
+  if (presetBinaryCache.size > 32) {
+    const firstKey = presetBinaryCache.keys().next().value;
+    if (firstKey !== undefined) presetBinaryCache.delete(firstKey);
+  }
+  return value;
+}
 
 export function stripAnsi(text) {
   return String(text || '').replace(ANSI_RE, '');

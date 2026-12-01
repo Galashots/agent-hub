@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Agent Hub v2.0 — 0-Second Interactive Sandbox Player (GitHub Pages)
+   Agent Hub v2.1 — 0-Second Interactive Sandbox Player (GitHub Pages)
    Zero dependencies · Strict CSP safe (zero inline styles or on*= handlers)
    ========================================================================== */
 
@@ -8,8 +8,16 @@
 
   const SETUP_TABS = {
     setup: {
-      code: 'node --no-warnings cli.mjs setup --dry-run\nnode --no-warnings cli.mjs setup          # auto-configures 9 AI apps + .bak backups',
-      note: 'Detects Claude Code, Codex, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code, OpenCode & Claude Desktop.',
+      code: 'node --no-warnings cli.mjs setup --list\nnode --no-warnings cli.mjs setup --dry-run\nnode --no-warnings cli.mjs setup          # auto-configures 28+ AI apps + .bak backups',
+      note: 'Detects Claude Code, Codex, Antigravity, Gemini CLI, Grok CLI, Qwen Code, Kimi Code, Cursor, Trae, Windsurf, VS Code, Zed, Cline, Roo, Kiro, Goose, Vibe & more.',
+    },
+    china: {
+      code: 'node --no-warnings cli.mjs setup --client qwen,kimi,trae-cn,qoder,codebuddy,comate,iflow\nnode --no-warnings cli.mjs init-rules --file QWEN.md',
+      note: 'Configures Qwen Code, Kimi Code CLI, Trae / Trae CN, Alibaba Qoder, Tencent CodeBuddy, Baidu Comate & iFlow in one command.',
+    },
+    docker: {
+      code: 'docker build -t agent-hub .\ndocker run --rm -i -v agent-hub-data:/data agent-hub\n# Full HTTP room + Web UI (loopback only):\ndocker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data agent-hub src/server.mjs',
+      note: 'Minimal node:22-alpine OCI image (0 npm deps) labeled for Glama introspection and the Official MCP Registry.',
     },
     gemini: {
       code: 'gemini extensions install https://github.com/ichikuruma22-star/agent-hub',
@@ -20,12 +28,8 @@
       note: 'Starts a disposable local room with a live @codex hub_wait peer, Proposal card & Swarm Radar. Zero npm install.',
     },
     guard: {
-      code: 'node --no-warnings cli.mjs install-git-guard',
-      note: 'Installs a zero-dep .git/hooks/pre-commit guard blocking commits on files exclusively leased by another agent.',
-    },
-    rules: {
-      code: 'node --no-warnings cli.mjs init-rules --file AGENTS.md',
-      note: 'Writes the universal hub_session_start -> hub_claim -> hub_propose -> hub_wait etiquette block.',
+      code: 'node --no-warnings cli.mjs install-git-guard\nnode --no-warnings cli.mjs init-rules --file AGENTS.md',
+      note: 'Installs a zero-dep .git/hooks/pre-commit glob lease guard and writes hub_session_start -> hub_claim -> hub_propose -> hub_wait etiquette rules.',
     },
   };
 

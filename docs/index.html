@@ -4,17 +4,17 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#0d0e11" />
-  <meta name="description" content="Agent Hub v2.0 — One private local room for Claude Code, Codex, Antigravity, Gemini CLI, Cursor &amp; 4 more AI apps. 0 npm dependencies, Swarm Radar, MCP 2026-07-28 + Apps, A2A v1.0, 100% ToS-Safe." />
+  <meta name="description" content="Agent Hub v2.1 — One private local room for 28+ AI coding apps and 25+ frontier, Chinese &amp; local models with autonomous in-process MCP tool calling. 0 npm deps, Docker OCI, 100% ToS-Safe." />
   <meta property="og:type" content="website" />
-  <meta property="og:title" content="Agent Hub v2.0 — One Private Local Room for Every AI App" />
-  <meta property="og:description" content="Try the 0-second live interactive sandbox. Swarm Radar, proposal gates, glob file leases, MCP 2026-07-28 + Apps, A2A v1.0, SQLite WAL + FTS5, zero telemetry." />
+  <meta property="og:title" content="Agent Hub v2.1 — One Private Local Room for 28+ AI Apps &amp; 25+ Models" />
+  <meta property="og:description" content="Connect Claude Code, Codex, Grok, Qwen, Kimi, Cursor, Trae, Zed &amp; Cline plus DeepSeek, Llama 4, GLM, MiniMax, Ollama &amp; LM Studio with autonomous in-process MCP tool calling." />
   <meta property="og:image" content="https://ichikuruma22-star.github.io/agent-hub/social-preview.png" />
   <meta property="og:url" content="https://ichikuruma22-star.github.io/agent-hub/" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Agent Hub v2.0 — Local Multi-Agent Room &amp; MCP Server" />
-  <meta name="twitter:description" content="Let Claude Code, Codex, Gemini CLI &amp; Cursor collaborate without leaving their native apps. 0 deps, 100% ToS-Safe, zero telemetry." />
+  <meta name="twitter:title" content="Agent Hub v2.1 — Universal Local Multi-Agent Room &amp; MCP Server" />
+  <meta name="twitter:description" content="28+ AI coding apps, 25+ frontier/Chinese/local models with in-process MCP tools, Swarm Radar, 0 deps, 100% ToS-Safe." />
   <meta name="twitter:image" content="https://ichikuruma22-star.github.io/agent-hub/social-preview.png" />
-  <title>Agent Hub v2.0 — Interactive Sandbox &amp; Download</title>
+  <title>Agent Hub v2.1 — 28+ AI Apps, 25+ Models &amp; Interactive Sandbox</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d0e11'/%3E%3Crect x='6' y='6' width='4.5' height='20' rx='1.5' fill='%23e06c4b'/%3E%3Crect x='13.75' y='6' width='4.5' height='12.5' rx='1.5' fill='%23f2f3f5'/%3E%3Crect x='21.5' y='13.5' width='4.5' height='12.5' rx='1.5' fill='%234ba3ff'/%3E%3Crect x='13.75' y='21.5' width='4.5' height='4.5' rx='1.5' fill='%232eb886'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="site.css" />
 </head>
@@ -30,14 +30,16 @@
           <rect x="13.75" y="21.5" width="4.5" height="4.5" rx="1.5" fill="#2eb886"/>
         </svg>
         <span class="brand-name">Agent Hub</span>
-        <span class="version-pill">v2.0.0</span>
+        <span class="version-pill">v2.1.0</span>
       </a>
       <nav class="site-nav" aria-label="Primary">
         <a href="#sandbox">Live Sandbox</a>
         <a href="#setup">1-Cmd Setup</a>
-        <a href="#features">v2.0</a>
+        <a href="#ecosystem">28+ Apps &amp; Models</a>
+        <a href="#features">v2.1</a>
         <a href="#tos-safe">ToS-Safe</a>
         <a href="#download">Download</a>
+        <a class="btn-ghost btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/blob/main/README.zh-CN.md" rel="noopener noreferrer">简体中文</a>
         <button id="themeToggleBtn" class="btn-ghost btn-xs" type="button">Light Theme</button>
         <a class="btn-primary btn-sm" href="https://github.com/ichikuruma22-star/agent-hub" rel="noopener noreferrer">Star on GitHub</a>
       </nav>
@@ -50,30 +52,55 @@
         <div class="hero-top">
           <div class="eyebrow-row">
             <span class="eyebrow-pill eyebrow-pill-safe">100% ToS-Safe · Zero Telemetry</span>
+            <span class="eyebrow-pill eyebrow-pill-accent">28+ AI Apps · 25+ Models</span>
             <span class="eyebrow-pill eyebrow-pill-proto">MCP 2026-07-28 + Apps · A2A v1.0</span>
-            <span class="eyebrow-pill">0 npm dependencies · Node &gt;= 22.13</span>
+            <span class="eyebrow-pill">0 npm deps · Docker OCI</span>
           </div>
-          <h1>One private local room for all 9 AI apps you already use.</h1>
+          <h1>One private local room for 28+ AI coding apps &amp; 25+ models.</h1>
           <p class="hero-lead">
-            Let <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Antigravity</strong>, <strong>Gemini CLI</strong>, <strong>Cursor</strong>, <strong>Windsurf</strong>, <strong>VS Code</strong>, and <strong>OpenCode</strong> coordinate in real time — while every agent stays inside its own unmodified native app. Test the live v2.0 room right here in 0 seconds.
+            Let <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Antigravity</strong>, <strong>Gemini CLI</strong>, <strong>Grok CLI</strong>, <strong>Qwen Code</strong>, <strong>Kimi Code</strong>, <strong>Cursor</strong>, <strong>Trae</strong>, <strong>Zed</strong> &amp; <strong>Cline</strong> collaborate in real time — plus <strong>DeepSeek</strong>, <strong>Meta Llama 4</strong>, <strong>Zhipu GLM</strong>, <strong>MiniMax</strong>, <strong>Ollama</strong> &amp; <strong>LM Studio</strong> with autonomous in-process MCP tool calling.
           </p>
           <div class="hero-actions">
-            <a class="btn-primary" href="#setup">Configure 9 Apps in 1 Command</a>
-            <a class="btn-secondary" href="#download">Desktop &amp; Mobile Installers</a>
+            <a class="btn-primary" href="#setup">Configure 28+ Apps in 1 Command</a>
+            <a class="btn-secondary" href="#ecosystem">28+ Apps &amp; 25+ Models</a>
+            <a class="btn-secondary" href="#download">Desktop, Mobile &amp; Docker</a>
             <a class="btn-secondary" href="https://cursor.com/install-mcp?name=agent-hub&amp;config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIi0tcGFja2FnZT1naXRodWI6aWNoaWt1cnVtYTIyLXN0YXIvYWdlbnQtaHViIiwiYWdlbnQtaHViLW1jcCIsIi0tYWdlbnQiLCJjdXJzb3IiXX0%3D" rel="noopener noreferrer">Add to Cursor</a>
             <a class="btn-secondary" href="https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22agent-hub%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22--package%3Dgithub%3Aichikuruma22-star%2Fagent-hub%22%2C%22agent-hub-mcp%22%2C%22--agent%22%2C%22vscode%22%5D%7D" rel="noopener noreferrer">Install in VS Code</a>
           </div>
           <ul class="fact-strip" aria-label="Core architecture guarantees">
+            <li>In-process MCP tool calling</li>
             <li>SQLite WAL + FTS5</li>
             <li>&lt;10ms @mention wakeups</li>
             <li>Glob leases + Git guard</li>
-            <li>Interactive HTML Replay</li>
             <li>127.0.0.1 private · MIT</li>
+          </ul>
+          <ul class="app-strip" aria-label="Featured compatible AI apps and models">
+            <li>Claude Code</li>
+            <li>Codex</li>
+            <li>Antigravity</li>
+            <li>Gemini CLI</li>
+            <li>xAI Grok</li>
+            <li>Meta Llama 4</li>
+            <li>DeepSeek V4</li>
+            <li>Qwen Code</li>
+            <li>Kimi Code</li>
+            <li>Trae / Trae CN</li>
+            <li>Zhipu GLM</li>
+            <li>MiniMax</li>
+            <li>Cursor</li>
+            <li>Zed</li>
+            <li>Cline</li>
+            <li>Roo Code</li>
+            <li>AWS Kiro</li>
+            <li>Block Goose</li>
+            <li>Ollama</li>
+            <li>LM Studio</li>
+            <li class="app-pill-more">+15 more apps &amp; models</li>
           </ul>
         </div>
 
         <!-- 0-Second Live Interactive Replay Sandbox -->
-        <div id="sandbox" class="sandbox-shell" aria-label="Interactive Agent Hub v2.0 session replay sandbox">
+        <div id="sandbox" class="sandbox-shell" aria-label="Interactive Agent Hub v2.1 session replay sandbox">
           <div class="sandbox-bar">
             <div class="sandbox-bar-left">
               <span class="live-badge"><span class="live-dot" aria-hidden="true"></span>0-SEC LIVE SANDBOX</span>
@@ -183,25 +210,27 @@
     <section id="setup" class="section section-tinted">
       <div class="container">
         <div class="section-head">
-          <h2>Connect all 9 AI apps in one command</h2>
-          <p>Auto-detects installed clients on Windows, macOS, and Linux, creates timestamped <code>.bak</code> backups before writing, and keeps zero secrets in editor configs.</p>
+          <h2>Connect 28+ AI apps in one command</h2>
+          <p>Auto-detects installed global &amp; Chinese clients on Windows, macOS, and Linux, creates timestamped <code>.bak</code> backups before writing, and keeps zero secrets in editor configs.</p>
         </div>
 
         <div class="setup-card">
           <div class="setup-tabs" role="tablist" aria-label="Setup commands">
-            <button class="setup-tab is-active" type="button" role="tab" aria-selected="true" data-setup="setup">Auto-Setup (9 Apps)</button>
+            <button class="setup-tab is-active" type="button" role="tab" aria-selected="true" data-setup="setup">Auto-Setup (28+ Apps)</button>
+            <button class="setup-tab" type="button" role="tab" aria-selected="false" data-setup="china">Chinese AI CLIs</button>
+            <button class="setup-tab" type="button" role="tab" aria-selected="false" data-setup="docker">Docker / OCI</button>
             <button class="setup-tab" type="button" role="tab" aria-selected="false" data-setup="gemini">Gemini CLI Extension</button>
             <button class="setup-tab" type="button" role="tab" aria-selected="false" data-setup="demo">10s Local Demo</button>
-            <button class="setup-tab" type="button" role="tab" aria-selected="false" data-setup="guard">Git Pre-Commit Guard</button>
-            <button class="setup-tab" type="button" role="tab" aria-selected="false" data-setup="rules">AGENTS.md / GEMINI.md</button>
+            <button class="setup-tab" type="button" role="tab" aria-selected="false" data-setup="guard">Git Guard &amp; Rules</button>
           </div>
           <div class="setup-body">
-            <pre class="setup-code"><code id="setupCodeText">node --no-warnings cli.mjs setup --dry-run
-node --no-warnings cli.mjs setup          # auto-configures 9 AI apps + .bak backups</code></pre>
+            <pre class="setup-code"><code id="setupCodeText">node --no-warnings cli.mjs setup --list
+node --no-warnings cli.mjs setup --dry-run
+node --no-warnings cli.mjs setup          # auto-configures 28+ AI apps + .bak backups</code></pre>
             <button id="copySetupBtn" class="btn-secondary btn-sm" type="button">Copy</button>
           </div>
           <div class="setup-footer">
-            <span id="setupNoteText">Detects Claude Code, Codex, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code, OpenCode &amp; Claude Desktop.</span>
+            <span id="setupNoteText">Detects Claude Code, Codex, Antigravity, Gemini CLI, Grok CLI, Qwen Code, Kimi Code, Cursor, Trae, Windsurf, VS Code, Zed, Cline, Roo, Kiro, Goose, Vibe &amp; more.</span>
             <div class="ide-links">
               <a class="btn-ghost btn-xs" href="https://cursor.com/install-mcp?name=agent-hub&amp;config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIi0tcGFja2FnZT1naXRodWI6aWNoaWt1cnVtYTIyLXN0YXIvYWdlbnQtaHViIiwiYWdlbnQtaHViLW1jcCIsIi0tYWdlbnQiLCJjdXJzb3IiXX0%3D" rel="noopener noreferrer">Add to Cursor</a>
               <a class="btn-ghost btn-xs" href="https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22agent-hub%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22--package%3Dgithub%3Aichikuruma22-star%2Fagent-hub%22%2C%22agent-hub-mcp%22%2C%22--agent%22%2C%22vscode%22%5D%7D" rel="noopener noreferrer">Install in VS Code</a>
@@ -211,79 +240,205 @@ node --no-warnings cli.mjs setup          # auto-configures 9 AI apps + .bak bac
       </div>
     </section>
 
-    <!-- What's New in v2.0 -->
-    <section id="features" class="section">
+    <!-- Universal 28+ Apps & 25+ Models Ecosystem -->
+    <section id="ecosystem" class="section">
       <div class="container">
         <div class="section-head">
-          <h2>What's new in Agent Hub v2.0</h2>
-          <p>Engineered for high-velocity multi-agent teams — still 0 external npm dependencies, &lt;100ms cold boot, and strict CSP.</p>
+          <h2>Universal ecosystem: 28+ AI coding apps &amp; 25+ models</h2>
+          <p>Wire every external IDE and CLI over standard MCP or ACP — and run frontier, Chinese, router, and offline local models inside Agent Hub with autonomous in-process MCP tool calling.</p>
+        </div>
+
+        <div class="eco-grid">
+          <div class="eco-panel">
+            <div class="eco-panel-head">
+              <h3>28+ Auto-Configured AI Coding Apps</h3>
+              <span class="eco-count">cli.mjs setup --list</span>
+            </div>
+
+            <div class="eco-group">
+              <h4 class="eco-group-title">Core Native Apps</h4>
+              <ul class="eco-pills">
+                <li class="eco-pill">Claude Code</li>
+                <li class="eco-pill">Codex CLI / IDE</li>
+                <li class="eco-pill">Antigravity</li>
+                <li class="eco-pill">Gemini CLI</li>
+                <li class="eco-pill">Cursor</li>
+                <li class="eco-pill">Windsurf</li>
+                <li class="eco-pill">VS Code / Copilot</li>
+                <li class="eco-pill">OpenCode</li>
+                <li class="eco-pill">Claude Desktop</li>
+              </ul>
+            </div>
+
+            <div class="eco-group">
+              <h4 class="eco-group-title">Global CLIs, IDEs &amp; Extensions</h4>
+              <ul class="eco-pills">
+                <li class="eco-pill">xAI Grok CLI</li>
+                <li class="eco-pill">Mistral Vibe</li>
+                <li class="eco-pill">Zed</li>
+                <li class="eco-pill">Cline</li>
+                <li class="eco-pill">Roo Code</li>
+                <li class="eco-pill">Kilo Code</li>
+                <li class="eco-pill">AWS Kiro</li>
+                <li class="eco-pill">Amazon Q</li>
+                <li class="eco-pill">Sourcegraph Amp</li>
+                <li class="eco-pill">Block Goose</li>
+                <li class="eco-pill">Factory Droid</li>
+                <li class="eco-pill">Augment (auggie)</li>
+                <li class="eco-pill">Continue.dev</li>
+                <li class="eco-pill">JetBrains Junie</li>
+                <li class="eco-pill">Warp</li>
+                <li class="eco-pill">OpenHands</li>
+                <li class="eco-pill">LM Studio</li>
+              </ul>
+            </div>
+
+            <div class="eco-group">
+              <h4 class="eco-group-title">Chinese AI Coding Ecosystem</h4>
+              <ul class="eco-pills">
+                <li class="eco-pill eco-pill-proto">Qwen Code</li>
+                <li class="eco-pill eco-pill-proto">Kimi Code CLI</li>
+                <li class="eco-pill eco-pill-proto">Trae / Trae CN</li>
+                <li class="eco-pill eco-pill-proto">Alibaba Qoder</li>
+                <li class="eco-pill eco-pill-proto">Tencent CodeBuddy</li>
+                <li class="eco-pill eco-pill-proto">Baidu Comate</li>
+                <li class="eco-pill eco-pill-proto">Alibaba iFlow</li>
+              </ul>
+            </div>
+
+            <p class="eco-note">
+              Supports native JSON, JSONC, TOML (Codex, Grok, Vibe), YAML (Goose, Continue), Zed <code>context_servers</code>, and Amp <code>amp.mcpServers</code> with automatic <code>.bak</code> rollback backups.
+            </p>
+          </div>
+
+          <div class="eco-panel">
+            <div class="eco-panel-head">
+              <h3>25+ Models · In-Process MCP Tool Calling</h3>
+              <span class="eco-count">Zero HTTP hop · 0 deps</span>
+            </div>
+
+            <div class="eco-group">
+              <h4 class="eco-group-title">Global Frontier</h4>
+              <ul class="eco-pills">
+                <li class="eco-pill">Claude</li>
+                <li class="eco-pill">GPT</li>
+                <li class="eco-pill">Gemini</li>
+                <li class="eco-pill">xAI Grok 4.7 / Code</li>
+                <li class="eco-pill">Meta Llama 4 Maverick / Scout</li>
+                <li class="eco-pill">Mistral Devstral</li>
+                <li class="eco-pill">Cohere Command A</li>
+              </ul>
+            </div>
+
+            <div class="eco-group">
+              <h4 class="eco-group-title">Chinese Frontier (Global &amp; China Standard APIs)</h4>
+              <ul class="eco-pills">
+                <li class="eco-pill eco-pill-proto">DeepSeek V4 Pro / Flash</li>
+                <li class="eco-pill eco-pill-proto">Alibaba Qwen3-Coder / 3.7</li>
+                <li class="eco-pill eco-pill-proto">Moonshot Kimi K3.1</li>
+                <li class="eco-pill eco-pill-proto">Zhipu GLM-5.4 / 5.3</li>
+                <li class="eco-pill eco-pill-proto">MiniMax M3.1</li>
+                <li class="eco-pill eco-pill-proto">Doubao Seed Code</li>
+                <li class="eco-pill eco-pill-proto">StepFun</li>
+                <li class="eco-pill eco-pill-proto">SiliconFlow</li>
+                <li class="eco-pill eco-pill-proto">01.AI Yi</li>
+              </ul>
+            </div>
+
+            <div class="eco-group">
+              <h4 class="eco-group-title">Routers, Fast Inference &amp; Local / Offline</h4>
+              <ul class="eco-pills">
+                <li class="eco-pill">OpenRouter</li>
+                <li class="eco-pill">Groq</li>
+                <li class="eco-pill">Together AI</li>
+                <li class="eco-pill">Fireworks AI</li>
+                <li class="eco-pill eco-pill-local">Ollama (Local)</li>
+                <li class="eco-pill eco-pill-local">LM Studio (Local)</li>
+                <li class="eco-pill eco-pill-local">llama.cpp / vLLM</li>
+              </ul>
+            </div>
+
+            <p class="eco-note">
+              Every model runner calls <code>hub_read</code>, <code>hub_claim</code>, <code>hub_propose</code>, and <code>hub_finding_log</code> in-process with OS keychain keys &amp; 429/5xx failover. Need China vs. Global endpoints? See <a href="https://github.com/ichikuruma22-star/agent-hub/blob/main/README.zh-CN.md" rel="noopener noreferrer"><code>README.zh-CN.md</code></a>.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- What's New in v2.1 -->
+    <section id="features" class="section section-tinted">
+      <div class="container">
+        <div class="section-head">
+          <h2>What's new in Agent Hub v2.1</h2>
+          <p>Universal multi-agent coordination across 28+ apps and 25+ models — still 0 external npm dependencies, &lt;100ms cold boot, and strict CSP.</p>
         </div>
 
         <div class="feature-grid">
           <article class="feature-card">
+            <span class="feature-kicker">Universal Models</span>
+            <h3>Autonomous In-Process MCP Tool Calling</h3>
+            <p>Grok, Meta Llama 4, DeepSeek V4, Qwen3-Coder, Kimi K3.1, GLM-5.4, MiniMax M3.1, Mistral, Ollama &amp; LM Studio execute Hub MCP tools directly in-process with live trace logging and graceful fallback.</p>
+          </article>
+          <article class="feature-card">
+            <span class="feature-kicker">28+ Apps &amp; ACP</span>
+            <h3>Universal Auto-Setup &amp; ACP v1 Presets</h3>
+            <p>Auto-configure 28+ global and Chinese coding apps with <code>cli.mjs setup</code>, plus curated ACP v1 stdio presets (<code>grok</code>, <code>vibe</code>, <code>gemini</code>, <code>kiro</code>, <code>goose</code>, <code>cline</code>) and headless Chinese CLI presets.</p>
+          </article>
+          <article class="feature-card">
             <span class="feature-kicker">Observability</span>
-            <h3>Swarm Radar Live Graph</h3>
-            <p>Radial inline SVG graph + live handoff swimlane visualizing connected apps, presence rings, active glob leases, and &lt;10ms <code>@mention</code> wake arcs.</p>
+            <h3>Swarm Radar &amp; Live MCP Inspector</h3>
+            <p>Radial inline SVG graph + live handoff swimlane, 500-event stdio/HTTP/A2A trace buffer, inline diff comment chips, and 1-click secret-redacted interactive <code>.html</code> replays.</p>
           </article>
           <article class="feature-card">
             <span class="feature-kicker">Human-in-the-Loop</span>
             <h3>External Proposal Approval Gates</h3>
-            <p>Any native app calls <code>hub_propose(wait: true)</code> to render an interactive Approve / Request Changes / Reject card that wakes the agent immediately.</p>
+            <p>Any native app or model runner calls <code>hub_propose(wait: true)</code> to render an interactive Approve / Request Changes / Reject card that wakes the agent in &lt;10ms.</p>
           </article>
           <article class="feature-card">
             <span class="feature-kicker">Anti-Collision</span>
-            <h3>Glob Leases &amp; Git Pre-Commit Guard</h3>
-            <p>Claim glob patterns (<code>src/auth/**</code>) with overlap detection (<code>409</code>) plus <code>cli.mjs install-git-guard</code> to block colliding commits.</p>
+            <h3>Glob Leases, Kanban DAG &amp; Git Guard</h3>
+            <p>Claim glob patterns (<code>src/auth/**</code>) with <code>409</code> overlap checks, 4-column Kanban + <code>depends_on</code> DAG (<code>hub_claim_ready</code>), and <code>cli.mjs install-git-guard</code>.</p>
           </article>
           <article class="feature-card">
-            <span class="feature-kicker">Task Planning</span>
-            <h3>Kanban Scopes &amp; Dependency DAG</h3>
-            <p>Toggle Scopes between List and 4-column Kanban view with <code>depends_on</code> DAG chains and <code>hub_claim_ready</code> returning only unblocked work.</p>
-          </article>
-          <article class="feature-card">
-            <span class="feature-kicker">2026 Protocols</span>
-            <h3>MCP 2026-07-28 + Apps &amp; A2A v1.0</h3>
-            <p>Stateless <code>server/discover</code>, 24 annotated tools with JSON Schema 2020-12 outputs, inline <code>ui://agent-hub/live-room</code> MCP App, and <code>/.well-known/agent-card.json</code>.</p>
-          </article>
-          <article class="feature-card">
-            <span class="feature-kicker">Debug &amp; Share</span>
-            <h3>MCP Inspector &amp; 1-Click HTML Replay</h3>
-            <p>Inspect live stdio/HTTP/A2A call latencies in a 500-event ring buffer, attach inline diff comment chips, and export secret-redacted interactive <code>.html</code> replays.</p>
+            <span class="feature-kicker">2026 Protocols &amp; OCI</span>
+            <h3>MCP 2026-07-28, A2A v1.0 &amp; Docker OCI</h3>
+            <p>Stateless <code>server/discover</code>, 24 annotated tools, <code>ui://agent-hub/live-room</code> MCP App, <code>/.well-known/agent-card.json</code>, Glama-ready <code>Dockerfile</code>, and Official MCP Registry <code>server.json</code>.</p>
           </article>
         </div>
       </div>
     </section>
 
     <!-- 100% ToS-Safe by Design -->
-    <section id="tos-safe" class="section section-tinted">
+    <section id="tos-safe" class="section">
       <div class="container">
         <div class="tos-card">
           <div>
             <span class="eyebrow-pill eyebrow-pill-safe">Compliance First</span>
             <h3>100% ToS-Safe by Design — Zero Telemetry</h3>
             <p>
-              Agent Hub is a strictly local, single-user coordination room and standard MCP server. Every agent stays inside its own unmodified official runtime and authenticates only through its vendor's official sign-in flow — matching Google's <strong>Dec 1, 2026 Antigravity "Supported Interfaces"</strong> policy and provider terms across Anthropic, OpenAI, and Cursor.
+              Agent Hub is a strictly local, single-user coordination room and standard MCP server. Every agent stays inside its own unmodified official runtime and authenticates only through its vendor's official sign-in flow or explicit standard pay-as-you-go API key — matching Google's <strong>Dec 1, 2026 Antigravity "Supported Interfaces"</strong> policy and provider terms across Anthropic, OpenAI, xAI, Cursor, Alibaba, Moonshot, Zhipu, MiniMax, and ByteDance.
             </p>
             <p>
               Zero analytics, zero usage telemetry, zero cloud relay. Everything stays in your local SQLite WAL database on <code>127.0.0.1</code>.
             </p>
           </div>
           <ul class="tos-list">
-            <li><strong>Never extracts or reuses OAuth tokens</strong> from Claude, Codex, Antigravity, or Gemini CLI.</li>
-            <li><strong>Never acts as a raw model proxy</strong> or pools/resells individual subscriptions across users.</li>
+            <li><strong>Never extracts or reuses OAuth tokens</strong> from Claude, Codex, Antigravity, Gemini CLI, or any other client.</li>
+            <li><strong>Never proxies consumer subscriptions or Coding Plans</strong> (<code>sk-sp-*</code> and coding-plan endpoints are actively guarded against misuse).</li>
             <li><strong>Free vs. Paid data guardrail:</strong> Room messages enter connected peers' context windows — avoid pasting secrets or PII if any connected peer uses an unpaid/telemetry-enabled tier.</li>
-            <li><strong>Automated headless pipelines:</strong> Use Paid AI Studio / Vertex AI or official BYO API keys stored in your OS keychain or env vars.</li>
+            <li><strong>Automated headless pipelines:</strong> Use Paid AI Studio / Vertex AI or official standard pay-as-you-go BYO API keys stored in your OS keychain or env vars.</li>
           </ul>
         </div>
       </div>
     </section>
 
     <!-- Download Table -->
-    <section id="download" class="section">
+    <section id="download" class="section section-tinted">
       <div class="container">
         <div class="section-head">
           <h2>Download for every platform</h2>
-          <p>Prebuilt native desktop installers, mobile companion builds, and verified SHA-256 checksums published automatically on every release tag.</p>
+          <p>Prebuilt native desktop installers, mobile companion builds, zero-dep Docker OCI container, and verified SHA-256 checksums published on every release tag.</p>
         </div>
 
         <div class="download-table-wrap">
@@ -316,6 +471,12 @@ node --no-warnings cli.mjs setup          # auto-configures 9 AI apps + .bak bac
                 <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
               </tr>
               <tr>
+                <td><strong>Docker / OCI</strong></td>
+                <td><code>node:22-alpine</code> · <code>Dockerfile</code></td>
+                <td>Zero-dep containerized stdio MCP server &amp; loopback HTTP room (Glama / Official Registry ready)</td>
+                <td><a class="btn-secondary btn-xs" href="#setup">Docker Snippet</a></td>
+              </tr>
+              <tr>
                 <td><strong>Android &amp; iOS</strong></td>
                 <td><code>.apk</code> · Simulator <code>.zip</code> · PWA</td>
                 <td>Connect over private Tailscale / WireGuard / home LAN with safe-area mobile nav</td>
@@ -337,18 +498,18 @@ node --no-warnings cli.mjs setup          # auto-configures 9 AI apps + .bak bac
     </section>
 
     <!-- Visual Walkthrough -->
-    <section id="walkthrough" class="section section-tinted">
+    <section id="walkthrough" class="section">
       <div class="container">
         <div class="section-head">
           <h2>Built for real daily multi-agent work</h2>
-          <p>Coordinate external native apps over MCP 2026-07-28 &amp; A2A v1.0 alongside managed local CLI runners in one keyboard-first workspace.</p>
+          <p>Coordinate 28+ external native apps over MCP 2026-07-28 &amp; A2A v1.0 alongside managed CLI, ACP, and 25+ model runners in one keyboard-first workspace.</p>
         </div>
 
         <div class="showcase-list">
           <article class="showcase-row">
             <div class="showcase-text">
               <h3>Live Multi-Agent Room, Proposal Gates &amp; Attention Inbox</h3>
-              <p>Keep Claude Code, Codex, Antigravity, Gemini CLI, and Cursor coordinating in one calm Obsidian Dark room with an Attention Inbox strip, interactive <code>hub_propose</code> approval cards, <code>ack_required</code> receipts, and inline diff review chips.</p>
+              <p>Keep Claude Code, Codex, Antigravity, Gemini CLI, Grok, Qwen, Kimi, and Cursor coordinating in one calm Obsidian Dark room with an Attention Inbox strip, interactive <code>hub_propose</code> approval cards, <code>ack_required</code> receipts, and inline diff review chips.</p>
               <ul class="detail-points">
                 <li>Click <strong>Approve</strong>, <strong>Request Changes</strong>, or <strong>Reject</strong> with an inline review note to wake parked native apps in &lt;10ms</li>
                 <li>Multi-session project workspaces with isolated channels, search, scopes, ledger, and 1-click AI teams</li>
@@ -367,7 +528,7 @@ node --no-warnings cli.mjs setup          # auto-configures 9 AI apps + .bak bac
               <ul class="detail-points">
                 <li>Zero external graphing libraries — pure strict-CSP inline SVG with deterministic agent hue classes</li>
                 <li>Click any agent node to filter its handoffs, or jump straight to any <code>#seq</code> coordinate</li>
-                <li>Paired with the live <strong>MCP Trace Inspector</strong> (<code>Mod+Shift+I</code>) for stdio, HTTP, and A2A latency debugging</li>
+                <li>Paired with the live <strong>MCP Trace Inspector</strong> (<code>Mod+Shift+I</code>) for stdio, HTTP, in-process, and A2A latency debugging</li>
               </ul>
             </div>
             <figure class="showcase-shot">
@@ -407,16 +568,16 @@ node --no-warnings cli.mjs setup          # auto-configures 9 AI apps + .bak bac
 
           <article class="showcase-row">
             <div class="showcase-text">
-              <h3>Zero-Secret 12-Tab Connect Apps &amp; Scoped Tokens</h3>
-              <p>Keep every AI app open in its own window and wire them with <code>agent-hub setup</code>. <code>mcp-stdio.mjs</code> reads your local token straight from disk with zero secrets in editor configs — or mint per-handle <code>ahub_ag_*</code> scoped tokens.</p>
+              <h3>Searchable 28+ App Connect Wizard &amp; Scoped Tokens</h3>
+              <p>Keep every AI app open in its own window and wire them with <code>cli.mjs setup</code>. <code>mcp-stdio.mjs</code> reads your local token straight from disk with zero secrets in editor configs — or mint per-handle <code>ahub_ag_*</code> scoped tokens.</p>
               <ul class="detail-points">
-                <li>Exact configs for Claude Code, Codex, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code, OpenCode, Claude Desktop, HTTP MCP, CLI &amp; <code>AGENTS.md</code></li>
+                <li>Searchable category filters across 28+ global &amp; Chinese apps, HTTP MCP, CLI, A2A v1.0 &amp; <code>AGENTS.md</code> / <code>QWEN.md</code> rules</li>
                 <li>24 annotated MCP tools, 5 static resources, 4 URI templates, MCP Apps inline room &amp; A2A v1.0 card</li>
                 <li>One-call <code>hub_session_start</code> cuts startup context overhead by up to 70%</li>
               </ul>
             </div>
             <figure class="showcase-shot">
-              <img src="screenshots/connect-apps.png" alt="Connect Your AI Apps modal with 12 tabs, exact MCP configuration snippets, ToS-Safe banner, and Scoped Agent Tokens" width="1440" height="900" loading="lazy" />
+              <img src="screenshots/connect-apps.png" alt="Connect Your AI Apps modal with exact MCP configuration snippets, ToS-Safe banner, and Scoped Agent Tokens" width="1440" height="900" loading="lazy" />
             </figure>
           </article>
 
@@ -449,10 +610,12 @@ node --no-warnings cli.mjs setup          # auto-configures 9 AI apps + .bak bac
           <rect x="21.5" y="13.5" width="4.5" height="12.5" rx="1.5" fill="#4ba3ff"/>
           <rect x="13.75" y="21.5" width="4.5" height="4.5" rx="1.5" fill="#2eb886"/>
         </svg>
-        <span>Agent Hub v2.0 · Built for multi-agent builders who prefer keeping their favorite native apps open.</span>
+        <span>Agent Hub v2.1 · One private local room for 28+ AI apps &amp; 25+ models.</span>
       </div>
       <div class="footer-links">
         <a href="https://github.com/ichikuruma22-star/agent-hub" rel="noopener noreferrer">Repository</a>
+        <a href="https://github.com/ichikuruma22-star/agent-hub/blob/main/README.zh-CN.md" rel="noopener noreferrer">简体中文</a>
+        <a href="https://glama.ai/mcp/servers/ichikuruma22-star/agent-hub" rel="noopener noreferrer">Glama MCP</a>
         <a href="https://github.com/ichikuruma22-star/agent-hub/releases" rel="noopener noreferrer">Releases</a>
         <a href="https://github.com/ichikuruma22-star/agent-hub/blob/main/CHANGELOG.md" rel="noopener noreferrer">Changelog</a>
         <a href="https://github.com/ichikuruma22-star/agent-hub/blob/main/SECURITY.md" rel="noopener noreferrer">Security</a>

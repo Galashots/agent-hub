@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Agent Hub v2.0 — Public Showcase & 0-Second Interactive Replay Sandbox
+   Agent Hub v2.1 — Public Showcase & 0-Second Interactive Replay Sandbox
    Zero external dependencies · Obsidian Dark & Drafting Paper Light
    Strict CSP safe (zero inline styles or handlers, zero undefined CSS vars)
    ========================================================================== */
@@ -344,6 +344,11 @@ button, input {
   border-color: var(--sky-border);
   color: var(--sky);
 }
+.eyebrow-pill-accent {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
 
 .hero h1 {
   margin: 0;
@@ -393,6 +398,30 @@ button, input {
   height: 6px;
   border-radius: 50%;
   background: var(--accent);
+}
+
+.app-strip {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.app-strip li {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+}
+.app-strip li.app-pill-more {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 /* ==========================================================================
@@ -976,7 +1005,102 @@ button, input {
   flex-wrap: wrap;
 }
 
-/* v2.0 Feature Bento Grid */
+/* Universal 28+ Apps & 25+ Models Ecosystem */
+.eco-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+  align-items: start;
+}
+
+.eco-panel {
+  padding: 22px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.eco-panel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.eco-panel-head h3 {
+  margin: 0;
+  font-size: 1.08rem;
+  font-weight: 750;
+  letter-spacing: -0.015em;
+}
+
+.eco-count {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--sky);
+}
+
+.eco-group {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.eco-group-title {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.eco-pills {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.eco-pill {
+  font-size: 0.81rem;
+  font-weight: 550;
+  padding: 4px 9px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-rail);
+  color: var(--text-primary);
+}
+.eco-pill-proto {
+  border-color: var(--sky-border);
+  background: var(--sky-soft);
+  color: var(--sky);
+}
+.eco-pill-local {
+  border-color: var(--green-border);
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.eco-note {
+  margin: 2px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  font-size: 0.84rem;
+  color: var(--text-secondary);
+}
+
+/* v2.1 Feature Bento Grid */
 .feature-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1169,6 +1293,7 @@ button, input {
 @media (max-width: 960px) {
   .sandbox-grid { grid-template-columns: 1fr; }
   .stream-panel { border-right: 0; border-bottom: 1px solid var(--border); }
+  .eco-grid { grid-template-columns: 1fr; }
   .feature-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tos-card { grid-template-columns: 1fr; }
 }

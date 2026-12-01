@@ -2,15 +2,18 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
+  SUPPORTED_RULES_FILES,
   SUPPORTED_SETUP_CLIENTS,
   initRulesFile,
   installGitGuard,
+  listSetupClients,
   removeTomlSection,
   setupClients,
   upsertTomlSection,
@@ -21,8 +24,16 @@ import {
   LATEST_MCP_VERSION,
   MCP_APP_MIME_TYPE,
   MCP_APP_RESOURCE_URI,
+  MCP_TOOLS,
   SUPPORTED_MCP_VERSIONS,
 } from '../src/mcp-core.mjs';
+import {
+  CURATED_HUB_TOOL_NAMES,
+  OpenAICompatSession,
+  buildOpenAiTools,
+} from '../src/runners/adapters/openai-compat.mjs';
+import { ACP_PRESETS, CLI_PRESETS, MODEL_PRESETS } from '../src/runners/presets.mjs';
+import { checkTerms } from '../src/runners/terms.mjs';
 import { renderSwarmGraph } from '../src/public/assets/graph.js';
 import { renderAttentionStrip, renderMcpInspector } from '../src/public/assets/inspector.js';
 import { createKeyRegistry, formatKeyCombo, parseKeyCombo } from '../src/public/assets/keys.js';
@@ -1054,11 +1065,11 @@ test('v2 Sandboxed Open-File: rejects path traversal, external files, symlinks o
 });
 
 // ---------------------------------------------------------------------------
-// 8. CLI v2, Setup Wizard (9 apps + TOML idempotency + .bak + --uninstall),
+// 8. CLI v2.1, Setup Wizard (35 apps + TOML idempotency + .bak + --uninstall),
 //    init-rules, install-git-guard, Zero ExperimentalWarning & resolveDefaultDataDir
 // ---------------------------------------------------------------------------
 
-test('v2 CLI & Packaging: zero ExperimentalWarning without --no-warnings, resolveDefaultDataDir fallback, setup (9 apps + TOML + .bak + uninstall), init-rules & install-git-guard', async () => {
+test('v2 CLI & Packaging: zero ExperimentalWarning without --no-warnings, resolveDefaultDataDir fallback, setup (35 apps + TOML + .bak + uninstall), init-rules & install-git-guard', async () => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-cli-v2-'));
   const fakeHome = path.join(scratch, 'home');
   const fakeAppData = path.join(fakeHome, 'AppData', 'Roaming');
@@ -1100,7 +1111,7 @@ test('v2 CLI & Packaging: zero ExperimentalWarning without --no-warnings, resolv
       else process.env.AGENT_HUB_PORT = prevPort;
     }
 
-    // 8c. CLI subprocess `setup --dry-run --all --json` in isolated temp home (all 9 apps, zero writes)
+    // 8c. CLI subprocess `setup --dry-run --all --json` in isolated temp home (all 35 apps, zero writes)
     const dryCli = await execFileAsync(
       process.execPath,
       [CLI_PATH, 'setup', '--dry-run', '--all', '--json', '--dir', fakeProj],
@@ -1120,7 +1131,7 @@ test('v2 CLI & Packaging: zero ExperimentalWarning without --no-warnings, resolv
     assert.equal(dryReport.ok, true);
     assert.equal(dryReport.dry_run, true);
     const dryClients = new Set(dryReport.results.map((r) => r.client));
-    assert.equal(SUPPORTED_SETUP_CLIENTS.length, 9);
+    assert.equal(SUPPORTED_SETUP_CLIENTS.length, 35);
     for (const c of SUPPORTED_SETUP_CLIENTS) {
       assert.ok(dryClients.has(c), `setup --dry-run missing client ${c}`);
     }
@@ -1149,7 +1160,7 @@ test('v2 CLI & Packaging: zero ExperimentalWarning without --no-warnings, resolv
       detectCli: false,
     });
     assert.equal(install1.ok, true);
-    assert.equal(install1.results.length, 10, '9 apps + 1 detected legacy Antigravity path');
+    assert.equal(install1.results.length, 36, '35 apps + 1 detected legacy Antigravity path');
     const codexResult1 = install1.results.find((r) => r.client === 'codex');
     assert.equal(codexResult1.status, 'updated');
     assert.ok(codexResult1.backup && fs.existsSync(codexResult1.backup), 'Codex update must create .bak backup');
@@ -1510,4 +1521,682 @@ test('v2 Frontend modules: Swarm Radar, MCP Inspector, Attention Inbox, Scopes K
   assert.equal(reg.handleKeydown({ key: 'I', ctrlKey: true, shiftKey: true, target: { tagName: 'INPUT' }, preventDefault() {} }), true);
   assert.equal(fired, 11);
 });
+
+// ---------------------------------------------------------------------------
+// 11. v2.1 35-App Setup & Formatters (Vibe, Kilo JSONC, Zed, Amp, Goose YAML,
+//     Continue YAML, Grok TOML), Qwen httpUrl, init-rules --all & cli.mjs mcp
+// ---------------------------------------------------------------------------
+
+test('v2.1 35-App Setup & Formatters: idempotent round-trip + .bak + sibling preservation + --uninstall, Qwen httpUrl, init-rules --all & cli.mjs mcp stdio', async () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-v21-setup-'));
+  const fakeHome = path.join(scratch, 'home');
+  const fakeAppData = path.join(fakeHome, 'AppData', 'Roaming');
+  const fakeProj = path.join(scratch, 'project');
+  fs.mkdirSync(fakeAppData, { recursive: true });
+  fs.mkdirSync(fakeProj, { recursive: true });
+
+  const isWin = process.platform === 'win32';
+  const vibePath = path.join(fakeHome, '.vibe', 'config.toml');
+  const kiloPath = path.join(fakeHome, '.config', 'kilo', 'kilo.jsonc');
+  const zedPath = isWin
+    ? path.join(fakeAppData, 'Zed', 'settings.json')
+    : path.join(fakeHome, '.config', 'zed', 'settings.json');
+  const ampPath = path.join(fakeHome, '.config', 'amp', 'settings.json');
+  const goosePath = isWin
+    ? path.join(fakeAppData, 'Block', 'goose', 'config', 'config.yaml')
+    : path.join(fakeHome, '.config', 'goose', 'config.yaml');
+  const continuePath = path.join(fakeHome, '.continue', 'mcpServers', 'agent-hub.yaml');
+  const continueSiblingPath = path.join(fakeHome, '.continue', 'mcpServers', 'sibling.yaml');
+  const grokPath = path.join(fakeHome, '.grok', 'config.toml');
+
+  const seedFile = (p, content) => {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, content, 'utf8');
+  };
+
+  let hubCtx = null;
+  try {
+    // Pre-seed sibling configs for all 7 non-standard formatters
+    seedFile(
+      vibePath,
+      'model = "devstral-small-latest"\n\n[[mcp_servers]]\nname = "sibling"\ntransport = "stdio"\ncommand = "echo"\nargs = ["hi"]\n',
+    );
+    seedFile(
+      kiloPath,
+      '{\n  // Kilo JSONC line comment\n  /* block comment */\n  "mcp": {\n    "existing": {\n      "type": "local",\n      "command": ["echo", "kilo"],\n    },\n  },\n}\n',
+    );
+    seedFile(
+      zedPath,
+      '{\n  // Zed JSONC comment\n  "theme": "One Dark",\n  "context_servers": {\n    "existing": {\n      "command": "echo",\n      "args": [],\n      "env": {},\n    },\n  },\n}\n',
+    );
+    seedFile(
+      ampPath,
+      JSON.stringify(
+        {
+          'amp.theme': 'dark',
+          'amp.mcpServers': {
+            existing: { command: 'npx', args: ['-y', 'sibling'] },
+          },
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+    seedFile(
+      goosePath,
+      'GOOSE_PROVIDER: openai\nextensions:\n  developer:\n    name: developer\n    type: builtin\n    enabled: true\n',
+    );
+    seedFile(continuePath, 'name: Old Hub\nversion: 0.0.1\nschema: v1\nmcpServers: []\n');
+    seedFile(continueSiblingPath, 'name: Sibling Server\nschema: v1\nmcpServers: []\n');
+    seedFile(
+      grokPath,
+      'model = "grok-4.7"\n\n[mcp_servers.existing]\ncommand = "node"\nargs = ["existing.js"]\n',
+    );
+
+    // 11a. listSetupClients detects all 35 catalog entries across 3 groups
+    const listing = listSetupClients({
+      homeDir: fakeHome,
+      appDataDir: fakeAppData,
+      cwd: fakeProj,
+      detectCli: false,
+    });
+    assert.equal(listing.total, 35);
+    assert.deepEqual(
+      listing.groups.map((g) => g.id),
+      ['core', 'chinese', 'global'],
+    );
+    assert.equal(listing.detected, 7);
+
+    // 11b. First install pass: updates all 7 with .bak-* backups and preserves siblings
+    const targetsCsv = 'vibe,kilo-code,zed,amp,goose,continue,grok';
+    const install1 = setupClients({
+      homeDir: fakeHome,
+      appDataDir: fakeAppData,
+      cwd: fakeProj,
+      clients: targetsCsv,
+      dryRun: false,
+      detectCli: false,
+    });
+    assert.equal(install1.ok, true);
+    assert.equal(install1.results.length, 7);
+    for (const r of install1.results) {
+      assert.equal(r.status, 'updated', `expected updated for ${r.client}, got ${r.status}`);
+      assert.ok(r.backup && fs.existsSync(r.backup), `expected .bak backup for ${r.client}`);
+      assert.match(path.basename(r.backup), /\.bak-/);
+    }
+
+    // Verify exact format output + sibling preservation
+    const vibeAfter1 = fs.readFileSync(vibePath, 'utf8');
+    assert.match(vibeAfter1, /model = "devstral-small-latest"/);
+    assert.match(vibeAfter1, /name = "sibling"/);
+    assert.match(vibeAfter1, /\[\[mcp_servers\]\]/);
+    assert.match(vibeAfter1, /name = "agent-hub"/);
+
+    const kiloAfter1 = JSON.parse(fs.readFileSync(kiloPath, 'utf8'));
+    assert.ok(kiloAfter1.mcp.existing, 'Kilo sibling must survive');
+    assert.equal(kiloAfter1.mcp['agent-hub'].type, 'local');
+    assert.ok(Array.isArray(kiloAfter1.mcp['agent-hub'].command));
+
+    const zedAfter1 = JSON.parse(fs.readFileSync(zedPath, 'utf8'));
+    assert.equal(zedAfter1.theme, 'One Dark');
+    assert.ok(zedAfter1.context_servers.existing, 'Zed sibling must survive');
+    assert.ok(zedAfter1.context_servers['agent-hub'].command);
+    assert.ok(Array.isArray(zedAfter1.context_servers['agent-hub'].args));
+
+    const ampAfter1 = JSON.parse(fs.readFileSync(ampPath, 'utf8'));
+    assert.equal(ampAfter1['amp.theme'], 'dark');
+    assert.ok(ampAfter1['amp.mcpServers'].existing, 'Amp sibling must survive');
+    assert.ok(ampAfter1['amp.mcpServers']['agent-hub'].command);
+
+    const gooseAfter1 = fs.readFileSync(goosePath, 'utf8');
+    assert.match(gooseAfter1, /GOOSE_PROVIDER: openai/);
+    assert.match(gooseAfter1, /extensions:/);
+    assert.match(gooseAfter1, /^\s+developer:/m);
+    assert.match(gooseAfter1, /^\s+agent-hub:/m);
+    assert.match(gooseAfter1, /type: stdio/);
+
+    const continueAfter1 = fs.readFileSync(continuePath, 'utf8');
+    assert.match(continueAfter1, /schema: v1/);
+    assert.match(continueAfter1, /- name: agent-hub/);
+    assert.equal(
+      fs.readFileSync(continueSiblingPath, 'utf8'),
+      'name: Sibling Server\nschema: v1\nmcpServers: []\n',
+    );
+
+    const grokAfter1 = fs.readFileSync(grokPath, 'utf8');
+    assert.match(grokAfter1, /model = "grok-4\.7"/);
+    assert.match(grokAfter1, /\[mcp_servers\.existing\]/);
+    assert.match(grokAfter1, /\[mcp_servers\.agent-hub\]/);
+
+    // 11c. Second install pass must be 100% idempotent
+    const install2 = setupClients({
+      homeDir: fakeHome,
+      appDataDir: fakeAppData,
+      cwd: fakeProj,
+      clients: targetsCsv,
+      dryRun: false,
+      detectCli: false,
+    });
+    assert.equal(install2.ok, true);
+    assert.ok(
+      install2.results.every((r) => r.status === 'unchanged'),
+      `second pass must be unchanged: ${JSON.stringify(install2.results.map((r) => [r.client, r.status]))}`,
+    );
+    assert.equal((fs.readFileSync(vibePath, 'utf8').match(/name = "agent-hub"/g) || []).length, 1);
+    assert.equal((fs.readFileSync(grokPath, 'utf8').match(/\[mcp_servers\.agent-hub\]/g) || []).length, 1);
+
+    // 11d. Clean --uninstall removes agent-hub while preserving every sibling
+    const uninst = setupClients({
+      homeDir: fakeHome,
+      appDataDir: fakeAppData,
+      cwd: fakeProj,
+      clients: targetsCsv,
+      uninstall: true,
+      dryRun: false,
+      detectCli: false,
+    });
+    assert.equal(uninst.ok, true);
+    assert.ok(uninst.results.every((r) => r.status === 'removed'));
+
+    const vibeAfterUninst = fs.readFileSync(vibePath, 'utf8');
+    assert.ok(!vibeAfterUninst.includes('name = "agent-hub"'));
+    assert.ok(vibeAfterUninst.includes('name = "sibling"'));
+    assert.ok(vibeAfterUninst.includes('model = "devstral-small-latest"'));
+
+    const kiloAfterUninst = JSON.parse(fs.readFileSync(kiloPath, 'utf8'));
+    assert.equal(kiloAfterUninst.mcp['agent-hub'], undefined);
+    assert.ok(kiloAfterUninst.mcp.existing);
+
+    const zedAfterUninst = JSON.parse(fs.readFileSync(zedPath, 'utf8'));
+    assert.equal(zedAfterUninst.context_servers['agent-hub'], undefined);
+    assert.ok(zedAfterUninst.context_servers.existing);
+    assert.equal(zedAfterUninst.theme, 'One Dark');
+
+    const ampAfterUninst = JSON.parse(fs.readFileSync(ampPath, 'utf8'));
+    assert.equal(ampAfterUninst['amp.mcpServers']['agent-hub'], undefined);
+    assert.ok(ampAfterUninst['amp.mcpServers'].existing);
+    assert.equal(ampAfterUninst['amp.theme'], 'dark');
+
+    const gooseAfterUninst = fs.readFileSync(goosePath, 'utf8');
+    assert.ok(!gooseAfterUninst.includes('agent-hub:'));
+    assert.match(gooseAfterUninst, /GOOSE_PROVIDER: openai/);
+    assert.match(gooseAfterUninst, /extensions:/);
+    assert.match(gooseAfterUninst, /^\s+developer:/m);
+
+    assert.equal(fs.existsSync(continuePath), false, 'Continue agent-hub.yaml must be unlinked on uninstall');
+    assert.equal(fs.existsSync(continueSiblingPath), true, 'Continue sibling.yaml must survive uninstall');
+
+    const grokAfterUninst = fs.readFileSync(grokPath, 'utf8');
+    assert.ok(!grokAfterUninst.includes('[mcp_servers.agent-hub]'));
+    assert.ok(grokAfterUninst.includes('[mcp_servers.existing]'));
+    assert.ok(grokAfterUninst.includes('model = "grok-4.7"'));
+
+    // 11e. Qwen HTTP config explicitly emits "httpUrl" (NOT "url")
+    const qwenHttp = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, 'mcp-config', '--client', 'qwen', '--transport', 'http'],
+      { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '' } },
+    );
+    assert.equal(qwenHttp.stderr.trim(), '');
+    const jsonStart = qwenHttp.stdout.indexOf('{');
+    assert.ok(jsonStart >= 0, 'qwen mcp-config must output JSON snippet');
+    const qwenCfg = JSON.parse(qwenHttp.stdout.slice(jsonStart));
+    assert.match(qwenCfg.mcpServers['agent-hub'].httpUrl, /\/mcp\?agent=qwen$/);
+    assert.equal(qwenCfg.mcpServers['agent-hub'].url, undefined);
+
+    // 11f. `init-rules --all` creates all 5 files including QWEN.md & CODEBUDDY.md
+    assert.equal(SUPPORTED_RULES_FILES.length, 5);
+    const rulesAllRun = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, 'init-rules', '--all', '--dir', fakeProj, '--json'],
+      { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '' } },
+    );
+    assert.equal(rulesAllRun.stderr.trim(), '');
+    const rulesAllJson = JSON.parse(rulesAllRun.stdout);
+    assert.equal(rulesAllJson.ok, true);
+    assert.equal(rulesAllJson.results.length, 5);
+    const createdNames = rulesAllJson.results.map((r) => path.basename(r.path)).sort();
+    assert.deepEqual(createdNames, ['AGENTS.md', 'CLAUDE.md', 'CODEBUDDY.md', 'GEMINI.md', 'QWEN.md']);
+    for (const r of rulesAllJson.results) {
+      assert.equal(r.status, 'created');
+      const txt = fs.readFileSync(r.path, 'utf8');
+      assert.match(txt, /<!-- agent-hub:rules:start -->/);
+      assert.match(txt, /hub_session_start/);
+    }
+    const rulesAllRun2 = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, 'init-rules', '--all', '--dir', fakeProj, '--json'],
+      { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '' } },
+    );
+    assert.ok(JSON.parse(rulesAllRun2.stdout).results.every((r) => r.status === 'unchanged'));
+
+    // 11g. `node cli.mjs mcp` stdio JSON-RPC `initialize` + `ping` + `tools/list` with empty stderr
+    hubCtx = await startTestHub();
+    const mcpChild = spawn(
+      process.execPath,
+      [CLI_PATH, 'mcp', '--agent', 'stdio-v21', '--url', hubCtx.url, '--token', hubCtx.token, '--data-dir', hubCtx.dataDir],
+      {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, NODE_OPTIONS: '' },
+      },
+    );
+    let mcpStderr = '';
+    mcpChild.stderr.on('data', (chunk) => {
+      mcpStderr += chunk.toString('utf8');
+    });
+    const responses = new Map();
+    const waiters = new Map();
+    let stdoutBuf = '';
+    mcpChild.stdout.on('data', (chunk) => {
+      stdoutBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = stdoutBuf.indexOf('\n')) !== -1) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined) {
+          responses.set(msg.id, msg);
+          const resolve = waiters.get(msg.id);
+          if (resolve) {
+            waiters.delete(msg.id);
+            resolve(msg);
+          }
+        }
+      }
+    });
+    const waitResp = (id) =>
+      responses.has(id)
+        ? Promise.resolve(responses.get(id))
+        : new Promise((resolve, reject) => {
+            const t = setTimeout(() => reject(new Error(`Timed out waiting for MCP stdio response id=${id}`)), 8000);
+            waiters.set(id, (m) => {
+              clearTimeout(t);
+              resolve(m);
+            });
+          });
+    try {
+      mcpChild.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2026-07-28', capabilities: {}, clientInfo: { name: 'v21-verifier', version: '1.0' } },
+        })}\n`,
+      );
+      const initMsg = await waitResp(1);
+      assert.equal(initMsg.error, undefined);
+      assert.equal(initMsg.result.serverInfo.version, VERSION);
+
+      mcpChild.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping', params: {} })}\n`);
+      mcpChild.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} })}\n`);
+      const [pingMsg, toolsMsg] = await Promise.all([waitResp(2), waitResp(3)]);
+      assert.equal(pingMsg.error, undefined);
+      assert.deepEqual(pingMsg.result, {});
+      assert.equal(toolsMsg.error, undefined);
+      assert.equal(toolsMsg.result.tools.length, 24);
+      assert.ok(toolsMsg.result.tools.some((t) => t.name === 'hub_post'));
+      assert.ok(toolsMsg.result.tools.some((t) => t.name === 'hub_session_start'));
+
+      const exitCode = await new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error('Timed out waiting for cli.mjs mcp exit')), 5000);
+        mcpChild.once('exit', (code) => {
+          clearTimeout(t);
+          resolve(code);
+        });
+        mcpChild.stdin.end();
+      });
+      assert.equal(exitCode, 0);
+      assert.equal(mcpStderr, '', `cli.mjs mcp must emit empty stderr, got: ${mcpStderr}`);
+    } finally {
+      if (mcpChild.exitCode === null) mcpChild.kill();
+    }
+  } finally {
+    if (hubCtx) await hubCtx.cleanup();
+    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 12. v2.1 Autonomous In-Process MCP Tool Calling (OpenAICompatSession)
+// ---------------------------------------------------------------------------
+
+test('v2.1 OpenAICompatSession: streamed SSE delta.tool_calls -> real hub_post in SQLite & mcpTraces, hub_wait excluded, HTTP 400 chat-only fallback', async () => {
+  // 12a. Verify hub_wait and hub_decide are strictly excluded from curated tools
+  assert.equal(CURATED_HUB_TOOL_NAMES.includes('hub_wait'), false);
+  assert.equal(CURATED_HUB_TOOL_NAMES.includes('hub_decide'), false);
+  const openAiTools = buildOpenAiTools(MCP_TOOLS);
+  const exposedNames = new Set(openAiTools.map((t) => t.function.name));
+  assert.ok(exposedNames.has('hub_post'));
+  assert.ok(exposedNames.has('hub_read'));
+  assert.ok(exposedNames.has('hub_claim'));
+  assert.equal(exposedNames.has('hub_wait'), false, 'hub_wait must never be exposed to OpenAI-compat models');
+  assert.equal(exposedNames.has('hub_decide'), false, 'hub_decide must never be exposed to OpenAI-compat models');
+
+  // 12b. Spin up mock local OpenAI HTTP server on ephemeral port 0
+  const toolRequests = [];
+  const chatOnlyRequests = [];
+  const postedBody = 'Autonomous in-process MCP post from v2.1 verifier';
+
+  const mockServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+
+    if (req.url === '/tools/v1/chat/completions') {
+      toolRequests.push(body);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', Connection: 'close' });
+      const hasToolMsg = Array.isArray(body.messages) && body.messages.some((m) => m.role === 'tool');
+      if (!hasToolMsg) {
+        // Stream chunked delta.tool_calls invoking real hub_post
+        const argStr = JSON.stringify({ channel: 'general', body: postedBody });
+        const mid = Math.floor(argStr.length / 2);
+        const frames = [
+          {
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  role: 'assistant',
+                  tool_calls: [{ index: 0, id: 'call_hub_post_1', type: 'function', function: { name: 'hub_post', arguments: '' } }],
+                },
+                finish_reason: null,
+              },
+            ],
+          },
+          {
+            choices: [
+              {
+                index: 0,
+                delta: { tool_calls: [{ index: 0, function: { arguments: argStr.slice(0, mid) } }] },
+                finish_reason: null,
+              },
+            ],
+          },
+          {
+            choices: [
+              {
+                index: 0,
+                delta: { tool_calls: [{ index: 0, function: { arguments: argStr.slice(mid) } }] },
+                finish_reason: 'tool_calls',
+              },
+            ],
+            usage: { prompt_tokens: 40, completion_tokens: 18, total_tokens: 58 },
+          },
+        ];
+        for (const f of frames) res.write(`data: ${JSON.stringify(f)}\n\n`);
+        res.end('data: [DONE]\n\n');
+        return;
+      }
+      // Second round after tool execution: stream final assistant confirmation
+      res.write(
+        `data: ${JSON.stringify({
+          choices: [{ index: 0, delta: { content: 'Posted update to #general via in-process hub_post.' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 80, completion_tokens: 12, total_tokens: 92 },
+        })}\n\n`,
+      );
+      res.end('data: [DONE]\n\n');
+      return;
+    }
+
+    if (req.url === '/chat-only/v1/chat/completions') {
+      chatOnlyRequests.push(body);
+      if (Array.isArray(body.tools) && body.tools.length > 0) {
+        res.writeHead(400, { 'Content-Type': 'application/json', Connection: 'close' });
+        res.end(
+          JSON.stringify({
+            error: { message: 'tools is not supported for this model', type: 'invalid_request_error' },
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', Connection: 'close' });
+      res.write(
+        `data: ${JSON.stringify({
+          choices: [{ index: 0, delta: { content: 'Chat-only fallback reply OK.' }, finish_reason: 'stop' }],
+        })}\n\n`,
+      );
+      res.end('data: [DONE]\n\n');
+      return;
+    }
+
+    res.writeHead(404, { Connection: 'close' });
+    res.end('not found');
+  });
+
+  await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  const mockUrl = `http://127.0.0.1:${mockServer.address().port}`;
+  const ctx = await startTestHub({ runnersEnabled: true });
+
+  try {
+    // Create managed OpenAI-compatible agent with hubTools enabled
+    const createRes = await fetch(`${ctx.url}/api/runner/agents`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({
+        id: 'grok-v21',
+        provider: 'openai-compat',
+        baseUrl: `${mockUrl}/tools/v1`,
+        model: 'grok-4.7',
+        hubTools: true,
+        channels: ['work'],
+        trigger: 'mention',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+
+    // Trigger managed agent via human message mentioning @grok-v21
+    const triggerRes = await fetch(`${ctx.url}/api/messages`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({
+        channel: 'work',
+        sender: 'human',
+        body: '@grok-v21 please post a status note to #general using hub_post.',
+      }),
+    });
+    assert.equal(triggerRes.status, 201);
+
+    // Wait for run to complete
+    let completedRun = null;
+    for (let i = 0; i < 160; i++) {
+      const runsRes = await (await fetch(`${ctx.url}/api/runner/runs?agent=grok-v21`, { headers: ctx.bearer })).json();
+      const latest = (runsRes.runs || [])[0];
+      if (latest && latest.status !== 'running' && latest.status !== 'not_started') {
+        completedRun = latest;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(completedRun, 'managed openai-compat run must complete');
+    assert.equal(completedRun.status, 'done', `expected done run, got ${completedRun.status}: ${completedRun.error}`);
+
+    // Verify round-trip requests to mock OpenAI server
+    assert.equal(toolRequests.length, 2, 'expected initial tool-call round + final summary round');
+    const req1ToolNames = new Set((toolRequests[0].tools || []).map((t) => t.function?.name));
+    assert.ok(req1ToolNames.has('hub_post'));
+    assert.equal(req1ToolNames.has('hub_wait'), false, 'hub_wait must be excluded from wire tools payload');
+    assert.equal(req1ToolNames.has('hub_decide'), false);
+    const toolResultMsg = toolRequests[1].messages.find((m) => m.role === 'tool' && m.tool_call_id === 'call_hub_post_1');
+    assert.ok(toolResultMsg, 'round 2 must include tool execution result');
+    const toolResultJson = JSON.parse(toolResultMsg.content);
+    assert.ok(toolResultJson.message?.seq > 0);
+
+    // Verify hub_post message actually landed in SQLite under @grok-v21
+    const generalMsgs = await (await fetch(`${ctx.url}/api/messages?channel=general&limit=20`, { headers: ctx.bearer })).json();
+    const landed = generalMsgs.messages.find((m) => m.body === postedBody);
+    assert.ok(landed, 'in-process hub_post message must be persisted in SQLite');
+    assert.equal(landed.sender, 'grok-v21');
+
+    // Verify in-process call recorded in mcpTraces
+    const tracesRes = await (await fetch(`${ctx.url}/api/mcp/traces?agent=grok-v21`, { headers: ctx.bearer })).json();
+    const traceHit = (tracesRes.traces || []).find(
+      (t) => t.agent === 'grok-v21' && t.method === 'tools/call' && t.tool === 'hub_post' && t.ok === true,
+    );
+    assert.ok(traceHit, 'in-process hub_post must be recorded in mcpTraces');
+    assert.equal(traceHit.protocol_version, 'in-process');
+
+    // 12c. HTTP 400 chat-only graceful fallback
+    const fallbackSess = new OpenAICompatSession({
+      config: { model: 'chat-only-model', baseUrl: `${mockUrl}/chat-only/v1` },
+      tools: openAiTools,
+      toolExecutor: async () => ({ ok: true }),
+    });
+    const logs = [];
+    fallbackSess.on('log', (entry) => logs.push(entry));
+    const end1 = await new Promise((resolve) => {
+      fallbackSess.once('turn_end', resolve);
+      fallbackSess.sendTurn('Hello chat-only model');
+    });
+    assert.equal(end1.ok, true);
+    assert.equal(end1.resultText, 'Chat-only fallback reply OK.');
+    assert.equal(chatOnlyRequests.length, 2, 'round 0 fails 400 with tools, retries once without tools');
+    assert.ok(Array.isArray(chatOnlyRequests[0].tools) && chatOnlyRequests[0].tools.length > 0);
+    assert.equal(chatOnlyRequests[1].tools, undefined);
+    assert.equal(fallbackSess.toolsUnsupported, true);
+    assert.ok(
+      logs.some((l) => /does not support function calling; continuing in chat-only mode/i.test(l.text)),
+      'fallback must emit concise chat-only log note',
+    );
+
+    // Subsequent turn skips tools directly
+    const end2 = await new Promise((resolve) => {
+      fallbackSess.once('turn_end', resolve);
+      fallbackSess.sendTurn('Second turn');
+    });
+    assert.equal(end2.ok, true);
+    assert.equal(chatOnlyRequests.length, 3);
+    assert.equal(chatOnlyRequests[2].tools, undefined);
+  } finally {
+    await ctx.cleanup();
+    await new Promise((resolve) => mockServer.close(resolve));
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 13. v2.1 29 Model Presets + 10 ACP + 5 CLI Presets & GET /api/runner/presets
+// ---------------------------------------------------------------------------
+
+test('v2.1 Presets: 29 MODEL_PRESETS pass checkTerms() with valid groups, 10 ACP + 5 CLI presets, and GET /api/runner/presets', async () => {
+  const validGroups = new Set(['frontier', 'china', 'router', 'local']);
+  assert.equal(MODEL_PRESETS.length, 29);
+  assert.equal(ACP_PRESETS.length, 10);
+  assert.equal(CLI_PRESETS.length, 5);
+
+  const seenIds = new Set();
+  const seenGroups = new Set();
+  for (const p of MODEL_PRESETS) {
+    assert.ok(p.id && !seenIds.has(p.id), `duplicate or missing preset id: ${p.id}`);
+    seenIds.add(p.id);
+    assert.ok(validGroups.has(p.group), `invalid preset group "${p.group}" on ${p.id}`);
+    seenGroups.add(p.group);
+    assert.equal(typeof p.label, 'string');
+    assert.equal(typeof p.baseUrl, 'string');
+    assert.equal(typeof p.envKey, 'string');
+    assert.ok(Array.isArray(p.models));
+
+    const termsRes = checkTerms({
+      provider: 'openai-compat',
+      baseUrl: p.baseUrl,
+      model: p.defaultModel || 'test-model',
+    });
+    assert.equal(termsRes.block, null, `preset ${p.id} (${p.baseUrl}) must pass checkTerms(), got: ${termsRes.block}`);
+  }
+  assert.deepEqual([...seenGroups].sort(), ['china', 'frontier', 'local', 'router']);
+
+  // Confirm blocked Coding Plan endpoints & sk-sp- keys remain enforced
+  assert.ok(
+    checkTerms({
+      provider: 'openai-compat',
+      baseUrl: 'https://coding.dashscope.aliyuncs.com/v1',
+      model: 'qwen3-coder-plus',
+    }).block,
+  );
+  assert.ok(
+    checkTerms(
+      { provider: 'openai-compat', baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', model: 'qwen3-coder-plus' },
+      { resolveKey: () => 'sk-sp-1234567890abcdef' },
+    ).block,
+  );
+
+  // Verify live HTTP GET /api/runner/presets returns { presets, acpPresets, cliPresets }
+  const ctx = await startTestHub({ runnersEnabled: true });
+  try {
+    const res = await fetch(`${ctx.url}/api/runner/presets`, { headers: ctx.bearer });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.presets.length, 29);
+    assert.equal(body.acpPresets.length, 10);
+    assert.equal(body.cliPresets.length, 5);
+    for (const ap of body.acpPresets) {
+      assert.equal(typeof ap.id, 'string');
+      assert.equal(typeof ap.command, 'string');
+      assert.equal(typeof ap.detected?.found, 'boolean');
+    }
+    for (const cp of body.cliPresets) {
+      assert.equal(typeof cp.id, 'string');
+      assert.equal(typeof cp.command, 'string');
+      assert.equal(typeof cp.detected?.found, 'boolean');
+    }
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 14. v2.1 Registry, Docker & Bilingual Manifests
+// ---------------------------------------------------------------------------
+
+test('v2.1 Registry & Docker Manifests: server.json, gemini-extension.json, Dockerfile & README.md Glama + zh-CN links', () => {
+  const serverJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'server.json'), 'utf8'));
+  assert.equal(serverJson.version, '2.1.0');
+  assert.equal(serverJson.version, VERSION);
+  assert.ok(
+    typeof serverJson.description === 'string' && serverJson.description.length > 0 && serverJson.description.length <= 100,
+    `server.json description must be <= 100 chars, got ${serverJson.description?.length}`,
+  );
+  assert.equal(serverJson.repository?.id, '1472760710');
+  assert.equal(serverJson.packages?.[0]?.registryType, 'oci');
+  assert.match(serverJson.packages?.[0]?.identifier || '', /:2\.1\.0$/);
+
+  const geminiExt = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'gemini-extension.json'), 'utf8'));
+  assert.equal(geminiExt.version, '2.1.0');
+  assert.equal(geminiExt.version, VERSION);
+  assert.equal(geminiExt.mcpServers?.['agent-hub']?.cwd, '${extensionPath}');
+
+  const dockerfile = fs.readFileSync(path.join(ROOT_DIR, 'Dockerfile'), 'utf8');
+  assert.ok(
+    dockerfile.includes('LABEL io.modelcontextprotocol.server.name="io.github.ichikuruma22-star/agent-hub"'),
+    'Dockerfile must carry Official MCP Registry server name label',
+  );
+  assert.ok(dockerfile.includes('AGENT_HUB_DATA_DIR=/data'), 'Dockerfile must default AGENT_HUB_DATA_DIR to /data');
+
+  const readme = fs.readFileSync(path.join(ROOT_DIR, 'README.md'), 'utf8');
+  assert.ok(
+    readme.includes('https://glama.ai/mcp/servers/ichikuruma22-star/agent-hub/badges/score.svg'),
+    'README.md must contain Glama MCP Score badge',
+  );
+  assert.ok(
+    readme.includes('https://glama.ai/mcp/servers/ichikuruma22-star/agent-hub'),
+    'README.md must link to Glama server page',
+  );
+  assert.ok(readme.includes('./README.zh-CN.md'), 'README.md must link to ./README.zh-CN.md');
+  assert.equal(fs.existsSync(path.join(ROOT_DIR, 'README.zh-CN.md')), true);
+
+  // Regression: Docker volume mounts match Dockerfile AGENT_HUB_DATA_DIR=/data (never :/app/data)
+  for (const rel of ['README.md', 'README.zh-CN.md', 'docs/replay-demo.js']) {
+    const content = fs.readFileSync(path.join(ROOT_DIR, rel), 'utf8');
+    assert.ok(content.includes('agent-hub-data:/data'), `${rel} must mount Docker volume at :/data`);
+    assert.equal(content.includes(':/app/data'), false, `${rel} must not use stale :/app/data mount`);
+  }
+
+  // Regression: Connect Apps A2A v1.0 snippet targets POST /a2a/v1 (matching src/server.mjs)
+  const a2aSnip = buildConnectSnippet('a2a', 'claude', {
+    rootDir: '/path/to/agent-hub',
+    baseUrl: 'http://127.0.0.1:18790',
+  });
+  assert.ok(a2aSnip.code.includes('http://127.0.0.1:18790/a2a/v1'), 'A2A snippet must target /a2a/v1');
+  assert.doesNotMatch(a2aSnip.code, /\/a2a["'\s]/, 'A2A snippet must not point to bare /a2a');
+});
+
 

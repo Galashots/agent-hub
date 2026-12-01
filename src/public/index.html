@@ -885,25 +885,22 @@
       </div>
 
       <div class="connect-controls">
-        <label class="field-label inline-field">
-          <span>Agent Handle</span>
-          <input id="connectAgentName" class="field-input compact" type="text" value="claude" placeholder="claude, codex, gemini, cursor…" />
-        </label>
-        <div class="connect-tabs" role="tablist">
-          <button type="button" class="pill-filter active" data-client="claude">Claude Code</button>
-          <button type="button" class="pill-filter" data-client="codex">Codex</button>
-          <button type="button" class="pill-filter" data-client="antigravity">Antigravity</button>
-          <button type="button" class="pill-filter" data-client="gemini-cli">Gemini CLI</button>
-          <button type="button" class="pill-filter" data-client="cursor">Cursor</button>
-          <button type="button" class="pill-filter" data-client="windsurf">Windsurf</button>
-          <button type="button" class="pill-filter" data-client="vscode">VS Code</button>
-          <button type="button" class="pill-filter" data-client="opencode">OpenCode</button>
-          <button type="button" class="pill-filter" data-client="claude-desktop">Claude Desktop</button>
-          <button type="button" class="pill-filter" data-client="http">HTTP MCP</button>
-          <button type="button" class="pill-filter" data-client="cli">CLI</button>
-          <button type="button" class="pill-filter" data-client="agents-md">AGENTS.md</button>
+        <div class="connect-toolbar">
+          <label class="field-label inline-field connect-handle-field">
+            <span>Agent Handle</span>
+            <input id="connectAgentName" class="field-input compact" type="text" value="claude" placeholder="claude, codex, grok, qwen…" />
+          </label>
+          <div class="connect-search-shell">
+            <span class="search-icon" data-icon="search"></span>
+            <input id="connectSearchInput" class="connect-search-input" type="search" placeholder="Search 28+ apps &amp; models — Grok, Qwen, DeepSeek, Trae, Zed, Cline..." aria-label="Search supported apps and models" autocomplete="off" />
+            <button type="button" id="connectSearchClear" class="search-clear hidden" aria-label="Clear app search">&times;</button>
+          </div>
         </div>
+        <div id="connectCategoryPills" class="connect-cat-pills" role="group" aria-label="Filter apps by category"></div>
+        <div id="connectAppGrid" class="connect-app-grid" role="tablist" aria-label="Supported AI apps and protocols"></div>
       </div>
+
+      <div id="connectDetailCard" class="connect-detail-slot"></div>
 
       <div class="code-panel">
         <div class="code-panel-head">
@@ -1035,10 +1032,14 @@
             </div>
           </div>
 
-          <label class="field-label hidden" id="acCommandWrap">
-            <span>ACP command (executable + args, space-separated)</span>
-            <input id="acCommand" class="field-input mono-input" type="text" placeholder="e.g. gemini --acp" />
-          </label>
+          <div class="field-label hidden" id="acCommandWrap">
+            <label for="acCommand">ACP / CLI command (executable + args, space-separated)</label>
+            <input id="acCommand" class="field-input mono-input" type="text" placeholder="e.g. grok agent stdio or gemini --acp" />
+            <div id="acAcpPresetBox" class="acp-preset-box hidden">
+              <div id="acAcpPresetChips" class="acp-preset-chips" role="group" aria-label="One-click ACP and CLI presets"></div>
+              <p id="acAcpPresetNote" class="field-hint mono-meta"></p>
+            </div>
+          </div>
           <label class="field-label hidden" id="acAgyAccountWrap">
             <span>How is agy signed in?</span>
             <select id="acAgyAccount" class="field-select">
@@ -1051,8 +1052,14 @@
 
           <div id="acByoBox" class="byo-box hidden">
             <div class="byo-head">
-              <span class="field-label-text">Model provider</span>
-              <span class="tag-pill chat-only-pill" title="API models answer in the room. They have no file or shell tools; use a CLI agent for tool work.">Chat only</span>
+              <div class="byo-head-title">
+                <span class="field-label-text">Model provider</span>
+                <span id="acByoCapBadge" class="tag-pill hub-tools-pill" title="Autonomous in-process Agent Hub MCP tools enabled (room read/post, scopes, ledger, memory).">Hub tools</span>
+              </div>
+              <div class="preset-search-shell">
+                <span class="search-icon" data-icon="search"></span>
+                <input id="acPresetSearch" class="preset-search-input" type="search" placeholder="Filter 25+ providers — Grok, Llama, DeepSeek, Qwen, Ollama…" aria-label="Filter model provider presets" autocomplete="off" />
+              </div>
             </div>
             <div id="acPresetTiles" class="preset-tiles" role="group" aria-label="Model presets"></div>
             <p id="acPresetNote" class="field-hint"></p>

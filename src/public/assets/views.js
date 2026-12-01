@@ -107,7 +107,12 @@ export function renderChannelList(state) {
 
 const EMBLEMS = new Map(Object.entries({
   claude: 'sun', codex: 'terminal', antigravity: 'prism', gemini: 'prism', deepseek: 'wave',
-  qwen: 'cloud', moonshot: 'moon', zhipu: 'prism', lmstudio: 'bot', ollama: 'bot', openai: 'terminal',
+  qwen: 'cloud', 'qwen-cn': 'cloud', moonshot: 'moon', kimi: 'moon', 'kimi-cn': 'moon',
+  zhipu: 'prism', glm: 'prism', 'glm-cn': 'prism', minimax: 'sparkles', 'minimax-cn': 'sparkles',
+  doubao: 'cloud', 'doubao-intl': 'cloud', stepfun: 'wave', siliconflow: 'grid', 'siliconflow-cn': 'grid',
+  yi: 'prism', xai: 'zap', grok: 'zap', 'meta-llama': 'sparkles', mistral: 'zap', vibe: 'zap',
+  cohere: 'prism', openrouter: 'grid', groq: 'zap', together: 'users', fireworks: 'sparkles',
+  lmstudio: 'bot', ollama: 'bot', llamacpp: 'bot', openai: 'terminal',
 }));
 
 export function avatar(agent, config, status, human) {
@@ -141,8 +146,8 @@ export function agentBadges(agent, config, human) {
     try {
       if (['localhost', '127.0.0.1', '[::1]'].includes(new URL(config?.baseUrl).hostname)) origin = 'Local';
     } catch { /* Unconfigured endpoints have no verified host. */ }
-    capability = 'Chat only';
-  } else if (['claude', 'codex', 'antigravity'].includes(provider) && origin === 'Managed') {
+    capability = config?.hubTools === true ? 'Hub tools' : 'Chat only';
+  } else if (origin === 'Managed' && provider) {
     capability = 'Tools';
   }
   return [origin, capability]
@@ -153,8 +158,15 @@ export function agentBadges(agent, config, human) {
           ? ' title="Built-in — runs inside Agent Hub with no separate app window needed"'
           : s === 'External'
             ? ' title="External app — connected over MCP from its own native window"'
-            : '';
-      return `<span class="tag-pill"${tip}>${s}</span>`;
+            : s === 'Hub tools'
+              ? ' title="Autonomous in-process Agent Hub MCP tools enabled (room read/post, scopes, ledger, memory)"'
+              : s === 'Chat only'
+                ? ' title="Chat-only mode (Hub MCP tools disabled)"'
+                : s === 'Tools'
+                  ? ' title="Native CLI / ACP tool runtime with Hub MCP access"'
+                  : '';
+      const cls = s === 'Hub tools' ? 'tag-pill tag-hub-tools' : 'tag-pill';
+      return `<span class="${cls}"${tip}>${s}</span>`;
     })
     .join('');
 }
@@ -637,7 +649,21 @@ function editedDetail(m) {
     </details>`;
 }
 
-const PROVIDER_LABEL = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', omp: 'OMP', acp: 'ACP', 'openai-compat': 'BYO' };
+const PROVIDER_LABEL = {
+  claude: 'Claude',
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+  omp: 'OMP',
+  acp: 'ACP',
+  'openai-compat': 'API / Local',
+  grok: 'Grok',
+  qwen: 'Qwen',
+  kimi: 'Kimi',
+  codebuddy: 'CodeBuddy',
+  qoder: 'Qoder',
+  iflow: 'iFlow',
+  vibe: 'Vibe',
+};
 
 /** Display name, @handle and whether the sender runs inside the hub (Managed) or connects from outside (External). */
 function senderIdentity(id, state) {
@@ -1065,6 +1091,179 @@ export function renderScopedTokensList(tokens = []) {
 const TOS_SAFE_LOCAL_NOTE =
   '100% ToS-Safe Local MCP: runs every agent inside its unmodified official runtime — no OAuth scraping, no inference proxying, zero telemetry.';
 
+export const CONNECT_CATEGORIES = [
+  { id: 'all', label: 'All' },
+  { id: 'popular', label: 'Popular' },
+  { id: 'china', label: 'Chinese AI' },
+  { id: 'ide', label: 'IDEs & Extensions' },
+  { id: 'cli', label: 'CLIs' },
+  { id: 'protocol', label: 'Protocols & Rules' },
+];
+
+export const CONNECT_APPS = [
+  // Core Popular & Global CLIs/IDEs
+  { id: 'claude', label: 'Claude Code', shortLabel: 'Claude Code', vendor: 'Anthropic', categories: ['popular', 'cli'], format: 'JSON', cliClient: true, keywords: 'anthropic claude code cli stdio mcp' },
+  { id: 'codex', label: 'Codex CLI', shortLabel: 'Codex', vendor: 'OpenAI', categories: ['popular', 'cli'], format: 'TOML', cliClient: true, keywords: 'openai codex gpt cli toml' },
+  { id: 'antigravity', label: 'Antigravity', shortLabel: 'Antigravity', vendor: 'Google', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'google agy gemini antigravity ide' },
+  { id: 'gemini-cli', label: 'Gemini CLI', shortLabel: 'Gemini CLI', vendor: 'Google', categories: ['popular', 'cli'], format: 'JSON', cliClient: true, keywords: 'google gemini cli extension acp' },
+  { id: 'cursor', label: 'Cursor', shortLabel: 'Cursor', vendor: 'Cursor', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'cursor ide editor vscode fork' },
+  { id: 'windsurf', label: 'Windsurf', shortLabel: 'Windsurf', vendor: 'Codeium', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'codeium windsurf cascade ide' },
+  { id: 'vscode', label: 'VS Code / Copilot', shortLabel: 'VS Code', vendor: 'Microsoft', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'microsoft vs code github copilot servers' },
+  { id: 'opencode', label: 'OpenCode', shortLabel: 'OpenCode', vendor: 'OpenCode', categories: ['popular', 'cli'], format: 'JSON', cliClient: true, keywords: 'opencode cli acp tui' },
+  { id: 'claude-desktop', label: 'Claude Desktop', shortLabel: 'Claude Desktop', vendor: 'Anthropic', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'anthropic claude desktop app' },
+  { id: 'grok', label: 'xAI Grok CLI', shortLabel: 'Grok CLI', vendor: 'xAI', categories: ['popular', 'cli'], format: 'TOML', cliClient: true, keywords: 'xai grok build cli toml acp grok-4.7' },
+  // Chinese AI Coding Ecosystem
+  { id: 'qwen', label: 'Qwen Code', shortLabel: 'Qwen Code', vendor: 'Alibaba', categories: ['popular', 'china', 'cli'], format: 'JSON', cliClient: true, keywords: 'alibaba qwen qwen3 coder dashscope china cli httpUrl' },
+  { id: 'kimi', label: 'Kimi Code CLI', shortLabel: 'Kimi Code', vendor: 'Moonshot AI', categories: ['popular', 'china', 'cli'], format: 'JSON', cliClient: true, keywords: 'moonshot kimi k3 china cli kimi-code' },
+  { id: 'trae', label: 'Trae IDE', shortLabel: 'Trae IDE', vendor: 'ByteDance', categories: ['popular', 'china', 'ide'], format: 'JSON', cliClient: true, keywords: 'bytedance trae marscode doubao ide' },
+  { id: 'trae-cn', label: 'Trae CN', shortLabel: 'Trae CN', vendor: 'ByteDance', categories: ['china', 'ide'], format: 'JSON', cliClient: true, keywords: 'bytedance trae cn china marscode ide' },
+  { id: 'qoder', label: 'Qoder IDE & CLI', shortLabel: 'Qoder', vendor: 'Alibaba', categories: ['china', 'ide', 'cli'], format: 'JSON', cliClient: true, keywords: 'alibaba qoder tongyi lingma qodercli china' },
+  { id: 'codebuddy', label: 'CodeBuddy', shortLabel: 'CodeBuddy', vendor: 'Tencent', categories: ['china', 'ide', 'cli'], format: 'JSON', cliClient: true, keywords: 'tencent codebuddy china ide cli' },
+  { id: 'comate', label: 'Baidu Comate', shortLabel: 'Baidu Comate', vendor: 'Baidu', categories: ['china', 'cli', 'ide'], format: 'JSON', cliClient: true, keywords: 'baidu comate wenxin ernie china comatecli' },
+  { id: 'iflow', label: 'iFlow CLI', shortLabel: 'iFlow CLI', vendor: 'Alibaba / Xinliu', categories: ['china', 'cli'], format: 'JSON', cliClient: true, keywords: 'alibaba xinliu iflow china cli' },
+  // Global IDEs, Extensions & Terminal CLIs
+  { id: 'cline', label: 'Cline', shortLabel: 'Cline', vendor: 'Cline', categories: ['popular', 'ide', 'cli'], format: 'JSON', cliClient: true, keywords: 'cline vscode extension cli acp claude-dev' },
+  { id: 'zed', label: 'Zed Editor', shortLabel: 'Zed', vendor: 'Zed', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'zed editor context_servers rust acp' },
+  { id: 'lmstudio', label: 'LM Studio', shortLabel: 'LM Studio', vendor: 'LM Studio', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'lm studio local llama deepseek qwen gguf mlx' },
+  { id: 'roo-code', label: 'Roo Code', shortLabel: 'Roo Code', vendor: 'Roo', categories: ['ide'], format: 'JSON', cliClient: true, keywords: 'roo code cline vscode extension' },
+  { id: 'kilo-code', label: 'Kilo Code', shortLabel: 'Kilo Code', vendor: 'Kilo', categories: ['ide', 'cli'], format: 'JSONC', cliClient: true, keywords: 'kilo code jsonc vscode cli acp' },
+  { id: 'vibe', label: 'Mistral Vibe', shortLabel: 'Mistral Vibe', vendor: 'Mistral AI', categories: ['cli'], format: 'TOML', cliClient: true, keywords: 'mistral vibe devstral codestral toml acp' },
+  { id: 'kiro', label: 'AWS Kiro', shortLabel: 'AWS Kiro', vendor: 'AWS', categories: ['ide', 'cli'], format: 'JSON', cliClient: true, keywords: 'aws amazon kiro ide cli acp' },
+  { id: 'amazonq', label: 'Amazon Q CLI', shortLabel: 'Amazon Q', vendor: 'AWS', categories: ['cli'], format: 'JSON', cliClient: true, keywords: 'aws amazon q qchat cli' },
+  { id: 'amp', label: 'Sourcegraph Amp', shortLabel: 'Sourcegraph Amp', vendor: 'Sourcegraph', categories: ['cli', 'ide'], format: 'JSON', cliClient: true, keywords: 'sourcegraph amp cli ide mcp' },
+  { id: 'goose', label: 'Block Goose', shortLabel: 'Block Goose', vendor: 'Block', categories: ['cli'], format: 'YAML', cliClient: true, keywords: 'block goose yaml extensions cli acp' },
+  { id: 'droid', label: 'Factory Droid', shortLabel: 'Factory Droid', vendor: 'Factory', categories: ['cli'], format: 'JSON', cliClient: true, keywords: 'factory droid cli acp' },
+  { id: 'auggie', label: 'Augment Code', shortLabel: 'Augment', vendor: 'Augment', categories: ['cli', 'ide'], format: 'JSON', cliClient: true, keywords: 'augment code auggie cli acp' },
+  { id: 'copilot-cli', label: 'GitHub Copilot CLI', shortLabel: 'Copilot CLI', vendor: 'GitHub', categories: ['cli'], format: 'JSON', cliClient: true, keywords: 'github copilot cli acp' },
+  { id: 'continue', label: 'Continue.dev', shortLabel: 'Continue.dev', vendor: 'Continue', categories: ['ide', 'cli'], format: 'YAML', cliClient: true, keywords: 'continue dev cn yaml vscode jetbrains' },
+  { id: 'junie', label: 'JetBrains Junie', shortLabel: 'JetBrains Junie', vendor: 'JetBrains', categories: ['ide'], format: 'JSON', cliClient: true, keywords: 'jetbrains junie intellij pycharm webstorm goland ai assistant' },
+  { id: 'warp', label: 'Warp Terminal', shortLabel: 'Warp', vendor: 'Warp', categories: ['cli'], format: 'JSON', cliClient: true, keywords: 'warp terminal oz agent cli' },
+  { id: 'openhands', label: 'OpenHands', shortLabel: 'OpenHands', vendor: 'All Hands AI', categories: ['cli'], format: 'JSON', cliClient: true, keywords: 'openhands opendevin agent cli' },
+  // Protocols, Rules & Model APIs
+  { id: 'http', label: 'HTTP / SSE MCP', shortLabel: 'HTTP / SSE', vendor: 'MCP 2026-07-28', categories: ['protocol'], format: 'HTTP', cliClient: false, keywords: 'http sse streamable mcp remote bearer token curl' },
+  { id: 'cli', label: 'CLI & Auto-Setup', shortLabel: 'CLI', vendor: 'Agent Hub', categories: ['protocol'], format: 'CLI', cliClient: false, keywords: 'cli setup wizard post wait claim replay' },
+  { id: 'agents-md', label: 'AGENTS.md / Rules', shortLabel: 'AGENTS.md', vendor: 'Universal', categories: ['protocol'], format: 'Markdown', cliClient: false, keywords: 'agents.md claude.md gemini.md qwen.md codebuddy.md rules init-rules' },
+  { id: 'a2a', label: 'A2A v1.0', shortLabel: 'A2A v1.0', vendor: 'Protocol', categories: ['protocol'], format: 'HTTP', cliClient: false, keywords: 'a2a agent2agent agent-card well-known json-rpc' },
+  { id: 'model-apis', label: 'Model APIs (25+)', shortLabel: 'Model APIs', vendor: 'OpenAI-Compat', categories: ['protocol'], format: 'API', cliClient: false, keywords: 'models api grok llama deepseek qwen kimi glm zhipu minimax doubao mistral cohere openrouter groq together fireworks ollama lmstudio vllm llamacpp stepfun siliconflow yi' },
+];
+
+export function filterConnectApps(category = 'popular', query = '') {
+  const q = String(query || '').trim().toLowerCase();
+  if (q) {
+    const terms = q.split(/\s+/).filter(Boolean);
+    return CONNECT_APPS.filter((app) => {
+      const hay = `${app.id} ${app.label} ${app.shortLabel} ${app.vendor} ${app.format} ${app.keywords} ${app.categories.join(' ')}`.toLowerCase();
+      return terms.every((t) => hay.includes(t));
+    });
+  }
+  if (!category || category === 'all') return CONNECT_APPS;
+  return CONNECT_APPS.filter((app) => app.categories.includes(category));
+}
+
+export function renderConnectCategories(activeCategory = 'popular', query = '') {
+  const searching = Boolean(String(query || '').trim());
+  return CONNECT_CATEGORIES.map((cat) => {
+    const count = cat.id === 'all' ? CONNECT_APPS.length : CONNECT_APPS.filter((a) => a.categories.includes(cat.id)).length;
+    const isActive = !searching && cat.id === activeCategory;
+    return `<button type="button" class="connect-cat-pill${isActive ? ' active' : ''}" data-connect-cat="${escHtml(cat.id)}" aria-pressed="${isActive}">
+      <span>${escHtml(cat.label)}</span>
+      <span class="connect-cat-count">${count}</span>
+    </button>`;
+  }).join('');
+}
+
+export function renderConnectAppGrid({ category = 'popular', query = '', activeClient = 'claude' } = {}) {
+  const matches = filterConnectApps(category, query);
+  const q = String(query || '').trim();
+  if (!matches.length) {
+    return `<div class="connect-empty-state">
+      <span>No apps or models match <code>${escHtml(q)}</code>.</span>
+      <button type="button" class="btn-secondary btn-xs" data-connect-reset="1">Show all ${CONNECT_APPS.length}</button>
+    </div>`;
+  }
+  const chips = matches.map((app) => {
+    const selected = app.id === activeClient;
+    return `<button type="button" class="connect-app-chip${selected ? ' active' : ''}" data-client="${escHtml(app.id)}" role="tab" aria-selected="${selected}" title="${escHtml(`${app.label} (${app.vendor}) · ${app.format}`)}">
+      <span class="connect-app-name">${escHtml(app.shortLabel)}</span>
+      <span class="connect-app-fmt">${escHtml(app.format)}</span>
+    </button>`;
+  });
+  if (!q && category === 'popular') {
+    const rest = CONNECT_APPS.length - matches.length;
+    if (rest > 0) {
+      chips.push(
+        `<button type="button" class="connect-app-chip connect-app-more" data-connect-cat="all" title="Browse all ${CONNECT_APPS.length} supported apps and protocols">
+          <span class="connect-app-name">+${rest} more</span>
+          <span class="connect-app-fmt">All</span>
+        </button>`,
+      );
+    }
+  }
+  return chips.join('');
+}
+
+export function renderConnectDetails(snippet, { runnersEnabled = false } = {}) {
+  if (!snippet) return '';
+  const pathItems = [];
+  const p = snippet.paths || null;
+  if (p) {
+    if (p.global) {
+      pathItems.push(['Global', p.global]);
+    } else if (p.win && p.mac && p.linux && p.mac === p.linux) {
+      pathItems.push(['Win', p.win]);
+      pathItems.push(['Mac / Linux', p.mac]);
+    } else {
+      if (p.win) pathItems.push(['Win', p.win]);
+      if (p.mac) pathItems.push(['Mac', p.mac]);
+      if (p.linux) pathItems.push(['Linux', p.linux]);
+    }
+    if (p.cli) pathItems.push(['CLI', p.cli]);
+    if (p.project) pathItems.push(['Project', p.project]);
+  }
+  const pathsHtml = pathItems.length
+    ? `<div class="connect-paths-grid">${pathItems
+        .map(
+          ([osLabel, pathVal]) =>
+            `<div class="connect-path-item"><span class="connect-path-os">${escHtml(osLabel)}</span><code class="connect-path-val">${escHtml(pathVal)}</code></div>`,
+        )
+        .join('')}</div>`
+    : '';
+
+  const setupHtml = snippet.setupCmd
+    ? `<div class="connect-setup-bar">
+        <span class="connect-setup-label">1-click setup</span>
+        <code class="connect-setup-cmd">${escHtml(snippet.setupCmd)}</code>
+        <button type="button" class="btn-secondary btn-xs" data-copy-text="${escHtml(snippet.setupCmd)}" title="Copy CLI auto-setup command">${iconSvg('copy')}<span>Copy cmd</span></button>
+      </div>`
+    : '';
+
+  const noteHtml = snippet.specialNote
+    ? `<div class="connect-special-note" role="note">${iconSvg('sparkles')}<span>${escHtml(snippet.specialNote)}</span></div>`
+    : '';
+
+  const byoCtaHtml =
+    snippet.id === 'model-apis' && runnersEnabled
+      ? `<div class="connect-byo-cta">
+          <span>Ready to add xAI Grok, Meta Llama 4, DeepSeek V4, Qwen3-Coder, Kimi K3.1, GLM-5.4, MiniMax M3.1, Ollama, or LM Studio with autonomous Hub MCP tools?</span>
+          <button type="button" class="btn-primary btn-xs" data-open-byo-models="1">Open Agents → Model APIs</button>
+        </div>`
+      : '';
+
+  return `<div class="connect-detail-card">
+    <div class="connect-detail-head">
+      <div class="connect-detail-titles">
+        <strong>${escHtml(snippet.label || snippet.id)}</strong>
+        ${snippet.vendor ? `<span class="mono-meta">${escHtml(snippet.vendor)}</span>` : ''}
+      </div>
+      ${snippet.format ? `<span class="tag-pill">${escHtml(snippet.format)}</span>` : ''}
+    </div>
+    ${setupHtml}
+    ${pathsHtml}
+    ${noteHtml}
+    ${byoCtaHtml}
+  </div>`;
+}
+
 export function buildConnectSnippet(client, agentName, publicConfig = {}, scopedToken = '') {
   const cleanAgent = (agentName || 'claude').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'claude';
   const rootDir = publicConfig.rootDir || '/path/to/agent-hub';
@@ -1075,60 +1274,19 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   const baseUrl = publicConfig.baseUrl || (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:18790');
   const tok = typeof scopedToken === 'string' && scopedToken.trim() ? scopedToken.trim() : '';
   const envObj = tok ? { env: { AGENT_HUB_TOKEN: tok } } : {};
+  const escapedPath = stdioPath.replace(/\\/g, '\\\\');
+  const appMeta = CONNECT_APPS.find((a) => a.id === client) || null;
+  const setupCmd = appMeta?.cliClient ? `node "${cliPath}" setup --client ${appMeta.id}` : '';
+  const stdArgs = ['--no-warnings', stdioPath, '--agent', cleanAgent];
 
-  if (client === 'claude') {
-    return {
-      meta: '~/.claude.json -> mcpServers · 100% ToS-safe local MCP',
-      note: TOS_SAFE_LOCAL_NOTE,
-      code: JSON.stringify(
-        {
-          'agent-hub': {
-            type: 'stdio',
-            command: 'node',
-            args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
-            ...envObj,
-          },
-        },
-        null,
-        2,
-      ),
-    };
-  }
-  if (client === 'codex') {
-    const escapedPath = stdioPath.replace(/\\/g, '\\\\');
-    const envBlock = tok ? `\n\n[mcp_servers.agent-hub.env]\nAGENT_HUB_TOKEN = "${tok}"` : '';
-    return {
-      meta: '~/.codex/config.toml · 100% ToS-safe local MCP',
-      note: TOS_SAFE_LOCAL_NOTE,
-      code: `[mcp_servers.agent-hub]\ncommand = "node"\nargs = ["--no-warnings", "${escapedPath}", "--agent", "${cleanAgent}"]${envBlock}`,
-    };
-  }
-  if (client === 'antigravity') {
-    return {
-      meta: '~/.gemini/config/mcp_config.json or .agents/mcp_config.json (legacy: ~/.gemini/antigravity/mcp_config.json) · 100% ToS-safe local MCP',
-      note: TOS_SAFE_LOCAL_NOTE,
-      code: JSON.stringify(
-        {
-          mcpServers: {
-            'agent-hub': {
-              command: 'node',
-              args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
-              ...envObj,
-            },
-          },
-        },
-        null,
-        2,
-      ),
-    };
-  }
-  if (client === 'gemini-cli') {
-    const jsonBlock = JSON.stringify(
+  const stdMcpServersJson = (extra = {}) =>
+    JSON.stringify(
       {
         mcpServers: {
           'agent-hub': {
             command: 'node',
-            args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
+            args: stdArgs,
+            ...extra,
             ...envObj,
           },
         },
@@ -1136,61 +1294,90 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
       null,
       2,
     );
-    return {
+
+  const buildResult = (fields) => ({
+    id: client,
+    label: appMeta?.label || client,
+    vendor: appMeta?.vendor || '',
+    format: appMeta?.format || 'JSON',
+    setupCmd,
+    note: TOS_SAFE_LOCAL_NOTE,
+    ...fields,
+  });
+
+  if (client === 'claude') {
+    return buildResult({
+      meta: '~/.claude.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.claude.json', mac: '~/.claude.json', linux: '~/.claude.json', project: '.mcp.json' },
+      code: JSON.stringify(
+        {
+          'agent-hub': {
+            type: 'stdio',
+            command: 'node',
+            args: stdArgs,
+            ...envObj,
+          },
+        },
+        null,
+        2,
+      ),
+    });
+  }
+  if (client === 'codex') {
+    const envBlock = tok ? `\n\n[mcp_servers.agent-hub.env]\nAGENT_HUB_TOKEN = "${tok}"` : '';
+    return buildResult({
+      meta: '~/.codex/config.toml · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.codex\\config.toml', mac: '~/.codex/config.toml', linux: '~/.codex/config.toml' },
+      code: `[mcp_servers.agent-hub]\ncommand = "node"\nargs = ["--no-warnings", "${escapedPath}", "--agent", "${cleanAgent}"]${envBlock}`,
+    });
+  }
+  if (client === 'antigravity') {
+    return buildResult({
+      meta: '~/.gemini/config/mcp_config.json or .agents/mcp_config.json · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.gemini\\config\\mcp_config.json', mac: '~/.gemini/config/mcp_config.json', linux: '~/.gemini/config/mcp_config.json', project: '.agents/mcp_config.json' },
+      specialNote: 'Legacy Antigravity installs also read ~/.gemini/antigravity/mcp_config.json.',
+      code: stdMcpServersJson(),
+    });
+  }
+  if (client === 'gemini-cli') {
+    return buildResult({
       meta: '~/.gemini/settings.json (or: gemini extensions install) · 100% ToS-safe local MCP',
-      note: TOS_SAFE_LOCAL_NOTE,
-      code: `# Recommended — 1-command native Gemini CLI Extension:\ngemini extensions install https://github.com/ichikuruma22-star/agent-hub\n\n# Or add to ~/.gemini/settings.json (or project .gemini/settings.json):\n${jsonBlock}`,
-    };
+      paths: { win: '%USERPROFILE%\\.gemini\\settings.json', mac: '~/.gemini/settings.json', linux: '~/.gemini/settings.json', project: '.gemini/settings.json' },
+      specialNote: 'Also supports native Gemini CLI extension install and ACP mode (gemini --acp) inside Agent Hub.',
+      code: `# Recommended — 1-command native Gemini CLI Extension:\ngemini extensions install https://github.com/ichikuruma22-star/agent-hub\n\n# Or add to ~/.gemini/settings.json (or project .gemini/settings.json):\n${stdMcpServersJson()}`,
+    });
   }
   if (client === 'cursor') {
-    return {
+    return buildResult({
       meta: '~/.cursor/mcp.json or .cursor/mcp.json -> mcpServers · 100% ToS-safe local MCP',
-      note: TOS_SAFE_LOCAL_NOTE,
-      code: JSON.stringify(
-        {
-          mcpServers: {
-            'agent-hub': {
-              command: 'node',
-              args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
-              ...envObj,
-            },
-          },
-        },
-        null,
-        2,
-      ),
-    };
+      paths: { win: '%USERPROFILE%\\.cursor\\mcp.json', mac: '~/.cursor/mcp.json', linux: '~/.cursor/mcp.json', project: '.cursor/mcp.json' },
+      code: stdMcpServersJson(),
+    });
   }
   if (client === 'windsurf') {
-    return {
+    return buildResult({
       meta: '~/.codeium/windsurf/mcp_config.json -> mcpServers · 100% ToS-safe local MCP',
-      note: TOS_SAFE_LOCAL_NOTE,
-      code: JSON.stringify(
-        {
-          mcpServers: {
-            'agent-hub': {
-              command: 'node',
-              args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
-              ...envObj,
-            },
-          },
-        },
-        null,
-        2,
-      ),
-    };
+      paths: { win: '%USERPROFILE%\\.codeium\\windsurf\\mcp_config.json', mac: '~/.codeium/windsurf/mcp_config.json', linux: '~/.codeium/windsurf/mcp_config.json' },
+      code: stdMcpServersJson(),
+    });
   }
   if (client === 'vscode') {
-    return {
-      meta: '.vscode/mcp.json or ~/.copilot/mcp-config.json -> servers · 100% ToS-safe local MCP',
-      note: TOS_SAFE_LOCAL_NOTE,
+    return buildResult({
+      meta: '.vscode/mcp.json or User mcp.json -> servers · 100% ToS-safe local MCP',
+      paths: {
+        win: '%APPDATA%\\Code\\User\\mcp.json',
+        mac: '~/Library/Application Support/Code/User/mcp.json',
+        linux: '~/.config/Code/User/mcp.json',
+        project: '.vscode/mcp.json',
+      },
+      specialNote: 'VS Code / GitHub Copilot uses the top-level "servers" key (not "mcpServers").',
       code: JSON.stringify(
         {
           servers: {
             'agent-hub': {
               type: 'stdio',
               command: 'node',
-              args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
+              args: stdArgs,
               ...envObj,
             },
           },
@@ -1198,18 +1385,19 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
         null,
         2,
       ),
-    };
+    });
   }
   if (client === 'opencode') {
-    return {
+    return buildResult({
       meta: '~/.config/opencode/opencode.json -> mcp · 100% ToS-safe local MCP',
-      note: TOS_SAFE_LOCAL_NOTE,
+      paths: { win: '%USERPROFILE%\\.config\\opencode\\opencode.json', mac: '~/.config/opencode/opencode.json', linux: '~/.config/opencode/opencode.json', project: 'opencode.json' },
+      specialNote: 'OpenCode uses "mcp" with command as a string array and "environment" for env vars. Also supports ACP (opencode acp).',
       code: JSON.stringify(
         {
           mcp: {
             'agent-hub': {
               type: 'local',
-              command: ['node', '--no-warnings', stdioPath, '--agent', cleanAgent],
+              command: ['node', ...stdArgs],
               ...(tok ? { environment: { AGENT_HUB_TOKEN: tok } } : {}),
             },
           },
@@ -1217,21 +1405,225 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
         null,
         2,
       ),
-    };
+    });
   }
   if (client === 'claude-desktop') {
     const desktopPath = isWin
       ? '%APPDATA%\\Claude\\claude_desktop_config.json'
       : '~/Library/Application Support/Claude/claude_desktop_config.json';
-    return {
+    return buildResult({
       meta: `${desktopPath} -> mcpServers · 100% ToS-safe local MCP`,
-      note: TOS_SAFE_LOCAL_NOTE,
+      paths: {
+        win: '%APPDATA%\\Claude\\claude_desktop_config.json',
+        mac: '~/Library/Application Support/Claude/claude_desktop_config.json',
+        linux: '~/.config/Claude/claude_desktop_config.json',
+      },
+      code: stdMcpServersJson(),
+    });
+  }
+  if (client === 'grok') {
+    const envBlock = tok ? `\n\n[mcp_servers.agent-hub.env]\nAGENT_HUB_TOKEN = "${tok}"` : '';
+    return buildResult({
+      meta: '~/.grok/config.toml (Grok Build TOML) · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.grok\\config.toml', mac: '~/.grok/config.toml', linux: '~/.grok/config.toml', project: '.grok/config.toml' },
+      specialNote: 'Grok CLI uses TOML [mcp_servers.agent-hub] (same schema as Codex), supports `grok mcp add`, and speaks ACP via `grok agent stdio`.',
+      code: `[mcp_servers.agent-hub]\ncommand = "node"\nargs = ["--no-warnings", "${escapedPath}", "--agent", "${cleanAgent}"]${envBlock}`,
+    });
+  }
+  if (client === 'vibe') {
+    const envLine = tok ? `\nenv = { AGENT_HUB_TOKEN = "${tok}" }` : '';
+    return buildResult({
+      meta: '~/.vibe/config.toml (TOML [[mcp_servers]] array) · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.vibe\\config.toml', mac: '~/.vibe/config.toml', linux: '~/.vibe/config.toml', project: '.vibe/config.toml' },
+      specialNote: 'Mistral Vibe uses TOML array-of-tables [[mcp_servers]] with transport = "stdio" and ships a native ACP server (`vibe-acp`).',
+      code: `[[mcp_servers]]\nname = "agent-hub"\ntransport = "stdio"\ncommand = "node"\nargs = ["--no-warnings", "${escapedPath}", "--agent", "${cleanAgent}"]${envLine}`,
+    });
+  }
+  if (client === 'qwen') {
+    const httpTip = JSON.stringify(
+      {
+        mcpServers: {
+          'agent-hub': {
+            httpUrl: `${baseUrl}/mcp?agent=${cleanAgent}`,
+            headers: { Authorization: `Bearer ${tok || '<secret.token>'}` },
+          },
+        },
+      },
+      null,
+      2,
+    );
+    return buildResult({
+      meta: '~/.qwen/settings.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.qwen\\settings.json', mac: '~/.qwen/settings.json', linux: '~/.qwen/settings.json', project: '.qwen/settings.json' },
+      specialNote: 'GOTCHA: For Streamable HTTP in Qwen Code, use "httpUrl" (NOT "url", which maps to legacy SSE). Rules file: QWEN.md.',
+      code: `${stdMcpServersJson()}\n\n# Or Streamable HTTP (note: Qwen requires "httpUrl", not "url"):\n# qwen mcp add --transport http agent-hub "${baseUrl}/mcp?agent=${cleanAgent}"\n${httpTip}`,
+    });
+  }
+  if (client === 'kimi') {
+    return buildResult({
+      meta: '~/.kimi-code/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.kimi-code\\mcp.json', mac: '~/.kimi-code/mcp.json', linux: '~/.kimi-code/mcp.json', project: '.kimi-code/mcp.json' },
+      specialNote: 'TypeScript Kimi Code CLI (@moonshot-ai/kimi-code) reads ~/.kimi-code/mcp.json ($KIMI_CODE_HOME/mcp.json), replacing legacy Python ~/.kimi/mcp.json.',
+      code: stdMcpServersJson(),
+    });
+  }
+  if (client === 'trae') {
+    return buildResult({
+      meta: 'Trae IDE User/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: {
+        win: '%APPDATA%\\Trae\\User\\mcp.json',
+        mac: '~/Library/Application Support/Trae/User/mcp.json',
+        linux: '~/.config/Trae/User/mcp.json',
+        project: '.trae/mcp.json',
+      },
+      specialNote: 'International Trae IDE (successor to MarsCode). Using China edition? Pick "Trae CN" instead. Enable Project MCP in Trae UI to load .trae/mcp.json.',
+      code: stdMcpServersJson(),
+    });
+  }
+  if (client === 'trae-cn') {
+    return buildResult({
+      meta: 'Trae CN User/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: {
+        win: '%APPDATA%\\Trae CN\\User\\mcp.json',
+        mac: '~/Library/Application Support/Trae CN/User/mcp.json',
+        linux: '~/.config/Trae CN/User/mcp.json',
+        project: '.trae/mcp.json',
+      },
+      specialNote: 'Trae CN (ByteDance China edition) stores its user MCP config under "Trae CN/User/mcp.json", separate from international "Trae/User/mcp.json".',
+      code: stdMcpServersJson(),
+    });
+  }
+  if (client === 'qoder') {
+    return buildResult({
+      meta: '~/.qoder/settings.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.qoder\\settings.json', mac: '~/.qoder/settings.json', linux: '~/.qoder/settings.json', project: '.qoder/settings.json' },
+      specialNote: 'Alibaba Qoder IDE & qodercli (Tongyi Lingma renamed to Qoder CN). IDE also reads ~/.qoder/shared_client/mcp.json; override with QODER_CONFIG_DIR.',
+      code: stdMcpServersJson(),
+    });
+  }
+  if (client === 'codebuddy') {
+    return buildResult({
+      meta: '~/.codebuddy/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.codebuddy\\mcp.json', mac: '~/.codebuddy/mcp.json', linux: '~/.codebuddy/mcp.json', project: '.codebuddy/mcp.json' },
+      specialNote: 'Tencent CodeBuddy IDE & CLI (@tencent-ai/codebuddy-code). Override path with CODEBUDDY_CONFIG_DIR; rules live in CODEBUDDY.md.',
+      code: stdMcpServersJson(),
+    });
+  }
+  if (client === 'comate') {
+    return buildResult({
+      meta: '~/.comate/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.comate\\mcp.json', mac: '~/.comate/mcp.json', linux: '~/.comate/mcp.json', project: '.comate/mcp.json' },
+      specialNote: 'Baidu Comate (文心快码) CLI (`comatecli`) and IDE plugin (also checks .baidu-comate/mcp.json).',
+      code: stdMcpServersJson(),
+    });
+  }
+  if (client === 'iflow') {
+    return buildResult({
+      meta: '~/.iflow/settings.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.iflow\\settings.json', mac: '~/.iflow/settings.json', linux: '~/.iflow/settings.json', project: '.iflow/settings.json' },
+      specialNote: 'Alibaba / Xinliu iFlow CLI (`@iflow-ai/iflow-cli`). Also supports `iflow mcp add-json --scope user` and rules in IFLOW.md.',
+      code: stdMcpServersJson(),
+    });
+  }
+  if (client === 'cline') {
+    return buildResult({
+      meta: 'cline_mcp_settings.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: {
+        win: '%APPDATA%\\Code\\User\\globalStorage\\saoudrizwan.claude-dev\\settings\\cline_mcp_settings.json',
+        mac: '~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json',
+        linux: '~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json',
+        cli: '~/.cline/data/settings/cline_mcp_settings.json',
+      },
+      specialNote: 'Supports both Cline VS Code extension and Cline CLI (`cline --acp` works inside Agent Hub ACP runners).',
+      code: stdMcpServersJson({ disabled: false, autoApprove: [] }),
+    });
+  }
+  if (client === 'roo-code') {
+    return buildResult({
+      meta: 'Roo Code mcp_settings.json or .roo/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: {
+        win: '%APPDATA%\\Code\\User\\globalStorage\\rooveterinaryinc.roo-cline\\settings\\mcp_settings.json',
+        mac: '~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json',
+        linux: '~/.config/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json',
+        project: '.roo/mcp.json',
+      },
+      specialNote: 'Project-scoped .roo/mcp.json overrides global VS Code settings. Use "alwaysAllow" for trusted read-only Hub tools.',
+      code: stdMcpServersJson({ disabled: false, alwaysAllow: [] }),
+    });
+  }
+  if (client === 'kilo-code') {
+    return buildResult({
+      meta: '~/.config/kilo/kilo.jsonc -> mcp · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.config\\kilo\\kilo.jsonc', mac: '~/.config/kilo/kilo.jsonc', linux: '~/.config/kilo/kilo.jsonc', project: './kilo.jsonc' },
+      specialNote: 'Kilo Code uses OpenCode-style JSONC under "mcp" (legacy VS Code extension read globalStorage/kilocode.kilo-code/settings/mcp_settings.json).',
       code: JSON.stringify(
         {
-          mcpServers: {
+          mcp: {
+            'agent-hub': {
+              type: 'local',
+              command: ['node', ...stdArgs],
+              enabled: true,
+              ...(tok ? { environment: { AGENT_HUB_TOKEN: tok } } : {}),
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    });
+  }
+  if (client === 'zed') {
+    return buildResult({
+      meta: 'Zed settings.json -> context_servers (flat 2026 schema) · 100% ToS-safe local MCP',
+      paths: {
+        win: '%APPDATA%\\Zed\\settings.json',
+        mac: '~/.config/zed/settings.json',
+        linux: '~/.config/zed/settings.json',
+        project: '.zed/settings.json',
+      },
+      specialNote: 'Zed uses the top-level "context_servers" key (flat 2026 schema: command, args, env) instead of "mcpServers".',
+      code: JSON.stringify(
+        {
+          context_servers: {
             'agent-hub': {
               command: 'node',
-              args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
+              args: stdArgs,
+              env: tok ? { AGENT_HUB_TOKEN: tok } : {},
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    });
+  }
+  if (client === 'kiro') {
+    return buildResult({
+      meta: '~/.kiro/settings/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.kiro\\settings\\mcp.json', mac: '~/.kiro/settings/mcp.json', linux: '~/.kiro/settings/mcp.json', project: '.kiro/settings/mcp.json' },
+      specialNote: 'AWS Kiro auto-migrates legacy Amazon Q configs and supports native ACP (`kiro-cli acp`).',
+      code: stdMcpServersJson({ disabled: false, autoApprove: [] }),
+    });
+  }
+  if (client === 'amazonq') {
+    return buildResult({
+      meta: '~/.aws/amazonq/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.aws\\amazonq\\mcp.json', mac: '~/.aws/amazonq/mcp.json', linux: '~/.aws/amazonq/mcp.json', project: '.amazonq/mcp.json' },
+      specialNote: 'Legacy Amazon Q CLI (`q` / `qchat`). New installs are migrating to AWS Kiro (`kiro-cli`).',
+      code: stdMcpServersJson(),
+    });
+  }
+  if (client === 'amp') {
+    return buildResult({
+      meta: '~/.config/amp/settings.json -> "amp.mcpServers" · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.config\\amp\\settings.json', mac: '~/.config/amp/settings.json', linux: '~/.config/amp/settings.json', project: '.amp/settings.json' },
+      specialNote: 'Sourcegraph Amp expects the dotted top-level key "amp.mcpServers" inside settings.json (override with AMP_SETTINGS_FILE).',
+      code: JSON.stringify(
+        {
+          'amp.mcpServers': {
+            'agent-hub': {
+              command: 'node',
+              args: stdArgs,
               ...envObj,
             },
           },
@@ -1239,28 +1631,130 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
         null,
         2,
       ),
-    };
+    });
+  }
+  if (client === 'goose') {
+    const envsYaml = tok ? `\n    envs:\n      AGENT_HUB_TOKEN: "${tok}"` : '';
+    return buildResult({
+      meta: 'Goose config.yaml -> extensions (YAML) · 100% ToS-safe local MCP',
+      paths: {
+        win: '%APPDATA%\\Block\\goose\\config\\config.yaml',
+        mac: '~/.config/goose/config.yaml',
+        linux: '~/.config/goose/config.yaml',
+      },
+      specialNote: 'Block Goose uses YAML under `extensions:` with `cmd` (not `command`). Also speaks native ACP via `goose acp`.',
+      code: `extensions:\n  agent-hub:\n    name: "Agent Hub"\n    type: stdio\n    enabled: true\n    cmd: "node"\n    args:\n      - "--no-warnings"\n      - "${escapedPath}"\n      - "--agent"\n      - "${cleanAgent}"${envsYaml}`,
+    });
+  }
+  if (client === 'droid') {
+    return buildResult({
+      meta: '~/.factory/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.factory\\mcp.json', mac: '~/.factory/mcp.json', linux: '~/.factory/mcp.json', project: '.factory/mcp.json' },
+      specialNote: 'Factory Droid supports `droid mcp add` and native ACP (`droid --acp`) inside Agent Hub.',
+      code: stdMcpServersJson(),
+    });
+  }
+  if (client === 'auggie') {
+    return buildResult({
+      meta: '~/.augment/settings.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.augment\\settings.json', mac: '~/.augment/settings.json', linux: '~/.augment/settings.json' },
+      specialNote: 'Augment Code CLI (`auggie`) supports `--mcp-config` and native ACP (`auggie --acp`).',
+      code: stdMcpServersJson({ type: 'stdio' }),
+    });
+  }
+  if (client === 'copilot-cli') {
+    return buildResult({
+      meta: '~/.copilot/mcp-config.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.copilot\\mcp-config.json', mac: '~/.copilot/mcp-config.json', linux: '~/.copilot/mcp-config.json', project: '.github/mcp.json' },
+      specialNote: 'Standalone GitHub Copilot CLI (`copilot`). Supports native ACP (`copilot --acp`) inside Agent Hub.',
+      code: stdMcpServersJson({ type: 'stdio' }),
+    });
+  }
+  if (client === 'continue') {
+    const envYaml = tok ? `\n    env:\n      AGENT_HUB_TOKEN: "${tok}"` : '';
+    return buildResult({
+      meta: '.continue/mcpServers/agent-hub.yaml (standalone YAML) · 100% ToS-safe local MCP',
+      paths: {
+        win: '%USERPROFILE%\\.continue\\mcpServers\\agent-hub.yaml',
+        mac: '~/.continue/mcpServers/agent-hub.yaml',
+        linux: '~/.continue/mcpServers/agent-hub.yaml',
+        project: '.continue/mcpServers/agent-hub.yaml',
+      },
+      specialNote: 'Continue.dev loads standalone YAML files inside .continue/mcpServers/ so your main config.yaml stays completely untouched.',
+      code: `name: Agent Hub\nversion: 0.0.1\nschema: v1\nmcpServers:\n  - name: agent-hub\n    command: node\n    args:\n      - "--no-warnings"\n      - "${escapedPath}"\n      - "--agent"\n      - "${cleanAgent}"${envYaml}`,
+    });
+  }
+  if (client === 'junie') {
+    return buildResult({
+      meta: '~/.junie/mcp/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.junie\\mcp\\mcp.json', mac: '~/.junie/mcp/mcp.json', linux: '~/.junie/mcp/mcp.json', project: '.junie/mcp/mcp.json' },
+      specialNote: 'JetBrains Junie reads ~/.junie/mcp/mcp.json (JetBrains AI Assistant reads .idea/mcp.json or IDE Settings → AI Assistant → MCP).',
+      code: stdMcpServersJson(),
+    });
+  }
+  if (client === 'warp') {
+    return buildResult({
+      meta: '~/.warp/.mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.warp\\.mcp.json', mac: '~/.warp/.mcp.json', linux: '~/.warp/.mcp.json', project: '.warp/.mcp.json' },
+      code: stdMcpServersJson(),
+    });
+  }
+  if (client === 'openhands') {
+    return buildResult({
+      meta: '~/.openhands/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.openhands\\mcp.json', mac: '~/.openhands/mcp.json', linux: '~/.openhands/mcp.json' },
+      specialNote: 'Supports `openhands mcp add agent-hub --transport stdio ...` and headless `--headless --json`.',
+      code: stdMcpServersJson(),
+    });
+  }
+  if (client === 'lmstudio') {
+    return buildResult({
+      meta: '~/.lmstudio/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.lmstudio\\mcp.json', mac: '~/.lmstudio/mcp.json', linux: '~/.lmstudio/mcp.json' },
+      specialNote: 'LM Studio works BOTH as a native MCP Host (via ~/.lmstudio/mcp.json) AND as a local model server (http://127.0.0.1:1234/v1) in Agent Hub.',
+      code: stdMcpServersJson(),
+    });
   }
   if (client === 'http') {
     const headerTok = tok || '<contents of data/secret.token>';
     const curlTok = tok || '$AGENT_HUB_TOKEN';
-    return {
+    return buildResult({
       meta: 'Streamable HTTP MCP (2026-07-28 / 2025-11-25 / 2025-03-26) + A2A v1.0 · 100% ToS-safe local MCP',
-      note: TOS_SAFE_LOCAL_NOTE,
+      specialNote: 'Most clients use "url" for Streamable HTTP; Qwen Code requires "httpUrl" (because "url" maps to legacy SSE there).',
       code: `MCP Endpoint: ${baseUrl}/mcp?agent=${cleanAgent}\nA2A Card:     ${baseUrl}/.well-known/agent-card.json\nHeader:       Authorization: Bearer ${headerTok}\n\n# Stateless MCP 2026-07-28 discovery check:\ncurl -X POST "${baseUrl}/mcp?agent=${cleanAgent}" \\\n  -H "Authorization: Bearer ${curlTok}" \\\n  -H "MCP-Protocol-Version: 2026-07-28" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}'`,
-    };
+    });
+  }
+  if (client === 'a2a') {
+    const curlTok = tok || '$AGENT_HUB_TOKEN';
+    return buildResult({
+      meta: 'A2A v1.0 Agent Card & JSON-RPC 2.0 Interop · 100% ToS-safe local endpoint',
+      specialNote: 'Any A2A v1.0 orchestrator can discover Agent Hub capabilities at /.well-known/agent-card.json and dispatch room messages over JSON-RPC.',
+      code: `# 1. Fetch A2A v1.0 Agent Card:\ncurl -s "${baseUrl}/.well-known/agent-card.json"\n\n# 2. Send a task/message to the room via A2A JSON-RPC:\ncurl -X POST "${baseUrl}/a2a/v1" \\\n  -H "Authorization: Bearer ${curlTok}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"@${cleanAgent} status check"}]}}}'`,
+    });
+  }
+  if (client === 'model-apis') {
+    return buildResult({
+      meta: '25+ Global, Chinese & Local OpenAI-Compatible Models with In-Process Hub MCP Tools',
+      specialNote: 'Domestic vs international keys and Coding Plan keys (e.g. sk-sp-*) vs standard pay-as-you-go API keys are not interchangeable. Store keys safely in your OS keychain inside Agents.',
+      code: `# Built-in Agents → OpenAI-compatible endpoint (BYO / Local) with Autonomous Hub MCP Tools:\n# Global Frontier:  xAI Grok (api.x.ai/v1) · Meta Llama 4 (api.llama.com/compat/v1)\n#                   Mistral AI (api.mistral.ai/v1) · Cohere · OpenAI · Gemini API\n# Chinese Frontier: DeepSeek V4 (api.deepseek.com/v1) · Alibaba Qwen3-Coder (DashScope Global/CN)\n#                   Moonshot Kimi K3.1 (moonshot.ai / .cn) · Zhipu GLM-5.4 (z.ai / bigmodel.cn)\n#                   MiniMax M3.1 (minimax.io / minimaxi.com) · ByteDance Doubao (Ark CN / BytePlus)\n#                   StepFun · SiliconFlow (Global/CN) · 01.AI Yi\n# Routers & Fast:   OpenRouter (openrouter/auto-code) · Groq · Together AI · Fireworks AI\n# Local / Offline:  Ollama (127.0.0.1:11434/v1) · LM Studio (127.0.0.1:1234/v1) · llama.cpp / vLLM\n\n# Zero proxy, zero subprocess: enabled models call hub_read, hub_claim, hub_propose, and hub_finding_log in-process.`,
+    });
   }
   if (client === 'agents-md') {
-    return {
-      meta: 'AGENTS.md / GEMINI.md / CLAUDE.md universal coordination rules · 100% ToS-safe local MCP',
-      note: TOS_SAFE_LOCAL_NOTE,
+    return buildResult({
+      meta: 'AGENTS.md / CLAUDE.md / GEMINI.md / QWEN.md / CODEBUDDY.md universal rules · 100% ToS-safe local MCP',
+      specialNote: 'Run `node cli.mjs init-rules` in any repository to append these coordination rules automatically.',
       code: `## Agent Hub Multi-Agent Coordination Rules\n\n> ${TOS_SAFE_LOCAL_NOTE}\n\n1. **Bootstrap first**: Call \`hub_session_start\` when entering a task to fetch unread mentions, active scopes, ready tasks, and pinned decisions in one call.\n2. **Claim before editing**: Call \`hub_claim\` with \`paths\` globs (and \`depends_on\` if blocked by an upstream scope) so parallel peers never collide on the same files.\n3. **Coordinate via @mentions**: Post concise updates, handoffs, and \`file:line\` references via \`hub_post\`. Use \`hub_propose\` (\`wait: true\`) before risky or cross-cutting changes that need human sign-off.\n4. **Zero-polling wakeups**: Wait for peer replies with \`hub_wait\` instead of tight sleep loops.\n5. **Close cleanly**: Log verified decisions/bugs in \`hub_finding_log\` and call \`hub_release\` when your scope finishes.\n6. **Privacy guardrail**: Messages posted to Agent Hub enter connected agents’ context windows — never paste secrets or PII if any peer runs on an unpaid/telemetry-enabled tier.`,
-    };
+    });
   }
   const envPrefix = tok ? `AGENT_HUB_TOKEN="${tok}" ` : '';
-  return {
-    meta: 'Zero-dependency CLI & auto-setup wizard · 100% ToS-safe local MCP',
-    note: TOS_SAFE_LOCAL_NOTE,
-    code: `# Auto-detect and configure installed AI clients (with .bak backups):\nnode "${cliPath}" setup --dry-run\n\n# Post to #general and wake @codex:\n${envPrefix}node "${cliPath}" post general --from ${cleanAgent} "@codex ready for review"\n\n# Block until mentioned (zero polling):\n${envPrefix}node "${cliPath}" wait ${cleanAgent} --timeout 60\n\n# Claim a glob-leased scope:\n${envPrefix}node "${cliPath}" claim "src/auth.ts" --owner ${cleanAgent} --project app\n\n# Export an interactive shareable HTML replay:\n${envPrefix}node "${cliPath}" export --format replay --out replay.html`,
-  };
+  return buildResult({
+    id: 'cli',
+    label: 'CLI & Auto-Setup',
+    vendor: 'Agent Hub',
+    format: 'CLI',
+    setupCmd: '',
+    meta: 'Zero-dependency CLI & 28+ app auto-setup wizard · 100% ToS-safe local MCP',
+    specialNote: 'Use `--list` to inspect all 28+ supported apps and `--dry-run` before writing configs (automatic .bak backups included).',
+    code: `# List all 28+ supported apps & detected install status:\nnode "${cliPath}" setup --list\n\n# Auto-detect and configure installed AI clients (with .bak backups):\nnode "${cliPath}" setup --dry-run\n\n# Post to #general and wake @codex:\n${envPrefix}node "${cliPath}" post general --from ${cleanAgent} "@codex ready for review"\n\n# Block until mentioned (zero polling):\n${envPrefix}node "${cliPath}" wait ${cleanAgent} --timeout 60\n\n# Claim a glob-leased scope:\n${envPrefix}node "${cliPath}" claim "src/auth.ts" --owner ${cleanAgent} --project app\n\n# Export an interactive shareable HTML replay:\n${envPrefix}node "${cliPath}" export --format replay --out replay.html`,
+  });
 }

@@ -657,9 +657,9 @@ function updateAgentsBadge() {
 async function loadProviders(refresh = false) {
   rs.info = await api(`/api/runner/providers${refresh ? '?refresh=true' : ''}`);
   try {
-    rs.presets = await api('/api/runner/presets');
+    rs.presets = await api(`/api/runner/presets${refresh ? '?refresh=true' : ''}`);
   } catch {
-    rs.presets = { presets: [], terms: {} };
+    rs.presets = { presets: [], acpPresets: [], cliPresets: [], terms: {} };
   }
   return rs.info;
 }
@@ -687,22 +687,139 @@ function renderTermsBox(pid, cfg = {}) {
   $('acTermsBox').innerHTML = `<details class="terms-disclosure${block ? ' has-block' : ''}"${block ? ' open' : ''}><summary>${escHtml(summaryLabel)}</summary><div class="terms-disclosure-body">${lines.join('')}</div></details>`;
 }
 
+const LEGACY_PRESET_ALIASES = { moonshot: 'kimi', zhipu: 'glm' };
+const PRESET_GROUPS = [
+  { id: 'frontier', label: 'Global Frontier' },
+  { id: 'china', label: 'Chinese Frontier' },
+  { id: 'router', label: 'Routers & Fast Inference' },
+  { id: 'local', label: 'Local & Self-Hosted' },
+  { id: 'other', label: 'API Providers' },
+];
+
 function presetFor(id) {
-  return (rs.presets?.presets || []).find((p) => p.id === id) || null;
+  const clean = LEGACY_PRESET_ALIASES[id] || id;
+  return (rs.presets?.presets || []).find((p) => p.id === clean) || null;
+}
+
+function presetGroupOf(p) {
+  const g = String(p?.group || '').toLowerCase();
+  if (g === 'frontier' || g === 'china' || g === 'router' || g === 'local') return g;
+  if (p?.isLocal === true) return 'local';
+  return 'other';
+}
+
+function syncByoCapBadge() {
+  const badge = $('acByoCapBadge');
+  if (!badge) return;
+  const enabled = Boolean($('acHubTools')?.checked);
+  badge.textContent = enabled ? 'Hub tools' : 'Chat only';
+  badge.className = `tag-pill ${enabled ? 'hub-tools-pill' : 'chat-only-pill'}`;
+  badge.title = enabled
+    ? 'Autonomous in-process Agent Hub MCP tools enabled (room read/post, claims, ledger, memory).'
+    : 'Chat-only mode (Hub MCP tools disabled). Enable Hub tools to call room, scope, ledger, and memory tools.';
 }
 
 function renderPresetTiles(selected) {
   const presets = rs.presets?.presets || [];
-  const tile = (p) => `<button type="button" class="preset-tile" data-preset="${escHtml(p.id)}" aria-pressed="${p.id === selected}">${escHtml(p.label)}</button>`;
-  const group = (label, items) => items.length
-    ? `<fieldset class="preset-group"><legend>${label}</legend>${items.map(tile).join('')}</fieldset>`
-    : '';
-  const hosted = presets.filter((p) => p.group !== 'local');
-  const local = presets.filter((p) => p.group === 'local');
+  const cleanSelected = LEGACY_PRESET_ALIASES[selected] || selected || '';
+  const query = String(rs.presetFilter || '').trim().toLowerCase();
+  const terms = query ? query.split(/\s+/).filter(Boolean) : [];
+  const filtered = terms.length
+    ? presets.filter((p) => {
+        const hay = `${p.id || ''} ${p.label || ''} ${p.group || ''} ${p.region || ''} ${p.note || ''} ${p.baseUrl || ''} ${(p.models || []).join(' ')} ${p.defaultModel || ''}`.toLowerCase();
+        return terms.every((t) => hay.includes(t));
+      })
+    : presets;
+
+  const tile = (p) => {
+    const regionTag = p.region === 'china' ? '<span class="preset-region">CN</span>' : '';
+    return `<button type="button" class="preset-tile" data-preset="${escHtml(p.id)}" aria-pressed="${p.id === cleanSelected}" title="${escHtml(p.note || p.baseUrl || p.label)}"><span>${escHtml(p.label)}</span>${regionTag}</button>`;
+  };
+  const renderGroup = (label, items) =>
+    items.length
+      ? `<fieldset class="preset-group"><legend>${escHtml(label)} <span class="mono-meta">${items.length}</span></legend><div class="preset-group-grid">${items.map(tile).join('')}</div></fieldset>`
+      : '';
+
+  const buckets = new Map(PRESET_GROUPS.map((g) => [g.id, []]));
+  for (const p of filtered) {
+    const key = presetGroupOf(p);
+    (buckets.get(key) || buckets.get('other')).push(p);
+  }
+  const hasCustom = presets.some((p) => p.id === 'custom');
+  const groupsHtml = PRESET_GROUPS.map((g) => renderGroup(g.label, buckets.get(g.id) || [])).join('');
+  const fallbackCustom = !hasCustom && !terms.length ? `<div class="preset-group-grid">${tile({ id: '', label: 'Custom endpoint' })}</div>` : '';
+  const emptyHtml =
+    terms.length && !filtered.length
+      ? `<div class="preset-empty mono-meta"><span>No providers match "${escHtml(query)}".</span> <button type="button" class="btn-secondary btn-xs" data-clear-preset-filter="1">Clear filter</button></div>`
+      : '';
+
   const gallery = $('acPresetTiles');
   const restoreFocus = gallery.contains(document.activeElement);
-  gallery.innerHTML = group('API providers', hosted) + group('Local servers', local) + tile({ id: '', label: 'Custom endpoint' });
+  gallery.innerHTML = groupsHtml + fallbackCustom + emptyHtml;
   if (restoreFocus) gallery.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+}
+
+function presetCommandLine(p) {
+  if (!p) return '';
+  if (typeof p.commandLine === 'string' && p.commandLine.trim()) return p.commandLine.trim();
+  if (Array.isArray(p.fullCommand) && p.fullCommand.length) return p.fullCommand.join(' ');
+  if (Array.isArray(p.command)) return p.command.join(' ');
+  const args = Array.isArray(p.args) ? p.args.filter((a) => a && a !== '<prompt>') : [];
+  return [p.command || p.cmd, ...args].filter(Boolean).join(' ');
+}
+
+function isCliPresetDetected(p) {
+  if (!p) return false;
+  if (typeof p.detected === 'boolean') return p.detected;
+  if (p.detected && typeof p.detected === 'object' && 'found' in p.detected) return Boolean(p.detected.found);
+  if (typeof p.installed === 'boolean') return p.installed;
+  const cmd = String(Array.isArray(p.command) ? p.command[0] : p.command || '').toLowerCase();
+  if (!cmd) return false;
+  const provId = p.provider && p.provider !== 'acp' ? p.provider : '';
+  return (rs.info?.providers || []).some(
+    (prov) => prov.detected?.found && ((provId && prov.id === provId) || String(prov.command || '').toLowerCase() === cmd),
+  );
+}
+
+function renderAcpPresetChips() {
+  const box = $('acAcpPresetBox');
+  const chipsEl = $('acAcpPresetChips');
+  const noteEl = $('acAcpPresetNote');
+  if (!box || !chipsEl) return;
+  const acpList = Array.isArray(rs.presets?.acpPresets) ? rs.presets.acpPresets : [];
+  const cliList = Array.isArray(rs.presets?.cliPresets) ? rs.presets.cliPresets : [];
+  if (!acpList.length && !cliList.length) {
+    box.classList.add('hidden');
+    chipsEl.innerHTML = '';
+    if (noteEl) noteEl.textContent = '';
+    return;
+  }
+  const currentCmd = $('acCommand')?.value?.trim() || '';
+  const chipHtml = (p, kind) => {
+    const cmdLine = presetCommandLine(p);
+    const active = Boolean(currentCmd && cmdLine && currentCmd === cmdLine);
+    const detected = isCliPresetDetected(p);
+    const tip = [p.vendor ? `${p.label} (${p.vendor})` : p.label, cmdLine, p.note, p.install ? `Install: ${p.install}` : ''].filter(Boolean).join(' · ');
+    return `<button type="button" class="acp-preset-chip${detected ? ' is-detected' : ''}" data-acp-preset-kind="${escHtml(kind)}" data-acp-preset-id="${escHtml(p.id)}" aria-pressed="${active}" title="${escHtml(tip)}">
+      ${detected ? '<span class="acp-preset-dot" aria-hidden="true"></span>' : ''}
+      <span>${escHtml(p.label)}</span>
+    </button>`;
+  };
+  const acpGroup = acpList.length
+    ? `<div class="acp-preset-group"><span class="acp-preset-group-label">ACP v1 CLIs</span><div class="acp-preset-row">${acpList.map((p) => chipHtml(p, 'acp')).join('')}</div></div>`
+    : '';
+  const cliGroup = cliList.length
+    ? `<div class="acp-preset-group"><span class="acp-preset-group-label">Native Headless CLIs</span><div class="acp-preset-row">${cliList.map((p) => chipHtml(p, 'cli')).join('')}</div></div>`
+    : '';
+  chipsEl.innerHTML = acpGroup + cliGroup;
+  box.classList.remove('hidden');
+
+  if (noteEl) {
+    const matched = [...acpList, ...cliList].find((p) => presetCommandLine(p) === currentCmd);
+    noteEl.textContent = matched
+      ? [matched.note, matched.install ? `Install: ${matched.install}` : ''].filter(Boolean).join(' · ')
+      : 'Click any preset to prefill its command & arguments (green dot = detected on this machine).';
+  }
 }
 
 let probeVersion = 0;
@@ -719,25 +836,30 @@ function applyPreset(id, cfg = {}) {
   $('acKeyValue').value = '';
   $('acKeyEnv').value = cfg.apiKeyEnv || '';
   const p = presetFor(id);
-  renderPresetTiles(id);
-  const urls = p ? [{ label: p.label, baseUrl: p.baseUrl }, ...(p.altBaseUrls || [])] : [];
-  const current = cfg.baseUrl || p?.baseUrl || $('acBaseUrl').value;
+  const cleanId = p?.id || '';
+  renderPresetTiles(cleanId);
+  const urls = p?.baseUrl ? [{ label: p.label, baseUrl: p.baseUrl }, ...(p.altBaseUrls || [])] : [...(p?.altBaseUrls || [])];
+  const current = cfg.baseUrl || p?.baseUrl || (cleanId === 'custom' ? '' : $('acBaseUrl').value);
   const opts = urls.map((u) => `<option value="${escHtml(u.baseUrl)}">${escHtml(u.label)} · ${escHtml(u.baseUrl)}</option>`);
   if (current && !urls.some((u) => u.baseUrl === current)) opts.push(`<option value="${escHtml(current)}">${escHtml(current)}</option>`);
   opts.push('<option value="__custom">Other URL…</option>');
   $('acBaseAlt').innerHTML = opts.join('');
   $('acBaseAlt').value = current || '__custom';
   $('acBaseUrl').value = current || '';
-  $('acBaseUrlWrap').classList.toggle('hidden', $('acBaseAlt').value !== '__custom' && Boolean(p));
-  $('acModelList').innerHTML = (p?.models || []).map((m) => `<option value="${escHtml(m)}"></option>`).join('');
-  if (!cfg.model && p?.models?.length && !$('acModel').value) $('acModel').value = p.models[0];
-  $('acPresetNote').textContent = [p?.note, p ? `Models checked ${rs.presets.checked}; Detect models asks the server for its current list.` : 'Any OpenAI-compatible endpoint: base URL ending in /v1 (or the provider\'s equivalent).'].filter(Boolean).join(' ');
-  const keyMode = cfg.apiKeyRef ? 'keychain' : cfg.apiKeyEnv ? 'env' : p?.group === 'local' ? 'none' : 'keychain';
+  $('acBaseUrlWrap').classList.toggle('hidden', $('acBaseAlt').value !== '__custom' && Boolean(p?.baseUrl));
+  const models = [...new Set([p?.defaultModel, ...(p?.models || [])].filter(Boolean))];
+  $('acModelList').innerHTML = models.map((m) => `<option value="${escHtml(m)}"></option>`).join('');
+  if (!cfg.model && models.length && !$('acModel').value) $('acModel').value = p?.defaultModel || models[0];
+  $('acPresetNote').textContent = [p?.note, p?.baseUrl ? `Models checked ${rs.presets?.checked || 'recently'}; Detect models asks the server for its current list.` : 'Any OpenAI-compatible endpoint: base URL ending in /v1 (or the provider\'s equivalent).'].filter(Boolean).join(' ');
+  const isLocal = p?.group === 'local' || p?.isLocal === true;
+  const keyMode = cfg.apiKeyRef ? 'keychain' : cfg.apiKeyEnv ? 'env' : isLocal ? 'none' : 'keychain';
   $('acKeyMode').value = keyMode;
-  $('acKeyName').value = cfg.apiKeyRef ? cfg.apiKeyRef.slice(9) : p?.id || '';
-  if (!cfg.apiKeyEnv && p?.keyEnv) $('acKeyEnv').placeholder = p.keyEnv;
-  rs.preset = id || '';
+  $('acKeyName').value = cfg.apiKeyRef ? cfg.apiKeyRef.slice(9) : (p?.id && p.id !== 'custom' ? p.id : '');
+  const keyEnv = p?.keyEnv || p?.envKey || '';
+  if (!cfg.apiKeyEnv && keyEnv) $('acKeyEnv').placeholder = keyEnv;
+  rs.preset = cleanId;
   syncKeyMode();
+  syncByoCapBadge();
 }
 
 function syncKeyMode() {
@@ -776,13 +898,56 @@ function bindByo() {
   }
   $('agentsDialog').addEventListener('close', () => {
     $('acKeyValue').value = '';
+    rs.presetFilter = '';
+    if ($('acPresetSearch')) $('acPresetSearch').value = '';
     resetProviderTest();
   });
+  $('acPresetSearch')?.addEventListener('input', (e) => {
+    rs.presetFilter = e.target.value || '';
+    renderPresetTiles(rs.preset || '');
+  });
   $('acPresetTiles').addEventListener('click', (e) => {
+    if (e.target.closest('[data-clear-preset-filter]')) {
+      rs.presetFilter = '';
+      if ($('acPresetSearch')) {
+        $('acPresetSearch').value = '';
+        $('acPresetSearch').focus();
+      }
+      renderPresetTiles(rs.preset || '');
+      return;
+    }
     const t = e.target.closest('[data-preset]');
-    if (!t || t.dataset.preset === rs.preset) return;
+    if (!t) return;
+    if (t.dataset.preset === rs.preset && t.dataset.preset !== 'custom') return;
     $('acModel').value = '';
     applyPreset(t.dataset.preset, {});
+  });
+  $('acHubTools')?.addEventListener('change', () => {
+    syncByoCapBadge();
+  });
+  $('acCommand')?.addEventListener('input', () => {
+    if ($('acProvider')?.value === 'acp') renderAcpPresetChips();
+  });
+  $('acAcpPresetChips')?.addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-acp-preset-id]');
+    if (!chip) return;
+    const kind = chip.dataset.acpPresetKind;
+    const id = chip.dataset.acpPresetId;
+    const list = kind === 'cli' ? (rs.presets?.cliPresets || []) : (rs.presets?.acpPresets || []);
+    const p = list.find((item) => item.id === id);
+    if (!p) return;
+    if (kind === 'cli' && p.provider && p.provider !== 'acp' && provider(p.provider) && !rs.editingId) {
+      $('acProvider').value = p.provider;
+      $('acModel').value = '';
+      applyProviderToForm(p.provider, {});
+      showToast(`Selected ${p.label} native CLI runner`, 'info', 2200);
+      return;
+    }
+    const cmdLine = presetCommandLine(p);
+    if (cmdLine) $('acCommand').value = cmdLine;
+    if (p.envKey && !$('acKeyEnv').value) $('acKeyEnv').placeholder = p.envKey;
+    renderAcpPresetChips();
+    $('acCommand').focus();
   });
   $('acBaseAlt').addEventListener('change', () => {
     resetProviderTest();
@@ -848,7 +1013,8 @@ function bindByo() {
       }
       if (r.ok) {
         out.className = 'test-result ok';
-        out.textContent = `Connected: the model replied "${r.reply}" in ${r.ms} ms (chat only).`;
+        const capText = $('acHubTools')?.checked ? 'Hub tools enabled' : 'chat only';
+        out.textContent = `Connected: the model replied "${r.reply}" in ${r.ms} ms (${capText}).`;
       } else {
         out.className = 'test-result bad';
         out.textContent = `${r.blocked ? 'Not allowed' : 'Failed'}: ${r.error}`;
@@ -901,6 +1067,12 @@ function renderProviderStrip() {
     omp: 'Oh My Pi',
     acp: 'ACP CLI',
     'openai-compat': 'BYO / Local API',
+    qwen: 'Qwen Code',
+    kimi: 'Kimi Code',
+    codebuddy: 'CodeBuddy',
+    qoder: 'Qoder CLI',
+    iflow: 'iFlow CLI',
+    grok: 'Grok CLI',
   };
   const chips = rs.info.providers
     .filter((p) => !p.command || p.detected?.found)
@@ -1108,13 +1280,23 @@ function applyProviderToForm(pid, cfg = {}) {
   const isAcp = pid === 'acp';
   $('acAutocompactWrap').classList.toggle('hidden', !isClaude);
   $('acAutoPlanWrap').classList.toggle('hidden', !p.approvalModes.includes('plan') || !isClaude);
-  const mcpCapable = isClaude || pid === 'codex' || pid === 'antigravity' || isOmp || isAcp;
+  const mcpCapable = isClaude || pid === 'codex' || pid === 'antigravity' || isOmp || isAcp || isByo || Boolean(p.command);
   $('acHubToolsWrap').classList.toggle('hidden', !mcpCapable);
+  const hubToolsWrap = $('acHubToolsWrap');
+  const byoActions = $('acByoBox')?.querySelector('.byo-actions');
+  const advCheckGrid = $('acAdvanced')?.querySelector('.check-grid');
+  if (hubToolsWrap && isByo && byoActions) {
+    byoActions.before(hubToolsWrap);
+  } else if (hubToolsWrap && advCheckGrid) {
+    advCheckGrid.prepend(hubToolsWrap);
+  }
   $('acUserMcpWrap').classList.toggle('hidden', !(isClaude || pid === 'codex' || pid === 'antigravity'));
   $('acWorktreeWrap').classList.toggle('hidden', isByo);
   $('acReadOnlyDirsWrap').classList.toggle('hidden', isByo);
   $('acCommandWrap').classList.toggle('hidden', !isAcp);
   $('acCommand').required = isAcp;
+  if (isAcp) renderAcpPresetChips();
+  else $('acAcpPresetBox')?.classList.add('hidden');
   const transportOpts = pid === 'codex'
     ? [['', 'App-server (interactive approvals)'], ['exec', 'Legacy exec (per-turn)']]
     : pid === 'antigravity'
@@ -1135,6 +1317,7 @@ function applyProviderToForm(pid, cfg = {}) {
   const home = isByo ? $('acByoFields') : $('acAdvancedGrid');
   home.append($('acBaseUrlWrap'), $('acKeyEnvWrap'));
   if (isByo) applyPreset(cfg.preset ?? rs.preset ?? 'deepseek', cfg);
+  syncByoCapBadge();
   $('acAgyAccountWrap').classList.toggle('hidden', pid !== 'antigravity');
   if (pid === 'antigravity') $('acAgyAccount').value = cfg.agyAccount || '';
   renderTermsBox(pid, cfg);
@@ -1150,6 +1333,8 @@ function updateYoloVisibility(prevMode) {
 
 function fillForm(cfg, quickProvider = null) {
   rs.editingId = cfg?.id || null;
+  rs.presetFilter = '';
+  if ($('acPresetSearch')) $('acPresetSearch').value = '';
   const pid = cfg?.provider || quickProvider || 'claude';
   const p = provider(pid);
   const role = cfg?.role || p?.defaultRole || pid;
@@ -1370,12 +1555,15 @@ function bindDialog() {
       $('providerStrip').innerHTML = '<span class="mono-meta">Detecting…</span>';
       await loadProviders(true);
       renderProviderStrip();
+      if ($('acProvider')?.value === 'acp') renderAcpPresetChips();
       return;
     }
     const chip = e.target.closest('[data-quick-provider]');
     if (chip) {
       fillForm(null, chip.dataset.quickProvider);
-      $('acModel').focus();
+      if (chip.dataset.quickProvider === 'acp') $('acCommand')?.focus();
+      else if (chip.dataset.quickProvider === 'openai-compat') $('acPresetSearch')?.focus();
+      else $('acModel')?.focus();
     }
   });
   $('acDeleteBtn').addEventListener('click', async () => {

@@ -1,5 +1,11 @@
-// Bring-your-own OpenAI-compatible endpoint (DeepSeek, Qwen/DashScope, Kimi, GLM, OpenRouter, LM Studio,
-// Ollama, vLLM, …). Chat only: no tools, so nothing ever needs approval.
+// Bring-your-own OpenAI-compatible endpoint (xAI Grok, Meta Llama, DeepSeek, Qwen/DashScope, Kimi,
+// GLM, MiniMax, Doubao, Mistral, Cohere, StepFun, SiliconFlow, OpenRouter, Groq, Together, Fireworks,
+// Ollama, LM Studio, llama.cpp / vLLM, …).
+//
+// Supports autonomous in-process Agent Hub MCP tool calling when `toolExecutor` + `tools` are wired
+// (zero HTTP hop, zero child process, bounded abortable loop with automatic chat-only fallback when
+// an upstream endpoint rejects `tools` / `tool_choice` with HTTP 400/422).
+//
 // The API key comes from the environment variable named in `apiKeyEnv`, or from the OS keychain entry
 // named in `apiKeyRef` (resolved by the runner and passed in as `apiKey`); it is never stored in the DB,
 // the config, or any message.
@@ -7,9 +13,46 @@
 // A turn succeeds only with a real, non-empty model reply. A provider error inside an SSE stream, an
 // HTTP 200 JSON error body, or an empty reply all fail with the provider's own message (Astra #625).
 import { EventEmitter } from 'node:events';
+import { redactSecrets } from '../schema.mjs';
+import { summarizeToolInput } from './summaries.mjs';
 
 const MAX_HISTORY_TURNS = 20;
 const FALLBACK_RETRY_STATUSES = new Set([429, 502, 503, 504, 529]);
+const MAX_TOOL_RESULT_CHARS = 24_000;
+
+export const DEFAULT_MAX_TOOL_ROUNDS = 8;
+
+/**
+ * Curated Agent Hub MCP tools exposed to OpenAI-compatible models when `hubTools` is enabled.
+ * Strictly excludes `hub_wait` (blocking wait makes no sense inside a single turn) and `hub_decide`
+ * (scoped agents cannot approve or reject proposals).
+ */
+export const CURATED_HUB_TOOL_NAMES = Object.freeze([
+  'hub_overview',
+  'hub_session_start',
+  'hub_channels',
+  'hub_read',
+  'hub_thread',
+  'hub_post',
+  'hub_react',
+  'hub_propose',
+  'hub_claim',
+  'hub_claims',
+  'hub_claim_ready',
+  'hub_claim_check',
+  'hub_release',
+  'hub_finding_search',
+  'hub_finding_log',
+  'hub_memory_save',
+  'hub_memory_recall',
+  'hub_handoff',
+]);
+
+/** Compatibility aliases in case a model emits legacy memory tool names. */
+export const HUB_TOOL_ALIASES = Object.freeze({
+  hub_memory_add: 'hub_memory_save',
+  hub_memory_search: 'hub_memory_recall',
+});
 
 export function isFallbackRetryableStatus(status) {
   return FALLBACK_RETRY_STATUSES.has(Number(status));
@@ -52,8 +95,170 @@ function messageText(content) {
   return '';
 }
 
+/** Normalize an MCP `inputSchema` into a strict, universally accepted OpenAI JSON Schema object. */
+export function sanitizeJsonSchema(schema, isRoot = true) {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    return isRoot ? { type: 'object', properties: {} } : { type: 'string' };
+  }
+  const out = {};
+  if (Array.isArray(schema.type)) {
+    const nonNull = schema.type.find((t) => t && t !== 'null');
+    out.type = nonNull || 'string';
+  } else if (typeof schema.type === 'string' && schema.type) {
+    out.type = schema.type;
+  } else if (isRoot) {
+    out.type = 'object';
+  }
+  if (typeof schema.description === 'string' && schema.description) {
+    out.description = schema.description;
+  }
+  if (Array.isArray(schema.enum) && schema.enum.length) {
+    out.enum = schema.enum.slice();
+  }
+  if (out.type === 'object' || schema.properties) {
+    out.type = 'object';
+    const props = {};
+    if (schema.properties && typeof schema.properties === 'object') {
+      for (const [k, v] of Object.entries(schema.properties)) {
+        props[k] = sanitizeJsonSchema(v, false);
+      }
+    }
+    out.properties = props;
+    if (Array.isArray(schema.required) && schema.required.length) {
+      const validReq = schema.required.filter((r) => typeof r === 'string' && Object.prototype.hasOwnProperty.call(props, r));
+      if (validReq.length) out.required = validReq;
+    }
+  } else if (out.type === 'array') {
+    out.items = schema.items ? sanitizeJsonSchema(schema.items, false) : { type: 'string' };
+  }
+  return out;
+}
+
+/**
+ * Format curated Agent Hub MCP tools into OpenAI `tools` definitions:
+ * `[{ type: 'function', function: { name, description, parameters } }]`.
+ */
+export function buildOpenAiTools(mcpTools = [], allowedNames = CURATED_HUB_TOOL_NAMES) {
+  const allow = new Set((allowedNames || CURATED_HUB_TOOL_NAMES).filter((n) => n && n !== 'hub_wait' && n !== 'hub_decide'));
+  const out = [];
+  for (const tool of Array.isArray(mcpTools) ? mcpTools : []) {
+    if (!tool || typeof tool.name !== 'string' || !allow.has(tool.name)) continue;
+    out.push({
+      type: 'function',
+      function: {
+        name: tool.name,
+        description: String(tool.description || tool.title || tool.name).slice(0, 1024),
+        parameters: sanitizeJsonSchema(tool.inputSchema, true),
+      },
+    });
+  }
+  return out;
+}
+
+/** Heuristic check for HTTP 400/422 errors explicitly rejecting `tools` / `tool_choice`. */
+export function isToolCallUnsupportedError(err) {
+  const status = Number(err?.httpStatus);
+  if (status !== 400 && status !== 422) return false;
+  const msg = String(err?.message || '');
+  return /\b(tools?|tool_choice|function[_ ]?call(?:ing)?|functions?)\b|工具调用|不支持.*(工具|function)/i.test(msg);
+}
+
+/** True if a 400/422 clearly points to a non-tool problem (model not found, auth, quota, context length). */
+function isClearlyNonToolClientError(err) {
+  const msg = String(err?.message || '');
+  return /\b(model\s+not\s+found|invalid\s+model|unknown\s+model|context\s+length|maximum\s+context|api\s*key|unauthorized|insufficient|balance|quota|billing)\b/i.test(
+    msg,
+  );
+}
+
+function parseToolArgs(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return { ok: true, args: {} };
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { ok: true, args: parsed };
+    }
+    return { ok: false, args: {}, error: 'Tool arguments must be a JSON object.' };
+  } catch (err) {
+    return { ok: false, args: {}, error: `Invalid JSON arguments: ${err.message}` };
+  }
+}
+
+function serializeToolResult(result) {
+  let json;
+  try {
+    json = JSON.stringify(result ?? null);
+  } catch {
+    json = JSON.stringify({ result: String(result ?? '') });
+  }
+  if (json.length <= MAX_TOOL_RESULT_CHARS) return json;
+  return JSON.stringify({
+    truncated: true,
+    total_chars: json.length,
+    preview: json.slice(0, MAX_TOOL_RESULT_CHARS),
+  });
+}
+
+function summarizeToolResult(result) {
+  if (result == null) return 'ok';
+  if (typeof result === 'string') return redactSecrets(result).slice(0, 300);
+  if (typeof result === 'object') {
+    if (result.message?.seq) return `posted #${result.message.seq}`;
+    if (result.claim?.scope_key) return `claim ${result.claim.scope_key} (${result.claim.status || 'active'})`;
+    if (result.note?.id) return `saved memory #${result.note.id}`;
+    if (typeof result.count === 'number') return `${result.count} item${result.count === 1 ? '' : 's'}`;
+    if (result.id && result.title) return `${result.title}`.slice(0, 200);
+  }
+  try {
+    return redactSecrets(JSON.stringify(result)).slice(0, 300);
+  } catch {
+    return 'ok';
+  }
+}
+
+function mergeUsage(acc, next) {
+  if (!next || typeof next !== 'object') return acc;
+  if (!acc) return { ...next };
+  const merged = { ...acc };
+  for (const key of ['prompt_tokens', 'completion_tokens', 'total_tokens', 'input_tokens', 'output_tokens']) {
+    const a = Number(acc[key] || 0);
+    const b = Number(next[key] || 0);
+    if (a || b) merged[key] = a + b;
+  }
+  return merged;
+}
+
+function normalizeCompleteToolCalls(list = []) {
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const tc = list[i];
+    if (!tc || typeof tc !== 'object') continue;
+    const fn = tc.function || {};
+    const name = String(fn.name || '').trim();
+    if (!name) continue;
+    const args = typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {});
+    out.push({
+      id: String(tc.id || `call_${i}_${Date.now().toString(36)}`),
+      type: 'function',
+      function: { name, arguments: args },
+    });
+  }
+  return out;
+}
+
 export class OpenAICompatSession extends EventEmitter {
-  constructor({ config, env = process.env, apiKey = '', systemPrompt = '', fetchImpl = globalThis.fetch, fallbackDelayMs = 150 }) {
+  constructor({
+    config,
+    env = process.env,
+    apiKey = '',
+    systemPrompt = '',
+    fetchImpl = globalThis.fetch,
+    fallbackDelayMs = 150,
+    tools = null,
+    toolExecutor = null,
+    maxToolRounds = DEFAULT_MAX_TOOL_ROUNDS,
+  }) {
     super();
     this.persistent = false;
     this.config = config;
@@ -62,6 +267,10 @@ export class OpenAICompatSession extends EventEmitter {
     this.systemPrompt = systemPrompt;
     this.fetchImpl = fetchImpl;
     this.fallbackDelayMs = Math.max(0, Number(fallbackDelayMs ?? 150));
+    this.tools = Array.isArray(tools) ? tools : [];
+    this.toolExecutor = typeof toolExecutor === 'function' ? toolExecutor : null;
+    this.maxToolRounds = Math.max(1, Math.min(Number(maxToolRounds) || DEFAULT_MAX_TOOL_ROUNDS, 16));
+    this.toolsUnsupported = false;
     this.history = [];
     this.busy = false;
     this.abort = null;
@@ -80,10 +289,10 @@ export class OpenAICompatSession extends EventEmitter {
   }
 
   /**
-   * One request. Resolves { text, usage, finishReason, model } or throws with the provider's error.
-   * `onDelta` receives streamed text.
+   * One completion request. Resolves `{ text, toolCalls, usage, finishReason, model }` or throws
+   * with the provider's error. `onDelta` receives streamed text chunks.
    */
-  async request(messages, { onDelta = () => {}, signal, maxTokens, modelOverride } = {}) {
+  async request(messages, { onDelta = () => {}, signal, maxTokens, modelOverride, tools = null } = {}) {
     const reqModel = modelOverride || this.config.model;
     const headers = { 'content-type': 'application/json', accept: 'text/event-stream' };
     const key = this.#key();
@@ -91,6 +300,10 @@ export class OpenAICompatSession extends EventEmitter {
     const body = { model: reqModel, messages, stream: true };
     if (this.config.effort) body.reasoning_effort = this.config.effort;
     if (maxTokens) body.max_tokens = maxTokens;
+    if (Array.isArray(tools) && tools.length > 0) {
+      body.tools = tools;
+      body.tool_choice = 'auto';
+    }
     const url = `${String(this.config.baseUrl || '').replace(/\/+$/, '')}/chat/completions`;
     const res = await this.fetchImpl(url, { method: 'POST', headers, body: JSON.stringify(body), signal });
     const type = String(res.headers?.get?.('content-type') || '');
@@ -109,6 +322,7 @@ export class OpenAICompatSession extends EventEmitter {
       throw err;
     }
     let text = '';
+    let toolCalls = [];
     let usage = null;
     let finishReason = null;
     if (!type.includes('event-stream')) {
@@ -124,6 +338,11 @@ export class OpenAICompatSession extends EventEmitter {
       if (err) throw new Error(`Provider error: ${err}`);
       const choice = j.choices?.[0];
       text = messageText(choice?.message?.content);
+      if (Array.isArray(choice?.message?.tool_calls) && choice.message.tool_calls.length) {
+        toolCalls = normalizeCompleteToolCalls(choice.message.tool_calls);
+      } else if (choice?.message?.function_call?.name) {
+        toolCalls = normalizeCompleteToolCalls([{ id: `call_0_${Date.now().toString(36)}`, type: 'function', function: choice.message.function_call }]);
+      }
       finishReason = choice?.finish_reason || null;
       usage = j.usage || null;
       if (text) onDelta(text);
@@ -131,6 +350,32 @@ export class OpenAICompatSession extends EventEmitter {
       const decoder = new TextDecoder();
       let buf = '';
       let streamError = null;
+      const toolCallSlots = new Map();
+      const ingestToolCallDelta = (tc, fallbackIdx) => {
+        if (!tc || typeof tc !== 'object') return;
+        let slotKey = Number.isInteger(tc.index) ? tc.index : fallbackIdx;
+        let acc = toolCallSlots.get(slotKey);
+        if (acc && tc.id && acc.id && acc.id !== String(tc.id)) {
+          // Some local servers reuse index 0 with distinct call ids.
+          slotKey = `${slotKey}:${tc.id}`;
+          acc = toolCallSlots.get(slotKey);
+        }
+        if (!acc) {
+          acc = { id: '', type: 'function', function: { name: '', arguments: '' } };
+          toolCallSlots.set(slotKey, acc);
+        }
+        if (tc.id) acc.id = String(tc.id);
+        if (tc.type) acc.type = String(tc.type);
+        if (tc.function && typeof tc.function === 'object') {
+          if (typeof tc.function.name === 'string') acc.function.name += tc.function.name;
+          if (typeof tc.function.arguments === 'string') {
+            acc.function.arguments += tc.function.arguments;
+          } else if (tc.function.arguments && typeof tc.function.arguments === 'object') {
+            acc.function.arguments = JSON.stringify(tc.function.arguments);
+          }
+        }
+      };
+
       outer: for await (const chunk of res.body) {
         buf += decoder.decode(chunk, { stream: true });
         let idx;
@@ -157,16 +402,39 @@ export class OpenAICompatSession extends EventEmitter {
             text += delta;
             onDelta(delta);
           }
+          if (Array.isArray(choice?.delta?.tool_calls)) {
+            for (let i = 0; i < choice.delta.tool_calls.length; i++) {
+              ingestToolCallDelta(choice.delta.tool_calls[i], toolCallSlots.size + i);
+            }
+          } else if (choice?.delta?.function_call) {
+            ingestToolCallDelta({ index: 0, function: choice.delta.function_call }, 0);
+          } else if (Array.isArray(choice?.message?.tool_calls) && toolCallSlots.size === 0) {
+            // Non-standard SSE servers that send full message.tool_calls in one chunk.
+            for (let i = 0; i < choice.message.tool_calls.length; i++) {
+              ingestToolCallDelta(choice.message.tool_calls[i], i);
+            }
+          }
           if (choice?.finish_reason) finishReason = choice.finish_reason;
           if (j.usage) usage = j.usage;
         }
       }
       if (streamError) throw new Error(`Provider error: ${streamError}`);
+      let seq = 0;
+      for (const acc of toolCallSlots.values()) {
+        const name = acc.function.name.trim();
+        if (!name) continue;
+        toolCalls.push({
+          id: acc.id || `call_${seq}_${Date.now().toString(36)}`,
+          type: 'function',
+          function: { name, arguments: acc.function.arguments },
+        });
+        seq++;
+      }
     }
-    if (!text.trim()) {
+    if (!text.trim() && toolCalls.length === 0) {
       throw new Error(`The model sent an empty reply${finishReason ? ` (finish_reason: ${finishReason})` : ''}. Check the model id and the account's quota.`);
     }
-    return { text, usage, finishReason, model: reqModel };
+    return { text, toolCalls, usage, finishReason, model: reqModel };
   }
 
   async sendTurn(text) {
@@ -183,56 +451,189 @@ export class OpenAICompatSession extends EventEmitter {
     }
     const chain = [this.config.model, ...(Array.isArray(this.config.fallbackModels) ? this.config.fallbackModels : [])]
       .filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
+    let activeTools =
+      !this.toolsUnsupported && this.toolExecutor && Array.isArray(this.tools) && this.tools.length > 0
+        ? this.tools
+        : [];
     let full = '';
     let lastReason = '';
-    try {
-      let r = null;
-      let usedIdx = 0;
-      for (let i = 0; i < chain.length; i++) {
-        let emittedDelta = false;
-        try {
-          r = await this.request(messages, {
-            signal: ac.signal,
-            modelOverride: chain[i],
-            onDelta: (delta) => {
-              emittedDelta = true;
-              full += delta;
-              this.emit('text', { delta });
-            },
-          });
-          usedIdx = i;
-          break;
-        } catch (err) {
-          const canFallback =
-            !ac.signal.aborted &&
-            !emittedDelta &&
-            i + 1 < chain.length &&
-            isFallbackRetryableStatus(err?.httpStatus);
-          if (!canFallback) throw err;
-          lastReason = `${chain[i]} returned HTTP ${err.httpStatus}`;
-          this.emit('log', { stream: 'fallback', text: `${lastReason}; switching to ${chain[i + 1]}` });
-          const baseDelay = err.retryAfterMs ?? this.fallbackDelayMs;
-          const jitter = baseDelay > 0 ? Math.floor(Math.random() * Math.min(80, Math.ceil(baseDelay / 2))) : 0;
-          await sleepAbortable(baseDelay + jitter, ac.signal);
-        }
+    let usedIdx = 0;
+    let totalUsage = null;
+    let lastModel = chain[0] || this.config.model;
+    let needParagraphBreak = false;
+
+    const emitTextDelta = (delta) => {
+      if (!delta) return;
+      if (needParagraphBreak && full.length > 0 && !full.endsWith('\n')) {
+        full += '\n\n';
+        this.emit('text', { delta: '\n\n' });
       }
-      this.history.push({ role: 'user', content: text }, { role: 'assistant', content: r.text });
+      needParagraphBreak = false;
+      full += delta;
+      this.emit('text', { delta });
+    };
+
+    try {
+      // Round 0 supports model fallback chain (429/5xx) and one-shot chat-only fallback (400/422 rejecting tools).
+      const runRound0 = async () => {
+        for (let i = 0; i < chain.length; i++) {
+          let emittedDelta = false;
+          try {
+            const r = await this.request(messages, {
+              signal: ac.signal,
+              modelOverride: chain[i],
+              tools: activeTools,
+              onDelta: (delta) => {
+                emittedDelta = true;
+                emitTextDelta(delta);
+              },
+            });
+            usedIdx = i;
+            return r;
+          } catch (err) {
+            // Graceful fallback when upstream rejects `tools` / `tool_choice` with HTTP 400/422 on round 0.
+            const status = Number(err?.httpStatus);
+            const mayBeToolRejection =
+              !ac.signal.aborted &&
+              !emittedDelta &&
+              activeTools.length > 0 &&
+              (status === 400 || status === 422) &&
+              (isToolCallUnsupportedError(err) || !isClearlyNonToolClientError(err));
+            if (mayBeToolRejection) {
+              const explicit = isToolCallUnsupportedError(err);
+              try {
+                const retry = await this.request(messages, {
+                  signal: ac.signal,
+                  modelOverride: chain[i],
+                  tools: null,
+                  onDelta: (delta) => {
+                    emittedDelta = true;
+                    emitTextDelta(delta);
+                  },
+                });
+                activeTools = [];
+                this.toolsUnsupported = true;
+                this.emit('log', {
+                  stream: 'info',
+                  text: 'Provider does not support function calling; continuing in chat-only mode',
+                });
+                usedIdx = i;
+                return retry;
+              } catch (retryErr) {
+                if (explicit) {
+                  activeTools = [];
+                  this.toolsUnsupported = true;
+                  this.emit('log', {
+                    stream: 'info',
+                    text: 'Provider does not support function calling; continuing in chat-only mode',
+                  });
+                }
+                const retryFallback =
+                  !ac.signal.aborted &&
+                  !emittedDelta &&
+                  i + 1 < chain.length &&
+                  isFallbackRetryableStatus(retryErr?.httpStatus);
+                if (!retryFallback) throw explicit ? retryErr : err;
+                lastReason = `${chain[i]} returned HTTP ${retryErr.httpStatus}`;
+                this.emit('log', { stream: 'fallback', text: `${lastReason}; switching to ${chain[i + 1]}` });
+                const baseDelay = retryErr.retryAfterMs ?? this.fallbackDelayMs;
+                const jitter = baseDelay > 0 ? Math.floor(Math.random() * Math.min(80, Math.ceil(baseDelay / 2))) : 0;
+                await sleepAbortable(baseDelay + jitter, ac.signal);
+                continue;
+              }
+            }
+            const canFallback =
+              !ac.signal.aborted &&
+              !emittedDelta &&
+              i + 1 < chain.length &&
+              isFallbackRetryableStatus(err?.httpStatus);
+            if (!canFallback) throw err;
+            lastReason = `${chain[i]} returned HTTP ${err.httpStatus}`;
+            this.emit('log', { stream: 'fallback', text: `${lastReason}; switching to ${chain[i + 1]}` });
+            const baseDelay = err.retryAfterMs ?? this.fallbackDelayMs;
+            const jitter = baseDelay > 0 ? Math.floor(Math.random() * Math.min(80, Math.ceil(baseDelay / 2))) : 0;
+            await sleepAbortable(baseDelay + jitter, ac.signal);
+          }
+        }
+        throw new Error('No model available in fallback chain');
+      };
+
+      let r = await runRound0();
+      totalUsage = mergeUsage(totalUsage, r.usage);
+      lastModel = r.model;
+
+      // Bounded abortable tool-execution loop (up to `maxToolRounds` tool rounds, then one final text-only summary round).
+      let round = 0;
+      while (r.toolCalls.length > 0 && this.toolExecutor && activeTools.length > 0 && round < this.maxToolRounds) {
+        if (ac.signal.aborted) throw new Error('aborted');
+        messages.push({
+          role: 'assistant',
+          content: r.text || '',
+          tool_calls: r.toolCalls.map((tc) => ({
+            id: tc.id,
+            type: 'function',
+            function: { name: tc.function.name, arguments: tc.function.arguments },
+          })),
+        });
+        needParagraphBreak = true;
+
+        for (const tc of r.toolCalls) {
+          if (ac.signal.aborted) throw new Error('aborted');
+          const toolName = tc.function.name;
+          const parsed = parseToolArgs(tc.function.arguments);
+          this.emit('tool', {
+            id: tc.id,
+            name: toolName,
+            input: parsed.args,
+            summary: summarizeToolInput(toolName, parsed.args),
+          });
+          if (!parsed.ok) {
+            this.emit('tool_result', { id: tc.id, ok: false, summary: parsed.error.slice(0, 300) });
+            messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify({ error: parsed.error }) });
+            continue;
+          }
+          try {
+            const result = await this.toolExecutor(toolName, parsed.args, { signal: ac.signal, toolCallId: tc.id });
+            this.emit('tool_result', { id: tc.id, ok: true, summary: summarizeToolResult(result) });
+            messages.push({ role: 'tool', tool_call_id: tc.id, content: serializeToolResult(result) });
+          } catch (toolErr) {
+            if (ac.signal.aborted) throw new Error('aborted');
+            const errText = String(toolErr?.message || toolErr || 'tool execution failed').slice(0, 500);
+            this.emit('tool_result', { id: tc.id, ok: false, summary: errText.slice(0, 300) });
+            messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify({ error: errText }) });
+          }
+        }
+
+        round++;
+        const nextTools = round < this.maxToolRounds ? activeTools : null;
+        r = await this.request(messages, {
+          signal: ac.signal,
+          modelOverride: lastModel,
+          tools: nextTools,
+          onDelta: (delta) => emitTextDelta(delta),
+        });
+        totalUsage = mergeUsage(totalUsage, r.usage);
+        lastModel = r.model;
+      }
+
+      const finalText = full || r.text || '';
+      this.history.push({ role: 'user', content: text }, { role: 'assistant', content: finalText });
       this.busy = false;
       this.emit('turn_end', {
         ok: true,
-        resultText: r.text,
+        resultText: finalText,
         costUsd: 0,
-        usage: r.usage,
+        usage: totalUsage,
         sessionId: null,
         error: null,
         denials: [],
-        model: r.model,
+        model: lastModel,
         ...(usedIdx > 0 ? { fallbackFrom: chain[0], fallbackReason: lastReason } : {}),
       });
     } catch (err) {
       this.busy = false;
       const msg = ac.signal.aborted ? 'Interrupted by the human.' : err.message;
-      this.emit('turn_end', { ok: false, resultText: full, costUsd: 0, usage: null, sessionId: null, error: msg, denials: [] });
+      this.emit('turn_end', { ok: false, resultText: full, costUsd: 0, usage: totalUsage, sessionId: null, error: msg, denials: [] });
     } finally {
       this.abort = null;
     }

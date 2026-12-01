@@ -11,11 +11,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { nowIso } from '../config.mjs';
+import { MCP_TOOLS, executeTool } from '../mcp-core.mjs';
 import { AcpSession } from './adapters/acp.mjs';
 import { ClaudeSession } from './adapters/claude.mjs';
 import { CodexAppServerSession } from './adapters/codex-app-server.mjs';
-import { OpenAICompatSession } from './adapters/openai-compat.mjs';
-import { PerTurnSession } from './adapters/per-turn.mjs';
+import {
+  CURATED_HUB_TOOL_NAMES,
+  HUB_TOOL_ALIASES,
+  OpenAICompatSession,
+  buildOpenAiTools,
+  listModels,
+  testConnection,
+} from './adapters/openai-compat.mjs';
+import { CHINESE_CLI_PROVIDERS, PerTurnSession } from './adapters/per-turn.mjs';
 import { captureGitDiff, revertUnifiedDiff, summarizeUnifiedDiff } from './diff.mjs';
 import { buildChildEnv, killTree, resolveAgentCommand, resolveCommand } from './env.mjs';
 import { handleStatus, newInstanceUid, parseRoleMentions, suggestHandle } from './identity.mjs';
@@ -35,10 +43,19 @@ import {
   worktreePathFor,
 } from './workspace.mjs';
 import { KEY_NAME_RE, Keychain } from './keychain.mjs';
-import { MODEL_PRESETS, PRESETS_CHECKED, BLOCKED_ENDPOINTS, blockedEndpoint, blockedKeyKind } from './presets.mjs';
+import {
+  ACP_PRESETS,
+  BLOCKED_ENDPOINTS,
+  CLI_PRESETS,
+  MODEL_PRESETS,
+  PRESETS_CHECKED,
+  acpPresetById,
+  blockedEndpoint,
+  blockedKeyKind,
+  cliPresetById,
+} from './presets.mjs';
 import { PROVIDER_TERMS, TERMS_CHECKED, checkTerms, looksLikeClaudeOAuth } from './terms.mjs';
-import { listModels, testConnection } from './adapters/openai-compat.mjs';
-import { CLI_TOOL_SPECS, discoverCliModels, readCliVersion, runCliUpdate } from './cli-tools.mjs';
+import { CLI_TOOL_SPECS, detectPresetBinaries, discoverCliModels, readCliVersion, runCliUpdate } from './cli-tools.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MCP_STDIO_PATH = path.resolve(__dirname, '..', '..', 'mcp-stdio.mjs');
@@ -938,6 +955,53 @@ export class RunnerManager {
     throw new Error(`key '${c.apiKeyRef.slice('keychain:'.length)}' was not found in ${this.keychain.storeName}; add it again in Agents → Add model`);
   }
 
+  /**
+   * Direct in-process MCP tool executor for OpenAI-compatible models (zero HTTP hop, zero child process).
+   * Strictly binds identity to `c.id`, excludes `hub_wait` / `hub_decide`, and records trace telemetry.
+   */
+  #createInProcessToolExecutor(c) {
+    const allowed = new Set(CURATED_HUB_TOOL_NAMES);
+    return async (rawName, args = {}, { signal } = {}) => {
+      const requested = String(rawName || '').trim();
+      const resolvedName = allowed.has(requested) ? requested : HUB_TOOL_ALIASES[requested] || '';
+      if (!resolvedName || resolvedName === 'hub_wait' || resolvedName === 'hub_decide' || !allowed.has(resolvedName)) {
+        throw new Error(`Tool '${requested}' is not available to this agent`);
+      }
+      const started = performance.now();
+      const reqBytes = Buffer.byteLength(JSON.stringify(args || {}));
+      const recordTrace = (ok, resBytes, errText) => {
+        const entry = {
+          agent: c.id,
+          transport: 'in-process',
+          protocol_version: 'in-process',
+          method: 'tools/call',
+          tool: resolvedName,
+          latency_ms: performance.now() - started,
+          ok,
+          error: errText ? String(errText).slice(0, 240) : '',
+          request_bytes: reqBytes,
+          response_bytes: resBytes,
+        };
+        if (typeof this.runtime.recordMcpTrace === 'function') {
+          this.runtime.recordMcpTrace(entry);
+        } else if (typeof this.runtime.mcpTraces?.record === 'function') {
+          const trace = this.runtime.mcpTraces.record(entry);
+          this.runtime.broadcastEvent?.('mcp_trace', trace);
+        }
+      };
+      try {
+        const data = await executeTool(this.runtime, resolvedName, args || {}, c.id, signal || null, {
+          boundAgent: c.id,
+        });
+        recordTrace(true, Buffer.byteLength(JSON.stringify(data ?? null)), '');
+        return data;
+      } catch (err) {
+        recordTrace(false, 0, err?.message || String(err));
+        throw err;
+      }
+    };
+  }
+
   #createSession(c, { resumeId, systemPrompt, st = null }) {
     // Accounts & terms first: what a provider forbids never starts (src/runners/terms.mjs).
     const terms = checkTerms(c, { resolveKey: () => this.#resolveKey(c) });
@@ -955,7 +1019,7 @@ export class RunnerManager {
     // This hub's MCP server, bound to the managed agent's own id. No secrets: mcp-stdio reads the hub
     // token from the data dir (or, when there is no token file, from the child env set below).
     const hubMcp = { command: process.execPath, args: ['--no-warnings', MCP_STDIO_PATH, '--agent', c.id, '--url', this.getBaseUrl(), '--data-dir', dataDir] };
-    const wantsHubMcp = c.hubTools && ['claude', 'codex', 'antigravity', 'omp', 'acp'].includes(c.provider);
+    const wantsHubMcp = c.hubTools && ['claude', 'codex', 'antigravity', 'omp', 'acp', 'codebuddy'].includes(c.provider);
     if (wantsHubMcp && this.token && !fs.existsSync(this.config.tokenPath)) extraEnv.AGENT_HUB_TOKEN = this.token;
     if (c.provider === 'omp') {
       // Isolate omp state so subscription OAuth logins under ~/.omp are never reused from Agent Hub.
@@ -971,7 +1035,17 @@ export class RunnerManager {
       if (c.baseUrl) extraEnv.OPENAI_BASE_URL = c.baseUrl;
     } else if (c.provider === 'acp' && (c.apiKeyEnv || c.apiKeyRef)) {
       const key = this.#requireKey(c);
-      if (c.apiKeyRef) extraEnv.OPENAI_API_KEY = key;
+      if (c.apiKeyRef) {
+        extraEnv.OPENAI_API_KEY = key;
+        const acpPreset = c.preset ? acpPresetById(c.preset) : null;
+        if (acpPreset?.envKey) extraEnv[acpPreset.envKey] = key;
+      }
+    } else if (CHINESE_CLI_PROVIDERS.includes(c.provider) && (c.apiKeyEnv || c.apiKeyRef)) {
+      const key = this.#requireKey(c);
+      if (c.apiKeyRef) {
+        const cliPreset = cliPresetById(c.provider);
+        if (cliPreset?.envKey) extraEnv[cliPreset.envKey] = key;
+      }
     }
     const baseCwd = c.cwd || this.config.rootDir;
     const readOnlyDirs = this.#effectiveReadOnlyDirs(c);
@@ -1008,6 +1082,11 @@ export class RunnerManager {
         mcpConfigFile = path.join(dir, 'mcp.json');
         fs.writeFileSync(mcpConfigFile, `${JSON.stringify({ mcpServers: servers }, null, 2)}\n`, 'utf8');
       }
+    } else if (c.provider === 'codebuddy' && c.hubTools) {
+      const dir = path.join(dataDir, 'runners', c.id);
+      fs.mkdirSync(dir, { recursive: true });
+      mcpConfigFile = path.join(dir, 'mcp.json');
+      fs.writeFileSync(mcpConfigFile, `${JSON.stringify({ mcpServers: { 'agent-hub': { type: 'stdio', ...hubMcp } } }, null, 2)}\n`, 'utf8');
     }
     // Codex: `-c mcp_servers.<name>.enabled=false` for every user server (default) or for Agent Hub entries
     // only (inherit), and this hub's server added as agent_hub_runner.
@@ -1042,7 +1121,15 @@ export class RunnerManager {
       if (s) return s;
     }
     if (c.provider === 'openai-compat') {
-      return new OpenAICompatSession({ config: c, env, systemPrompt, apiKey: c.apiKeyEnv || c.apiKeyRef ? this.#requireKey(c) : '' });
+      const hubToolsEnabled = c.hubTools !== false;
+      return new OpenAICompatSession({
+        config: c,
+        env,
+        systemPrompt,
+        apiKey: c.apiKeyEnv || c.apiKeyRef ? this.#requireKey(c) : '',
+        tools: hubToolsEnabled ? buildOpenAiTools(MCP_TOOLS) : [],
+        toolExecutor: hubToolsEnabled ? this.#createInProcessToolExecutor(c) : null,
+      });
     }
     const command = resolveAgentCommand(c, PROVIDERS[c.provider].command, { env });
     if (!command) {
@@ -1086,7 +1173,7 @@ export class RunnerManager {
     }
     // Only when Agent Hub wrote the agent's home itself: then `agent-hub` there is this hub, never another one.
     const agyAllowHubMcp = agyOwnHome && Boolean(c.hubTools);
-    return new PerTurnSession({ kind: c.provider, config: c, command, cwd, env, resumeSessionId: resumeId, codexMcp, agyAllowHubMcp, systemPrompt });
+    return new PerTurnSession({ kind: c.provider, config: c, command, cwd, env, resumeSessionId: resumeId, codexMcp, agyAllowHubMcp, mcpConfigFile, systemPrompt });
   }
 
   #systemPrompt(c) {
@@ -1096,9 +1183,9 @@ export class RunnerManager {
       'Your final reply to each turn is posted to the room as one message from you, so write it for the room: lead with the answer or result.',
       'To hand work to another agent, @mention it in your reply (for example "@codex please review"). Do not @mention agents without a reason.',
     ];
-    if (c.hubTools && ['claude', 'codex', 'antigravity', 'omp', 'acp'].includes(c.provider)) {
+    if (c.hubTools && ['claude', 'codex', 'antigravity', 'omp', 'acp', 'codebuddy', 'openai-compat'].includes(c.provider)) {
       lines.push(
-        'You have Agent Hub MCP tools: use hub_finding_search before repeating an investigation, hub_finding_log for durable decisions and findings, hub_claim/hub_release before editing shared files, and hub_read for older room history.',
+        'You have Agent Hub MCP tools: use hub_finding_search before repeating an investigation, hub_finding_log for durable decisions and findings, hub_claim/hub_release before editing shared files, hub_memory_save/hub_memory_recall for persistent notes, and hub_read for older room history.',
       );
     }
     const roDirs = this.#effectiveReadOnlyDirs(c);
@@ -1626,7 +1713,17 @@ export class RunnerManager {
         return sendJson(res, 200, { folders: await eligibleRecentFolders(folders, this.config.runners.protectedFolders) }), true;
       }
       if (m === 'GET' && p === '/api/runner/presets') {
-        return sendJson(res, 200, { presets: MODEL_PRESETS, checked: PRESETS_CHECKED, blocked: BLOCKED_ENDPOINTS.map((b) => ({ pattern: String(b.re), why: b.why, source: b.source })), terms: PROVIDER_TERMS, termsChecked: TERMS_CHECKED, keyStore: this.keychain.storeName }), true;
+        const refresh = urlObj.searchParams.get('refresh') === 'true';
+        return sendJson(res, 200, {
+          presets: MODEL_PRESETS,
+          acpPresets: detectPresetBinaries(ACP_PRESETS, { env: this.baseEnv, refresh }),
+          cliPresets: detectPresetBinaries(CLI_PRESETS, { env: this.baseEnv, refresh }),
+          checked: PRESETS_CHECKED,
+          blocked: BLOCKED_ENDPOINTS.map((b) => ({ pattern: String(b.re), why: b.why, source: b.source })),
+          terms: PROVIDER_TERMS,
+          termsChecked: TERMS_CHECKED,
+          keyStore: this.keychain.storeName,
+        }), true;
       }
       if (m === 'GET' && p === '/api/runner/keys') {
         return sendJson(res, 200, { keys: this.store.listKeys(), store: this.keychain.storeName }), true;

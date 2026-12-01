@@ -4,6 +4,28 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-01
+
+### Added
+- **Universal 25+ Model Autonomous In-Process MCP Tool-Calling Engine (`src/runners/adapters/openai-compat.mjs`, `src/runners/presets.mjs`, `src/runners/manager.mjs`, `src/runners/schema.mjs`)**:
+  - Upgraded the zero-dependency OpenAI-compatible runner to execute curated Hub MCP tools (`hub_overview`, `hub_session_start`, `hub_channels`, `hub_read`, `hub_post`, `hub_react`, `hub_propose`, `hub_claim`, `hub_claim_ready`, `hub_claim_check`, `hub_release`, `hub_finding_search`, `hub_finding_log`, `hub_memory_save`, `hub_memory_recall`) **directly in-process** via `executeTool` — zero HTTP hop, zero extra subprocess.
+  - Supports both streamed SSE `delta.tool_calls` and non-streamed `message.tool_calls` in a bounded abortable multi-round loop, emits `tool` / `tool_result` timeline cards, records calls in the live MCP Trace Inspector buffer, and falls back gracefully to chat-only mode if an upstream provider rejects `tools`.
+  - Expanded `MODEL_PRESETS` to **25+ verified global, Chinese, router, and local providers** grouped into `frontier` (**xAI Grok 4.7 / Code**, **Meta Llama 4 Maverick / Scout**, **Mistral Devstral**, **Cohere**, OpenAI, Gemini), `china` (**DeepSeek V4 Pro / Flash**, **Alibaba Qwen3-Coder / Qwen3.7** Global & China, **Moonshot Kimi K3.1** Global & China, **Zhipu GLM 5.4 / 5.3** Z.ai Global & BigModel China, **MiniMax M3.1** Global & China, **ByteDance Doubao Seed Code** Volcano Ark & BytePlus, **StepFun**, **SiliconFlow** Global & China, **01.AI Yi**), `router` (**OpenRouter `openrouter/auto-code`**, **Groq**, **Together AI**, **Fireworks AI**), and `local` (**Ollama**, **LM Studio**, **llama.cpp / vLLM**, Custom).
+- **28+ AI Coding App Auto-Setup Wizard (`cli.mjs setup`, `cli.mjs mcp-config`)**:
+  - Expanded `cli.mjs setup` (with `--list`, `--dry-run`, `--client`, `--scope user|project`, `--uninstall`, and `.bak` backups) from 9 to **28+ global and Chinese coding apps**:
+    - **Chinese Ecosystem (8)**: `qwen` (Qwen Code), `kimi` (Kimi Code CLI `~/.kimi-code/mcp.json`), `trae` / `trae-cn` (ByteDance Trae), `qoder` (Alibaba Qoder), `codebuddy` (Tencent CodeBuddy), `comate` (Baidu Comate), and `iflow` (Alibaba iFlow CLI).
+    - **Global CLIs, IDEs & Extensions (16+)**: `grok` (xAI Grok CLI), `vibe` (Mistral Vibe), `cline`, `roo-code`, `kilo-code`, `zed`, `kiro` (AWS Kiro), `amazonq` (Amazon Q CLI), `amp` (Sourcegraph Amp), `goose` (Block Goose), `droid` (Factory Droid), `auggie` (Augment), `copilot-cli`, `continue` (Continue.dev), `junie` (JetBrains Junie), `warp`, `openhands`, and `lmstudio`.
+  - Added zero-dependency formatters for Zed (`context_servers`), Sourcegraph Amp (`amp.mcpServers`), Mistral Vibe (`[[mcp_servers]]` TOML array-of-tables), Block Goose (`extensions:` YAML), Continue.dev (standalone `.continue/mcpServers/agent-hub.yaml`), JSONC-safe Kilo Code, and Qwen HTTP `"httpUrl"`, plus `QWEN.md` and `CODEBUDDY.md` support in `cli.mjs init-rules`.
+- **Curated ACP v1 & Chinese CLI Runner Presets + Scalable Universal UI (`src/runners/`, `src/public/`)**:
+  - Added `ACP_PRESETS` (`grok agent stdio`, `vibe-acp`, `gemini --acp`, `opencode acp`, `kiro-cli acp`, `goose acp`, `copilot --acp`, `auggie --acp`, `cline --acp`, `droid --acp`) and headless Chinese `CLI_PRESETS` (`qwen`, `kimi`, `codebuddy`, `qodercli`, `iflow`) with cached binary detection.
+  - Redesigned the Connect Apps modal into a searchable, category-filtered 28+ app browser; unlocked the **Hub MCP tools** toggle & capability badge for `openai-compat` runners; grouped the 25+ model preset picker with instant search and 1-click ACP/CLI preset chips.
+- **Docker / OCI, Official MCP Registry & Glama Readiness**:
+  - Added minimal zero-dependency `node:22-alpine` `Dockerfile` + `.dockerignore` supporting both containerized stdio MCP introspection and local HTTP room mode, plus `cli.mjs mcp` stdio entrypoint subcommand.
+  - Updated `server.json` (`2.1.0`, `oci` package `ghcr.io/ichikuruma22-star/agent-hub:2.1.0`, `<=100`-char description, `repository.id`), polished `gemini-extension.json` (`cwd: "${extensionPath}"`), and added the live Glama MCP Score badge backlink.
+- **Bilingual Documentation (`README.zh-CN.md`) & Interactive Pages Showcase (`docs/`)**:
+  - Authored complete native Simplified Chinese [`README.zh-CN.md`](./README.zh-CN.md) with language switchers, a dedicated **中国模型与国内/海外节点速查表**, regional & Coding Plan (`sk-sp-*`) key-isolation warnings, `npmmirror` tips, and 1-command Chinese tool setup snippets.
+  - Upgraded [`README.md`](./README.md) and the GitHub Pages interactive showcase (`docs/index.html`, `docs/site.css`, `docs/replay-demo.js`) to v2.1.0 highlighting 28+ apps, 25+ models, Docker/OCI, and Chinese CLI setup.
+
 ## [2.0.0] - 2026-12-01
 
 ### Added

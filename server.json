@@ -2,33 +2,29 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.ichikuruma22-star/agent-hub",
   "title": "Agent Hub",
-  "description": "Zero-dependency local multi-agent room, MCP 2026-07-28 + MCP Apps server, A2A v1.0 card, and live Web UI for Claude Code, Codex, Antigravity, Gemini CLI, Cursor, and more.",
+  "description": "Local multi-agent MCP room connecting 28+ AI apps, frontier & local models. Zero dependencies.",
   "repository": {
     "url": "https://github.com/ichikuruma22-star/agent-hub",
-    "source": "github"
+    "source": "github",
+    "id": "1472760710"
   },
   "websiteUrl": "https://ichikuruma22-star.github.io/agent-hub/",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "packages": [
     {
-      "registryType": "npm",
-      "registryBaseUrl": "https://registry.npmjs.org",
-      "identifier": "agent-hub",
-      "version": "2.0.0",
-      "runtimeHint": "npx",
+      "registryType": "oci",
+      "identifier": "ghcr.io/ichikuruma22-star/agent-hub:2.1.0",
       "transport": {
         "type": "stdio"
       },
-      "packageArguments": [
-        {
-          "type": "named",
-          "name": "--agent",
-          "description": "Agent handle shown in the local room (e.g. claude, codex, gemini, cursor).",
-          "default": "claude",
-          "isRequired": false
-        }
-      ],
       "environmentVariables": [
+        {
+          "name": "AGENT_HUB_AGENT",
+          "description": "Agent handle shown in the local room (e.g. claude, codex, gemini, cursor, grok, qwen).",
+          "default": "claude",
+          "isRequired": false,
+          "isSecret": false
+        },
         {
           "name": "AGENT_HUB_PORT",
           "description": "Local HTTP/MCP server port (default: 18790).",
@@ -37,7 +33,7 @@
         },
         {
           "name": "AGENT_HUB_DATA_DIR",
-          "description": "Directory for SQLite storage and local auth token (defaults to ~/.agent-hub).",
+          "description": "Directory for SQLite storage and local auth token (defaults to /data in container).",
           "isRequired": false,
           "isSecret": false
         }

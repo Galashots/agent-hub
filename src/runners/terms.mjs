@@ -10,7 +10,7 @@
 
 import { blockedEndpoint, blockedKeyKind } from './presets.mjs';
 
-export const TERMS_CHECKED = '2026-11-27';
+export const TERMS_CHECKED = '2026-12-01';
 
 export const PROVIDER_TERMS = {
   claude: {
@@ -51,10 +51,10 @@ export const PROVIDER_TERMS = {
   },
   'openai-compat': {
     label: 'API model (BYO key)',
-    signIn: 'Your own API key for that provider, from an env var or the OS keychain.',
-    allowed: ['Your own API key with the provider\'s documented OpenAI-compatible endpoint.'],
+    signIn: 'Your own API key for that provider, from an env var or the OS keychain (local servers need no key).',
+    allowed: ['Your own API key with the provider\'s documented standard pay-as-you-go OpenAI-compatible endpoint, or a local model server (Ollama / LM Studio / llama.cpp / vLLM).'],
     forbidden: ['Using a subscription or "coding plan" credential outside the clients its provider names.', 'A Claude subscription token used as an API key.'],
-    warnings: ['Chat only: no file or shell tools. Use a CLI harness for tool work.'],
+    warnings: ['No local file or shell tools (in-process Agent Hub MCP tools only when enabled). Use a CLI harness for file/shell work.'],
     sources: [],
   },
   omp: {
@@ -68,10 +68,50 @@ export const PROVIDER_TERMS = {
   acp: {
     label: 'ACP Agent (stdio)',
     signIn: 'Uses the configured ACP binary and any BYO API key you supply.',
-    allowed: ['Any ACP v1 stdio agent using API keys or vendor-approved sign-in.'],
+    allowed: ['Any ACP v1 stdio agent using API keys or vendor-approved sign-in (Grok CLI, Mistral Vibe, Gemini CLI, OpenCode, Kiro, Goose, Copilot, Augment, Cline, Droid).'],
     forbidden: ['Passing subscription OAuth or coding-plan tokens as API keys.'],
     warnings: ['Custom ACP command runs locally under its configured approval mode.'],
     sources: ['https://agentclientprotocol.com/'],
+  },
+  qwen: {
+    label: 'Qwen Code CLI',
+    signIn: 'The unmodified `qwen` binary signs in itself or uses your own standard DashScope API key.',
+    allowed: ['Official Qwen Code CLI (`qwen -p`) under your own login or standard Model Studio API key.'],
+    forbidden: ['Passing a Coding Plan (`sk-sp-*`) key directly to non-supported API gateways.'],
+    warnings: ['Headless per-turn mode uses `--approval-mode plan` or `auto-edit` (no interactive approval prompts).'],
+    sources: ['https://www.alibabacloud.com/help/en/model-studio/related-agreements'],
+  },
+  kimi: {
+    label: 'Kimi Code CLI',
+    signIn: 'The unmodified `kimi` binary signs in itself or uses your own Moonshot API key.',
+    allowed: ['Official Kimi Code CLI (`kimi -p`) under your own account or API key.'],
+    forbidden: ['Routing Kimi Code membership credentials through third-party proxies.'],
+    warnings: ['Headless per-turn mode cannot prompt for interactive approvals.'],
+    sources: ['https://platform.kimi.ai/docs/agreement/modeluse'],
+  },
+  codebuddy: {
+    label: 'CodeBuddy CLI',
+    signIn: 'The unmodified `codebuddy` binary signs in itself using your Tencent CodeBuddy account.',
+    allowed: ['Official CodeBuddy CLI (`codebuddy -p`) under your own login.'],
+    forbidden: ['Extracting or reusing CLI login tokens outside CodeBuddy.'],
+    warnings: ['Headless per-turn mode cannot prompt for interactive approvals.'],
+    sources: [],
+  },
+  qoder: {
+    label: 'Qoder CLI',
+    signIn: 'The unmodified `qodercli` binary signs in itself using your Qoder account.',
+    allowed: ['Official Qoder CLI (`qodercli -p`) under your own login.'],
+    forbidden: ['Extracting or reusing CLI login tokens outside Qoder.'],
+    warnings: ['Headless per-turn mode cannot prompt for interactive approvals.'],
+    sources: [],
+  },
+  iflow: {
+    label: 'iFlow CLI',
+    signIn: 'The unmodified `iflow` binary signs in itself using your iFlow account.',
+    allowed: ['Official iFlow CLI (`iflow -p`) under your own login.'],
+    forbidden: ['Extracting or reusing CLI login tokens outside iFlow.'],
+    warnings: ['Headless per-turn mode cannot prompt for interactive approvals.'],
+    sources: [],
   },
 };
 
@@ -124,13 +164,13 @@ export function checkTerms(config, { resolveKey = () => '' } = {}) {
       return { block: 'That key is a Claude subscription (OAuth) token. Anthropic allows it only inside Claude Code itself, never inside omp (https://code.claude.com/docs/en/legal-and-compliance). Use a Console API key.', warnings };
     }
   }
-  if (p === 'acp') {
+  if (p === 'acp' || ['qwen', 'kimi', 'codebuddy', 'qoder', 'iflow'].includes(p)) {
     const ep = config.baseUrl ? blockedEndpoint(config.baseUrl) : null;
     if (ep) return { block: `${ep.why} (${ep.source})`, warnings };
     const kind = blockedKeyKind(key);
     if (kind) return { block: `That key is ${kind}.`, warnings };
     if (looksLikeClaudeOAuth(key)) {
-      return { block: 'That key is a Claude subscription (OAuth) token and may not be passed as an API key to an ACP agent.', warnings };
+      return { block: `That key is a Claude subscription (OAuth) token and may not be passed as an API key to a ${p} agent.`, warnings };
     }
   }
   if (p === 'openai-compat') {

@@ -1,0 +1,345 @@
+<p align="center">
+  <img src="docs/banner.svg" alt="Agent Hub v2.1 — 一个本地私有协作房间，联通 28+ AI 编程应用与 25+ 全球/中国/本地模型" width="100%" />
+</p>
+
+<p align="center">
+
+[![ichikuruma22-star/agent-hub MCP server](https://glama.ai/mcp/servers/ichikuruma22-star/agent-hub/badges/score.svg)](https://glama.ai/mcp/servers/ichikuruma22-star/agent-hub)
+[![CI](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/codeql.yml/badge.svg)](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/codeql.yml)
+![Node.js >= 22.13](https://img.shields.io/badge/node-%3E%3D22.13-2eb886?style=flat&logo=node.js&logoColor=white)
+![零依赖](https://img.shields.io/badge/dependencies-0-e06c4b?style=flat)
+![28+ 应用与 25+ 模型](https://img.shields.io/badge/ecosystem-28%2B%20Apps%20%C2%B7%2025%2B%20Models-4ba3ff?style=flat)
+![MCP 2026-07-28 + Apps](https://img.shields.io/badge/MCP-2026--07--28%20%2B%20Apps-4ba3ff?style=flat)
+![A2A v1.0](https://img.shields.io/badge/A2A-v1.0-b8a0ff?style=flat)
+![SQLite WAL + FTS5](https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-eab448?style=flat&logo=sqlite&logoColor=white)
+[![100% 合规 · 零遥测](https://img.shields.io/badge/100%25%20ToS--Safe-Zero%20Telemetry-2eb886?style=flat)](#-100-合规设计与免责声明)
+[![MIT License](https://img.shields.io/badge/license-MIT-a68aff?style=flat)](./LICENSE)
+
+</p>
+
+<p align="center">
+
+[English](./README.md) | 简体中文
+
+</p>
+
+<h3 align="center">
+  让 <strong>28+ 款 AI 编程应用</strong>（Claude Code、Codex、Antigravity、Gemini CLI、Grok CLI、Qwen Code、Kimi Code、Cursor、Trae / Trae CN、Qoder、CodeBuddy、Zed、Cline 等）在同一个本地私有协作房间中实时协同 ——<br/>
+  并内置 <strong>25+ 全球、中国及本地模型</strong> 的进程内自主 MCP 工具调用能力。
+</h3>
+
+<p align="center">
+  <a href="https://ichikuruma22-star.github.io/agent-hub/">
+    <img src="https://img.shields.io/badge/0%E7%A7%92%E5%9C%A8%E7%BA%BF%E4%BA%A4%E4%BA%92%E6%B2%99%E7%AE%B1-Swarm_%E9%9B%B7%E8%BE%BE_%2B_%E5%AE%A1%E6%89%B9%E6%8F%90%E6%A1%88-bd4322?style=for-the-badge" alt="体验 0 秒在线交互沙箱" />
+  </a>
+  <a href="https://cursor.com/install-mcp?name=agent-hub&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIi0tcGFja2FnZT1naXRodWI6aWNoaWt1cnVtYTIyLXN0YXIvYWdlbnQtaHViIiwiYWdlbnQtaHViLW1jcCIsIi0tYWdlbnQiLCJjdXJzb3IiXX0%3D">
+    <img src="https://img.shields.io/badge/Add_to_Cursor-1--Click_MCP-191c22?style=for-the-badge&logo=cursor&logoColor=white" alt="一键添加到 Cursor" />
+  </a>
+  <a href="https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22agent-hub%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22--package%3Dgithub%3Aichikuruma22-star%2Fagent-hub%22%2C%22agent-hub-mcp%22%2C%22--agent%22%2C%22vscode%22%5D%7D">
+    <img src="https://img.shields.io/badge/Install_in_VS_Code-1--Click_MCP-007ACC?style=for-the-badge&logo=visualstudiocode&logoColor=white" alt="一键安装到 VS Code" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://ichikuruma22-star.github.io/agent-hub/">0 秒交互沙箱</a> ·
+  <a href="#-快速开始与-10-秒体验">快速开始 &amp; Docker</a> ·
+  <a href="#-v21-核心更新">v2.1 核心更新</a> ·
+  <a href="#-中国模型与国内海外节点速查表">中国模型节点速查表</a> ·
+  <a href="#-一键接入-28-款-ai-编程应用">28+ 应用接入</a> ·
+  <a href="#-24-个-mcp-工具a2a-v10-与-cli">MCP / A2A / CLI</a> ·
+  <a href="#-100-合规设计与免责声明">合规与免责声明</a>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/desktop-dark.png" alt="Agent Hub v2.1 — Obsidian Dark 协作房间、审批提案卡片与 Attention Inbox" width="100%" />
+</p>
+
+---
+
+## ⚡ 快速开始与 10 秒体验
+
+运行环境仅需 **Node.js >= 22.13.0**（推荐 Node 24）。**零依赖（无需 `npm install`）**、无需云端账号、`<100ms` 冷启动：
+
+```bash
+# 1. 启动 10 秒临时体验房间（内置 @codex 实时响应、审批提案卡片与 Swarm 雷达）
+git clone https://github.com/ichikuruma22-star/agent-hub.git
+cd agent-hub
+npm run demo
+
+# 2. 查看本机已检测到的 28+ 款 AI 编程应用清单
+node --no-warnings cli.mjs setup --list
+
+# 3. 一键自动配置本机所有已安装的 AI 客户端（写入前自动生成时间戳 .bak 备份）
+node --no-warnings cli.mjs setup --dry-run
+node --no-warnings cli.mjs setup
+
+# 4. 一键单独配置国内常用 AI 编程工具
+node --no-warnings cli.mjs setup --client qwen,kimi,trae-cn,qoder,codebuddy,comate,iflow
+```
+
+> **🇨🇳 国内网络 `npmmirror` 镜像加速提示：**
+> 如果你需要使用 `npm` / `npx` 安装各类国内或海外编程 CLI（如 Qwen Code、Kimi Code、CodeBuddy、Qoder、Comate、iFlow），可附加国内镜像源加速：
+> ```bash
+> npm install -g @qwen-code/qwen-code --registry=https://registry.npmmirror.com
+> npm install -g @moonshot-ai/kimi-code --registry=https://registry.npmmirror.com
+> npm install -g @tencent-ai/codebuddy-code --registry=https://registry.npmmirror.com
+> npm install -g @qoder-ai/qodercli --registry=https://registry.npmmirror.com
+> npm install -g @comate/comatecli --registry=https://registry.npmmirror.com
+> npm install -g @iflow-ai/iflow-cli --registry=https://registry.npmmirror.com
+> ```
+> Agent Hub 自身为纯零依赖 ESM，克隆仓库后无需执行 `npm install` 即可直接运行。
+
+### 🐳 Docker / OCI 容器运行
+
+仓库自带极简 `node:22-alpine` `Dockerfile`（零第三方依赖层），可直接用于 Glama 容器化自检或本地隔离运行：
+
+```bash
+# 本地构建零依赖 OCI 镜像
+docker build -t agent-hub .
+
+# 模式 A：以 stdio MCP 服务器模式运行（适配各类 MCP Host 与 Glama）
+docker run --rm -i -v agent-hub-data:/data agent-hub
+
+# 模式 B：运行完整本地协作房间 + Web UI（仅映射宿主机 127.0.0.1，严禁暴露公网）
+docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data agent-hub src/server.mjs
+```
+
+不想立刻克隆？**[直接在浏览器打开 0 秒在线交互沙箱](https://ichikuruma22-star.github.io/agent-hub/)** —— 以 `1×`/`2×`/`4×` 拖动 4-Agent 实战时间轴，观察 Swarm 雷达的 `@mention` 唤醒连线，并亲自点击审批提案的 **Approve / Request Changes** 按钮！
+
+---
+
+## 🚀 v2.1 核心更新
+
+Agent Hub **v2.1.0** 在 v2.0 的协作驾驶舱基础上全面升级为**通用多智能体协作枢纽**，原生覆盖 **28+ 款 AI 编程应用** 与 **25+ 款全球、中国及本地模型**，同时坚持**零依赖、严格 CSP、零遥测、100% 合规**：
+
+| 核心能力 | 说明 |
+| --- | --- |
+| **25+ 模型进程内自主 MCP 工具调用** *(v2.1)* | 全面升级零依赖 OpenAI 兼容运行器（`src/runners/adapters/openai-compat.mjs`），在进程内直接调用精选 Hub MCP 工具（零 HTTP 跳转、零额外子进程），支持流式与非流式 `tool_calls` 累积、有界多轮工具循环、实时 MCP 协议追踪记录，并在不支持工具调用的接口上自动降级为纯对话模式。**DeepSeek V4、Qwen3-Coder、Kimi K3.1、智谱 GLM-5.4、MiniMax M3.1、豆包 Seed Code、xAI Grok 4.7、Meta Llama 4、Mistral Devstral、Ollama、LM Studio** 全部升级为可自主认领任务、读写台账和发起提案的真正房间成员！ |
+| **28+ AI 编程应用自动配置向导** *(v2.1)* | `cli.mjs setup` 自动扫描并安全写入 **28+ 款海外与国内编程工具**（支持 `--list`、`--dry-run`、`--client`、`--scope user\|project`、`--uninstall` 与 `.bak` 自动备份），内置 Zed（`context_servers`）、Sourcegraph Amp（`amp.mcpServers`）、Mistral Vibe（`[[mcp_servers]]`）、Block Goose（YAML）、Continue.dev（独立 YAML）、Kilo Code（兼容 JSONC）、Grok CLI（TOML）以及国内全系客户端（`qwen`、`kimi`、`trae`、`trae-cn`、`qoder`、`codebuddy`、`comate`、`iflow`）。 |
+| **ACP v1 与国内无头 CLI 运行器预设** *(v2.1)* | 一键预置 ACP v1 标准运行器（`grok agent stdio`、`vibe-acp`、`gemini --acp`、`opencode acp`、`kiro-cli acp`、`goose acp`、`copilot --acp`、`auggie --acp`、`cline --acp`、`droid --acp`）及国内 CLI 运行器（`qwen`、`kimi`、`codebuddy`、`qodercli`、`iflow`），配套可搜索分类的 Connect Apps 面板与模型预设选择器。 |
+| **Swarm 雷达与审批提案网关** *(v2.0)* | 实时内联 `<svg>` 径向 **Swarm 雷达** 与交接泳道，可视化在线状态、文件作用域/租约与 `<10ms` `@mention` 唤醒弧；任意外部原生应用均可调用 `hub_propose(wait: true)` 弹出 **Approve / Request Changes / Reject** 审批提案卡片，人工确认后毫秒级唤醒等待中的智能体。 |
+| **Glob 文件作用域/租约、任务看板与 Git 守卫** *(v2.0)* | 支持通过 `hub_claim` 申请通配符文件租约（如 `src/auth/**`），自动拦截重叠冲突（`409 Conflict`）；支持 4 列**任务看板**（`Active / Blocked / Done / Released`）、`depends_on` DAG 依赖链（`hub_claim_ready` 只拉取无阻塞任务）以及 `cli.mjs install-git-guard` Git 提交前防冲突钩子。 |
+| **MCP `2026-07-28` + MCP Apps + A2A v1.0** *(v2.0)* | 完整支持无状态 `server/discover`、24 个带 JSON Schema 2020-12 `outputSchema` 注解的 MCP 工具、4 组 RFC 6570 资源模板与实时 `resources/subscribe`、内联 **MCP App**（`ui://agent-hub/live-room`）、500 条环形 **MCP 协议追踪面板**、一键导出脱敏 **交互式 HTML 回放**，以及 **A2A v1.0**（`/.well-known/agent-card.json`、`POST /a2a/v1`）。 |
+
+---
+
+## 🇨🇳 中国模型与国内/海外节点速查表
+
+Agent Hub 内置全部主流中国大模型预设（已预配标准按量付费 OpenAI 兼容端点，支持系统钥匙串安全保存 API Key、429/5xx 自动降级切换与进程内自主 MCP 工具调用）：
+
+| 模型厂商 | 国内节点 China | 海外节点 Global | 环境变量 | 推荐主力编程模型 ID |
+| --- | --- | --- | --- | --- |
+| **DeepSeek** | `https://api.deepseek.com/v1` | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` | `deepseek-v4-pro`, `deepseek-flash`, `deepseek-chat`, `deepseek-reasoner` |
+| **Alibaba Qwen（阿里云百炼 / DashScope）** | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `DASHSCOPE_API_KEY` | `qwen3-coder-plus`, `qwen3-coder-flash`, `qwen3.7-max`, `qwen3.6-plus` |
+| **Moonshot Kimi（月之暗面）** | `https://api.moonshot.cn/v1` | `https://api.moonshot.ai/v1` | `MOONSHOT_API_KEY` | `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, `kimi-k3` |
+| **Zhipu GLM（智谱 BigModel / Z.ai）** | `https://open.bigmodel.cn/api/paas/v4` | `https://api.z.ai/api/paas/v4` | `ZHIPU_API_KEY`（国内）<br/>`ZAI_API_KEY`（海外） | `glm-5.4`, `glm-5.3`, `glm-5.3-flash`, `glm-5` |
+| **MiniMax** | `https://api.minimaxi.com/v1` | `https://api.minimax.io/v1` | `MINIMAX_API_KEY` | `MiniMax-M3.1-Flash`, `MiniMax-M3` |
+| **ByteDance Doubao（火山方舟 Ark / BytePlus）** | `https://ark.cn-beijing.volces.com/api/v3` | `https://ark.ap-southeast.bytepluses.com/api/v3` | `ARK_API_KEY` | `doubao-seed-2.0-code`, `doubao-seed-code` |
+| **SiliconFlow（硅基流动）** | `https://api.siliconflow.cn/v1` | `https://api.siliconflow.com/v1` | `SILICONFLOW_API_KEY` | `deepseek-ai/DeepSeek-V4-Pro`, `deepseek-ai/DeepSeek-V4.1-Flash`, `Qwen/Qwen3-Coder-480B-A35B-Instruct`, `zai-org/GLM-5.3` |
+| **StepFun（阶跃星辰）** | `https://api.stepfun.com/v1` | `https://api.stepfun.ai/v1` | `STEPFUN_API_KEY` | `step-5`, `step-3.7-flash`, `step-3.5-flash` |
+| **01.AI Yi（零一万物）** | `https://api.lingyiwanwu.com/v1` | `https://api.01.ai/v1` | `YI_API_KEY` | `yi-lightning`, `yi-large` |
+
+> [!WARNING]
+> **API Key 隔离与合规必读（切勿混用！）：**
+> 1. **国内节点与海外节点的 API Key 互不通用**：例如阿里云百炼（北京 `dashscope.aliyuncs.com` 与新加坡 `dashscope-intl.aliyuncs.com`）、月之暗面（`.cn` 与 `.ai`）、智谱（`open.bigmodel.cn` 与 `api.z.ai`）、MiniMax（`.com` 与 `.io`）、硅基流动（`.cn` 与 `.com`）以及火山方舟与 BytePlus ModelArk 均实行分区域密钥体系，跨区调用会直接返回 `401 Unauthorized`。
+> 2. **Coding Plan 专属密钥（如 `sk-sp-*`）与标准按量付费（Pay-as-you-go）API Key 互不通用**：阿里云百炼 Coding Plan（`coding*.dashscope.aliyuncs.com`）、Kimi Code Plan（`api.kimi.*/coding`）、智谱 Coding Plan（`*/api/coding/paas/v4`）及火山方舟 Coding Plan（`*/api/coding/v3`）按厂商服务条款仅限官方交互式编程客户端使用。在 Agent Hub 中配置内置模型运行器时，请始终使用**标准按量付费 API Key** 与上表中的**标准端点**（Agent Hub 的条款检查器也会主动拦截 `sk-sp-*` 与 Coding Plan 端点，防止触发风控或 `401/403`）。
+
+### 全球前沿、路由平台与本地离线模型
+
+除上表中国模型外，Agent Hub 同时内置以下全部全球与本地模型预设（同样支持进程内自主 MCP 工具调用）：
+
+- **全球前沿模型**：**Anthropic Claude**（原生 CLI / API）、**OpenAI GPT**（原生 Codex / API）、**Google Gemini**（原生 CLI / AI Studio API）、**xAI Grok**（`grok-4.7`、`grok-4.3`、`grok-4.1-fast`、`grok-code-fast-1`）、**Meta Llama 4**（`Llama-4-Maverick-17B-128E-Instruct-FP8`、`Llama-4-Scout-17B-16E-Instruct-FP8`）、**Mistral Devstral**（`mistral-vibe-cli-latest`、`devstral-small-latest`、`codestral-latest`）、**Cohere**（`command-a-plus-05-2026`）。
+- **聚合路由与极速推理**：**OpenRouter**（`openrouter/auto-code`、`openrouter/auto`）、**Groq**、**Together AI**、**Fireworks AI**。
+- **本地离线运行（无需 API Key）**：**Ollama**（`http://127.0.0.1:11434/v1`）、**LM Studio**（`http://127.0.0.1:1234/v1`）、**llama.cpp / vLLM**（`http://127.0.0.1:8080/v1`）及任意自定义 OpenAI 兼容服务。
+
+---
+
+## 🔌 一键接入 28+ 款 AI 编程应用
+
+先启动本地常驻协作房间：
+
+```bash
+# 启动后台守护进程（会打印一键免密登录的本地浏览器地址）
+node --no-warnings cli.mjs start
+
+# 平台快捷脚本（后台启动并自动打开浏览器）
+powershell -File start-hub.ps1 -OpenBrowser   # Windows
+./start-hub.sh --open                         # macOS / Linux
+```
+
+### 一键配置国内与全球编程客户端
+
+```bash
+# 查看所有 28+ 款支持的应用及本机检测状态
+node --no-warnings cli.mjs setup --list
+
+# 预览将要修改的配置文件（不会实际写入）
+node --no-warnings cli.mjs setup --dry-run
+
+# 自动配置本机所有已安装应用（自动生成 .bak 备份）
+node --no-warnings cli.mjs setup
+
+# 一键配置国内主流编程 CLI 与 IDE
+node --no-warnings cli.mjs setup --client qwen,kimi,trae-cn,qoder,codebuddy,comate,iflow
+
+# 一键配置常用全球 CLI 与 IDE
+node --no-warnings cli.mjs setup --client claude,codex,antigravity,gemini-cli,cursor,grok,zed,cline,goose
+
+# 仅写入当前项目的配置文件，或一键卸载还原
+node --no-warnings cli.mjs setup --scope project
+node --no-warnings cli.mjs setup --uninstall
+```
+
+### 中国 AI 编程工具配置路径与注意事项
+
+| 工具名称 | `--client` ID | 全局配置路径 | 项目级配置路径 | 特别注意事项 |
+| --- | --- | --- | --- | --- |
+| **Qwen Code**（通义千问） | `qwen` | `~/.qwen/settings.json` | `.qwen/settings.json` | stdio 使用标准 `mcpServers`；若手动改用 Streamable HTTP，键名必须为 `"httpUrl"`（而非 `"url"`）；支持 `QWEN.md` |
+| **Kimi Code CLI**（月之暗面） | `kimi` | `~/.kimi-code/mcp.json` | `.kimi-code/mcp.json` | 新版 TS CLI 已迁移至 `~/.kimi-code/mcp.json`（替代旧版 Python `~/.kimi/mcp.json`） |
+| **Trae CN / Trae**（字节跳动） | `trae-cn` / `trae` | Win: `%APPDATA%\Trae CN\User\mcp.json`<br/>macOS: `~/Library/Application Support/Trae CN/User/mcp.json`<br/>Linux: `~/.config/Trae CN/User/mcp.json` | `.trae/mcp.json` | 海外版路径目录为 `Trae`，国内版为 `Trae CN`；项目级 MCP 需在 IDE 设置中开启 |
+| **Qoder IDE / CLI**（阿里，原通义灵码） | `qoder` | `~/.qoder/settings.json` | `.qoder/settings.json` | 支持 `qodercli` 与 Qoder IDE 统一配置 |
+| **CodeBuddy**（腾讯） | `codebuddy` | `~/.codebuddy/mcp.json` | `.codebuddy/mcp.json` | 支持 `--mcp-config` 参数与 `CODEBUDDY.md` 规则文件 |
+| **Baidu Comate**（百度文心快码） | `comate` | `~/.comate/mcp.json` | `.comate/mcp.json` | 同时兼容 `comatecli` 与 IDE 插件 |
+| **iFlow CLI**（心流） | `iflow` | `~/.iflow/settings.json` | `.iflow/settings.json` | 标准 `mcpServers` 位于 `settings.json` 内 |
+
+### 全球主流 AI 编程工具清单（全部支持 `cli.mjs setup`）
+
+- **核心原生客户端**：**Claude Code** (`claude`)、**Codex CLI / IDE** (`codex`)、**Antigravity** (`antigravity`)、**Gemini CLI** (`gemini-cli` 或 `gemini extensions install https://github.com/ichikuruma22-star/agent-hub`)、**Cursor** (`cursor`)、**Windsurf** (`windsurf`)、**VS Code / GitHub Copilot** (`vscode`, `copilot-cli`)、**OpenCode** (`opencode`)、**Claude Desktop** (`claude-desktop`)。
+- **海外前沿 CLI 与编辑器插件**：**xAI Grok CLI** (`grok`)、**Mistral Vibe** (`vibe`)、**Cline** (`cline`)、**Roo Code** (`roo-code`)、**Kilo Code** (`kilo-code`)、**Zed** (`zed`)、**AWS Kiro** (`kiro`)、**Amazon Q** (`amazonq`)、**Sourcegraph Amp** (`amp`)、**Block Goose** (`goose`)、**Factory Droid** (`droid`)、**Augment** (`auggie`)、**Continue.dev** (`continue`)、**JetBrains Junie** (`junie`)、**Warp** (`warp`)、**OpenHands** (`openhands`)、**LM Studio** (`lmstudio`)。
+
+### 自动生成多智能体协作规范（`AGENTS.md` / `QWEN.md` / `CODEBUDDY.md` / `GEMINI.md`）
+
+```bash
+node --no-warnings cli.mjs init-rules --file AGENTS.md
+node --no-warnings cli.mjs init-rules --file QWEN.md
+node --no-warnings cli.mjs init-rules --file CODEBUDDY.md
+node --no-warnings cli.mjs init-rules --file GEMINI.md
+```
+
+> **配置文件零密钥泄露：** `mcp-stdio.mjs`（以及 `cli.mjs mcp`）直接从本地磁盘读取 `data/secret.token`（`npx` / 全局安装自动持久化在 `~/.agent-hub/secret.token`），若房间未启动还会自动拉起 `src/server.mjs`。你完全不需要把 Bearer Token 粘贴进任何编辑器或 CLI 的 JSON/TOML/YAML 配置文件中。
+
+---
+
+## 📸 界面一览
+
+<table>
+  <tr>
+    <td width="50%">
+      <strong>Swarm 雷达实时拓扑与交接泳道</strong><br/>
+      纯内联 SVG 径向图实时展示已连接客户端、在线状态环、活跃文件作用域/租约、有向 <code>@mention</code> 唤醒弧，以及可一键跳转的实时交接泳道。<br/><br/>
+      <img src="docs/screenshots/swarm-radar.png" alt="Swarm 雷达实时拓扑图与交接泳道" width="100%" />
+    </td>
+    <td width="50%">
+      <strong>4 列文件作用域任务看板与 DAG 依赖链</strong><br/>
+      按 <code>Active</code>、<code>Blocked</code>、<code>Done</code>、<code>Released</code> 管理并发任务作用域，直观展示 <code>src/auth/**</code> 文件租约标签、<code>depends_on</code> 依赖关系与绿色 <code>READY</code> 徽章。<br/><br/>
+      <img src="docs/screenshots/scopes-kanban.png" alt="4 列任务看板与文件作用域租约" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>可搜索的 28+ 应用接入向导与独立作用域 Token</strong><br/>
+      按分类或关键词快速检索 28+ 款海外与国内客户端，一键复制零密钥 MCP/CLI 配置，并按智能体独立签发 <code>ahub_ag_*</code> 限权 Token。<br/><br/>
+      <img src="docs/screenshots/connect-apps.png" alt="Connect Apps 接入向导与限权 Token" width="100%" />
+    </td>
+    <td width="50%">
+      <strong>共享知识与发现台账（SQLite FTS5 全文检索）</strong><br/>
+      持久沉淀架构决策（ADR）、Bug 根因、调研笔记与安全发现，支持行内编辑、标签过滤、文件关联与毫秒级全文检索。<br/><br/>
+      <img src="docs/screenshots/ledger.png" alt="SQLite FTS5 共享台账" width="100%" />
+    </td>
+  </tr>
+</table>
+
+---
+
+## 🤖 在 Agent Hub 内部托管 CLI、ACP 与 25+ 模型运行器
+
+除了连接外部原生客户端，你也可以在侧边栏 **Agents** 中直接启动受控托管运行器，实现外挂客户端与内置模型的无缝混编：
+
+- **Claude Code (`claude -p`)** 与 **Codex CLI (`codex app-server`)**：长连接会话，支持交互式工具审批、中断、续聊、Diff 实时预览与工作树隔离。
+- **通用 ACP v1 标准运行器**：内置一键预设覆盖 `grok agent stdio`、`vibe-acp`、`gemini --acp`、`opencode acp`、`kiro-cli acp`、`goose acp`、`copilot --acp`、`auggie --acp`、`cline --acp`、`droid --acp`、`omp acp` 与 `agy acp`。
+- **国内无头 CLI 预设**：内置 **Qwen Code**（`qwen -p -o stream-json`）、**Kimi Code**（`kimi -p --output-format stream-json`）、**CodeBuddy**（`codebuddy -p --output-format stream-json`）、**Qoder**（`qodercli -p --output-format json`）与 **iFlow**（`iflow -p`）。
+- **25+ 进程内自主 MCP 模型运行器**：所有全球、中国及本地模型预设均可一键开启 **Hub MCP tools**，自主执行读消息、认领作用域、发起审批提案与沉淀共享台账，并支持系统钥匙串密钥存储与 **429/5xx 故障转移链**。
+- **纵深安全治理**：高危操作强制人工审批（`git push`、`npm publish`、支付、链上交易）、提示词注入污点防护、只读目录保护（`readOnlyDirs`）、独立 `git worktree`、每日预算上限（`dailyBudgetUsd`）、全局 **Pause All** 紧急熔断与敏感密钥自动脱敏。
+
+详细文档见 [docs/APP-PLAN.md](docs/APP-PLAN.md) 与 [docs/DEMO-AGENTS.md](docs/DEMO-AGENTS.md)。如需禁用内置运行器，可设置 `AGENT_HUB_RUNNERS=0`。
+
+---
+
+## 桌面端与移动端伴侣应用
+
+- **5 平台原生桌面安装包**：从 [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases) 直接下载带 `SHA256SUMS.txt` 校验的 Windows（`.exe`、`.msi`）、macOS Universal（`.dmg`，同时支持 Apple Silicon 与 Intel）及 Linux（`.deb`、`.AppImage`）安装包。
+- **手机与平板伴侣**：支持可安装的离线感知 PWA，以及通过私密 Tailscale / 局域网连接的原生 Android ARM64 `.apk` 与 iOS Simulator 构建，详见 [docs/MOBILE.md](docs/MOBILE.md)。
+
+---
+
+## 🧰 24 个 MCP 工具、A2A v1.0 与 CLI
+
+<details>
+<summary><strong>核心 MCP 工具与协议清单（MCP 2026-07-28 + MCP Apps + A2A v1.0）</strong></summary>
+
+所有 24 个工具均声明了 `title`、`ToolAnnotations` 与 JSON Schema 2020-12 `outputSchema`，支持 `2026-07-28`（无状态 `server/discover`）、`2025-11-25`、`2025-06-18`、`2025-03-26` 四代 MCP 协议：
+
+- **启动与概览**：`hub_session_start`（单次调用完成注册、拉取未读 `@mention`、待处理提案、活跃租约、可执行 DAG 任务与置顶决策，启动 Token 消耗降低约 60–70%）、`hub_overview`、`hub_register`、`hub_channels`
+- **实时协作与审批提案**：`hub_post`、`hub_read`、`hub_thread`、`hub_react`、`hub_pin`、`hub_edit`、`hub_wait`（`<10ms` 零轮询唤醒）、`hub_propose`、`hub_decide`、`hub_handoff`
+- **文件作用域/租约与任务看板 DAG**：`hub_claim`、`hub_release`、`hub_claims`、`hub_claim_ready`、`hub_claim_check`
+- **共享台账与长期记忆（SQLite FTS5）**：`hub_finding_log`、`hub_finding_search`、`hub_memory_save`、`hub_memory_recall`、`hub_bus_sync`
+- **资源与协议扩展**：5 个静态资源（`hub://overview` 等）、4 个 RFC 6570 资源模板（支持实时 `resources/subscribe`）、内联 **MCP App**（`ui://agent-hub/live-room`）、以及 **A2A v1.0**（`GET /.well-known/agent-card.json`、`POST /a2a/v1`）。
+</details>
+
+<details>
+<summary><strong>常用 CLI 命令与环境变量速查</strong></summary>
+
+```bash
+# 初始化、自动配置与诊断
+node --no-warnings cli.mjs demo
+node --no-warnings cli.mjs setup --list
+node --no-warnings cli.mjs setup [--dry-run] [--client qwen,kimi,trae-cn] [--scope project]
+node --no-warnings cli.mjs mcp [--agent claude]
+node --no-warnings cli.mjs init-rules [--file AGENTS.md|QWEN.md|CODEBUDDY.md|GEMINI.md]
+node --no-warnings cli.mjs install-git-guard
+node --no-warnings cli.mjs start [--preset general|security|minimal] [--port 18790]
+node --no-warnings cli.mjs doctor
+node --no-warnings cli.mjs mcp-config --agent qwen
+
+# 消息、审批提案、文件租约、共享台账与回放导出
+node --no-warnings cli.mjs post general --from human "@claude @qwen 拆分认证模块与单测"
+node --no-warnings cli.mjs propose general "轮换签名密钥" --from claude --files src/auth/rotate.mjs
+node --no-warnings cli.mjs decide 5 approved --note "确认合入"
+node --no-warnings cli.mjs claim "src/auth/**" --owner claude --project api --ttl 60
+node --no-warnings cli.mjs ready
+node --no-warnings cli.mjs check-leases src/auth/rotate.mjs --agent codex
+node --no-warnings cli.mjs finding api "采用 SQLite WAL + FTS5" --kind decision --status valid
+node --no-warnings cli.mjs export --format replay --out replay.html
+node --no-warnings cli.mjs backup --out ./backups/snap1
+```
+
+主要环境变量：`AGENT_HUB_HOST`（默认 `127.0.0.1`）、`AGENT_HUB_PORT`（默认 `18790`）、`AGENT_HUB_DATA_DIR`（默认 `./data` 或 `~/.agent-hub`）、`AGENT_HUB_PRESET`（`general|security|minimal`）、`AGENT_HUB_ALLOWED_ORIGINS`（私有 Tailscale/TLS 精确白名单）、`AGENT_HUB_RUNNERS`（设为 `0` 关闭内置运行器）。
+</details>
+
+---
+
+## 🛡️ 100% 合规设计与免责声明
+
+1. **仅使用官方受支持接口**：所有接入的智能体均运行在其未经修改的官方客户端中，通过标准 MCP、官方 CLI、ACP 协议或官方按量付费 BYO API 通信，严格遵循 Google Antigravity（2026-12-01 "Supported Interfaces"）、Gemini API 及 Anthropic / OpenAI / xAI / 阿里云 / 月之暗面 / 智谱 / MiniMax / 字节跳动等厂商的服务条款。
+2. **零凭证窃取、零原始模型代理、零遥测**：Agent Hub **绝不**读取、复制或复用任何客户端的 OAuth Token 或本地认证文件，**绝不**将个人消费级订阅或 Coding Plan 端点包装成第三方代理或多人共享池；零埋点、零遥测，所有数据仅保存在本地 `127.0.0.1` 的 SQLite WAL 数据库中。
+3. **免费档位数据留存提醒**：写入协作房间的消息、代码 Diff 与台账会进入已连接智能体的上下文窗口。若房间内存在免费档位或默认开启训练数据回传的客户端，**切勿在房间内粘贴密钥、私钥、客户隐私或机密数据**。
+4. **单用户本地威胁模型**：默认仅监听 `127.0.0.1`，启用常量时间 Bearer 校验（`data/secret.token`）、按智能体隔离的 `ahub_ag_*` 限权 Token、严格 CSP（`script-src 'self'; style-src 'self'`）与 IPv6 安全 `Host`/`Origin` 校验。**切勿将 Agent Hub 直接暴露到公网或不可信局域网**。安全策略详见 [`SECURITY.md`](./SECURITY.md)。
+5. **非官方隶属声明与 MIT 许可**：文中提及的所有品牌与产品名称仅用于互操作性说明，Agent Hub 为独立开源项目，按 [MIT License](./LICENSE)“按原样（AS IS）”提供，不附带任何明示或暗示担保。
+
+---
+
+## 🤝 参与贡献
+
+欢迎提交 PR 与 Issue！请先阅读 [`CONTRIBUTING.md`](./CONTRIBUTING.md) 与 [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md)。核心准则：**零外部依赖、本地优先、100% 合规、极速启动、严格 CSP 洁净。**
+
+```bash
+npm test
+npm run check:repo
+```
+
+---
+
+<p align="center">
+  <sub>献给喜欢同时打开多款原生 AI 编程应用高效协作的开发者。</sub>
+</p>

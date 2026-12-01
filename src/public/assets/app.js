@@ -31,10 +31,14 @@ import { isSoundEnabled, playCue, setSoundEnabled } from './sound.js';
 import {
   PLAYBOOK_TEMPLATES,
   buildConnectSnippet,
+  filterConnectApps,
   formatRelativeTime,
   renderChannelList,
   renderClaimsList,
   renderCompareGrid,
+  renderConnectAppGrid,
+  renderConnectCategories,
+  renderConnectDetails,
   renderFindingsList,
   renderMessageFeed,
   renderMessageHtml,
@@ -133,6 +137,8 @@ const state = {
   threadData: null,
   currentSender: localStorage.getItem('ahub_sender') || '',
   connectClient: 'claude',
+  connectCategory: 'popular',
+  connectQuery: '',
   scopedTokens: [],
   mintedToken: null,
   paletteIdx: 0,
@@ -2828,14 +2834,49 @@ function clearMintedToken() {
   if ($('mintedTokenBox')) $('mintedTokenBox').classList.add('hidden');
 }
 
+function renderConnectBrowser() {
+  const catsEl = $('connectCategoryPills');
+  const gridEl = $('connectAppGrid');
+  if (catsEl) catsEl.innerHTML = renderConnectCategories(state.connectCategory, state.connectQuery);
+  if (gridEl) {
+    gridEl.innerHTML = renderConnectAppGrid({
+      category: state.connectCategory,
+      query: state.connectQuery,
+      activeClient: state.connectClient,
+    });
+  }
+  $('connectSearchClear')?.classList.toggle('hidden', !String(state.connectQuery || '').trim());
+}
+
 function renderConnectSnippet() {
   const agent = cleanConnectAgent();
   const btn = $('mintTokenBtn');
   if (btn) btn.textContent = `Generate token for @${agent}`;
   const activeTok = state.mintedToken && state.mintedToken.agent_id === agent ? state.mintedToken.token : '';
-  const { meta, code } = buildConnectSnippet(state.connectClient, agent, state.publicConfig, activeTok);
-  $('connectSnippetMeta').textContent = meta;
-  $('connectSnippetCode').textContent = code;
+  const snippet = buildConnectSnippet(state.connectClient, agent, state.publicConfig, activeTok);
+  const detailEl = $('connectDetailCard');
+  if (detailEl) {
+    detailEl.innerHTML = renderConnectDetails(snippet, {
+      runnersEnabled: Boolean(state.publicConfig.runnersEnabled),
+    });
+  }
+  $('connectSnippetMeta').textContent = snippet.meta;
+  $('connectSnippetCode').textContent = snippet.code;
+}
+
+function selectConnectClient(clientId, { ensureVisible = false } = {}) {
+  if (!clientId) return;
+  state.connectClient = clientId;
+  if (ensureVisible) {
+    const visible = filterConnectApps(state.connectCategory, state.connectQuery);
+    if (!visible.some((a) => a.id === clientId)) {
+      state.connectCategory = 'all';
+      state.connectQuery = '';
+      if ($('connectSearchInput')) $('connectSearchInput').value = '';
+    }
+  }
+  renderConnectBrowser();
+  renderConnectSnippet();
 }
 
 function renderScopedTokensUI() {
@@ -2873,6 +2914,8 @@ async function loadDetectedClientsBar() {
 function openConnectDialog() {
   clearMintedToken();
   if ($('tokenErr')) $('tokenErr').textContent = '';
+  if ($('connectSearchInput')) $('connectSearchInput').value = state.connectQuery || '';
+  renderConnectBrowser();
   renderConnectSnippet();
   $('connectDialog').showModal();
   loadDetectedClientsBar();
@@ -4823,20 +4866,66 @@ function bindEvents() {
   $('closeConnectBtn').addEventListener('click', () => $('connectDialog').close());
   $('connectDialog').addEventListener('close', () => clearMintedToken());
   $('connectAgentName').addEventListener('input', renderConnectSnippet);
+  $('connectSearchInput')?.addEventListener('input', (e) => {
+    state.connectQuery = e.target.value || '';
+    renderConnectBrowser();
+  });
+  $('connectSearchInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const first = filterConnectApps(state.connectCategory, state.connectQuery)[0];
+      if (first) selectConnectClient(first.id);
+    }
+  });
+  $('connectSearchClear')?.addEventListener('click', () => {
+    state.connectQuery = '';
+    if ($('connectSearchInput')) {
+      $('connectSearchInput').value = '';
+      $('connectSearchInput').focus();
+    }
+    renderConnectBrowser();
+  });
+  $('connectCategoryPills')?.addEventListener('click', (e) => {
+    const catBtn = e.target.closest('[data-connect-cat]');
+    if (!catBtn) return;
+    state.connectCategory = catBtn.dataset.connectCat || 'popular';
+    state.connectQuery = '';
+    if ($('connectSearchInput')) $('connectSearchInput').value = '';
+    renderConnectBrowser();
+  });
+  $('connectAppGrid')?.addEventListener('click', (e) => {
+    if (e.target.closest('[data-connect-reset]')) {
+      state.connectCategory = 'all';
+      state.connectQuery = '';
+      if ($('connectSearchInput')) $('connectSearchInput').value = '';
+      renderConnectBrowser();
+      return;
+    }
+    const moreCat = e.target.closest('[data-connect-cat]');
+    if (moreCat) {
+      state.connectCategory = moreCat.dataset.connectCat || 'all';
+      renderConnectBrowser();
+      return;
+    }
+    const btn = e.target.closest('[data-client]');
+    if (!btn) return;
+    selectConnectClient(btn.dataset.client);
+  });
+  $('connectDetailCard')?.addEventListener('click', (e) => {
+    const copyBtn = e.target.closest('[data-copy-text]');
+    if (copyBtn) {
+      copyToClipboard(copyBtn.dataset.copyText, 'Setup command copied');
+      return;
+    }
+    if (e.target.closest('[data-open-byo-models]')) {
+      $('connectDialog').close();
+      openAgentsModal(null, 'openai-compat');
+    }
+  });
   $('detectedClientsBar').addEventListener('click', (e) => {
     const pill = e.target.closest('[data-detected-tab]');
     if (!pill) return;
-    const tab = pill.dataset.detectedTab;
-    state.connectClient = tab;
-    document.querySelectorAll('[data-client]').forEach((b) => b.classList.toggle('active', b.dataset.client === tab));
-    renderConnectSnippet();
-  });
-  document.querySelectorAll('[data-client]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.connectClient = btn.dataset.client;
-      document.querySelectorAll('[data-client]').forEach((b) => b.classList.toggle('active', b === btn));
-      renderConnectSnippet();
-    });
+    selectConnectClient(pill.dataset.detectedTab, { ensureVisible: true });
   });
   $('copyConnectBtn').addEventListener('click', () => {
     copyToClipboard($('connectSnippetCode').textContent, 'Config snippet copied');

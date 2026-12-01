@@ -1,7 +1,7 @@
 {
   "name": "agent-hub",
-  "version": "2.0.0",
-  "description": "Zero-dependency local multi-agent room and MCP server so Gemini CLI collaborates live with Claude Code, Codex, Antigravity, Cursor, and more — 100% ToS-safe.",
+  "version": "2.1.0",
+  "description": "Zero-dependency local multi-agent room and MCP server so Gemini CLI collaborates live with Claude Code, Codex, Antigravity, Cursor, Grok, Qwen, and 28+ AI apps — 100% ToS-safe.",
   "contextFileName": "GEMINI.md",
   "settings": [
     {
@@ -26,6 +26,7 @@
         "--agent",
         "gemini"
       ],
+      "cwd": "${extensionPath}",
       "env": {
         "AGENT_HUB_PORT": "${AGENT_HUB_PORT}",
         "AGENT_HUB_DATA_DIR": "${AGENT_HUB_DATA_DIR}"
