@@ -1,13 +1,62 @@
 use std::{
     env,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{
-    menu::{Menu, MenuItem, Submenu},
+    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager,
 };
+
+pub const TRAY_ID: &str = "agent-hub";
+
+pub fn local_room_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/")
+}
+
+pub fn update_tooltip(app: &AppHandle, tooltip: &str) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
+fn open_in_browser(port: u16) -> std::io::Result<()> {
+    let url = local_room_url(port);
+    let mut command = {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let shell = env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+                .join("System32/cmd.exe");
+            let mut cmd = Command::new(shell);
+            cmd.args(["/C", "start", "", &url])
+                .creation_flags(0x08000000);
+            cmd
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut cmd = Command::new("open");
+            cmd.arg(&url);
+            cmd
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let mut cmd = Command::new("xdg-open");
+            cmd.arg(&url);
+            cmd
+        }
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    Ok(())
+}
 
 fn show_room(app: &AppHandle, offscreen: bool) {
     if let Some(window) = app.get_webview_window("main") {
@@ -19,15 +68,28 @@ fn show_room(app: &AppHandle, offscreen: bool) {
     }
 }
 
-pub fn install(app: &AppHandle, title: &str, offscreen: bool) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "show_room", "Open Agent Hub", true, None::<&str>)?;
-    let hide = MenuItem::with_id(app, "hide_room", "Hide window", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit_app", "Quit Agent Hub", true, None::<&str>)?;
+pub fn install(
+    app: &AppHandle,
+    title: &str,
+    room_port: Option<u16>,
+    offscreen: bool,
+) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show_room", "Show Agent Hub", true, None::<&str>)?;
+    let hide = MenuItem::with_id(app, "hide_room", "Hide Window", true, None::<&str>)?;
+    let browser = MenuItem::with_id(
+        app,
+        "open_browser",
+        "Open in Browser",
+        room_port.is_some(),
+        None::<&str>,
+    )?;
     let clients = Submenu::new(app, "Detected clients", true)?;
     let checking = MenuItem::new(app, "Checking this computer…", false, None::<&str>)?;
     clients.append(&checking)?;
-    let menu = Menu::with_items(app, &[&open, &hide, &clients, &quit])?;
-    let mut builder = TrayIconBuilder::with_id("agent-hub")
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "quit_app", "Quit Agent Hub", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &hide, &browser, &clients, &separator, &quit])?;
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip(title)
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -36,6 +98,15 @@ pub fn install(app: &AppHandle, title: &str, offscreen: bool) -> tauri::Result<(
             "hide_room" => {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
+                }
+            }
+            "open_browser" => {
+                if let Some(port) = room_port {
+                    std::thread::spawn(move || {
+                        if let Err(err) = open_in_browser(port) {
+                            eprintln!("Agent Hub could not open the room in your browser: {err}");
+                        }
+                    });
                 }
             }
             "quit_app" => app.exit(0),
@@ -234,5 +305,11 @@ mod tests {
         assert!(!on_path(dirs, "absent"));
         std::fs::remove_file(launcher).unwrap();
         std::fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
+    fn local_room_url_uses_loopback_http_without_credentials() {
+        assert_eq!(local_room_url(18790), "http://127.0.0.1:18790/");
+        assert_eq!(local_room_url(18791), "http://127.0.0.1:18791/");
     }
 }

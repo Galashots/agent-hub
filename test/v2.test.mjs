@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -28,12 +30,15 @@ import {
   MCP_TOOLS,
   SUPPORTED_MCP_VERSIONS,
 } from '../src/mcp-core.mjs';
+import { validateWebhookUrl } from '../src/notify.mjs';
 import {
   CURATED_HUB_TOOL_NAMES,
   OpenAICompatSession,
   buildOpenAiTools,
 } from '../src/runners/adapters/openai-compat.mjs';
+import { Keychain, memoryBackend } from '../src/runners/keychain.mjs';
 import { ACP_PRESETS, CLI_PRESETS, MODEL_PRESETS } from '../src/runners/presets.mjs';
+import { normalizeAgentConfig } from '../src/runners/schema.mjs';
 import { checkTerms } from '../src/runners/terms.mjs';
 import { renderSwarmGraph } from '../src/public/assets/graph.js';
 import { renderAttentionStrip, renderMcpInspector } from '../src/public/assets/inspector.js';
@@ -67,6 +72,7 @@ async function startTestHub(extra = {}) {
     seed: true,
     bridgeEnabled: false,
     runnersEnabled: false,
+    secretKeychain: new Keychain({ backend: memoryBackend() }),
     ...extra,
   });
   const { url } = await hub.listen();
@@ -115,7 +121,7 @@ async function startTestHub(extra = {}) {
 // 1. MCP 2026-07-28, Annotations/OutputSchema, Templates, Subscribe, Complete & SEP-1865 Apps
 // ---------------------------------------------------------------------------
 
-test('v2 MCP 2026-07-28: server/discover, -32022 version errors, stateless /mcp, 24 annotated tools, templates, subscribe, complete, MCP App & hub_session_start', async () => {
+test('v2 MCP 2026-07-28: server/discover, -32022 version errors, stateless /mcp, 26 annotated tools, templates, subscribe, complete, MCP App & hub_session_start', async () => {
   const ctx = await startTestHub();
   try {
     // 1a. Stateless server/discover (2026-07-28) without Mcp-Session-Id
@@ -161,9 +167,9 @@ test('v2 MCP 2026-07-28: server/discover, -32022 version errors, stateless /mcp,
     assert.equal(statelessTools.headers.get('mcp-session-id'), null, 'stateless 2026-07-28 must not require or issue Mcp-Session-Id');
     assert.equal(statelessTools.headers.get('mcp-protocol-version'), '2026-07-28');
 
-    // 1d. All 24 tools have title + annotations + outputSchema
+    // 1d. All 26 tools have title + annotations + outputSchema
     const tools = statelessTools.json.result.tools;
-    assert.equal(tools.length, 24, `expected exactly 24 MCP tools, got ${tools.length}`);
+    assert.equal(tools.length, 26, `expected exactly 26 MCP tools, got ${tools.length}`);
     for (const tool of tools) {
       assert.equal(typeof tool.title, 'string', `${tool.name} missing title`);
       assert.ok(tool.title.trim().length > 0, `${tool.name} title empty`);
@@ -1845,9 +1851,11 @@ test('v2.2 34-App Setup & Formatters: idempotent round-trip + .bak + sibling pre
       assert.equal(pingMsg.error, undefined);
       assert.deepEqual(pingMsg.result, {});
       assert.equal(toolsMsg.error, undefined);
-      assert.equal(toolsMsg.result.tools.length, 24);
+      assert.equal(toolsMsg.result.tools.length, 26);
       assert.ok(toolsMsg.result.tools.some((t) => t.name === 'hub_post'));
       assert.ok(toolsMsg.result.tools.some((t) => t.name === 'hub_session_start'));
+      assert.ok(toolsMsg.result.tools.some((t) => t.name === 'hub_secret_list'));
+      assert.ok(toolsMsg.result.tools.some((t) => t.name === 'hub_secret_get'));
 
       const exitCode = await new Promise((resolve, reject) => {
         const t = setTimeout(() => reject(new Error('Timed out waiting for cli.mjs mcp exit')), 5000);
@@ -2160,7 +2168,7 @@ test('v2.2 Presets: 28 MODEL_PRESETS pass checkTerms() with valid groups, 10 ACP
 
 test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dockerfile & README.md Glama + zh-CN links', () => {
   const serverJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'server.json'), 'utf8'));
-  assert.equal(serverJson.version, '2.2.1');
+  assert.equal(serverJson.version, '2.3.0');
   assert.equal(serverJson.version, VERSION);
   assert.ok(
     typeof serverJson.description === 'string' && serverJson.description.length > 0 && serverJson.description.length <= 100,
@@ -2168,10 +2176,10 @@ test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dock
   );
   assert.equal(serverJson.repository?.id, '1472760710');
   assert.equal(serverJson.packages?.[0]?.registryType, 'oci');
-  assert.match(serverJson.packages?.[0]?.identifier || '', /:2\.2\.1$/);
+  assert.match(serverJson.packages?.[0]?.identifier || '', /:2\.3\.0$/);
 
   const geminiExt = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'gemini-extension.json'), 'utf8'));
-  assert.equal(geminiExt.version, '2.2.1');
+  assert.equal(geminiExt.version, '2.3.0');
   assert.equal(geminiExt.version, VERSION);
   assert.equal(geminiExt.mcpServers?.['agent-hub']?.cwd, '${extensionPath}');
 
@@ -3010,5 +3018,808 @@ test('v2.2.1 About API, opt-in update check (mocked, zero network), UI modal mar
     await ctx.cleanup();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 19. v2.3.0 Shared Secrets Vault (26 MCP tools, ACLs, trace redaction & REST)
+// ---------------------------------------------------------------------------
+
+test('v2.3.0 Shared Secrets Vault: 26 MCP tools, legacy ["*"] & scoped allowed_agents ACLs, mcpTraces redaction, reveal no-store & CRUD', async () => {
+  const ctx = await startTestHub();
+  try {
+    // 19a. Verify 26 MCP tools including hub_secret_list and hub_secret_get
+    assert.equal(MCP_TOOLS.length, 26);
+    const toolsList = await ctx.mcpRpc('tools/list', {}, { protocolVersion: '2026-07-28' });
+    assert.equal(toolsList.status, 200);
+    const toolNames = new Set(toolsList.json.result.tools.map((t) => t.name));
+    assert.equal(toolsList.json.result.tools.length, 26);
+    assert.ok(toolNames.has('hub_secret_list'));
+    assert.ok(toolNames.has('hub_secret_get'));
+
+    const scopedVal = 'vault_test_scoped_value_alpha_9481';
+    const legacyVal = 'vault_test_legacy_star_value_7723';
+    const openVal = 'vault_test_open_team_value_5512';
+
+    // 19b. Non-owner bearer token cannot create or reveal secrets (403)
+    const unauthCreate = await fetch(`${ctx.url}/api/secrets`, {
+      method: 'POST',
+      headers: ctx.bearer,
+      body: JSON.stringify({ name: 'scoped_secret', value: scopedVal, allowed_agents: ['claude'] }),
+    });
+    assert.equal(unauthCreate.status, 403);
+
+    // Owner creates scoped secret (allowed_agents: ['claude']) with announce=true
+    const createScoped = await fetch(`${ctx.url}/api/secrets`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({
+        name: 'scoped_secret',
+        value: scopedVal,
+        description: 'Scoped test credential',
+        allowed_agents: ['claude'],
+        announce: true,
+      }),
+    });
+    assert.equal(createScoped.status, 201);
+    const createScopedJson = await createScoped.json();
+    assert.equal(createScopedJson.ok, true);
+    assert.equal(createScopedJson.secret.name, 'scoped_secret');
+    assert.equal(createScopedJson.secret.has_value, true);
+    assert.deepEqual(createScopedJson.secret.allowed_agents, ['claude']);
+    assert.equal(JSON.stringify(createScopedJson).includes(scopedVal), false, 'POST /api/secrets must never echo plaintext');
+
+    // Owner creates legacy ["*"] secret and simulates pre-migration DB row storing literal '["*"]'
+    const createLegacy = await fetch(`${ctx.url}/api/secrets`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({
+        name: 'legacy_star_secret',
+        value: legacyVal,
+        description: 'Legacy wildcard ACL secret',
+        allowed_agents: ['*'],
+      }),
+    });
+    assert.equal(createLegacy.status, 201);
+    ctx.hub.db.db
+      .prepare("UPDATE shared_secrets SET allowed_agents_json = '[\"*\"]' WHERE name = ?")
+      .run('legacy_star_secret');
+
+    // Owner creates unrestricted secret (empty allowed_agents: [])
+    const createOpen = await fetch(`${ctx.url}/api/secrets`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({
+        name: 'open_team_secret',
+        value: openVal,
+        description: 'All-agent shared secret',
+        allowed_agents: [],
+      }),
+    });
+    assert.equal(createOpen.status, 201);
+
+    // 19c. GET /api/secrets returns metadata + has_value, NEVER plaintext
+    const listRes = await fetch(`${ctx.url}/api/secrets`, { headers: ctx.bearer });
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.headers.get('cache-control'), 'no-store');
+    const listJson = await listRes.json();
+    assert.equal(listJson.ok, true);
+    assert.equal(listJson.secrets.length, 3);
+    assert.ok(listJson.secrets.every((s) => s.has_value === true && s.value === undefined));
+    const listDump = JSON.stringify(listJson);
+    assert.equal(listDump.includes(scopedVal), false);
+    assert.equal(listDump.includes(legacyVal), false);
+    assert.equal(listDump.includes(openVal), false);
+
+    // 19d. MCP hub_secret_list respects ACLs and never exposes plaintext
+    const claudeList = await ctx.mcpRpc('tools/call', { name: 'hub_secret_list', arguments: {} }, { agent: 'claude' });
+    assert.equal(claudeList.json.result.isError, false);
+    const claudeSecretNames = claudeList.json.result.structuredContent.secrets.map((s) => s.name);
+    assert.ok(claudeSecretNames.includes('scoped_secret'));
+    assert.ok(claudeSecretNames.includes('legacy_star_secret'));
+    assert.ok(claudeSecretNames.includes('open_team_secret'));
+    assert.equal(JSON.stringify(claudeList.json).includes(scopedVal), false);
+
+    const codexList = await ctx.mcpRpc('tools/call', { name: 'hub_secret_list', arguments: {} }, { agent: 'codex' });
+    assert.equal(codexList.json.result.isError, false);
+    const codexSecretNames = codexList.json.result.structuredContent.secrets.map((s) => s.name);
+    assert.equal(codexSecretNames.includes('scoped_secret'), false, 'codex must not see claude-only secret');
+    assert.ok(codexSecretNames.includes('legacy_star_secret'), 'legacy ["*"] ACL must allow codex');
+    assert.ok(codexSecretNames.includes('open_team_secret'), 'empty allowed_agents must allow codex');
+
+    // 19e. MCP hub_secret_get enforces allow/deny + legacy ["*"] ACL
+    const claudeGet = await ctx.mcpRpc(
+      'tools/call',
+      { name: 'hub_secret_get', arguments: { name: 'scoped_secret' } },
+      { agent: 'claude' },
+    );
+    assert.equal(claudeGet.json.result.isError, false);
+    assert.equal(claudeGet.json.result.structuredContent.value, scopedVal);
+
+    const codexDenied = await ctx.mcpRpc(
+      'tools/call',
+      { name: 'hub_secret_get', arguments: { name: 'scoped_secret' } },
+      { agent: 'codex' },
+    );
+    assert.equal(codexDenied.json.result.isError, true);
+    assert.match(codexDenied.json.result.content[0].text, /not authorized/i);
+
+    const codexLegacyGet = await ctx.mcpRpc(
+      'tools/call',
+      { name: 'hub_secret_get', arguments: { name: 'legacy_star_secret' } },
+      { agent: 'codex' },
+    );
+    assert.equal(codexLegacyGet.json.result.isError, false);
+    assert.equal(codexLegacyGet.json.result.structuredContent.value, legacyVal);
+
+    // 19f. mcpTraces MUST NEVER contain secret plaintext and must zero out response_bytes for hub_secret_get
+    const tracesRes = await fetch(`${ctx.url}/api/mcp/traces?tool=hub_secret_get`, { headers: ctx.bearer });
+    assert.equal(tracesRes.status, 200);
+    const tracesJson = await tracesRes.json();
+    assert.ok(tracesJson.traces.length >= 3);
+    for (const tr of tracesJson.traces) {
+      assert.equal(tr.response_bytes, 0, 'hub_secret_get trace must suppress response_bytes');
+    }
+    const tracesDump = JSON.stringify(tracesJson);
+    assert.equal(tracesDump.includes(scopedVal), false, 'secret plaintext must NEVER appear in mcpTraces');
+    assert.equal(tracesDump.includes(legacyVal), false, 'legacy secret plaintext must NEVER appear in mcpTraces');
+
+    // Chat messages (including announce=true notice) must never contain plaintext
+    const msgsJson = await (await fetch(`${ctx.url}/api/messages?channel=general&limit=20`, { headers: ctx.bearer })).json();
+    assert.equal(JSON.stringify(msgsJson).includes(scopedVal), false, 'secret announcement must never contain plaintext');
+
+    // 19g. POST /api/secrets/:name/reveal requires owner and sets Cache-Control: no-store
+    const unauthReveal = await fetch(`${ctx.url}/api/secrets/scoped_secret/reveal`, {
+      method: 'POST',
+      headers: ctx.bearer,
+    });
+    assert.equal(unauthReveal.status, 403);
+
+    const revealRes = await fetch(`${ctx.url}/api/secrets/scoped_secret/reveal`, {
+      method: 'POST',
+      headers: ctx.owner,
+    });
+    assert.equal(revealRes.status, 200);
+    assert.equal(revealRes.headers.get('cache-control'), 'no-store');
+    const revealJson = await revealRes.json();
+    assert.equal(revealJson.ok, true);
+    assert.equal(revealJson.name, 'scoped_secret');
+    assert.equal(revealJson.value, scopedVal);
+
+    // Verify access audit log captured set, get, denied, and reveal
+    const auditRes = await fetch(`${ctx.url}/api/secrets/scoped_secret/audit`, { headers: ctx.owner });
+    assert.equal(auditRes.status, 200);
+    const auditJson = await auditRes.json();
+    const actions = new Set(auditJson.log.map((e) => e.action));
+    assert.ok(actions.has('set'));
+    assert.ok(actions.has('get'));
+    assert.ok(actions.has('denied'));
+    assert.ok(actions.has('reveal'));
+
+    // Verify /api/about counts.secrets reflects 3 stored secrets
+    const aboutBeforeDel = await (await fetch(`${ctx.url}/api/about`, { headers: ctx.bearer })).json();
+    assert.equal(aboutBeforeDel.counts.secrets, 3);
+    assert.equal(aboutBeforeDel.counts.mcp_tools, 26);
+
+    // 19h. DELETE /api/secrets/:name removes metadata + keychain value
+    const delRes = await fetch(`${ctx.url}/api/secrets/scoped_secret`, {
+      method: 'DELETE',
+      headers: ctx.owner,
+    });
+    assert.equal(delRes.status, 200);
+    const delJson = await delRes.json();
+    assert.equal(delJson.ok, true);
+    assert.equal(delJson.deleted, true);
+
+    const revealAfterDel = await fetch(`${ctx.url}/api/secrets/scoped_secret/reveal`, {
+      method: 'POST',
+      headers: ctx.owner,
+    });
+    assert.equal(revealAfterDel.status, 404);
+
+    const getAfterDel = await ctx.mcpRpc(
+      'tools/call',
+      { name: 'hub_secret_get', arguments: { name: 'scoped_secret' } },
+      { agent: 'claude' },
+    );
+    assert.equal(getAfterDel.json.result.isError, true);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 20. v2.3.0 Git Worktrees (Isolation, Diff, 409 Conflict Abort, Clean Merge & Guards)
+// ---------------------------------------------------------------------------
+
+test('v2.3.0 Git Worktrees: create, .git/info/exclude, diff, 409 conflict with clean main tree, clean merge, delete & security refusals', async () => {
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-wt-repo-'));
+  const nonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-nongit-'));
+  const git = (args, cwd = repoDir) =>
+    execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true }).trim();
+
+  let ctx = null;
+  let nonGitCtx = null;
+  try {
+    // Initialize isolated temp git repository on branch main
+    git(['init', '-b', 'main']);
+    git(['config', 'user.email', 'verifier@agent-hub.local']);
+    git(['config', 'user.name', 'Agent Hub Verifier']);
+    git(['config', 'commit.gpgsign', 'false']);
+    git(['config', 'core.autocrlf', 'false']);
+    fs.writeFileSync(path.join(repoDir, 'README.md'), '# Temp Repo\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'shared.txt'), 'base line\n', 'utf8');
+    git(['add', '.']);
+    git(['commit', '-m', 'initial commit']);
+
+    ctx = await startTestHub({ rootDir: repoDir });
+
+    // 20a. Non-git workspace gracefully returns is_git: false
+    nonGitCtx = await startTestHub({ rootDir: nonGitDir });
+    const nonGitRes = await fetch(`${nonGitCtx.url}/api/worktrees`, { headers: nonGitCtx.bearer });
+    assert.equal(nonGitRes.status, 200);
+    const nonGitJson = await nonGitRes.json();
+    assert.equal(nonGitJson.ok, true);
+    assert.equal(nonGitJson.is_git, false);
+    assert.deepEqual(nonGitJson.worktrees, []);
+
+    // 20b. Slug injection & main worktree deletion refusals
+    for (const badPayload of [
+      { agent: 'claude', slug: '../evil' },
+      { agent: '../evil', slug: 'ok-slug' },
+      { agent: 'claude', slug: 'bad.lock' },
+      { agent: 'claude', slug: 'a/b' },
+    ]) {
+      const badCreate = await fetch(`${ctx.url}/api/worktrees`, {
+        method: 'POST',
+        headers: ctx.owner,
+        body: JSON.stringify(badPayload),
+      });
+      assert.equal(badCreate.status, 400, `expected 400 for invalid slug payload ${JSON.stringify(badPayload)}`);
+    }
+
+    const delMain = await fetch(`${ctx.url}/api/worktrees/main`, {
+      method: 'DELETE',
+      headers: ctx.owner,
+    });
+    assert.equal(delMain.status, 400, 'deleting main worktree must be refused');
+
+    const delInjected = await fetch(`${ctx.url}/api/worktrees/..%2Fevil`, {
+      method: 'DELETE',
+      headers: ctx.owner,
+    });
+    assert.equal(delInjected.status, 400, 'path-traversal worktree id must be refused');
+
+    // 20c. Create isolated agent worktree & verify .git/info/exclude contains .agent-hub-worktrees/
+    const createRes = await fetch(`${ctx.url}/api/worktrees`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ agent: 'claude', slug: 'feature-a' }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdJson = await createRes.json();
+    assert.equal(createdJson.ok, true);
+    assert.equal(createdJson.worktree.id, 'claude-feature-a');
+    assert.equal(createdJson.worktree.branch, 'agent/claude/feature-a');
+    assert.equal(createdJson.worktree.managed, true);
+
+    const excludePath = path.join(repoDir, '.git', 'info', 'exclude');
+    assert.equal(fs.existsSync(excludePath), true);
+    const excludeContent = fs.readFileSync(excludePath, 'utf8');
+    assert.ok(
+      excludeContent.split(/\r?\n/).some((line) => line.trim() === '.agent-hub-worktrees/'),
+      '.git/info/exclude must contain .agent-hub-worktrees/',
+    );
+
+    // 20d. Edit & commit inside worktree, then inspect GET /api/worktrees/:id/diff
+    const wtPath = createdJson.worktree.path;
+    fs.writeFileSync(path.join(wtPath, 'shared.txt'), 'claude worktree change\n', 'utf8');
+    fs.writeFileSync(path.join(wtPath, 'feature.txt'), 'new worktree file\n', 'utf8');
+    git(['add', '.'], wtPath);
+    git(['commit', '-m', 'claude edits shared and adds feature'], wtPath);
+
+    const diffRes = await fetch(`${ctx.url}/api/worktrees/claude-feature-a/diff`, { headers: ctx.bearer });
+    assert.equal(diffRes.status, 200);
+    const diffJson = await diffRes.json();
+    assert.equal(diffJson.ok, true);
+    assert.equal(diffJson.files_changed, 2);
+    assert.ok(diffJson.additions >= 2);
+    assert.match(diffJson.diff, /\+claude worktree change/);
+    assert.match(diffJson.diff, /\+new worktree file/);
+
+    // 20e. Create conflicting commit on main -> merge must return HTTP 409 AND leave main tree completely clean
+    fs.writeFileSync(path.join(repoDir, 'shared.txt'), 'main conflicting change\n', 'utf8');
+    git(['add', 'shared.txt'], repoDir);
+    git(['commit', '-m', 'main conflicting edit'], repoDir);
+
+    const conflictMerge = await fetch(`${ctx.url}/api/worktrees/claude-feature-a/merge`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ strategy: 'merge' }),
+    });
+    assert.equal(conflictMerge.status, 409);
+    const conflictJson = await conflictMerge.json();
+    assert.equal(conflictJson.ok, false);
+    assert.equal(conflictJson.conflict, true);
+
+    assert.equal(git(['status', '--porcelain'], repoDir), '', 'main working tree must stay clean after 409 conflict abort');
+    assert.equal(fs.existsSync(path.join(repoDir, '.git', 'MERGE_HEAD')), false, 'MERGE_HEAD must be cleaned up');
+
+    // 20f. Clean worktree create -> edit -> commit -> diff -> merge -> DELETE
+    const createClean = await fetch(`${ctx.url}/api/worktrees`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ agent: 'codex', slug: 'clean-fix' }),
+    });
+    assert.equal(createClean.status, 201);
+    const cleanWt = (await createClean.json()).worktree;
+    assert.equal(cleanWt.id, 'codex-clean-fix');
+
+    fs.writeFileSync(path.join(cleanWt.path, 'clean.txt'), 'clean merge payload\n', 'utf8');
+    git(['add', 'clean.txt'], cleanWt.path);
+    git(['commit', '-m', 'add clean.txt'], cleanWt.path);
+
+    const cleanDiff = await (await fetch(`${ctx.url}/api/worktrees/codex-clean-fix/diff`, { headers: ctx.bearer })).json();
+    assert.equal(cleanDiff.files_changed, 1);
+    assert.equal(cleanDiff.additions, 1);
+    assert.match(cleanDiff.diff, /\+clean merge payload/);
+
+    const cleanMerge = await fetch(`${ctx.url}/api/worktrees/codex-clean-fix/merge`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ strategy: 'merge', remove_after: false }),
+    });
+    assert.equal(cleanMerge.status, 200);
+    const cleanMergeJson = await cleanMerge.json();
+    assert.equal(cleanMergeJson.ok, true);
+    assert.equal(cleanMergeJson.merged, true);
+    assert.equal(fs.readFileSync(path.join(repoDir, 'clean.txt'), 'utf8').replace(/\r\n/g, '\n'), 'clean merge payload\n');
+
+    const delClean = await fetch(`${ctx.url}/api/worktrees/codex-clean-fix`, {
+      method: 'DELETE',
+      headers: ctx.owner,
+    });
+    assert.equal(delClean.status, 200);
+    const delCleanJson = await delClean.json();
+    assert.equal(delCleanJson.ok, true);
+    assert.equal(delCleanJson.removed, true);
+    assert.equal(delCleanJson.branch_deleted, true);
+    assert.equal(fs.existsSync(cleanWt.path), false);
+
+    // Force-remove the unmerged conflicting worktree cleanly
+    const delConflict = await fetch(`${ctx.url}/api/worktrees/claude-feature-a?force=true`, {
+      method: 'DELETE',
+      headers: ctx.owner,
+    });
+    assert.equal(delConflict.status, 200);
+    assert.equal(fs.existsSync(wtPath), false);
+  } finally {
+    if (nonGitCtx) await nonGitCtx.cleanup();
+    if (ctx) await ctx.cleanup();
+    fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+    fs.rmSync(nonGitDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 21. v2.3.0 Token Usage Telemetry & Dollar Budget Guard
+// ---------------------------------------------------------------------------
+
+test('v2.3.0 Token Usage & Budget Guard: GET /api/usage aggregation, maxBudgetUsd validation & live auto-pause / resume', async () => {
+  // 21a. Schema validation for maxBudgetUsd
+  const validCfg = normalizeAgentConfig({
+    id: 'budget-valid',
+    provider: 'openai-compat',
+    baseUrl: 'http://127.0.0.1:9999/v1',
+    model: 'gpt-5.4',
+    maxBudgetUsd: 2.5,
+  });
+  assert.equal(validCfg.maxBudgetUsd, 2.5);
+  const snakeCfg = normalizeAgentConfig({
+    id: 'budget-snake',
+    provider: 'openai-compat',
+    baseUrl: 'http://127.0.0.1:9999/v1',
+    model: 'gpt-5.4',
+    max_budget_usd: 1.25,
+  });
+  assert.equal(snakeCfg.maxBudgetUsd, 1.25);
+  const clearCfg = normalizeAgentConfig({ maxBudgetUsd: '' }, validCfg);
+  assert.equal(clearCfg.maxBudgetUsd, null);
+
+  for (const badBudget of [0, -1, -0.01, 10001, 'not-a-number', Infinity]) {
+    assert.throws(
+      () =>
+        normalizeAgentConfig({
+          id: 'budget-bad',
+          provider: 'openai-compat',
+          baseUrl: 'http://127.0.0.1:9999/v1',
+          model: 'gpt-5.4',
+          maxBudgetUsd: badBudget,
+        }),
+      /maxBudgetUsd must be a positive number/i,
+      `expected maxBudgetUsd=${String(badBudget)} to be rejected`,
+    );
+  }
+
+  // 21b. Live RunnerManager budget-pause & /api/usage aggregation with fake session
+  const turnPlan = [
+    { costUsd: 0.6, input_tokens: 4000, output_tokens: 1500, reply: 'Turn 1 complete.' },
+    { costUsd: 0.55, input_tokens: 3000, output_tokens: 1000, reply: 'Turn 2 pushes over $1.00 cap.' },
+    { costUsd: 0.2, input_tokens: 1000, output_tokens: 500, reply: 'Turn 3 after budget raised.' },
+  ];
+  let sendTurnCount = 0;
+
+  const sessionFactory = (_provider, { config }) => {
+    const sess = new EventEmitter();
+    sess.alive = true;
+    sess.persistent = true;
+    sess.sendTurn = () => {
+      const idx = sendTurnCount++;
+      const step = turnPlan[idx] || { costUsd: 0.1, input_tokens: 100, output_tokens: 50, reply: 'Extra turn.' };
+      setTimeout(() => {
+        sess.emit('turn_end', {
+          ok: true,
+          resultText: step.reply,
+          model: config.model,
+          costUsd: step.costUsd,
+          usage: { input_tokens: step.input_tokens, output_tokens: step.output_tokens },
+          sessionId: `sess_${idx + 1}`,
+          denials: [],
+        });
+      }, 15);
+    };
+    sess.interrupt = () => true;
+    sess.stop = () => {
+      sess.alive = false;
+    };
+    return sess;
+  };
+
+  const ctx = await startTestHub({ runnersEnabled: true, runnerSessionFactory: sessionFactory });
+  try {
+    // Invalid maxBudgetUsd over REST returns 400
+    const badAgentRes = await fetch(`${ctx.url}/api/runner/agents`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({
+        id: 'bad-budget',
+        provider: 'openai-compat',
+        baseUrl: 'http://127.0.0.1:9/v1',
+        model: 'gpt-5.4',
+        maxBudgetUsd: -5,
+      }),
+    });
+    assert.equal(badAgentRes.status, 400);
+
+    // Create budget-guarded runner ($1.00 cap)
+    const createAgent = await fetch(`${ctx.url}/api/runner/agents`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({
+        id: 'budget-bot',
+        provider: 'openai-compat',
+        baseUrl: 'http://127.0.0.1:9/v1',
+        model: 'gpt-5.4',
+        maxBudgetUsd: 1.0,
+        channels: ['work'],
+        trigger: 'mention',
+      }),
+    });
+    assert.equal(createAgent.status, 201);
+
+    // Seed usage for a second agent/model directly so multi-agent & multi-model rollups are verified
+    ctx.hub.db.recordRunnerUsage({
+      workspace_id: 'default',
+      agent_id: 'claude',
+      provider: 'claude',
+      model: 'claude-sonnet-4-6',
+      input_tokens: 12000,
+      output_tokens: 3000,
+      cost_usd: 0.45,
+      turn_ok: true,
+    });
+
+    const waitRunsCount = async (expectedCount) => {
+      for (let i = 0; i < 160; i++) {
+        const res = await (await fetch(`${ctx.url}/api/runner/runs?agent=budget-bot`, { headers: ctx.bearer })).json();
+        const runs = res.runs || [];
+        if (runs.length >= expectedCount && runs.every((r) => r.status !== 'running' && r.status !== 'queued')) {
+          return runs;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out waiting for ${expectedCount} runs for budget-bot`);
+    };
+
+    // Turn 1: $0.60 (< $1.00 cap, stays active)
+    await fetch(`${ctx.url}/api/messages`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ channel: 'work', sender: 'human', body: '@budget-bot run step 1' }),
+    });
+    const runs1 = await waitRunsCount(1);
+    assert.equal(runs1[0].status, 'done');
+    assert.equal(sendTurnCount, 1);
+
+    const usage1 = await (await fetch(`${ctx.url}/api/usage`, { headers: ctx.bearer })).json();
+    assert.equal(usage1.ok, true);
+    assert.equal(usage1.total_cost_usd, 1.05);
+    assert.equal(usage1.total_input_tokens, 16000);
+    assert.equal(usage1.total_output_tokens, 4500);
+    assert.equal(usage1.turns, 2);
+
+    const botRow1 = usage1.by_agent.find((a) => a.agent_id === 'budget-bot');
+    const claudeRow1 = usage1.by_agent.find((a) => a.agent_id === 'claude');
+    assert.ok(botRow1 && claudeRow1);
+    assert.equal(botRow1.cost_usd, 0.6);
+    assert.equal(botRow1.max_budget_usd, 1);
+    assert.equal(botRow1.budget_paused, false);
+    assert.equal(claudeRow1.cost_usd, 0.45);
+
+    const gptModel = usage1.by_model.find((m) => m.model === 'gpt-5.4');
+    const sonnetModel = usage1.by_model.find((m) => m.model === 'claude-sonnet-4-6');
+    assert.ok(gptModel && sonnetModel);
+    assert.equal(gptModel.cost_usd, 0.6);
+    assert.equal(sonnetModel.cost_usd, 0.45);
+
+    // Turn 2: +$0.55 -> cumulative $1.15 >= $1.00 -> MUST auto-pause budget-bot!
+    await fetch(`${ctx.url}/api/messages`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ channel: 'work', sender: 'human', body: '@budget-bot run step 2' }),
+    });
+    const runs2 = await waitRunsCount(2);
+    assert.equal(runs2[0].status, 'done');
+    assert.equal(sendTurnCount, 2);
+
+    const agentsAfterCap = await (await fetch(`${ctx.url}/api/runner/agents`, { headers: ctx.bearer })).json();
+    const botAgent = agentsAfterCap.agents.find((a) => a.config.id === 'budget-bot');
+    assert.equal(botAgent.state.status, 'budget_paused');
+    assert.equal(botAgent.state.budget_paused, true);
+
+    const usage2 = await (await fetch(`${ctx.url}/api/usage`, { headers: ctx.bearer })).json();
+    assert.equal(usage2.total_cost_usd, 1.6);
+    const botRow2 = usage2.by_agent.find((a) => a.agent_id === 'budget-bot');
+    assert.equal(botRow2.cost_usd, 1.15);
+    assert.equal(botRow2.budget_paused, true);
+
+    // Verify #general received the budget-exceeded alert mentioning @human
+    const genMsgs = await (await fetch(`${ctx.url}/api/messages?channel=general&limit=20`, { headers: ctx.bearer })).json();
+    const budgetAlert = genMsgs.messages.find((m) => m.meta?.budget_exceeded === true && m.meta?.agent_id === 'budget-bot');
+    assert.ok(budgetAlert, '#general must receive a budget_exceeded alert');
+    assert.match(budgetAlert.body, /automatically paused/i);
+
+    // Turn 3 while paused MUST be blocked (not_started, sendTurn NOT invoked)
+    await fetch(`${ctx.url}/api/messages`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ channel: 'work', sender: 'human', body: '@budget-bot should stay paused' }),
+    });
+    const runs3 = await waitRunsCount(3);
+    assert.equal(runs3[0].status, 'not_started');
+    assert.match(runs3[0].error, /budget cap reached/i);
+    assert.equal(sendTurnCount, 2, 'budget-paused runner must not execute new turns');
+
+    // Raising maxBudgetUsd clears budget_paused and allows turns again
+    const raiseRes = await fetch(`${ctx.url}/api/runner/agents/budget-bot`, {
+      method: 'PATCH',
+      headers: ctx.owner,
+      body: JSON.stringify({ maxBudgetUsd: 5.0 }),
+    });
+    assert.equal(raiseRes.status, 200);
+    const raised = await raiseRes.json();
+    assert.equal(raised.agent.state.budget_paused, false);
+    assert.notEqual(raised.agent.state.status, 'budget_paused');
+
+    await fetch(`${ctx.url}/api/messages`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ channel: 'work', sender: 'human', body: '@budget-bot resumed after cap raise' }),
+    });
+    const runs4 = await waitRunsCount(4);
+    assert.equal(runs4[0].status, 'done');
+    assert.equal(sendTurnCount, 3);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 22. v2.3.0 Push Webhooks (OFF default, token masking, SSRF guard & loopback delivery)
+// ---------------------------------------------------------------------------
+
+test('v2.3.0 Push Webhooks: OFF by default, token masked as has_token, SSRF rejection & live loopback POST /api/webhooks/test', async () => {
+  const received = [];
+  const hookServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    received.push({
+      method: req.method,
+      url: req.url,
+      headers: req.headers,
+      body: JSON.parse(rawBody || '{}'),
+    });
+    res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((resolve) => hookServer.listen(0, '127.0.0.1', resolve));
+  const hookPort = hookServer.address().port;
+  const loopbackUrl = `http://127.0.0.1:${hookPort}/webhook`;
+
+  const ctx = await startTestHub();
+  try {
+    // 22a. OFF by default
+    const initialRes = await fetch(`${ctx.url}/api/webhooks`, { headers: ctx.bearer });
+    assert.equal(initialRes.status, 200);
+    const initial = await initialRes.json();
+    assert.equal(initial.ok, true);
+    assert.equal(initial.enabled, false);
+    assert.equal(initial.has_token, false);
+    assert.equal(initial.url, '');
+
+    // 22b. SSRF rejection (unit + live HTTP PUT /api/webhooks)
+    const ssrfUrls = [
+      'file:///etc/passwd',
+      'http://169.254.169.254/latest',
+      'https://169.254.169.254/latest/meta-data/',
+      'https://10.0.0.1/internal',
+      'https://192.168.1.50/hook',
+      'https://metadata.google.internal/computeMetadata/v1',
+      'http://example.com/plaintext-not-allowed',
+      'https://[::ffff:169.254.169.254]/latest',
+    ];
+    for (const badUrl of ssrfUrls) {
+      assert.throws(() => validateWebhookUrl(badUrl), /SSRF|https:\/\/|blocked|private/i, `validateWebhookUrl must reject ${badUrl}`);
+      const putBad = await fetch(`${ctx.url}/api/webhooks`, {
+        method: 'PUT',
+        headers: ctx.owner,
+        body: JSON.stringify({ enabled: true, kind: 'generic', url: badUrl }),
+      });
+      assert.equal(putBad.status, 400, `PUT /api/webhooks must reject SSRF URL ${badUrl}`);
+    }
+
+    // 22c. Configure loopback webhook with secret token -> masked as has_token: true
+    const hookToken = 'wh_test_bearer_token_994411';
+    const putOk = await fetch(`${ctx.url}/api/webhooks`, {
+      method: 'PUT',
+      headers: ctx.owner,
+      body: JSON.stringify({
+        enabled: true,
+        kind: 'generic',
+        url: loopbackUrl,
+        token: hookToken,
+        events: ['proposal', 'blocked', 'budget', 'mention'],
+      }),
+    });
+    assert.equal(putOk.status, 200);
+    const putOkJson = await putOk.json();
+    assert.equal(putOkJson.enabled, true);
+    assert.equal(putOkJson.has_token, true);
+    assert.equal(putOkJson.url, loopbackUrl);
+    assert.equal(JSON.stringify(putOkJson).includes(hookToken), false, 'PUT /api/webhooks must never echo token plaintext');
+
+    const getAfter = await (await fetch(`${ctx.url}/api/webhooks`, { headers: ctx.bearer })).json();
+    assert.equal(getAfter.enabled, true);
+    assert.equal(getAfter.has_token, true);
+    assert.equal(JSON.stringify(getAfter).includes(hookToken), false, 'GET /api/webhooks must mask token as has_token: true');
+
+    // 22d. Live loopback POST /api/webhooks/test delivers JSON + auth headers
+    const testRes = await fetch(`${ctx.url}/api/webhooks/test`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({}),
+    });
+    assert.equal(testRes.status, 200);
+    const testJson = await testRes.json();
+    assert.equal(testJson.ok, true);
+    assert.equal(testJson.delivered, true);
+    assert.equal(testJson.kind, 'generic');
+
+    assert.equal(received.length, 1);
+    assert.equal(received[0].method, 'POST');
+    assert.equal(received[0].url, '/webhook');
+    assert.equal(received[0].headers.authorization, `Bearer ${hookToken}`);
+    assert.equal(received[0].headers['x-hub-webhook-token'], hookToken);
+    assert.equal(received[0].body.event, 'test');
+
+    // Clear token -> has_token becomes false
+    const clearRes = await fetch(`${ctx.url}/api/webhooks`, {
+      method: 'PUT',
+      headers: ctx.owner,
+      body: JSON.stringify({ enabled: false, clear_token: true }),
+    });
+    assert.equal(clearRes.status, 200);
+    const cleared = await clearRes.json();
+    assert.equal(cleared.enabled, false);
+    assert.equal(cleared.has_token, false);
+  } finally {
+    await ctx.cleanup();
+    await new Promise((resolve) => hookServer.close(resolve));
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 23. v2.3.0 Atomic Workspace Snapshots (VACUUM INTO, download & path traversal guard)
+// ---------------------------------------------------------------------------
+
+test('v2.3.0 Atomic Workspace Snapshots: POST /api/backups (VACUUM INTO), GET /api/backups, binary SQLite download & path-traversal refusal', async () => {
+  const ctx = await startTestHub();
+  try {
+    // Seed a distinctive message to prove snapshot integrity & contents
+    const sentinelBody = 'Atomic snapshot verification marker v2.3.0';
+    const postRes = await fetch(`${ctx.url}/api/messages`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ channel: 'general', sender: 'human', body: sentinelBody }),
+    });
+    assert.equal(postRes.status, 201);
+
+    // Non-owner bearer token cannot create or download backups
+    const unauthCreate = await fetch(`${ctx.url}/api/backups`, { method: 'POST', headers: ctx.bearer });
+    assert.equal(unauthCreate.status, 403);
+
+    // Create atomic VACUUM INTO snapshot
+    const createRes = await fetch(`${ctx.url}/api/backups`, {
+      method: 'POST',
+      headers: ctx.owner,
+    });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+    assert.equal(created.ok, true);
+    assert.match(created.name, /^snapshot-.*\.sqlite$/);
+    assert.ok(created.size_bytes > 0);
+    assert.match(created.sha256, /^[a-f0-9]{64}$/);
+    assert.equal(created.integrity, 'ok');
+
+    // List backups returns the created snapshot
+    const listRes = await fetch(`${ctx.url}/api/backups`, { headers: ctx.owner });
+    assert.equal(listRes.status, 200);
+    const listJson = await listRes.json();
+    assert.equal(listJson.ok, true);
+    const listed = listJson.backups.find((b) => b.name === created.name);
+    assert.ok(listed, 'GET /api/backups must list the newly created snapshot');
+    assert.equal(listed.size_bytes, created.size_bytes);
+
+    // Download snapshot and verify SQLite magic header, SHA-256, and readable DB contents
+    const dlRes = await fetch(`${ctx.url}/api/backups/${encodeURIComponent(created.name)}/download`, {
+      headers: ctx.owner,
+    });
+    assert.equal(dlRes.status, 200);
+    assert.equal(dlRes.headers.get('content-type'), 'application/x-sqlite3');
+    assert.equal(dlRes.headers.get('cache-control'), 'no-store');
+    const dlBuf = Buffer.from(await dlRes.arrayBuffer());
+    assert.equal(dlBuf.subarray(0, 15).toString('ascii'), 'SQLite format 3');
+    const dlHash = crypto.createHash('sha256').update(dlBuf).digest('hex');
+    assert.equal(dlHash, created.sha256);
+
+    const verifyPath = path.join(ctx.dataDir, 'downloaded-verify.sqlite');
+    fs.writeFileSync(verifyPath, dlBuf);
+    const snapDb = new DatabaseSync(verifyPath, { readOnly: true });
+    try {
+      const row = snapDb.prepare('SELECT body FROM messages WHERE body = ?').get(sentinelBody);
+      assert.equal(row?.body, sentinelBody, 'downloaded snapshot must contain committed messages');
+    } finally {
+      snapDb.close();
+    }
+
+    // Path-traversal & invalid filename refusals (both URL-encoded and raw dot-segments)
+    const encTraversal = await fetch(`${ctx.url}/api/backups/..%2Fhub.sqlite/download`, { headers: ctx.owner });
+    assert.equal(encTraversal.status, 400);
+
+    const winTraversal = await fetch(`${ctx.url}/api/backups/..%5Chub.sqlite/download`, { headers: ctx.owner });
+    assert.equal(winTraversal.status, 400);
+
+    const rawTraversal = await fetch(`${ctx.url}/api/backups/../hub.sqlite/download`, { headers: ctx.owner });
+    assert.ok(rawTraversal.status === 400 || rawTraversal.status === 404, `expected 400/404, got ${rawTraversal.status}`);
+
+    const badExt = await fetch(`${ctx.url}/api/backups/not-sqlite.txt/download`, { headers: ctx.owner });
+    assert.equal(badExt.status, 400);
+
+    const missing = await fetch(`${ctx.url}/api/backups/does-not-exist.sqlite/download`, { headers: ctx.owner });
+    assert.equal(missing.status, 404);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
 
 

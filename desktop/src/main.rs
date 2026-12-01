@@ -17,6 +17,31 @@ fn welcome(url: &tauri::Url) -> bool {
     )
 }
 
+fn format_window_title(document_title: &str, sandbox: bool) -> String {
+    let fallback = if sandbox {
+        "Agent Hub — Sandbox"
+    } else {
+        "Agent Hub"
+    };
+    let cleaned: String = document_title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        return fallback.to_owned();
+    }
+    let capped: String = cleaned.chars().take(120).collect();
+    let capped = capped.trim_end();
+    if sandbox && !capped.ends_with("Sandbox") {
+        format!("{capped} — Sandbox")
+    } else {
+        capped.to_owned()
+    }
+}
+
 fn main() {
     let sandbox = std::env::args().any(|arg| arg == "--sandbox");
     let offscreen = std::env::var("AGENT_HUB_QA_OFFSCREEN").as_deref() == Ok("1");
@@ -47,6 +72,11 @@ fn main() {
             let label = if sandbox { "Agent Hub — Sandbox" } else { "Agent Hub" };
             let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title(label).inner_size(1180., 790.).min_inner_size(420., 360.)
+                .on_document_title_changed(move |window, title| {
+                    let resolved = format_window_title(&title, sandbox);
+                    let _ = window.set_title(&resolved);
+                    tray::update_tooltip(window.app_handle(), &resolved);
+                })
                 .on_navigation(move |url| {
                     welcome(url) || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1")
                         && url.port_or_known_default() == port && url.username().is_empty()
@@ -89,11 +119,48 @@ fn main() {
                 }
                 window.show()?;
             }
-            if let Err(error) = tray::install(app.handle(), label, offscreen) {
+            if let Err(error) = tray::install(app.handle(), label, port, offscreen) {
                 eprintln!("Agent Hub notification area unavailable: {error}");
             }
             Ok(())
         })
         .run(context)
         .expect("Agent Hub could not open its window");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_unread_document_titles_for_window_and_sandbox() {
+        assert_eq!(format_window_title("(3) Agent Hub", false), "(3) Agent Hub");
+        assert_eq!(format_window_title("Agent Hub", false), "Agent Hub");
+        assert_eq!(
+            format_window_title("(3) Agent Hub", true),
+            "(3) Agent Hub — Sandbox"
+        );
+        assert_eq!(
+            format_window_title("Agent Hub — Sandbox", true),
+            "Agent Hub — Sandbox"
+        );
+        assert_eq!(format_window_title("  \n\t ", false), "Agent Hub");
+        assert_eq!(format_window_title("", true), "Agent Hub — Sandbox");
+        assert_eq!(
+            format_window_title("(2)\nAgent\tHub", false),
+            "(2) Agent Hub"
+        );
+        let long = format!("(9) {}", "a".repeat(200));
+        assert_eq!(format_window_title(&long, false).chars().count(), 120);
+    }
+
+    #[test]
+    fn detects_welcome_shell_urls_only() {
+        let ok = tauri::Url::parse("tauri://localhost/index.html").unwrap();
+        let ok_http = tauri::Url::parse("http://tauri.localhost/index.html").unwrap();
+        let room = tauri::Url::parse("http://127.0.0.1:18790/").unwrap();
+        assert!(welcome(&ok));
+        assert!(welcome(&ok_http));
+        assert!(!welcome(&room));
+    }
 }

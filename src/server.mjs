@@ -30,8 +30,12 @@ import {
   executeTool,
   handleMcpRpc,
 } from './mcp-core.mjs';
+import { Keychain, KEY_NAME_RE } from './runners/keychain.mjs';
 import { RunnerManager } from './runners/manager.mjs';
 import { ACP_PRESETS, CLI_PRESETS, MODEL_PRESETS } from './runners/presets.mjs';
+import { redactSecrets } from './runners/schema.mjs';
+import { createWorktree, getWorktreeDiff, listWorktrees, mergeWorktree, removeWorktree } from './worktrees.mjs';
+import { WEBHOOK_TOKEN_KEY, sendWebhookNotification, validateWebhookConfigInput } from './notify.mjs';
 
 export { compareSemver };
 
@@ -209,6 +213,138 @@ class HttpError extends Error {
   }
 }
 
+function createResilientKeychain(dataDir, token) {
+  const primary = new Keychain();
+  const vaultPath = path.join(dataDir, 'secrets.vault.json');
+  const encKey = crypto.createHash('sha256').update(`agent-hub-vault-v1:${String(token || '')}`).digest();
+  const cache = new Map();
+  const missingCache = new Map(); // name -> timestamp ms (avoids repeated OS keychain probes for absent keys)
+  let usingFallback = false;
+
+  const readVault = () => {
+    try {
+      if (!fs.existsSync(vaultPath)) return {};
+      const parsed = JSON.parse(fs.readFileSync(vaultPath, 'utf8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const writeVault = (entries) => {
+    fs.mkdirSync(path.dirname(vaultPath), { recursive: true });
+    const tmp = `${vaultPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(entries, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.chmodSync(tmp, 0o600);
+    } catch {
+      /* chmod unsupported on Windows */
+    }
+    fs.renameSync(tmp, vaultPath);
+  };
+
+  const encryptVal = (plain) => {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', encKey, iv);
+    const ct = Buffer.concat([cipher.update(String(plain), 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return { v: 1, iv: iv.toString('base64'), tag: tag.toString('base64'), ct: ct.toString('base64') };
+  };
+
+  const decryptVal = (rec) => {
+    if (!rec || typeof rec !== 'object' || !rec.iv || !rec.tag || !rec.ct) return null;
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', encKey, Buffer.from(rec.iv, 'base64'));
+      decipher.setAuthTag(Buffer.from(rec.tag, 'base64'));
+      const out = Buffer.concat([decipher.update(Buffer.from(rec.ct, 'base64')), decipher.final()]);
+      return out.toString('utf8');
+    } catch {
+      return null;
+    }
+  };
+
+  return {
+    get storeName() {
+      return usingFallback ? 'Local Encrypted Vault (0600 fallback)' : primary.storeName;
+    },
+    set(name, secret) {
+      if (!KEY_NAME_RE.test(name)) throw new Error('key names use a-z, 0-9, ., - and _ (up to 64)');
+      const value = String(secret ?? '');
+      if (!value.trim()) throw new Error('the key is empty');
+      if (value.length > 8192) throw new Error('the key is too long');
+      try {
+        primary.set(name, value);
+        missingCache.delete(name);
+        cache.set(name, value);
+        if (fs.existsSync(vaultPath)) {
+          const v = readVault();
+          if (Object.prototype.hasOwnProperty.call(v, name)) {
+            delete v[name];
+            writeVault(v);
+          }
+        }
+        return true;
+      } catch {
+        usingFallback = true;
+        const v = readVault();
+        v[name] = encryptVal(value);
+        writeVault(v);
+        missingCache.delete(name);
+        cache.set(name, value);
+        return true;
+      }
+    },
+    get(name) {
+      if (!KEY_NAME_RE.test(name)) return null;
+      if (cache.has(name)) return cache.get(name);
+      const missedAt = missingCache.get(name);
+      if (missedAt && Date.now() - missedAt < 30_000) return null;
+      try {
+        const val = primary.get(name);
+        if (val != null) {
+          missingCache.delete(name);
+          cache.set(name, val);
+          return val;
+        }
+      } catch {
+        usingFallback = true;
+      }
+      const v = readVault();
+      if (Object.prototype.hasOwnProperty.call(v, name)) {
+        const dec = decryptVal(v[name]);
+        if (dec != null) {
+          usingFallback = true;
+          missingCache.delete(name);
+          cache.set(name, dec);
+          return dec;
+        }
+      }
+      missingCache.set(name, Date.now());
+      return null;
+    },
+    delete(name) {
+      cache.delete(name);
+      missingCache.set(name, Date.now());
+      if (!KEY_NAME_RE.test(name)) return false;
+      let removed = false;
+      try {
+        if (primary.delete(name)) removed = true;
+      } catch {
+        /* ignore unavailable OS keyring on delete */
+      }
+      if (fs.existsSync(vaultPath)) {
+        const v = readVault();
+        if (Object.prototype.hasOwnProperty.call(v, name)) {
+          delete v[name];
+          writeVault(v);
+          removed = true;
+        }
+      }
+      return removed;
+    },
+  };
+}
+
 function decodeScreenshot(base64) {
   if (typeof base64 !== 'string' || !base64.length) throw new HttpError(400, 'Missing screenshot data');
   if (base64.length > 4 * Math.ceil(MAX_SCREENSHOT_BYTES / 3)) throw new HttpError(413, 'Screenshot exceeds 8 MB');
@@ -315,6 +451,7 @@ function sendText(res, status, text, contentType = 'text/plain; charset=utf-8', 
 
 export function createHubServer(options = {}) {
   const config = loadConfig(options);
+  if (options.rootDir) config.rootDir = path.resolve(options.rootDir);
   const host = config.host;
   const port = config.port;
   const db = new HubDB(config.dbPath, {
@@ -789,6 +926,36 @@ export function createHubServer(options = {}) {
     }
   }
 
+  const secretKeychain = options.secretKeychain || options.runnerKeychain || createResilientKeychain(config.dataDir, token);
+
+  function dispatchWebhookNotification(event, payload = {}) {
+    try {
+      const whCfg = db.getWebhookConfig();
+      if (!whCfg.enabled) return;
+      if (!Array.isArray(whCfg.events) || !whCfg.events.includes(event)) return;
+      let whToken = '';
+      if (whCfg.has_token_hint) {
+        try {
+          whToken = secretKeychain.get(WEBHOOK_TOKEN_KEY) || '';
+        } catch {
+          whToken = '';
+        }
+      }
+      void sendWebhookNotification({
+        config: whCfg,
+        token: whToken,
+        event,
+        title: payload.title || `Agent Hub · ${event}`,
+        body: payload.body || '',
+        hubName: config.hubName,
+        details: payload,
+        fetchImpl: options.webhookFetchImpl || null,
+      }).catch(() => {});
+    } catch {
+      /* never block caller on webhook failure */
+    }
+  }
+
   function postAndBroadcast({ wake = true, forceWake = false, ...msgParams }) {
     const message = db.postMessage(msgParams);
     let bus_delivered = [];
@@ -805,12 +972,29 @@ export function createHubServer(options = {}) {
     }
     broadcastNewMessage(message, wake);
     broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
-    if (
-      message.kind === 'proposal' ||
-      message.ack_required ||
-      (wake && message.sender !== config.defaultHuman && (message.mentions.includes(config.defaultHuman) || message.to.includes(config.defaultHuman)))
-    ) {
+    const mentionsHuman =
+      wake &&
+      message.sender !== config.defaultHuman &&
+      (message.mentions.includes(config.defaultHuman) || message.to.includes(config.defaultHuman));
+    if (message.kind === 'proposal' || message.ack_required || mentionsHuman) {
       broadcastAttention();
+    }
+    if (message.kind === 'proposal') {
+      dispatchWebhookNotification('proposal', {
+        title: message.subject || `Proposal from @${message.sender}`,
+        body: message.body,
+        sender: message.sender,
+        channel: message.channel,
+        seq: message.seq,
+      });
+    } else if (mentionsHuman && !message.meta?.budget_exceeded) {
+      dispatchWebhookNotification('mention', {
+        title: `@${message.sender} mentioned @${config.defaultHuman} in #${message.channel}`,
+        body: message.body,
+        sender: message.sender,
+        channel: message.channel,
+        seq: message.seq,
+      });
     }
     notifyWaiters(message);
     routeToRunners(message);
@@ -849,9 +1033,11 @@ export function createHubServer(options = {}) {
     waitForProposalDecision,
     decideProposalAndNotify,
     broadcastAttention,
+    dispatchWebhookNotification,
     subscribeResource,
     unsubscribeResource,
     mcpTraces,
+    secretKeychain,
     getBaseUrl: () => `http://${host}:${serverPort}`,
     broadcastEvent,
     getActiveWaiters,
@@ -865,7 +1051,7 @@ export function createHubServer(options = {}) {
       maxHops: config.runners.maxHops,
       sessionFactory: options.runnerSessionFactory || null,
       env: options.runnerEnv || process.env,
-      keychain: options.runnerKeychain || undefined, // tests: an in-memory keychain
+      keychain: secretKeychain, // shared OS keychain (or test in-memory keychain)
     });
     runtime.runner = runner;
   }
@@ -1365,18 +1551,20 @@ export function createHubServer(options = {}) {
               const cur = mcpSessions.get(sid);
               if (cur) cur.protocolVersion = r.result.protocolVersion;
             }
+            const calledTool = item?.method === 'tools/call' ? item?.params?.name || '' : '';
+            const isSecretRead = calledTool === 'hub_secret_get';
             const errMsg = r?.error?.message || (r?.result?.isError ? r?.result?.content?.[0]?.text || 'tool error' : '');
             const trace = mcpTraces.record({
               agent: agentParam || item?.params?.arguments?.agent || item?.params?.arguments?.from || 'anonymous',
               transport: transportName,
               protocol_version: itemVer,
               method: item?.method || 'unknown',
-              tool: item?.method === 'tools/call' ? item?.params?.name || '' : '',
+              tool: calledTool,
               latency_ms: performance.now() - t0,
               ok: !r?.error && !r?.result?.isError,
-              error: errMsg,
+              error: errMsg ? redactSecrets(errMsg) : '',
               request_bytes: reqBytes,
-              response_bytes: resBytes,
+              response_bytes: isSecretRead ? 0 : resBytes,
             });
             broadcastEvent('mcp_trace', trace);
             return r;
@@ -1513,6 +1701,7 @@ export function createHubServer(options = {}) {
             claims: stats.claims,
             findings: stats.findings,
             memories: stats.memories,
+            secrets: stats.secrets,
           },
           links: ABOUT_LINKS,
         });
@@ -1842,12 +2031,367 @@ export function createHubServer(options = {}) {
       }
       if (pathname === '/api/backups' && req.method === 'GET') {
         requireOwner('Viewing backups is limited to the owner in the web UI');
-        return sendJson(res, 200, { backups: db.listBackups(path.join(config.dataDir, 'backups')) });
+        return sendJson(res, 200, { ok: true, backups: db.listBackups(path.join(config.dataDir, 'backups')) });
       }
       if (pathname === '/api/backups' && req.method === 'POST') {
         requireOwner('Creating backups is limited to the owner in the web UI');
-        const backup = db.createOnlineBackup(path.join(config.dataDir, 'backups'));
-        return sendJson(res, 201, { backup, backups: db.listBackups(path.join(config.dataDir, 'backups')) });
+        const backupsDir = path.join(config.dataDir, 'backups');
+        const backup = db.createOnlineBackup(backupsDir);
+        return sendJson(res, 201, {
+          ok: true,
+          name: backup.name,
+          size_bytes: backup.size_bytes,
+          bytes: backup.bytes,
+          created_at: backup.created_at,
+          sha256: backup.sha256,
+          integrity: backup.integrity,
+          backup,
+          backups: db.listBackups(backupsDir),
+        });
+      }
+      const backupDownloadMatch = /^\/api\/backups\/([^/]+)\/download$/.exec(pathname);
+      if (backupDownloadMatch && req.method === 'GET') {
+        requireOwner('Downloading backups is limited to the owner in the web UI');
+        let rawName;
+        try {
+          rawName = decodeURIComponent(backupDownloadMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Malformed backup filename');
+        }
+        const resolved = db.resolveBackupFile(path.join(config.dataDir, 'backups'), rawName);
+        if (!resolved) throw new HttpError(404, `Backup '${rawName}' not found`);
+        res.writeHead(200, {
+          ...BASE_SECURITY_HEADERS,
+          'Content-Type': 'application/x-sqlite3',
+          'Content-Disposition': `attachment; filename="${resolved.name}"`,
+          'Content-Length': String(resolved.size_bytes),
+          'Cache-Control': 'no-store',
+        });
+        const stream = fs.createReadStream(resolved.fullPath);
+        stream.on('error', () => {
+          if (!res.writableEnded) res.end();
+        });
+        stream.pipe(res);
+        return;
+      }
+
+      // ---------------- Shared Secrets Vault (OS Keychain-backed, never plaintext in logs/traces) ----------------
+      if (pathname === '/api/secrets' && req.method === 'GET') {
+        const agentFilter = boundAgent || (urlObj.searchParams.get('agent') ? normalizeAgent(urlObj.searchParams.get('agent'), config.aliases) : null);
+        const secrets = db.listSecrets({ agent: agentFilter }).map((s) => {
+          let hasValue = false;
+          try {
+            hasValue = secretKeychain.get(`secret.${s.name}`) != null;
+          } catch {
+            hasValue = false;
+          }
+          return { ...s, has_value: hasValue };
+        });
+        return sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            store: secretKeychain.storeName,
+            secrets,
+          },
+          { 'Cache-Control': 'no-store' },
+        );
+      }
+
+      if (pathname === '/api/secrets' && req.method === 'POST') {
+        requireOwner('Managing shared secrets is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const body = await readJsonBody(req);
+        const normName = db.normalizeSecretName(body.name);
+        const existingMeta = db.getSecretMeta(normName);
+        const hasNewValue = body.value !== undefined && String(body.value).trim() !== '';
+        if (!hasNewValue && !existingMeta) {
+          throw new HttpError(400, 'Secret value is required');
+        }
+        if (hasNewValue) {
+          secretKeychain.set(`secret.${normName}`, String(body.value));
+        }
+        const createdBy = normalizeAgent(body.sender || body.created_by || config.defaultHuman, config.aliases) || config.defaultHuman;
+        const allowedAgents =
+          body.allowed_agents !== undefined ? body.allowed_agents : existingMeta ? existingMeta.allowed_agents : [];
+        const description =
+          body.description !== undefined ? body.description : existingMeta ? existingMeta.description : '';
+        const { secret, rotated } = db.upsertSecretMeta({
+          name: normName,
+          description,
+          allowed_agents: allowedAgents,
+          created_by: createdBy,
+        });
+        const enrichedSecret = {
+          ...secret,
+          has_value: secretKeychain.get(`secret.${normName}`) != null,
+        };
+        broadcastEvent('secrets_updated', { name: normName, rotated });
+
+        let announcement = null;
+        if (body.announce === true) {
+          const ch = normalizeChannel(body.channel || 'general');
+          const unrestricted = !secret.allowed_agents.length || secret.allowed_agents.includes('*');
+          const recipients = unrestricted ? [] : secret.allowed_agents;
+          const targetText = unrestricted ? 'all connected agents' : recipients.map((a) => `@${a}`).join(', ');
+          const verb = rotated ? 'rotated' : 'shared';
+          const descNote = secret.description ? ` — ${secret.description}` : '';
+          announcement = postAndBroadcast({
+            channel: ch,
+            sender: createdBy,
+            to: recipients,
+            kind: 'status',
+            subject: `Secret ${verb}: ${normName}`,
+            body: `Secret \`${normName}\` ${verb} with ${targetText}${descNote}. Value stored in ${secretKeychain.storeName} (not in chat/DB). Authorized agents: call \`hub_secret_get({ name: "${normName}" })\`.`,
+            meta: {
+              actor: actor === 'human' ? 'human' : 'api',
+              secret_notice: normName,
+              ...(unrestricted ? { mention_all: true } : {}),
+            },
+            wake: body.wake !== false,
+            client: 'web',
+          });
+        }
+        return sendJson(
+          res,
+          201,
+          { ok: true, secret: enrichedSecret, rotated, announced_seq: announcement?.message?.seq ?? null },
+          { 'Cache-Control': 'no-store' },
+        );
+      }
+
+      const secretRevealMatch = /^\/api\/secrets\/([^/]+)\/reveal$/.exec(pathname);
+      if (secretRevealMatch && req.method === 'POST') {
+        requireOwner('Revealing secret values is limited to the owner in the web UI');
+        let decodedName;
+        try {
+          decodedName = decodeURIComponent(secretRevealMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Malformed secret name');
+        }
+        const normName = db.normalizeSecretName(decodedName);
+        const meta = db.getSecretMeta(normName);
+        if (!meta) throw new HttpError(404, `Secret "${normName}" not found`);
+        const value = secretKeychain.get(`secret.${normName}`);
+        if (value == null) throw new HttpError(404, `Secret "${normName}" is missing from OS Keychain`);
+        db.recordSecretAccess(normName, config.defaultHuman, 'reveal');
+        return sendJson(res, 200, { ok: true, name: normName, value }, { 'Cache-Control': 'no-store' });
+      }
+
+      const secretAuditMatch = /^\/api\/secrets\/([^/]+)\/audit$/.exec(pathname);
+      if (secretAuditMatch && req.method === 'GET') {
+        requireOwner('Viewing secret access audit logs is limited to the owner in the web UI');
+        let decodedName;
+        try {
+          decodedName = decodeURIComponent(secretAuditMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Malformed secret name');
+        }
+        const normName = db.normalizeSecretName(decodedName);
+        return sendJson(res, 200, { ok: true, name: normName, log: db.listSecretAccessLog(normName) }, { 'Cache-Control': 'no-store' });
+      }
+
+      const secretItemMatch = /^\/api\/secrets\/([^/]+)$/.exec(pathname);
+      if (secretItemMatch && req.method === 'DELETE') {
+        requireOwner('Deleting shared secrets is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        let decodedName;
+        try {
+          decodedName = decodeURIComponent(secretItemMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Malformed secret name');
+        }
+        const normName = db.normalizeSecretName(decodedName);
+        const deleted = db.deleteSecretMeta(normName, config.defaultHuman);
+        secretKeychain.delete(`secret.${normName}`);
+        if (!deleted) throw new HttpError(404, `Secret "${normName}" not found`);
+        broadcastEvent('secrets_updated', { name: normName, deleted: true });
+        return sendJson(res, 200, { ok: true, deleted: true, name: normName }, { 'Cache-Control': 'no-store' });
+      }
+
+      // ---------------- Git Worktree Isolation & Merge Manager ----------------
+      const resolveWorktreeRepoRoot = (workspaceId) => {
+        const cleanWs = workspaceId && String(workspaceId).trim() && String(workspaceId).trim().toLowerCase() !== 'all'
+          ? String(workspaceId).trim().toLowerCase()
+          : '';
+        if (cleanWs) {
+          const ws = db.getWorkspace(cleanWs);
+          if (ws?.cwd) return ws.cwd;
+        }
+        const defWs = db.getWorkspace('default');
+        return defWs?.cwd || config.rootDir || process.cwd();
+      };
+
+      if (pathname === '/api/worktrees' && req.method === 'GET') {
+        const wsId = urlObj.searchParams.get('workspace_id') || '';
+        const repoHint = resolveWorktreeRepoRoot(wsId);
+        const listing = await listWorktrees(repoHint, { env: options.runnerEnv || process.env });
+        return sendJson(res, 200, listing);
+      }
+
+      if (pathname === '/api/worktrees' && req.method === 'POST') {
+        requireOwner('Creating git worktrees is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const body = await readJsonBody(req);
+        const repoHint = resolveWorktreeRepoRoot(body.workspace_id || '');
+        const created = await createWorktree(
+          repoHint,
+          { agent: body.agent, slug: body.slug, base_branch: body.base_branch || '' },
+          { env: options.runnerEnv || process.env },
+        );
+        broadcastEvent('worktrees_updated', { action: 'created', id: created.worktree.id, workspace_id: body.workspace_id || 'default' });
+        return sendJson(res, 201, created);
+      }
+
+      const wtDiffMatch = /^\/api\/worktrees\/([^/]+)\/diff$/.exec(pathname);
+      if (wtDiffMatch && req.method === 'GET') {
+        let wtId;
+        try {
+          wtId = decodeURIComponent(wtDiffMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Malformed worktree id');
+        }
+        const wsId = urlObj.searchParams.get('workspace_id') || '';
+        const baseBranch = urlObj.searchParams.get('base_branch') || '';
+        const repoHint = resolveWorktreeRepoRoot(wsId);
+        const diff = await getWorktreeDiff(repoHint, wtId, { base_branch: baseBranch }, { env: options.runnerEnv || process.env });
+        return sendJson(res, 200, diff);
+      }
+
+      const wtMergeMatch = /^\/api\/worktrees\/([^/]+)\/merge$/.exec(pathname);
+      if (wtMergeMatch && req.method === 'POST') {
+        requireOwner('Merging git worktrees is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        let wtId;
+        try {
+          wtId = decodeURIComponent(wtMergeMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Malformed worktree id');
+        }
+        const body = await readJsonBody(req);
+        const repoHint = resolveWorktreeRepoRoot(body.workspace_id || '');
+        const result = await mergeWorktree(
+          repoHint,
+          wtId,
+          { strategy: body.strategy || 'merge', remove_after: body.remove_after === true },
+          { env: options.runnerEnv || process.env },
+        );
+        if (!result.ok && result.conflict) {
+          return sendJson(res, 409, {
+            ok: false,
+            conflict: true,
+            id: result.id,
+            branch: result.branch,
+            base_branch: result.base_branch,
+            error: result.error,
+          });
+        }
+        broadcastEvent('worktrees_updated', { action: 'merged', id: result.id, workspace_id: body.workspace_id || 'default' });
+        return sendJson(res, 200, result);
+      }
+
+      const wtItemMatch = /^\/api\/worktrees\/([^/]+)$/.exec(pathname);
+      if (wtItemMatch && req.method === 'DELETE') {
+        requireOwner('Removing git worktrees is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        let wtId;
+        try {
+          wtId = decodeURIComponent(wtItemMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Malformed worktree id');
+        }
+        const body = await readJsonBody(req).catch(() => ({}));
+        const wsId = urlObj.searchParams.get('workspace_id') || body.workspace_id || '';
+        const force =
+          urlObj.searchParams.get('force') === 'true' ||
+          urlObj.searchParams.get('force') === '1' ||
+          body.force === true;
+        const repoHint = resolveWorktreeRepoRoot(wsId);
+        const result = await removeWorktree(repoHint, wtId, { force }, { env: options.runnerEnv || process.env });
+        broadcastEvent('worktrees_updated', { action: 'removed', id: result.id, workspace_id: wsId || 'default' });
+        return sendJson(res, 200, result);
+      }
+
+      // ---------------- Token Usage & Cost Telemetry ----------------
+      if (pathname === '/api/usage' && req.method === 'GET') {
+        const wsId = urlObj.searchParams.get('workspace_id') || null;
+        const runnerAgents = runner ? runner.listAgents() : [];
+        return sendJson(res, 200, db.getUsageSummary({ workspace_id: wsId, runnerAgents }));
+      }
+
+      // ---------------- Opt-In Out-of-Band Push Webhooks (Strictly OFF by default) ----------------
+      const toPublicWebhook = (cfg, hasToken) => ({
+        enabled: Boolean(cfg.enabled),
+        kind: cfg.kind,
+        url: cfg.url,
+        chat_id: cfg.chat_id,
+        events: cfg.events,
+        has_token: Boolean(hasToken),
+      });
+
+      const readWebhookHasToken = (cfg) => {
+        if (!cfg?.has_token_hint) return false;
+        try {
+          return Boolean(secretKeychain.get(WEBHOOK_TOKEN_KEY));
+        } catch {
+          return false;
+        }
+      };
+
+      if (pathname === '/api/webhooks' && req.method === 'GET') {
+        if (boundAgent) {
+          throw new HttpError(403, `Scoped token for @${boundAgent} cannot view webhook settings`);
+        }
+        const cfg = db.getWebhookConfig();
+        const masked = toPublicWebhook(cfg, readWebhookHasToken(cfg));
+        return sendJson(res, 200, { ok: true, ...masked, webhook: masked }, { 'Cache-Control': 'no-store' });
+      }
+
+      if (pathname === '/api/webhooks' && req.method === 'PUT') {
+        requireOwner('Configuring push webhooks is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const body = await readJsonBody(req);
+        const existing = db.getWebhookConfig();
+        const hasStoredToken = readWebhookHasToken(existing);
+        const { config: nextCfg, nextToken, clearToken } = validateWebhookConfigInput(body, existing, { hasStoredToken });
+        let nextHasToken = hasStoredToken;
+        if (clearToken) {
+          secretKeychain.delete(WEBHOOK_TOKEN_KEY);
+          nextHasToken = false;
+        } else if (nextToken) {
+          secretKeychain.set(WEBHOOK_TOKEN_KEY, nextToken);
+          nextHasToken = true;
+        }
+        const saved = db.saveWebhookConfig({ ...nextCfg, has_token_hint: nextHasToken });
+        const masked = toPublicWebhook(saved, nextHasToken);
+        broadcastEvent('webhooks_updated', masked, null, true);
+        return sendJson(res, 200, { ok: true, ...masked, webhook: masked }, { 'Cache-Control': 'no-store' });
+      }
+
+      if (pathname === '/api/webhooks/test' && req.method === 'POST') {
+        requireOwner('Testing push webhooks is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const body = await readJsonBody(req).catch(() => ({}));
+        const saved = db.getWebhookConfig();
+        let storedToken = '';
+        if (saved.has_token_hint) {
+          try {
+            storedToken = secretKeychain.get(WEBHOOK_TOKEN_KEY) || '';
+          } catch {
+            storedToken = '';
+          }
+        }
+        const mergedCfg = {
+          kind: body.kind !== undefined ? String(body.kind).trim().toLowerCase() : saved.kind,
+          url: body.url !== undefined ? String(body.url).trim() : saved.url,
+          chat_id: body.chat_id !== undefined ? String(body.chat_id).trim() : saved.chat_id,
+        };
+        const effectiveToken = typeof body.token === 'string' && body.token.trim() ? body.token.trim() : storedToken;
+        const result = await sendWebhookNotification({
+          config: mergedCfg,
+          token: effectiveToken,
+          event: 'test',
+          title: `Test notification from ${config.hubName}`,
+          body: 'Agent Hub push webhooks are connected and working.',
+          hubName: config.hubName,
+          details: { test: true },
+          fetchImpl: options.webhookFetchImpl || null,
+        });
+        return sendJson(res, result.ok ? 200 : 502, result, { 'Cache-Control': 'no-store' });
       }
 
       // ---------------- Workspaces / Multi-Session Projects (Phase 8) ----------------
@@ -2465,6 +3009,14 @@ export function createHubServer(options = {}) {
           if (!updated) throw new HttpError(404, `Claim '${idOrKey}' not found`);
           broadcastEvent('claims_updated', { claim: updated });
           if (body.status !== undefined) broadcastAttention();
+          if (updated.status === 'blocked') {
+            dispatchWebhookNotification('blocked', {
+              title: `Scope blocked: ${updated.scope_key}`,
+              body: updated.notes || updated.target || updated.scope_key,
+              scope_key: updated.scope_key,
+              owner: updated.owner,
+            });
+          }
           return sendJson(res, 200, { claim: updated });
         }
         if (req.method === 'DELETE') {

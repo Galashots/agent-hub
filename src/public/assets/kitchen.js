@@ -65,6 +65,7 @@ export function renderKitchenBar({
   providerInfo = null,
   liveRun = null,
   runnersEnabled = false,
+  usage = null,
 } = {}) {
   if (!runnersEnabled) return '';
 
@@ -141,8 +142,23 @@ export function renderKitchenBar({
     : `<span class="kitchen-pill mono-meta">${escHtml(MODE_SHORT[c.approvalMode] || c.approvalMode || 'Read-only')}</span>`;
 
   const isBusy = Boolean(liveRun) || s.status === 'running' || s.status === 'awaiting_approval';
+  const isBudgetPaused = s.status === 'budget_paused' || Boolean(s.budget_paused);
+  const budgetTag = isBudgetPaused
+    ? `<span class="tag-pill sev-medium budget-paused-pill" title="Runner auto-paused after reaching its dollar budget cap">Budget paused</span>`
+    : '';
   const sessionTag = s.session_id
     ? `<span class="kitchen-session-dot" title="Native session ${escHtml(s.session_id)}">session</span>`
+    : '';
+  const spendBadge = usage
+    ? (() => {
+        const usd = Number(usage.total_cost_usd ?? usage.totals?.spent_usd ?? 0);
+        const toks =
+          Number(usage.total_input_tokens ?? usage.totals?.input_tokens ?? 0) +
+          Number(usage.total_output_tokens ?? usage.totals?.output_tokens ?? 0);
+        const usdLabel = usd >= 0.0001 ? `$${usd.toFixed(usd < 0.01 ? 4 : 2)}` : '$0.00';
+        const tokLabel = fmtTokens(toks) || '0';
+        return `<button type="button" class="spend-summary-pill kitchen-spend-pill" data-open-usage="1" title="Workspace token spend &amp; budget breakdown">${iconSvg('dollar')}<span>${escHtml(`${usdLabel} · ${tokLabel} tok`)}</span></button>`;
+      })()
     : '';
 
   return `<div class="kitchen-bar ${hue}" data-active-chef="${escHtml(c.id)}">
@@ -154,9 +170,11 @@ export function renderKitchenBar({
       ${speedControl}
       ${contextControl}
       ${modeControl}
+      ${budgetTag}
       ${sessionTag}
     </div>
     <div class="kitchen-bar-actions">
+      ${spendBadge}
       ${isBusy ? `<button type="button" class="btn-danger btn-xs" data-kitchen-stop="${escHtml(c.id)}" title="Interrupt @${escHtml(c.id)}">${iconSvg('stop')} Stop</button>` : ''}
       <button type="button" class="btn-secondary btn-xs" data-kitchen-reset="${escHtml(c.id)}" title="Start a fresh native session for @${escHtml(c.id)}">New</button>
       <button type="button" class="btn-secondary btn-xs" data-inspect-agent="${escHtml(c.id)}" title="Open Kitchen Inspector for @${escHtml(c.id)}">${iconSvg('sliders')} Kitchen</button>
@@ -569,9 +587,9 @@ export function renderKitchenInspector({
   const c = managed?.config || null;
   const s = managed?.state || null;
   const hue = agentHueClass(agent.id);
-  const rawStatus = liveRun?.status || s?.status || agent.status || 'offline';
+  const rawStatus = liveRun?.status || (s?.budget_paused ? 'budget_paused' : s?.status) || agent.status || 'offline';
   const status = rawStatus === 'running' ? 'working' : rawStatus === 'waiting' ? 'listening' : rawStatus;
-  const statusLabel = status === 'awaiting_approval' ? 'needs approval' : status;
+  const statusLabel = status === 'awaiting_approval' ? 'needs approval' : status === 'budget_paused' ? 'Budget paused' : status;
   const providerMeta = c ? (providerInfo?.providers || []).find((p) => p.id === c.provider) : null;
 
   const kitchenTitle = c
@@ -606,16 +624,21 @@ export function renderKitchenInspector({
       const loaded = (s.mcp.loads || []).length ? s.mcp.loads.join(', ') : 'Hub MCP only';
       specs.push(['MCP servers', loaded]);
     }
+    if (c.maxBudgetUsd > 0) specs.push(['Max budget', `$${Number(c.maxBudgetUsd).toFixed(2)} cap`]);
     if (totalCost >= 0.0001) specs.push(['Recent spend', `${fmtUsd(totalCost)} (${runs.length} ${runs.length === 1 ? 'run' : 'runs'})`]);
     const agentUsage = Array.isArray(usage?.by_agent) ? usage.by_agent.find((u) => u.agent_id === agent.id) : null;
     if (agentUsage) {
-      const capStr = agentUsage.daily_budget_usd != null ? ` / $${Number(agentUsage.daily_budget_usd).toFixed(2)} cap` : '';
-      const todayStr = `${fmtUsd(agentUsage.today_usd) || '$0.00'}${capStr} (${agentUsage.today_runs} today)`;
-      specs.push(['Daily budget', todayStr]);
+      if (agentUsage.daily_budget_usd != null || agentUsage.today_usd != null) {
+        const capStr = agentUsage.daily_budget_usd != null ? ` / $${Number(agentUsage.daily_budget_usd).toFixed(2)} cap` : '';
+        const todayStr = `${fmtUsd(agentUsage.today_usd) || '$0.00'}${capStr} (${agentUsage.today_runs || 0} today)`;
+        specs.push(['Daily budget', todayStr]);
+      }
+      const spent = agentUsage.spent_usd ?? agentUsage.cost_usd ?? 0;
+      const runCount = agentUsage.runs ?? agentUsage.turns ?? 0;
       const tokTotal = Number(agentUsage.input_tokens || 0) + Number(agentUsage.output_tokens || 0);
-      if (tokTotal > 0 || agentUsage.runs > 0) {
+      if (tokTotal > 0 || runCount > 0) {
         const tokPart = tokTotal > 0 ? ` · ${fmtTokens(tokTotal)} tok` : '';
-        specs.push([`${usage.days || 7}d usage`, `${agentUsage.runs} ${agentUsage.runs === 1 ? 'run' : 'runs'} · ${fmtUsd(agentUsage.spent_usd) || '$0.00'}${tokPart}`]);
+        specs.push([`${usage.days ? `${usage.days}d usage` : 'Workspace usage'}`, `${runCount} ${runCount === 1 ? 'run' : 'runs'} · ${fmtUsd(spent) || '$0.00'}${tokPart}`]);
       }
     }
   } else {

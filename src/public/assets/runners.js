@@ -392,6 +392,20 @@ export function attachRunnerSSE(es) {
     if ($('agentsDialog').open) renderManagedList();
     notifyRunnerChange();
   });
+  on('runner_budget_exceeded', (payload) => {
+    const aid = payload?.agent_id || payload?.agent;
+    if (aid) {
+      const target = rs.agents.find((a) => a.config.id === aid);
+      if (target) {
+        target.state = { ...target.state, status: 'budget_paused', budget_paused: true };
+      }
+    }
+    updateAgentsBadge();
+    rs.ctx.renderRoster();
+    if ($('agentsDialog').open) renderManagedList();
+    rs.ctx.onBudgetExceeded?.(payload);
+    notifyRunnerChange();
+  });
 }
 
 // ---------------- Live run cards ----------------
@@ -625,7 +639,7 @@ function updateApprovalsPill() {
   const n = rs.approvals.size;
   $('approvalsPill').classList.toggle('hidden', n === 0);
   $('approvalsPillText').textContent = `${n} ${n === 1 ? 'approval' : 'approvals'}`;
-  document.title = n ? `(${n}) ${rs.ctx.state.publicConfig.hubName || 'Agent Hub'}` : rs.ctx.state.publicConfig.hubName || 'Agent Hub';
+  rs.ctx?.updateDocumentTitle?.();
 }
 
 function jumpToFirstApproval() {
@@ -1055,6 +1069,7 @@ async function openAgentsDialog(agentId = null, quickProvider = null) {
   $('agentConfigForm').inert = true;
   $('agentsDialog').showModal();
   try {
+    rs.ctx?.refreshUsageTelemetry?.();
     if (!rs.info) {
       $('providerStrip').innerHTML = '<span class="mono-meta">Detecting installed AI tools…</span>';
       await loadProviders();
@@ -1115,15 +1130,20 @@ function renderManagedList() {
   list.innerHTML = rs.agents
     .map(({ config: c, state: s }) => {
       const active = c.id === rs.editingId;
+      const isBudgetPaused = s.status === 'budget_paused' || Boolean(s.budget_paused);
+      const statusBadge = isBudgetPaused
+        ? '<span class="tag-pill sev-medium budget-paused-pill">Budget paused</span>'
+        : `<span class="tag-pill">${escHtml(s.status === 'awaiting_approval' ? 'approval' : s.status)}</span>`;
+      const capMeta = c.maxBudgetUsd > 0 ? ` · $${Number(c.maxBudgetUsd).toFixed(2)} cap` : '';
       return `<button type="button" class="managed-row ${agentHueClass(c.id)} ${active ? 'active' : ''}" data-edit-agent="${escHtml(c.id)}">
-        ${avatar({ id: c.id }, c, s.status === 'running' ? 'working' : s.status, rs.ctx.state.publicConfig.defaultHuman)}
+        ${avatar({ id: c.id }, c, isBudgetPaused ? 'budget_paused' : s.status === 'running' ? 'working' : s.status, rs.ctx.state.publicConfig.defaultHuman)}
         <span class="managed-row-main">
           <span class="managed-row-title">@${escHtml(c.id)} <span class="mono-meta">role @${escHtml(c.role)} · ${escHtml(provider(c.provider)?.label || c.provider)}</span></span>
           <span class="agent-origins">${agentBadges({ id: c.id }, c, rs.ctx.state.publicConfig.defaultHuman)}</span>
-          <span class="mono-meta">${escHtml(c.model || 'default')}${c.effort ? ` · ${escHtml(c.effort)}` : ''} · ${escHtml(MODE_LABELS[c.approvalMode] || c.approvalMode)}${yoloLeft(c)}${s.queue ? ` · ${s.queue} queued` : ''}</span>
+          <span class="mono-meta">${escHtml(c.model || 'default')}${c.effort ? ` · ${escHtml(c.effort)}` : ''} · ${escHtml(MODE_LABELS[c.approvalMode] || c.approvalMode)}${yoloLeft(c)}${capMeta}${s.queue ? ` · ${s.queue} queued` : ''}</span>
         </span>
         ${s.terms?.block ? '<span class="terms-flag" title="Blocked by the provider\'s terms; open to see why">blocked</span>' : ''}
-        <span class="tag-pill">${escHtml(s.status === 'awaiting_approval' ? 'approval' : s.status)}</span>
+        ${statusBadge}
       </button>`;
     })
     .join('');
@@ -1378,6 +1398,7 @@ function fillForm(cfg, quickProvider = null) {
   $('acAutocompact').value = cfg?.autocompact || '';
   $('acCommand').value = Array.isArray(cfg?.command) ? cfg.command.join(' ') : '';
   $('acDailyBudget').value = cfg?.dailyBudgetUsd ?? '';
+  if ($('acMaxBudget')) $('acMaxBudget').value = cfg?.maxBudgetUsd ?? '';
   $('acCwd').value = cfg?.cwd || '';
   refreshRecentFolders();
   $('acChannels').value = (cfg?.channels || []).join(', ');
@@ -1463,6 +1484,7 @@ function readForm() {
   }
   if (!$('acTransportWrap').classList.contains('hidden')) body.transport = $('acTransport').value;
   body.dailyBudgetUsd = $('acDailyBudget').value ? Number($('acDailyBudget').value) : null;
+  if ($('acMaxBudget')) body.maxBudgetUsd = $('acMaxBudget').value ? Number($('acMaxBudget').value) : null;
   if (!rs.editingId && $('acReclaim').checked) body.reclaim = true;
   if ($('acYoloConfirm').checked) {
     body.confirmYolo = true;
@@ -1525,6 +1547,13 @@ function bindDialog() {
   bindRecentFolders();
   bindByo();
   $('closeAgentsBtn').addEventListener('click', () => $('agentsDialog').close());
+  $('agentsSpendBadge')?.addEventListener('click', () => {
+    const panel = $('agentsSpendPanel');
+    if (panel) {
+      panel.open = !panel.open;
+      if (panel.open) panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  });
   $('agentConfigForm').addEventListener('submit', saveForm);
   $('acProvider').addEventListener('change', () => {
     $('acModel').value = ''; // a model id belongs to one tool

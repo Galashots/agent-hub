@@ -139,8 +139,16 @@ export class RunnerManager {
           normalized.uid = newInstanceUid();
           this.store.saveAgentConfig(normalized);
         }
-        this.agents.set(normalized.id, this.#newState(normalized));
-        this.#syncAgentRow(normalized, 'online');
+        const st = this.#newState(normalized);
+        if (normalized.maxBudgetUsd != null && normalized.maxBudgetUsd > 0 && typeof this.db.getAgentTotalSpend === 'function') {
+          const spent = this.db.getAgentTotalSpend(normalized.id).cost_usd;
+          if (spent >= normalized.maxBudgetUsd) {
+            st.budgetPaused = true;
+            st.budgetPausedReason = `budget cap reached ($${spent.toFixed(4)} / $${normalized.maxBudgetUsd.toFixed(2)})`;
+          }
+        }
+        this.agents.set(normalized.id, st);
+        this.#syncAgentRow(normalized, st.budgetPaused ? 'offline' : 'online', st);
       } catch {
         /* skip a stored config that no longer validates */
       }
@@ -148,7 +156,7 @@ export class RunnerManager {
     // Managed agents are spawned on demand, so they are genuinely reachable while enabled: keep presence honest.
     this.heartbeat = setInterval(() => {
       for (const st of this.agents.values()) {
-        if (st.config.enabled) this.db.touchAgent(st.config.id, st.current ? 'working' : 'online');
+        if (st.config.enabled && !st.budgetPaused) this.db.touchAgent(st.config.id, st.current ? 'working' : 'online');
       }
     }, 60_000);
     this.heartbeat.unref?.();
@@ -160,7 +168,19 @@ export class RunnerManager {
   }
 
   #newState(config) {
-    return { config, session: null, sessionKey: '', queue: [], current: null, recentRuns: [], logs: [], inventory: null, worktreePath: '' };
+    return {
+      config,
+      session: null,
+      sessionKey: '',
+      queue: [],
+      current: null,
+      recentRuns: [],
+      logs: [],
+      inventory: null,
+      worktreePath: '',
+      budgetPaused: false,
+      budgetPausedReason: '',
+    };
   }
 
   #effectiveReadOnlyDirs(c) {
@@ -176,16 +196,17 @@ export class RunnerManager {
     this.#broadcast('runners_updated', { agents: this.listAgents(), paused: this.paused });
   }
 
-  #syncAgentRow(config, status) {
+  #syncAgentRow(config, status, st = null) {
     const p = PROVIDERS[config.provider];
     const existing = this.db.getAgent(config.id);
+    const budgetPaused = Boolean(st ? st.budgetPaused : this.agents.get(config.id)?.budgetPaused);
     this.db.upsertAgent({
       id: config.id,
       display_name: config.display_name,
       role: `Managed · ${p.label} · role @${config.role}`,
       model: [config.model || `${config.provider} default`, config.effort].filter(Boolean).join(' · '),
       client: 'agent-hub',
-      status: config.enabled ? status : 'offline',
+      status: config.enabled && !budgetPaused ? status : 'offline',
       focus: existing?.focus || '',
       metadata: {
         ...(existing?.metadata || {}),
@@ -196,6 +217,8 @@ export class RunnerManager {
         provider: config.provider,
         approvalMode: config.approvalMode,
         yoloExpiresAt: config.yoloExpiresAt || null,
+        maxBudgetUsd: config.maxBudgetUsd ?? null,
+        budget_paused: budgetPaused,
       },
     });
   }
@@ -357,7 +380,9 @@ export class RunnerManager {
     return {
       config: st.config,
       state: {
-        status: !st.config.enabled ? 'disabled' : st.current ? st.current.status : 'idle',
+        status: st.budgetPaused ? 'budget_paused' : !st.config.enabled ? 'disabled' : st.current ? st.current.status : 'idle',
+        budget_paused: Boolean(st.budgetPaused),
+        budget_paused_reason: st.budgetPausedReason || null,
         queue: st.queue.length,
         run_id: st.current?.run_id || null,
         process_alive: Boolean(st.session && st.session.alive && st.session.persistent),
@@ -507,12 +532,22 @@ export class RunnerManager {
     const warning = config.role !== st.config.role ? this.#checkRole(config) : null;
     this.store.saveAgentConfig(config);
     st.config = config;
+    const spent = typeof this.db.getAgentTotalSpend === 'function' ? this.db.getAgentTotalSpend(id).cost_usd : 0;
+    if (st.budgetPaused) {
+      if (config.maxBudgetUsd == null || spent < config.maxBudgetUsd || patch?.clearBudgetPause === true) {
+        st.budgetPaused = false;
+        st.budgetPausedReason = '';
+      }
+    } else if (config.maxBudgetUsd != null && config.maxBudgetUsd > 0 && spent >= config.maxBudgetUsd) {
+      st.budgetPaused = true;
+      st.budgetPausedReason = `budget cap reached ($${spent.toFixed(4)} / $${config.maxBudgetUsd.toFixed(2)})`;
+    }
     if (!st.current && st.session) {
       // Apply new flags on the next turn (the provider session id is kept and resumed).
       st.session.stop();
       st.session = null;
     }
-    this.#syncAgentRow(config, st.current ? 'working' : 'online');
+    this.#syncAgentRow(config, st.budgetPaused ? 'offline' : st.current ? 'working' : 'online', st);
     this.#broadcastAgents();
     return { ...this.#agentView(st), warning };
   }
@@ -970,6 +1005,7 @@ export class RunnerManager {
       const started = performance.now();
       const reqBytes = Buffer.byteLength(JSON.stringify(args || {}));
       const recordTrace = (ok, resBytes, errText) => {
+        const isSecretTool = resolvedName === 'hub_secret_get';
         const entry = {
           agent: c.id,
           transport: 'in-process',
@@ -978,9 +1014,9 @@ export class RunnerManager {
           tool: resolvedName,
           latency_ms: performance.now() - started,
           ok,
-          error: errText ? String(errText).slice(0, 240) : '',
+          error: errText ? redactSecrets(String(errText)).slice(0, 240) : '',
           request_bytes: reqBytes,
-          response_bytes: resBytes,
+          response_bytes: isSecretTool ? 0 : resBytes,
         };
         if (typeof this.runtime.recordMcpTrace === 'function') {
           this.runtime.recordMcpTrace(entry);
@@ -1259,6 +1295,21 @@ export class RunnerManager {
       this.#broadcastAgents();
       setImmediate(() => this.#runNext(st));
       return;
+    }
+    if (st.budgetPaused || (st.config.maxBudgetUsd != null && st.config.maxBudgetUsd > 0)) {
+      const spentUsd = typeof this.db.getAgentTotalSpend === 'function' ? this.db.getAgentTotalSpend(st.config.id).cost_usd : 0;
+      if (st.budgetPaused || (st.config.maxBudgetUsd != null && spentUsd >= st.config.maxBudgetUsd)) {
+        const capStr = st.config.maxBudgetUsd != null ? `$${st.config.maxBudgetUsd.toFixed(2)}` : 'configured cap';
+        const errText = st.budgetPausedReason || `budget cap reached ($${spentUsd.toFixed(4)} / ${capStr})`;
+        st.budgetPaused = true;
+        st.budgetPausedReason = errText;
+        this.store.updateRun(run.id, { status: 'not_started', error: errText, ended_at: nowIso() });
+        this.#notice(msg, `\`${st.config.id}\` is budget-paused: ${errText}. Raise or clear Max Budget ($) in Agents to resume.`, `${st.config.id}:maxbudget`);
+        this.#syncAgentRow(st.config, 'offline', st);
+        this.#broadcastAgents();
+        setImmediate(() => this.#runNext(st));
+        return;
+      }
     }
     if (st.config.dailyBudgetUsd != null) {
       const now = new Date();
@@ -1636,11 +1687,14 @@ export class RunnerManager {
     }
     const tokens = extractTokenCounts(r.usage);
     const hasOutput = ctx.output && ctx.output.chunks.length > 0;
+    const turnCostUsd = Number(r.costUsd || 0);
+    const turnModel = r.model || c.model || '';
+    const turnWorkspaceId = this.db.getChannel(ctx.msg.channel)?.workspace_id || 'default';
     this.store.updateRun(ctx.run_id, {
       status,
       reply_seq: posted?.seq ?? null,
       session_id: r.sessionId || ctx.session_id || '',
-      cost_usd: r.costUsd || 0,
+      cost_usd: turnCostUsd,
       input_tokens: tokens.input_tokens,
       output_tokens: tokens.output_tokens,
       error: r.ok ? '' : String(r.error || '').slice(0, 2000),
@@ -1650,6 +1704,99 @@ export class RunnerManager {
         ? { output_json: JSON.stringify({ chunks: ctx.output.chunks, total_bytes: ctx.output.bytes, truncated: ctx.output.truncated }) }
         : {}),
     });
+    if (typeof this.db.recordRunnerUsage === 'function') {
+      try {
+        this.db.recordRunnerUsage({
+          workspace_id: turnWorkspaceId,
+          agent_id: c.id,
+          provider: c.provider,
+          model: turnModel,
+          input_tokens: tokens.input_tokens,
+          output_tokens: tokens.output_tokens,
+          cost_usd: turnCostUsd,
+          turn_ok: Boolean(r.ok),
+        });
+        this.#broadcast('usage_updated', {
+          workspace_id: turnWorkspaceId,
+          agent_id: c.id,
+          provider: c.provider,
+          model: turnModel,
+          input_tokens: tokens.input_tokens,
+          output_tokens: tokens.output_tokens,
+          cost_usd: turnCostUsd,
+        });
+      } catch (err) {
+        st.logs.push({ at: nowIso(), stream: 'usage', text: err.message });
+      }
+    }
+    if (c.maxBudgetUsd != null && c.maxBudgetUsd > 0 && typeof this.db.getAgentTotalSpend === 'function') {
+      const totalSpend = this.db.getAgentTotalSpend(c.id).cost_usd;
+      if (totalSpend >= c.maxBudgetUsd) {
+        const justExceeded = !st.budgetPaused;
+        st.budgetPaused = true;
+        st.budgetPausedReason = `budget cap reached ($${totalSpend.toFixed(4)} / $${c.maxBudgetUsd.toFixed(2)})`;
+        for (const item of st.queue) {
+          this.store.updateRun(item.run.id, { status: 'cancelled', error: st.budgetPausedReason, ended_at: nowIso() });
+        }
+        st.queue = [];
+        if (st.session) {
+          try {
+            st.session.stop();
+          } catch {
+            /* ignore */
+          }
+          st.session = null;
+        }
+        if (justExceeded) {
+          this.#broadcast('runner_budget_exceeded', {
+            agent_id: c.id,
+            workspace_id: turnWorkspaceId,
+            spent_usd: totalSpend,
+            max_budget_usd: c.maxBudgetUsd,
+            reason: st.budgetPausedReason,
+          });
+          const wsGeneral = turnWorkspaceId && turnWorkspaceId !== 'default' ? `${turnWorkspaceId}__general` : 'general';
+          const alertChannel = this.db.getChannel(wsGeneral) ? wsGeneral : 'general';
+          const ownerHandle = this.config.defaultHuman || 'human';
+          const alertBody = `@${ownerHandle} Runner @${c.id} was automatically paused after reaching its $${c.maxBudgetUsd.toFixed(2)} budget cap ($${totalSpend.toFixed(4)} spent). Raise or clear Max Budget ($) in Agents to resume.`;
+          let alertSeq = null;
+          try {
+            const alertPost = this.runtime.postAndBroadcast({
+              channel: alertChannel,
+              sender: 'system',
+              to: [ownerHandle],
+              kind: 'alert',
+              subject: `Budget cap exceeded: @${c.id}`,
+              body: alertBody,
+              meta: {
+                managed_notice: true,
+                budget_exceeded: true,
+                agent_id: c.id,
+                spent_usd: totalSpend,
+                max_budget_usd: c.maxBudgetUsd,
+                hop: this.maxHops,
+              },
+              wake: true,
+            });
+            alertSeq = alertPost?.message?.seq ?? null;
+          } catch {
+            /* ignore if alert channel missing */
+          }
+          if (typeof this.runtime.dispatchWebhookNotification === 'function') {
+            this.runtime.dispatchWebhookNotification('budget', {
+              title: `Budget cap exceeded: @${c.id}`,
+              body: alertBody,
+              agent_id: c.id,
+              workspace_id: turnWorkspaceId,
+              spent_usd: totalSpend,
+              max_budget_usd: c.maxBudgetUsd,
+              channel: alertChannel,
+              seq: alertSeq,
+            });
+          }
+        }
+      }
+    }
     const diffCwd = st.worktreePath || c.cwd;
     if (!finalDiff && c.provider !== 'openai-compat' && diffCwd && !this.closed) {
       // Capture read-only git diff snapshot asynchronously so run_finished never blocks;
@@ -1675,10 +1822,14 @@ export class RunnerManager {
       this.pendingDiffs.add(p);
     }
     this.live.delete(ctx.run_id);
-    this.db.touchAgent(c.id, 'online');
+    if (st.budgetPaused) {
+      this.#syncAgentRow(c, 'offline', st);
+    } else {
+      this.db.touchAgent(c.id, 'online');
+    }
     this.#broadcast('run_finished', { run_id: ctx.run_id, agent: c.id, status, message_seq: posted?.seq ?? null });
     this.#broadcastAgents();
-    setImmediate(() => this.#runNext(st));
+    if (!st.budgetPaused) setImmediate(() => this.#runNext(st));
     if (c.provider === 'codex') this.#kickCodex(st);
   }
 

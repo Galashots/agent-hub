@@ -6,18 +6,20 @@ import { agentBadges, agentHueClass, avatar, formatRelativeTime, formatTime, ren
 
 const STATUS_RANK = {
   awaiting_approval: 0,
-  working: 1,
-  running: 1,
-  listening: 2,
-  waiting: 2,
-  online: 3,
-  idle: 4,
-  disabled: 5,
-  offline: 6,
+  budget_paused: 1,
+  working: 2,
+  running: 2,
+  listening: 3,
+  waiting: 3,
+  online: 4,
+  idle: 5,
+  disabled: 6,
+  offline: 7,
 };
 
 function agentStatus(agent, managed, liveRun) {
   if (liveRun) return liveRun.status === 'running' ? 'working' : liveRun.status;
+  if (managed?.state?.budget_paused || managed?.state?.status === 'budget_paused') return 'budget_paused';
   const raw = managed?.state?.status || agent.status || 'offline';
   if (raw === 'running') return 'working';
   if (raw === 'waiting') return 'listening';
@@ -351,7 +353,7 @@ export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled 
   const renderTile = ({ agent: a, managed: m, run, status, step, pendingApproval, claimCount }) => {
     const c = m?.config;
     const hue = agentHueClass(a.id);
-    const statusLabel = status === 'awaiting_approval' ? 'needs approval' : status;
+    const statusLabel = status === 'awaiting_approval' ? 'needs approval' : status === 'budget_paused' ? 'Budget paused' : status;
     const sub = c
       ? [c.provider, c.model || 'default', c.effort].filter(Boolean).join(' · ')
       : [a.client, a.model].filter(Boolean).join(' · ') || 'connected agent';

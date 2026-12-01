@@ -343,10 +343,15 @@ export function normalizeAgentConfig(input = {}, existing = null) {
     throw new Error('Timed full auto (yolo) for Antigravity requires ACP transport so protected actions stay guarded');
   }
 
-  const budget = merged.maxBudgetUsd;
+  const budget =
+    input?.maxBudgetUsd !== undefined
+      ? input.maxBudgetUsd
+      : input?.max_budget_usd !== undefined
+        ? input.max_budget_usd
+        : merged.maxBudgetUsd;
   const maxBudgetUsd = budget === undefined || budget === null || budget === '' ? null : Number(budget);
-  if (maxBudgetUsd !== null && (!Number.isFinite(maxBudgetUsd) || maxBudgetUsd <= 0 || maxBudgetUsd > 1000)) {
-    throw new Error('maxBudgetUsd must be a positive number up to 1000');
+  if (maxBudgetUsd !== null && (!Number.isFinite(maxBudgetUsd) || maxBudgetUsd <= 0 || maxBudgetUsd > 10000)) {
+    throw new Error('maxBudgetUsd must be a positive number up to 10000');
   }
   const daily = merged.dailyBudgetUsd;
   const dailyBudgetUsd = daily === undefined || daily === null || daily === '' ? null : Number(daily);

@@ -1,5 +1,6 @@
 import { VERSION, normalizeAgent, normalizeChannel, nowIso } from './config.mjs';
 import { statusError } from './db.mjs';
+import { redactSecrets } from './runners/schema.mjs';
 
 export const SUPPORTED_MCP_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'];
 export const LATEST_MCP_VERSION = '2026-07-28';
@@ -15,8 +16,10 @@ export function createMcpTraceBuffer(maxSize = MAX_MCP_TRACES) {
 
   return {
     record(entry = {}) {
+      const toolName = String(entry.tool || '').slice(0, 80);
+      const isSecretRead = toolName === 'hub_secret_get';
       const reqBytes = Number(entry.request_bytes ?? entry.requestBytes) || 0;
-      const resBytes = Number(entry.response_bytes ?? entry.responseBytes) || 0;
+      const resBytes = isSecretRead ? 0 : Number(entry.response_bytes ?? entry.responseBytes) || 0;
       const item = {
         id: nextId++,
         ts: entry.ts || nowIso(),
@@ -26,13 +29,13 @@ export function createMcpTraceBuffer(maxSize = MAX_MCP_TRACES) {
           : 'http',
         protocol_version: String(entry.protocol_version ?? entry.protocolVersion ?? '').slice(0, 32),
         method: String(entry.method || '').slice(0, 80),
-        tool: String(entry.tool || '').slice(0, 80),
+        tool: toolName,
         latency_ms: Math.max(0, Math.round(Number(entry.latency_ms ?? entry.latencyMs) || 0)),
         ok: entry.ok !== false,
-        error: entry.error ? String(entry.error).slice(0, 240) : '',
+        error: entry.error ? redactSecrets(String(entry.error)).slice(0, 240) : '',
         request_bytes: reqBytes,
         response_bytes: resBytes,
-        payload_bytes: Number(entry.payload_bytes) || reqBytes + resBytes,
+        payload_bytes: isSecretRead ? reqBytes : Number(entry.payload_bytes) || reqBytes + resBytes,
       };
       entries.push(item);
       if (entries.length > cap) {
@@ -964,6 +967,64 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: 'hub_secret_list',
+    title: 'List Shared Secrets Metadata',
+    description:
+      'List shared secrets visible to you (metadata only: name, description, allowed_agents, access counts — never returns secret plaintext values). Secret values are stored in the OS Keychain outside chat logs, SQLite FTS, and inbox files.',
+    annotations: {
+      title: 'List Shared Secrets Metadata',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', description: 'Your agent id. Defaults to connection agent.' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        store: { type: 'string' },
+        count: { type: 'integer' },
+        secrets: { type: 'array' },
+      },
+    },
+  },
+  {
+    name: 'hub_secret_get',
+    title: 'Get Shared Secret Value',
+    description:
+      'Retrieve the value of a shared secret by name from the OS Keychain if you are authorized by its allowed_agents ACL. Every read is audited with agent id and timestamp and never logged to traces or chat. Never echo retrieved secret values into chat messages.',
+    annotations: {
+      title: 'Get Shared Secret Value',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      required: ['name'],
+      properties: {
+        name: { type: 'string', description: 'Secret name (case-insensitive, e.g. openai_api_key).' },
+        agent: { type: 'string', description: 'Your agent id. Defaults to connection agent.' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+        value: { type: 'string' },
+        description: { type: 'string' },
+        allowed_agents: { type: 'array', items: { type: 'string' } },
+        updated_at: { type: 'string' },
+      },
+    },
+  },
 ];
 
 export const MCP_RESOURCE_TEMPLATES = [
@@ -1496,6 +1557,14 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       if (res.ok) {
         runtime.broadcastEvent('claims_updated', { claim: res.claim });
         if (typeof runtime.broadcastAttention === 'function') runtime.broadcastAttention();
+        if (res.claim?.status === 'blocked' && typeof runtime.dispatchWebhookNotification === 'function') {
+          runtime.dispatchWebhookNotification('blocked', {
+            title: `Scope blocked: ${res.claim.scope_key}`,
+            body: res.claim.notes || res.claim.target || res.claim.scope_key,
+            scope_key: res.claim.scope_key,
+            owner: res.claim.owner,
+          });
+        }
       }
       return res;
     }
@@ -1682,6 +1751,51 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     case 'hub_bus_sync': {
       const imported = bridge && bridge.enabled ? bridge.scanInboxes({ initial: false }) : 0;
       return { enabled: Boolean(bridge?.enabled), imported, stats: db.bridgeStats() };
+    }
+
+    case 'hub_secret_list': {
+      enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
+      const me = boundAgent || normalizeAgent(args.agent || effectiveDefault || '', aliases);
+      if (me) db.assertAgentAllowed(me);
+      const list = db.listSecrets({ agent: me || null }).map((s) => {
+        let hasValue = false;
+        try {
+          hasValue = runtime.secretKeychain ? runtime.secretKeychain.get(`secret.${s.name}`) != null : false;
+        } catch {
+          hasValue = false;
+        }
+        return { ...s, has_value: hasValue };
+      });
+      return {
+        store: runtime.secretKeychain?.storeName || 'OS Keychain',
+        count: list.length,
+        secrets: list,
+      };
+    }
+
+    case 'hub_secret_get': {
+      enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
+      const me = boundAgent || normalizeAgent(args.agent || effectiveDefault || '', aliases);
+      if (!me) throw statusError(400, 'agent is required to retrieve a shared secret');
+      db.assertAgentAllowed(me);
+      const normName = db.normalizeSecretName(args.name);
+      const meta = db.getSecretMeta(normName);
+      if (!meta) throw statusError(404, `Secret "${normName}" not found`);
+      if (!db.canAgentAccessSecret(meta, me)) {
+        db.recordSecretAccess(normName, me, 'denied');
+        throw statusError(403, `Agent @${me} is not authorized to read secret "${normName}"`);
+      }
+      if (!runtime.secretKeychain) throw statusError(503, 'Secret keychain is unavailable');
+      const value = runtime.secretKeychain.get(`secret.${normName}`);
+      if (value == null) throw statusError(404, `Secret "${normName}" is missing from OS Keychain`);
+      db.recordSecretAccess(normName, me, 'get');
+      return {
+        name: normName,
+        value,
+        description: meta.description,
+        allowed_agents: meta.allowed_agents,
+        updated_at: meta.updated_at,
+      };
     }
 
     default:

@@ -273,7 +273,7 @@
       <!-- WORK SCOPES / CLAIMS VIEW -->
       <section id="viewClaims" class="pane hidden" aria-label="Work scope claims">
         <div class="pane-toolbar">
-          <div class="toolbar-group">
+          <div id="claimsFilterControls" class="toolbar-group">
             <select id="claimStatusFilter" class="field-select" aria-label="Filter claim status">
               <option value="active">Active scopes</option>
               <option value="all">All scopes</option>
@@ -285,7 +285,7 @@
               <option value="all">All projects</option>
             </select>
           </div>
-          <div class="toolbar-group">
+          <div class="toolbar-group claims-toolbar-right">
             <div class="segmented-toggle" role="group" aria-label="Scopes layout">
               <button type="button" id="claimViewListBtn" class="segmented-btn active" aria-pressed="true" title="List view">
                 <span data-icon="list"></span>
@@ -295,14 +295,49 @@
                 <span data-icon="kanban"></span>
                 <span>Kanban</span>
               </button>
+              <button type="button" id="claimViewWorktreesBtn" class="segmented-btn" aria-pressed="false" title="Git worktrees isolation and merge view">
+                <span data-icon="gitBranch"></span>
+                <span>Worktrees</span>
+              </button>
             </div>
             <span id="claimsCount" class="mono-meta"></span>
+            <button type="button" id="refreshWorktreesBtn" class="btn-secondary btn-xs hidden" title="Refresh git worktrees">
+              <span data-icon="refresh"></span>
+              <span>Refresh</span>
+            </button>
+            <button type="button" id="toggleWorktreeFormBtn" class="btn-primary btn-sm hidden">
+              <span data-icon="plus"></span>
+              <span>New Worktree</span>
+            </button>
             <button type="button" id="toggleClaimFormBtn" class="btn-primary btn-sm">
               <span data-icon="plus"></span>
               <span>Claim Scope</span>
             </button>
           </div>
         </div>
+
+        <form id="newWorktreeForm" class="create-panel hidden" autocomplete="off">
+          <div class="form-grid">
+            <label class="field-label">
+              <span>Agent Handle</span>
+              <input id="wtAgentInput" class="field-input mono-input" type="text" list="wtAgentList" required maxlength="48" placeholder="e.g. claude, codex" />
+              <datalist id="wtAgentList"></datalist>
+            </label>
+            <label class="field-label">
+              <span>Worktree Slug</span>
+              <input id="wtSlugInput" class="field-input mono-input" type="text" required maxlength="48" placeholder="e.g. auth-fix, feat-vault" />
+            </label>
+            <label class="field-label">
+              <span>Base Branch (optional)</span>
+              <input id="wtBaseBranchInput" class="field-input mono-input" type="text" maxlength="64" placeholder="Default (current HEAD)" />
+            </label>
+          </div>
+          <p class="field-hint mono-meta">Creates an isolated worktree under <code>.agent-hub-worktrees/&lt;agent&gt;-&lt;slug&gt;</code> on branch <code>agent/&lt;agent&gt;/&lt;slug&gt;</code> without disturbing your main working tree.</p>
+          <div class="form-actions">
+            <button type="button" id="cancelWorktreeFormBtn" class="btn-secondary btn-sm">Cancel</button>
+            <button type="submit" id="wtSubmitBtn" class="btn-primary btn-sm">Create Worktree</button>
+          </div>
+        </form>
 
         <form id="newClaimForm" class="create-panel hidden">
           <div class="form-grid">
@@ -365,6 +400,10 @@
             <span>Handoffs</span>
             <span id="ledgerHandoffsBadge" class="subtab-count">0</span>
           </button>
+          <button type="button" class="ledger-subtab" data-ledger-tab="secrets" role="tab" aria-selected="false">
+            <span>Secrets</span>
+            <span id="ledgerSecretsBadge" class="subtab-count">0</span>
+          </button>
         </div>
 
         <div class="pane-toolbar">
@@ -408,12 +447,42 @@
               <span data-icon="plus"></span>
               <span>Add Memory</span>
             </button>
+            <button type="button" id="ledgerAddSecretBtn" class="btn-primary btn-sm hidden">
+              <span data-icon="plus"></span>
+              <span>Add / Update Secret</span>
+            </button>
             <button type="button" id="toggleFindingFormBtn" class="btn-primary btn-sm">
               <span data-icon="plus"></span>
               <span>Add Entry</span>
             </button>
           </div>
         </div>
+
+        <form id="newSecretForm" class="create-panel hidden" autocomplete="off">
+          <div class="form-grid two-col">
+            <label class="field-label">
+              <span>Secret Name</span>
+              <input id="secretNameInput" class="field-input mono-input" type="text" required maxlength="80" placeholder="e.g. ETHERSCAN_API_KEY" />
+            </label>
+            <label class="field-label">
+              <span>Secret Value (stored in OS Keychain)</span>
+              <input id="secretValueInput" class="field-input mono-input" type="password" autocomplete="new-password" required placeholder="Paste secret value (never echoed to chat or traces)" />
+            </label>
+            <label class="field-label">
+              <span>Description (optional)</span>
+              <input id="secretDescInput" class="field-input" type="text" maxlength="240" placeholder="What this credential unlocks…" />
+            </label>
+            <label class="field-label">
+              <span>Allowed Agents (optional, comma-separated)</span>
+              <input id="secretAllowedInput" class="field-input mono-input" type="text" maxlength="240" placeholder="Leave blank for all agents, or e.g. claude, codex" />
+            </label>
+          </div>
+          <p class="field-hint mono-meta">Secrets are kept in your OS Keychain. Agents access permitted secrets via <code>hub_secret_get</code> — values are never logged to chat or MCP traces.</p>
+          <div class="form-actions">
+            <button type="button" id="cancelSecretFormBtn" class="btn-secondary btn-sm">Cancel</button>
+            <button type="submit" id="secretSubmitBtn" class="btn-primary btn-sm">Save Secret</button>
+          </div>
+        </form>
 
         <form id="newFindingForm" class="create-panel hidden">
           <input id="findingEditIdInput" type="hidden" value="" />
@@ -765,12 +834,15 @@
               <div class="settings-row-item">
                 <div>
                   <strong>Desktop Notifications</strong>
-                  <p class="mono-meta">Notify for direct @mentions, approvals, and run errors while Agent Hub is unfocused.</p>
+                  <p class="mono-meta">Pop native OS alerts for Proposal Gates, Budget Alerts, and @human mentions while Agent Hub is hidden.</p>
                 </div>
-                <button type="button" id="notifyToggleBtn" class="btn-secondary btn-xs" aria-pressed="false" aria-label="Toggle desktop notifications">
-                  <span data-icon="bell"></span>
-                  <span id="notifyLabelText">Notifications</span>
-                </button>
+                <div class="settings-action-row">
+                  <button type="button" id="notifyToggleBtn" class="btn-secondary btn-xs" aria-pressed="false" aria-label="Toggle desktop notifications">
+                    <span data-icon="bell"></span>
+                    <span id="notifyLabelText">Notifications: Off</span>
+                  </button>
+                  <button type="button" class="btn-secondary btn-xs" data-settings-jump-tab="webhooks">Push Webhooks…</button>
+                </div>
               </div>
               <div class="settings-row-item">
                 <div>
@@ -1027,7 +1099,13 @@
     <div class="modal-card agents-card">
       <div class="modal-head">
         <div>
-          <h2 id="agentsTitle">Agents</h2>
+          <div class="agents-head-title-row">
+            <h2 id="agentsTitle">Agents</h2>
+            <button type="button" id="agentsSpendBadge" class="spend-summary-pill" title="Workspace token spend and budget breakdown">
+              <span data-icon="dollar"></span>
+              <span id="agentsSpendText">$0.00 · 0 tok</span>
+            </button>
+          </div>
           <p class="modal-desc tight">Agents run inside Agent Hub: no separate app window needed. @mention one in any channel to start it.</p>
         </div>
         <button type="button" id="closeAgentsBtn" class="ghost-icon-btn" aria-label="Close dialog">
@@ -1101,6 +1179,10 @@
                 <select id="acRecentFolders" class="field-select hidden" aria-label="Recent working folders"></select>
               </div>
             </div>
+            <label class="field-label" id="acMaxBudgetWrap">
+              <span>Max Budget ($)</span>
+              <input id="acMaxBudget" class="field-input mono-input" type="number" min="0.01" max="10000" step="0.05" placeholder="No cap (auto-pauses when reached)" />
+            </label>
           </div>
 
           <div class="field-label hidden" id="acCommandWrap">
@@ -1293,6 +1375,11 @@
           </div>
         </form>
       </div>
+
+      <details id="agentsSpendPanel" class="advanced-drawer agents-spend-panel">
+        <summary>Spend &amp; Budget Breakdown (per agent &amp; per model)</summary>
+        <div id="agentsSpendBody" class="agents-spend-body"></div>
+      </details>
     </div>
   </dialog>
 
@@ -1383,6 +1470,7 @@
             <div><dt><kbd>↑</kbd> (empty box)</dt><dd>Quick-edit your most recent message in this channel</dd></div>
             <div><dt><kbd>Ctrl</kbd>+<kbd>Enter</kbd></dt><dd>Save inline message edit</dd></div>
             <div><dt><code>@name</code></dt><dd>Autocomplete &amp; wake an agent (click any <code>@tag</code> to insert)</dd></div>
+            <div><dt><code>/secrets</code>, <code>/worktrees</code>, <code>/usage</code></dt><dd>Jump straight to Secrets Vault, Git Worktrees, or Spend &amp; Budget telemetry</dd></div>
             <div><dt><code>/help</code>, <code>/about</code>, <code>/model</code></dt><dd>Slash commands for version info, models, effort, compare &amp; more</dd></div>
           </dl>
         </section>
@@ -1446,6 +1534,13 @@
           <dt>Room Totals</dt>
           <dd id="aboutValTotals" class="about-diag-val">…</dd>
         </div>
+        <div class="about-diag-item about-diag-item-wide">
+          <dt>Token Spend</dt>
+          <dd class="about-diag-val about-spend-row">
+            <span id="aboutValSpend">$0.00 · 0 tok</span>
+            <button type="button" id="aboutOpenUsageBtn" class="btn-secondary btn-xs">Breakdown</button>
+          </dd>
+        </div>
       </dl>
 
       <div class="about-update-bar">
@@ -1479,6 +1574,28 @@
           </a>
         </div>
       </div>
+    </div>
+  </dialog>
+
+  <!-- SPEND & BUDGET TELEMETRY MODAL (v2.3) -->
+  <dialog id="usageDialog" class="modal-dialog modal-wide" aria-labelledby="usageDialogTitle">
+    <div class="modal-card usage-dialog-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="usageDialogTitle">Token Spend &amp; Budget Guard</h2>
+          <p class="modal-desc tight">Live per-agent and per-model token telemetry with dollar cap enforcement for the active workspace.</p>
+        </div>
+        <div class="panel-head-actions">
+          <button type="button" id="refreshUsageBtn" class="btn-secondary btn-xs" title="Refresh spend telemetry">
+            <span data-icon="refresh"></span>
+            <span>Refresh</span>
+          </button>
+          <button type="button" id="closeUsageBtn" class="ghost-icon-btn" aria-label="Close spend telemetry">
+            <span data-icon="close"></span>
+          </button>
+        </div>
+      </div>
+      <div id="usageDialogBody" class="usage-dialog-body"></div>
     </div>
   </dialog>
 

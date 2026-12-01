@@ -4,6 +4,31 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-01
+
+### Added
+- **OS-Keychain Shared Secrets Vault (`26` MCP Tools — `src/db.mjs`, `src/mcp-core.mjs`, `src/server.mjs`, `src/public/`)**:
+  - Added backwards-compatible `shared_secrets` SQLite metadata table paired with OS Keychain storage (`keychain.mjs`, with restricted local fallback on headless Linux) — plaintext secret values never touch SQLite, chat logs, HTTP logs, or the `mcpTraces` inspector ring buffer.
+  - Registered **`hub_secret_list`** and **`hub_secret_get`** in `MCP_TOOLS` (bringing Agent Hub to **26** annotated MCP tools with JSON Schema 2020-12 `outputSchema`), enforcing per-secret `allowed_agents` ACLs and tracking `access_count` & `last_accessed_at`.
+  - Added owner-authenticated REST endpoints: `GET /api/secrets` (metadata + `has_value` only, never plaintext), `POST /api/secrets`, `DELETE /api/secrets/:name`, and explicit `POST /api/secrets/:name/reveal` (`Cache-Control: no-store`), plus `counts.secrets` & dynamic `counts.mcp_tools: 26` in `GET /api/about`.
+  - Added the **Secrets** tab inside **Ledger** (`Findings | Memory | Handoffs | Secrets`) with scoped `allowed_agents` pills, access metrics, explicit **Reveal** (auto-hides after 15s), **Copy**, **Delete**, **+ Add / Update Secret** form, `/secrets` slash command, and `Ctrl+K` Command Palette action.
+- **Git Worktree Isolation & Conflict-Safe Merge Manager (`src/worktrees.mjs`, `src/server.mjs`, `src/public/`)**:
+  - Added zero-dependency Git Worktree engine executing exclusively via `execFile('git', ..., { shell: false })` with strict branch/slug validation (`/^[a-z0-9][a-z0-9._-]{0,48}$/i`), creating isolated worktrees at `<repo>/.agent-hub-worktrees/<agent>-<slug>` on `agent/<agent>/<slug>` branches and auto-appending `.agent-hub-worktrees/` to `<gitDir>/info/exclude`.
+  - Added `GET /api/worktrees`, `POST /api/worktrees`, `GET /api/worktrees/:id/diff` (256 KB safe cap), `POST /api/worktrees/:id/merge` (`merge` / `ff-only`, running `git merge --abort` + returning `409 Conflict` on merge conflicts so the main tree stays spotless), and `DELETE /api/worktrees/:id` (protecting the main worktree from deletion).
+  - Added **Scopes → Worktrees** (`List | Kanban | Worktrees`) with `+ New Worktree`, ahead/behind & dirty status badges, syntax-colored unified **View Diff** panel, **Merge**, **Remove**, `/worktrees` slash command, and `Ctrl+K` entry.
+- **Live Token Spend Telemetry & Dollar Budget Guard (`runner_usage`, `GET /api/usage`, `maxBudgetUsd`)**:
+  - Added additive `runner_usage` SQLite table recording per-turn `input_tokens`, `output_tokens`, `cost_usd`, `provider`, `model`, and `turn_ok` automatically on `RunnerManager` `turn_end` events, exposed via `GET /api/usage?workspace_id=...` (totals + `by_agent` + `by_model` breakdowns).
+  - Added optional per-runner **`Max Budget ($)` (`maxBudgetUsd`)** in runner config & Add/Edit Runner UI (`#acMaxBudget`): automatically pauses a runner (`Budget paused`) when cumulative spend reaches `maxBudgetUsd`, emits `runner_budget_exceeded` SSE, posts an alert in `#general` / Attention Inbox, and fires optional push webhooks.
+  - Added live spend badges in the Agents/Kitchen header & `#aboutDialog`, Spend Breakdown table with budget progress bars, `/usage` slash command, and `Ctrl+K` entry.
+- **Cross-Platform Desktop System Tray, OS Notifications & Opt-In Push Webhooks (`desktop/src-tauri/`, `src/notify.mjs`, `src/server.mjs`, `src/public/`)**:
+  - Enabled Tauri v2 `tray-icon` across Windows, macOS, and Linux with **Show Agent Hub**, **Open in Browser**, and **Quit Agent Hub** (cleanly terminating child hub processes) plus live `(N) Agent Hub` unread titlebar/tab badge syncing.
+  - Added opt-in browser **Desktop Notifications** toggle in `#settingsDialog` (`localStorage`, permission requested strictly on user click) popping native OS notifications when hidden for Proposal Gates, Budget Alerts, and `@human` mentions (click focuses window and jumps to `#seq`).
+  - Added strictly **OFF-by-default** out-of-band push webhooks (`ntfy`, `Discord`, `Slack`, `Telegram`, `Generic JSON`) via `GET /api/webhooks` (masked `has_token`), `PUT /api/webhooks`, and `POST /api/webhooks/test` with strict SSRF URL validation (`https://` only + local loopback test exception, 5s timeout) and Settings UI card.
+- **1-Click Atomic Workspace Snapshots (`GET/POST /api/backups`, `GET /api/backups/:name/download`)**:
+  - Added Settings **Workspace Snapshots** card + `Ctrl+K` **Create Workspace Backup** action backed by online SQLite `VACUUM INTO` snapshots in `<dataDir>/backups/` and strict filename-validated (`/^[a-zA-Z0-9._-]+\.sqlite$/`, zero path traversal) 1-click `.sqlite` downloads.
+- **Homebrew Distribution, Version Parity & Showcase Refresh**:
+  - Documented Homebrew tap install (`brew install ichikuruma22-star/tap/agent-hub`), synced `2.3.0` across all 6 parity manifests + `server.json` (`ghcr.io/ichikuruma22-star/agent-hub:2.3.0`) + `gemini-extension.json` + `scripts/demo.mjs`, and refreshed `README.md`, `README.zh-CN.md`, `SECURITY.md`, and the GitHub Pages interactive showcase (`docs/`).
+
 ## [2.2.1] - 2026-12-01
 
 ### Added

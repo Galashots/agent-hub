@@ -1,6 +1,7 @@
 // Pure, CSP-safe render helpers for the tabbed Settings modal (Phase 9).
 // Unit-testable under Node without a DOM.
 
+import { iconSvg } from './icons.js';
 import { escHtml } from './markdown.js';
 import { formatRelativeTime } from './views.js';
 
@@ -9,6 +10,7 @@ const SETTINGS_TABS = [
   { id: 'tools', label: 'AI Tools & Updates' },
   { id: 'safety', label: 'Safety & Approvals' },
   { id: 'connections', label: 'Connections' },
+  { id: 'webhooks', label: 'Push Webhooks' },
   { id: 'data', label: 'Data & Backups' },
 ];
 
@@ -379,18 +381,111 @@ export function renderConnectionsSettingsTab({ effective = {}, activeWorkspace =
   `;
 }
 
+export function renderWebhooksSettingsTab({ webhook = {}, testResult = null, saving = false, testing = false } = {}) {
+  const cfg = webhook && typeof webhook === 'object' ? webhook : {};
+  const enabled = Boolean(cfg.enabled);
+  const kind = ['ntfy', 'discord', 'slack', 'telegram', 'generic'].includes(cfg.kind) ? cfg.kind : 'ntfy';
+  const url = String(cfg.url || '');
+  const chatId = String(cfg.chat_id || '');
+  const hasToken = Boolean(cfg.has_token);
+  const events = new Set(Array.isArray(cfg.events) ? cfg.events : ['proposal', 'blocked', 'budget', 'mention']);
+  const providers = [
+    { id: 'ntfy', label: 'ntfy' },
+    { id: 'discord', label: 'Discord' },
+    { id: 'slack', label: 'Slack' },
+    { id: 'telegram', label: 'Telegram' },
+    { id: 'generic', label: 'Generic JSON' },
+  ];
+  const eventOpts = [
+    { id: 'proposal', label: 'Proposal Gates' },
+    { id: 'blocked', label: 'Blocked Scopes' },
+    { id: 'budget', label: 'Budget Alerts' },
+    { id: 'mention', label: '@human Mentions' },
+  ];
+  const resultHtml = testResult
+    ? `<p class="test-result ${testResult.ok ? 'ok' : 'bad'}" aria-live="polite">${escHtml(testResult.message || (testResult.ok ? 'Test webhook delivered.' : 'Webhook test failed.'))}</p>`
+    : '';
+
+  return `
+    <form class="settings-card" data-settings-webhook-form="1" autocomplete="off">
+      <div class="settings-card-head">
+        <div>
+          <h3>Out-of-Band Push Webhooks</h3>
+          <p class="mono-meta">Strictly opt-in (OFF by default). Dispatches HTTPS alerts for high-priority events while you are away — never broadcasts full chat transcripts.</p>
+        </div>
+        <label class="settings-switch">
+          <input type="checkbox" name="enabled" ${enabled ? 'checked' : ''} />
+          <span>${enabled ? 'Enabled' : 'Off'}</span>
+        </label>
+      </div>
+
+      <div class="form-grid two-col">
+        <label class="field-label">
+          <span>Provider</span>
+          <select class="field-select" name="kind" data-webhook-kind="1">
+            ${providers
+              .map((p) => `<option value="${escHtml(p.id)}"${p.id === kind ? ' selected' : ''}>${escHtml(p.label)}</option>`)
+              .join('')}
+          </select>
+        </label>
+        <label class="field-label">
+          <span>Webhook URL (HTTPS)</span>
+          <input class="field-input mono-input" type="url" name="url" value="${escHtml(url)}" placeholder="https://ntfy.sh/your-topic or https://discord.com/api/webhooks/…" />
+        </label>
+        <label class="field-label">
+          <span class="webhook-token-label">
+            <span>Bearer Token / Secret (optional)</span>
+            ${hasToken ? '<span class="tag-pill st-active">Token saved</span>' : ''}
+          </span>
+          <input class="field-input mono-input" type="password" name="token" autocomplete="new-password" placeholder="${hasToken ? 'Saved in keychain — leave blank to keep' : 'Optional auth token or bot token'}" />
+        </label>
+        <label class="field-label${kind === 'telegram' ? '' : ' hidden'}" data-webhook-telegram-wrap="1">
+          <span>Telegram Chat ID</span>
+          <input class="field-input mono-input" type="text" name="chat_id" value="${escHtml(chatId)}" placeholder="e.g. -1001234567890" />
+        </label>
+      </div>
+
+      <div class="field-label">
+        <span>Trigger Events</span>
+        <div class="ws-starter-list">
+          ${eventOpts
+            .map(
+              (ev) => `<label class="ws-starter-chip"><input type="checkbox" name="events" value="${escHtml(ev.id)}" ${events.has(ev.id) ? 'checked' : ''} /><span>${escHtml(ev.label)}</span></label>`,
+            )
+            .join('')}
+        </div>
+      </div>
+
+      ${resultHtml}
+
+      <div class="form-actions">
+        <button type="button" class="btn-secondary btn-xs" data-settings-test-webhook="1" ${testing ? 'disabled' : ''}>${testing ? 'Sending test…' : 'Send Test'}</button>
+        <button type="submit" class="btn-primary btn-xs" ${saving ? 'disabled' : ''}>${saving ? 'Saving…' : 'Save'}</button>
+      </div>
+    </form>
+  `;
+}
+
 export function renderDataSettingsTab({ dbStats = {}, backups = [], effective = {}, system = null, lastBackup = null } = {}) {
   const diskFree = system?.disk?.free_bytes != null ? formatBytes(system.disk.free_bytes) : '—';
   const backupRows = (backups || []).length
-    ? `<ul class="settings-log-list">${backups
-        .map(
-          (b) => `<li>
-            <code>${escHtml(b.name)}</code>
-            <span class="mono-meta">${escHtml(formatBytes(b.bytes))} · ${escHtml(formatRelativeTime(b.created_at))}</span>
-          </li>`,
-        )
+    ? `<ul class="settings-log-list snapshot-list">${backups
+        .map((b) => {
+          const sizeBytes = b.size_bytes ?? b.bytes ?? 0;
+          const dlHref = `/api/backups/${encodeURIComponent(b.name)}/download`;
+          return `<li class="snapshot-row">
+            <div class="snapshot-meta">
+              <code>${escHtml(b.name)}</code>
+              <span class="mono-meta" title="${escHtml(b.created_at || '')}">${escHtml(formatBytes(sizeBytes))} · ${escHtml(formatRelativeTime(b.created_at))}</span>
+            </div>
+            <a class="btn-secondary btn-xs snapshot-download-link" href="${escHtml(dlHref)}" download="${escHtml(b.name)}">${iconSvg('download')}<span>Download</span></a>
+          </li>`;
+        })
         .join('')}</ul>`
-    : `<p class="mono-meta">No backups recorded yet.</p>`;
+    : `<p class="mono-meta">No snapshots recorded yet. Create one to save an atomic SQLite copy you can download anytime.</p>`;
+
+  const lastSize = lastBackup ? (lastBackup.size_bytes ?? lastBackup.bytes ?? 0) : 0;
+  const lastHashPart = lastBackup?.sha256 ? `, sha256 <code>${escHtml(String(lastBackup.sha256).slice(0, 16))}…</code>` : '';
 
   return `
     <section class="settings-card">
@@ -408,12 +503,12 @@ export function renderDataSettingsTab({ dbStats = {}, backups = [], effective = 
     <section class="settings-card">
       <div class="settings-card-head">
         <div>
-          <h3>Zero-Loss Online Backup</h3>
-          <p class="mono-meta">Creates an atomic SQLite <code>VACUUM INTO</code> snapshot with <code>PRAGMA integrity_check</code> + SHA-256 verification (excludes <code>secret.token</code>).</p>
+          <h3>Workspace Snapshots</h3>
+          <p class="mono-meta">Creates an atomic SQLite <code>VACUUM INTO</code> snapshot with <code>PRAGMA integrity_check</code> verification (excludes <code>secret.token</code>).</p>
         </div>
-        <button type="button" class="btn-primary btn-xs" data-settings-create-backup="1">Create Backup Now</button>
+        <button type="button" class="btn-primary btn-xs" data-settings-create-backup="1">Create Snapshot</button>
       </div>
-      ${lastBackup ? `<p class="test-result ok">Verified backup saved: <code>${escHtml(lastBackup.name)}</code> (${escHtml(formatBytes(lastBackup.bytes))}, sha256 <code>${escHtml(String(lastBackup.sha256 || '').slice(0, 16))}…</code>)</p>` : ''}
+      ${lastBackup ? `<p class="test-result ok">Verified snapshot saved: <code>${escHtml(lastBackup.name)}</code> (${escHtml(formatBytes(lastSize))}${lastHashPart})</p>` : ''}
       ${backupRows}
     </section>
     <section class="settings-card">

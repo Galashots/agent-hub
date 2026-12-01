@@ -382,6 +382,44 @@ export class HubDB {
 
       CREATE INDEX IF NOT EXISTS idx_participant_tokens_agent ON participant_tokens(agent_id, revoked_at);
       CREATE INDEX IF NOT EXISTS idx_participant_tokens_hash ON participant_tokens(token_hash);
+
+      CREATE TABLE IF NOT EXISTS shared_secrets (
+        name TEXT PRIMARY KEY,
+        description TEXT NOT NULL DEFAULT '',
+        allowed_agents_json TEXT NOT NULL DEFAULT '[]',
+        created_by TEXT NOT NULL DEFAULT 'human',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        read_count INTEGER NOT NULL DEFAULT 0,
+        last_read_by TEXT,
+        last_read_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS secret_access_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        action TEXT NOT NULL,
+        at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_secret_access_name_at ON secret_access_log(name, at DESC);
+
+      CREATE TABLE IF NOT EXISTS runner_usage (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id TEXT NOT NULL DEFAULT 'default',
+        agent_id TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        turn_ok INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_runner_usage_ws_agent ON runner_usage(workspace_id, agent_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_runner_usage_agent ON runner_usage(agent_id, created_at);
     `);
 
     // Safe additive migrations for pre-existing v1 databases
@@ -2972,16 +3010,18 @@ export class HubDB {
       active_claims: count("SELECT COUNT(*) AS c FROM claims WHERE status = 'active'"),
       findings: count('SELECT COUNT(*) AS c FROM findings'),
       memories: count("SELECT COUNT(*) AS c FROM agent_memory WHERE archived_at = ''"),
+      secrets: count('SELECT COUNT(*) AS c FROM shared_secrets'),
       fts: Boolean(this.ftsAvailable),
       db_bytes: sizeBytes,
     };
   }
 
-  createOnlineBackup(backupsRootDir) {
+  createOnlineBackup(backupsRootDir, { maxSnapshots = 20 } = {}) {
+    fs.mkdirSync(backupsRootDir, { recursive: true });
     const stamp = nowIso().replace(/[:.]/g, '-');
-    const backupDir = path.join(backupsRootDir, `manual-${stamp}-${crypto.randomBytes(2).toString('hex')}`);
-    fs.mkdirSync(backupDir, { recursive: true });
-    const outDbPath = path.join(backupDir, 'hub.sqlite');
+    const stem = `snapshot-${stamp}-${crypto.randomBytes(2).toString('hex')}`;
+    const name = `${stem}.sqlite`;
+    const outDbPath = path.join(backupsRootDir, name);
     this.db.prepare('VACUUM INTO ?').run(outDbPath);
 
     const probe = new DatabaseSync(outDbPath, { readOnly: true });
@@ -2992,42 +3032,129 @@ export class HubDB {
       probe.close();
     }
     if (integrity !== 'ok') {
+      try {
+        fs.unlinkSync(outDbPath);
+      } catch {
+        /* ignore cleanup failure */
+      }
       throw statusError(500, `Backup integrity check failed: ${integrity}`);
     }
     const buf = fs.readFileSync(outDbPath);
     const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    const createdAt = nowIso();
+
+    // Preserve legacy <backup_dir>/hub.sqlite structure via zero-copy hardlink (hidden from listBackups)
+    const compatDir = path.join(backupsRootDir, '.legacy', stem);
+    fs.mkdirSync(compatDir, { recursive: true });
+    const compatDbPath = path.join(compatDir, 'hub.sqlite');
+    try {
+      fs.linkSync(outDbPath, compatDbPath);
+    } catch {
+      fs.copyFileSync(outDbPath, compatDbPath);
+    }
+
+    // Auto-prune oldest flat snapshots beyond maxSnapshots
+    const cap = Math.max(1, Math.min(Number(maxSnapshots) || 20, 100));
+    try {
+      const flatFiles = fs
+        .readdirSync(backupsRootDir, { withFileTypes: true })
+        .filter((d) => d.isFile() && /^[a-zA-Z0-9._-]+\.sqlite$/.test(d.name))
+        .map((d) => {
+          const full = path.join(backupsRootDir, d.name);
+          const st = fs.statSync(full);
+          return { name: d.name, full, mtimeMs: st.mtimeMs };
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+      for (const old of flatFiles.slice(cap)) {
+        try {
+          fs.unlinkSync(old.full);
+        } catch {
+          /* ignore */
+        }
+        const oldStem = old.name.replace(/\.sqlite$/i, '');
+        try {
+          fs.rmSync(path.join(backupsRootDir, '.legacy', oldStem), { recursive: true, force: true });
+        } catch {
+          /* ignore */
+        }
+      }
+    } catch {
+      /* ignore prune error */
+    }
+
     return {
       ok: true,
-      name: path.basename(backupDir),
-      backup_dir: backupDir,
+      name,
+      size_bytes: buf.length,
+      bytes: buf.length,
+      backup_dir: compatDir,
       db_path: outDbPath,
       sha256,
-      bytes: buf.length,
       integrity,
       counts: this.getDbStats(),
-      created_at: nowIso(),
+      created_at: createdAt,
     };
   }
 
-  listBackups(backupsRootDir, limit = 12) {
+  listBackups(backupsRootDir, limit = 20) {
     if (!backupsRootDir || !fs.existsSync(backupsRootDir)) return [];
     const entries = [];
     for (const dirent of fs.readdirSync(backupsRootDir, { withFileTypes: true })) {
-      if (!dirent.isDirectory()) continue;
-      const dbFile = path.join(backupsRootDir, dirent.name, 'hub.sqlite');
-      if (!fs.existsSync(dbFile)) continue;
-      try {
-        const st = fs.statSync(dbFile);
-        entries.push({
-          name: dirent.name,
-          bytes: st.size,
-          created_at: st.mtime.toISOString(),
-        });
-      } catch {
-        /* ignore */
+      if (dirent.name.startsWith('.')) continue;
+      if (dirent.isFile() && /^[a-zA-Z0-9._-]+\.sqlite$/.test(dirent.name)) {
+        const dbFile = path.join(backupsRootDir, dirent.name);
+        try {
+          const st = fs.statSync(dbFile);
+          entries.push({
+            name: dirent.name,
+            size_bytes: st.size,
+            bytes: st.size,
+            created_at: st.mtime.toISOString(),
+          });
+        } catch {
+          /* ignore */
+        }
+        continue;
+      }
+      if (dirent.isDirectory()) {
+        const dbFile = path.join(backupsRootDir, dirent.name, 'hub.sqlite');
+        if (!fs.existsSync(dbFile)) continue;
+        try {
+          const st = fs.statSync(dbFile);
+          entries.push({
+            name: dirent.name,
+            size_bytes: st.size,
+            bytes: st.size,
+            created_at: st.mtime.toISOString(),
+          });
+        } catch {
+          /* ignore */
+        }
       }
     }
-    return entries.sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, limit);
+    return entries
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.name.localeCompare(a.name))
+      .slice(0, limit);
+  }
+
+  resolveBackupFile(backupsRootDir, rawName) {
+    const name = String(rawName || '').trim();
+    if (!/^[a-zA-Z0-9._-]+\.sqlite$/.test(name) || name.includes('..')) {
+      throw statusError(400, 'Invalid backup filename');
+    }
+    const rootResolved = path.resolve(backupsRootDir);
+    const fullPath = path.resolve(rootResolved, name);
+    if (path.dirname(fullPath) !== rootResolved) {
+      throw statusError(403, 'Forbidden backup path');
+    }
+    let st;
+    try {
+      st = fs.statSync(fullPath);
+    } catch {
+      return null;
+    }
+    if (!st.isFile()) return null;
+    return { name, fullPath, size_bytes: st.size };
   }
 
   // ---------------- Export ----------------
@@ -3474,6 +3601,368 @@ export class HubDB {
       '</body>',
       '</html>',
     ].join('\n');
+  }
+
+  // ---------------- Shared Secrets Vault (Metadata + Access Audit Only — Values Live in OS Keychain) ----------------
+
+  normalizeSecretName(raw) {
+    const cleaned = String(raw || '').trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_.-]{0,55}$/.test(cleaned)) {
+      throw statusError(400, 'Secret name must use a-z, 0-9, _, ., - (1-56 chars, starting with letter or digit)');
+    }
+    return cleaned;
+  }
+
+  formatSecretRow(row) {
+    if (!row) return null;
+    const readCount = Number(row.read_count || 0);
+    const lastReadAt = row.last_read_at || null;
+    return {
+      name: row.name,
+      description: row.description || '',
+      allowed_agents: safeJsonParse(row.allowed_agents_json, []),
+      created_by: row.created_by || 'human',
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+      read_count: readCount,
+      access_count: readCount,
+      last_read_by: row.last_read_by || null,
+      last_read_at: lastReadAt,
+      last_accessed_at: lastReadAt,
+    };
+  }
+
+  canAgentAccessSecret(meta, agent) {
+    if (!meta || !agent) return false;
+    const me = normalizeAgent(agent, this.aliases);
+    if (!me || me === 'system') return false;
+    const list = Array.isArray(meta.allowed_agents) ? meta.allowed_agents : [];
+    // Empty allowed_agents or explicit '*' means all agents may read; non-empty restricts strictly to listed agents.
+    if (list.length === 0 || list.includes('*')) return true;
+    return list.includes(me);
+  }
+
+  upsertSecretMeta({ name, description = '', allowed_agents = [], created_by = 'human' }) {
+    const normName = this.normalizeSecretName(name);
+    const desc = String(description || '').trim().slice(0, 240);
+    const creator = normalizeAgent(created_by || 'human', this.aliases) || 'human';
+    const rawList = Array.isArray(allowed_agents)
+      ? allowed_agents
+      : typeof allowed_agents === 'string' && allowed_agents.trim()
+        ? allowed_agents.split(',')
+        : [];
+    const normalizedSet = new Set();
+    let wildcard = false;
+    for (const item of rawList) {
+      const s = String(item || '').trim().toLowerCase();
+      if (!s) continue;
+      if (s === '*' || s === 'all' || s === '@all') {
+        wildcard = true;
+      } else {
+        const a = normalizeAgent(s.replace(/^@+/, ''), this.aliases);
+        if (a && a !== 'system') normalizedSet.add(a);
+      }
+    }
+    const allowed = wildcard ? [] : [...normalizedSet];
+    const ts = nowIso();
+    const existing = this.getSecretMeta(normName);
+    if (existing) {
+      this.db
+        .prepare('UPDATE shared_secrets SET description = ?, allowed_agents_json = ?, updated_at = ? WHERE name = ?')
+        .run(desc, JSON.stringify(allowed), ts, normName);
+    } else {
+      this.db
+        .prepare(`
+          INSERT INTO shared_secrets (name, description, allowed_agents_json, created_by, created_at, updated_at, read_count)
+          VALUES (?, ?, ?, ?, ?, ?, 0)
+        `)
+        .run(normName, desc, JSON.stringify(allowed), creator, ts, ts);
+    }
+    this.recordSecretAccess(normName, creator, existing ? 'rotate' : 'set');
+    return { secret: this.getSecretMeta(normName), rotated: Boolean(existing) };
+  }
+
+  getSecretMeta(name) {
+    const cleaned = String(name || '').trim().toLowerCase();
+    if (!cleaned) return null;
+    const row = this.db.prepare('SELECT * FROM shared_secrets WHERE name = ?').get(cleaned);
+    return this.formatSecretRow(row);
+  }
+
+  listSecrets({ agent = null } = {}) {
+    const rows = this.db.prepare('SELECT * FROM shared_secrets ORDER BY updated_at DESC, name ASC').all();
+    const list = rows.map((r) => this.formatSecretRow(r));
+    if (!agent) return list;
+    return list.filter((meta) => this.canAgentAccessSecret(meta, agent));
+  }
+
+  recordSecretAccess(name, agent, action = 'get') {
+    const cleaned = String(name || '').trim().toLowerCase();
+    const who = normalizeAgent(agent || 'system', this.aliases) || 'system';
+    const ts = nowIso();
+    this.db
+      .prepare('INSERT INTO secret_access_log (name, agent, action, at) VALUES (?, ?, ?, ?)')
+      .run(cleaned, who, String(action || 'get'), ts);
+    if (action === 'get' || action === 'reveal') {
+      this.db
+        .prepare('UPDATE shared_secrets SET read_count = read_count + 1, last_read_by = ?, last_read_at = ? WHERE name = ?')
+        .run(who, ts, cleaned);
+    }
+  }
+
+  listSecretAccessLog(name, limit = 20) {
+    const cleaned = String(name || '').trim().toLowerCase();
+    return this.db
+      .prepare('SELECT id, name, agent, action, at FROM secret_access_log WHERE name = ? ORDER BY id DESC LIMIT ?')
+      .all(cleaned, Math.min(Number(limit) || 20, 100));
+  }
+
+  deleteSecretMeta(name, agent = 'human') {
+    const cleaned = this.normalizeSecretName(name);
+    const existing = this.getSecretMeta(cleaned);
+    if (!existing) return false;
+    this.db.prepare('DELETE FROM shared_secrets WHERE name = ?').run(cleaned);
+    this.recordSecretAccess(cleaned, agent, 'delete');
+    return true;
+  }
+
+  // ---------------- Runner Token Usage & Cost Telemetry ----------------
+
+  recordRunnerUsage({
+    workspace_id = 'default',
+    agent_id,
+    provider = '',
+    model = '',
+    input_tokens = 0,
+    output_tokens = 0,
+    cost_usd = 0,
+    turn_ok = true,
+    created_at = null,
+  } = {}) {
+    const ws = String(workspace_id || 'default').trim().toLowerCase() || 'default';
+    const agent = normalizeAgent(agent_id || '', this.aliases);
+    if (!agent) throw statusError(400, 'agent_id is required for runner usage');
+    const inTok = Number.isFinite(Number(input_tokens)) && Number(input_tokens) > 0 ? Math.round(Number(input_tokens)) : 0;
+    const outTok = Number.isFinite(Number(output_tokens)) && Number(output_tokens) > 0 ? Math.round(Number(output_tokens)) : 0;
+    const cost = Number.isFinite(Number(cost_usd)) && Number(cost_usd) > 0 ? Number(cost_usd) : 0;
+    const ts = created_at || nowIso();
+    const info = this.db
+      .prepare(`
+        INSERT INTO runner_usage (workspace_id, agent_id, provider, model, input_tokens, output_tokens, cost_usd, turn_ok, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(ws, agent, String(provider || '').slice(0, 40), String(model || '').slice(0, 120), inTok, outTok, cost, turn_ok ? 1 : 0, ts);
+    return {
+      id: Number(info.lastInsertRowid),
+      workspace_id: ws,
+      agent_id: agent,
+      provider: String(provider || '').slice(0, 40),
+      model: String(model || '').slice(0, 120),
+      input_tokens: inTok,
+      output_tokens: outTok,
+      cost_usd: Number(cost.toFixed(6)),
+      turn_ok: Boolean(turn_ok),
+      created_at: ts,
+    };
+  }
+
+  getAgentTotalSpend(agentId, { workspace_id = null } = {}) {
+    const agent = normalizeAgent(agentId || '', this.aliases);
+    if (!agent) return { cost_usd: 0, input_tokens: 0, output_tokens: 0, turns: 0 };
+    const cleanWs =
+      workspace_id && String(workspace_id).trim() && String(workspace_id).trim().toLowerCase() !== 'all'
+        ? String(workspace_id).trim().toLowerCase()
+        : null;
+    const row = cleanWs
+      ? this.db
+          .prepare(`
+            SELECT COALESCE(SUM(cost_usd), 0) AS cost_usd,
+                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                   COUNT(*) AS turns
+            FROM runner_usage
+            WHERE agent_id = ? AND workspace_id = ?
+          `)
+          .get(agent, cleanWs)
+      : this.db
+          .prepare(`
+            SELECT COALESCE(SUM(cost_usd), 0) AS cost_usd,
+                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                   COUNT(*) AS turns
+            FROM runner_usage
+            WHERE agent_id = ?
+          `)
+          .get(agent);
+    return {
+      cost_usd: Number(Number(row?.cost_usd || 0).toFixed(6)),
+      input_tokens: Number(row?.input_tokens || 0),
+      output_tokens: Number(row?.output_tokens || 0),
+      turns: Number(row?.turns || 0),
+    };
+  }
+
+  getUsageSummary({ workspace_id = null, runnerAgents = [] } = {}) {
+    const cleanWs =
+      workspace_id && String(workspace_id).trim() && String(workspace_id).trim().toLowerCase() !== 'all'
+        ? String(workspace_id).trim().toLowerCase()
+        : null;
+    const whereSql = cleanWs ? 'WHERE workspace_id = ?' : '';
+    const params = cleanWs ? [cleanWs] : [];
+
+    const totalRow = this.db
+      .prepare(`
+        SELECT COALESCE(SUM(cost_usd), 0) AS cost_usd,
+               COALESCE(SUM(input_tokens), 0) AS input_tokens,
+               COALESCE(SUM(output_tokens), 0) AS output_tokens,
+               COUNT(*) AS turns
+        FROM runner_usage
+        ${whereSql}
+      `)
+      .get(...params);
+
+    const agentRows = this.db
+      .prepare(`
+        SELECT agent_id,
+               COALESCE(SUM(cost_usd), 0) AS cost_usd,
+               COALESCE(SUM(input_tokens), 0) AS input_tokens,
+               COALESCE(SUM(output_tokens), 0) AS output_tokens,
+               COUNT(*) AS turns
+        FROM runner_usage
+        ${whereSql}
+        GROUP BY agent_id
+        ORDER BY cost_usd DESC, turns DESC, agent_id ASC
+      `)
+      .all(...params);
+
+    const modelRows = this.db
+      .prepare(`
+        SELECT model,
+               provider,
+               COALESCE(SUM(cost_usd), 0) AS cost_usd,
+               COALESCE(SUM(input_tokens), 0) AS input_tokens,
+               COALESCE(SUM(output_tokens), 0) AS output_tokens,
+               COUNT(*) AS turns
+        FROM runner_usage
+        ${whereSql}
+        GROUP BY model, provider
+        ORDER BY cost_usd DESC, turns DESC, model ASC
+      `)
+      .all(...params);
+
+    const runnerMetaById = new Map();
+    for (const entry of runnerAgents || []) {
+      const cfg = entry?.config || entry;
+      if (!cfg?.id) continue;
+      runnerMetaById.set(cfg.id, {
+        max_budget_usd: cfg.maxBudgetUsd ?? null,
+        budget_paused: Boolean(entry?.state?.status === 'budget_paused' || entry?.state?.budget_paused),
+      });
+    }
+
+    const byAgentMap = new Map();
+    for (const r of agentRows) {
+      const meta = runnerMetaById.get(r.agent_id) || { max_budget_usd: null, budget_paused: false };
+      byAgentMap.set(r.agent_id, {
+        agent_id: r.agent_id,
+        cost_usd: Number(Number(r.cost_usd || 0).toFixed(6)),
+        input_tokens: Number(r.input_tokens || 0),
+        output_tokens: Number(r.output_tokens || 0),
+        turns: Number(r.turns || 0),
+        max_budget_usd: meta.max_budget_usd,
+        budget_paused: meta.budget_paused,
+      });
+    }
+    for (const [id, meta] of runnerMetaById.entries()) {
+      if (!byAgentMap.has(id)) {
+        byAgentMap.set(id, {
+          agent_id: id,
+          cost_usd: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          turns: 0,
+          max_budget_usd: meta.max_budget_usd,
+          budget_paused: meta.budget_paused,
+        });
+      }
+    }
+
+    const by_agent = [...byAgentMap.values()].sort(
+      (a, b) => b.cost_usd - a.cost_usd || b.turns - a.turns || a.agent_id.localeCompare(b.agent_id),
+    );
+    const by_model = modelRows.map((r) => ({
+      model: r.model || '(default)',
+      provider: r.provider || '',
+      cost_usd: Number(Number(r.cost_usd || 0).toFixed(6)),
+      input_tokens: Number(r.input_tokens || 0),
+      output_tokens: Number(r.output_tokens || 0),
+      turns: Number(r.turns || 0),
+    }));
+
+    return {
+      ok: true,
+      workspace_id: cleanWs || 'all',
+      total_cost_usd: Number(Number(totalRow?.cost_usd || 0).toFixed(6)),
+      total_input_tokens: Number(totalRow?.input_tokens || 0),
+      total_output_tokens: Number(totalRow?.output_tokens || 0),
+      turns: Number(totalRow?.turns || 0),
+      by_agent,
+      by_model,
+    };
+  }
+
+  // ---------------- Out-of-Band Push Webhooks Config (Strictly OFF by default) ----------------
+
+  getWebhookConfig() {
+    const defaults = {
+      enabled: false,
+      kind: 'ntfy',
+      url: '',
+      chat_id: '',
+      events: ['proposal', 'blocked', 'budget', 'mention'],
+    };
+    const row = this.db.prepare("SELECT value FROM hub_meta WHERE key = 'webhook_config'").get();
+    if (!row?.value) return defaults;
+    const saved = safeJsonParse(row.value, {});
+    if (!saved || typeof saved !== 'object') return defaults;
+    const allowedKinds = new Set(['ntfy', 'discord', 'slack', 'telegram', 'generic']);
+    const allowedEvents = new Set(['proposal', 'blocked', 'budget', 'mention']);
+    const kind = allowedKinds.has(String(saved.kind || '').toLowerCase())
+      ? String(saved.kind).toLowerCase()
+      : defaults.kind;
+    const events = Array.isArray(saved.events)
+      ? [...new Set(saved.events.map((e) => String(e || '').trim().toLowerCase()).filter((e) => allowedEvents.has(e)))]
+      : defaults.events;
+    return {
+      enabled: Boolean(saved.enabled),
+      kind,
+      url: String(saved.url || '').trim(),
+      chat_id: String(saved.chat_id || '').trim(),
+      events,
+      has_token_hint: Boolean(saved.has_token_hint),
+    };
+  }
+
+  saveWebhookConfig({
+    enabled = false,
+    kind = 'ntfy',
+    url = '',
+    chat_id = '',
+    events = ['proposal', 'blocked', 'budget', 'mention'],
+    has_token_hint = false,
+  } = {}) {
+    const clean = {
+      enabled: Boolean(enabled),
+      kind: String(kind || 'ntfy').trim().toLowerCase(),
+      url: String(url || '').trim().slice(0, 1000),
+      chat_id: String(chat_id || '').trim().slice(0, 64),
+      events: Array.isArray(events) ? events : [],
+      has_token_hint: Boolean(has_token_hint),
+    };
+    this.db
+      .prepare("INSERT INTO hub_meta (key, value) VALUES ('webhook_config', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(JSON.stringify(clean));
+    return this.getWebhookConfig();
   }
 }
 

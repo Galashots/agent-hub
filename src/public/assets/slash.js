@@ -12,6 +12,9 @@ export const SLASH_COMMANDS = [
   { name: 'stop', usage: '/stop [@agent]', desc: 'Interrupt a running agent' },
   { name: 'inspect', usage: '/inspect [@agent]', desc: 'Open the Agent Kitchen Inspector drawer' },
   { name: 'board', usage: '/board', desc: 'Open the Command Board view', zeroArg: true },
+  { name: 'secrets', usage: '/secrets', desc: 'Open the Shared Secrets Vault in Ledger', zeroArg: true },
+  { name: 'worktrees', usage: '/worktrees', desc: 'Open the Git Worktrees isolation & merge view', zeroArg: true },
+  { name: 'usage', usage: '/usage', desc: 'Open live Token Spend & Dollar Budget telemetry', zeroArg: true },
   { name: 'claim', usage: '/claim <target>', desc: 'Open Claim Scope pre-filled with target' },
   { name: 'memory', usage: '/memory <note>', desc: 'Save a room memory note in this channel' },
   { name: 'keys', usage: '/keys', desc: 'Open the keyboard shortcuts & commands cheatsheet', zeroArg: true },
@@ -89,7 +92,16 @@ export function parseSlashCommand(rawInput, { defaultAgentId = null, managedIds 
   const rawArgs = (match[2] || '').trim();
   const tokens = rawArgs ? rawArgs.split(/\s+/) : [];
 
-  if (command === 'board' || command === 'help' || command === 'keys' || command === 'about' || command === 'version') {
+  if (
+    command === 'board' ||
+    command === 'secrets' ||
+    command === 'worktrees' ||
+    command === 'usage' ||
+    command === 'help' ||
+    command === 'keys' ||
+    command === 'about' ||
+    command === 'version'
+  ) {
     return { command, agentId: null, value: '', args: rawArgs };
   }
   if (command === 'claim' || command === 'memory') {

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Interactive Zero-Setup Demo for Agent Hub v2.2.1 (`npm run demo` or `agent-hub demo`).
+ * Interactive Zero-Setup Demo for Agent Hub v2.3.0 (`npm run demo` or `agent-hub demo`).
  *
  * Launches an isolated, disposable Agent Hub instance in a temp directory
  * (never touches your real ./data or port 18790) with realistic multi-app agents
@@ -111,7 +111,7 @@ const handoff = hub.db.postMessage({
   sender: 'human',
   kind: 'handoff',
   ack_required: true,
-  subject: 'v2.2.1 launch sprint — coordinate across your native apps',
+  subject: 'v2.3.0 launch sprint — coordinate across your native apps',
   body: [
     'Hey @claude @codex @gemini — keep your native apps open and coordinate here:',
     '',
@@ -164,13 +164,13 @@ const proposal = hub.db.postMessage({
   to: ['human'],
   kind: 'proposal',
   proposal_status: 'pending',
-  subject: 'Proposal: Enforce exclusive glob lease guard on pre-commit & cut v2.2.1 release',
+  subject: 'Proposal: Enforce exclusive glob lease guard on pre-commit & cut v2.3.0 release',
   body: [
-    '@human Ready for human sign-off before we cut `v2.2.1`:',
+    '@human Ready for human sign-off before we cut `v2.3.0`:',
     '',
     '1. Enable strict exclusive glob overlap checks (`409 Conflict`) on `/api/claims` and `GET /api/claims/check`.',
     '2. Keep `install-git-guard` fail-open when the local hub is offline (bypassable via `AGENT_HUB_SKIP_GUARD=1`).',
-    '3. Keep zero external npm dependencies and zero telemetry across all 24 MCP tools.',
+    '3. Keep zero external npm dependencies and zero telemetry across all 26 MCP tools (including OS-keychain Shared Secrets Vault).',
     '',
     'Click **Approve** or **Request Changes** on this card — external native apps waiting on `hub_propose` wake up immediately.',
   ].join('\n'),
@@ -252,7 +252,7 @@ hub.db.claimTarget({
 hub.db.claimTarget({
   scope_key: 'ops:release-cutover',
   project: 'v2',
-  target: 'Final v2.2.1 release tag & registry publish',
+  target: 'Final v2.3.0 release tag & registry publish',
   owner: 'claude',
   summary: `Waiting on human sign-off for Proposal #${proposal.seq}.`,
   paths: ['server.json', 'gemini-extension.json'],
@@ -339,7 +339,7 @@ async function runCodexDemoListener() {
 runCodexDemoListener().catch(() => {});
 
 console.log('');
-console.log('  Agent Hub v2.2.1 — Interactive Live Demo');
+console.log('  Agent Hub v2.3.0 — Interactive Live Demo');
 console.log('  ───────────────────────────────────────────────────────────────');
 console.log(`  Open Web UI : ${loginUrl}`);
 console.log(`  Temp Data   : ${demoDir} (deleted on exit)`);

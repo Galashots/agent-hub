@@ -27,6 +27,7 @@ import {
   renderSafetySettingsTab,
   renderSettingsNav,
   renderToolsSettingsTab,
+  renderWebhooksSettingsTab,
 } from './settings.js';
 import { matchSlashCommands, parseSlashCommand } from './slash.js';
 import { isSoundEnabled, playCue, setSoundEnabled } from './sound.js';
@@ -34,6 +35,7 @@ import {
   PLAYBOOK_TEMPLATES,
   buildConnectSnippet,
   filterConnectApps,
+  formatCompactSpend,
   formatRelativeTime,
   renderChannelList,
   renderClaimsList,
@@ -44,6 +46,7 @@ import {
   renderFindingsList,
   renderLedgerHandoffsList,
   renderLedgerMemoryList,
+  renderLedgerSecretsList,
   renderMessageFeed,
   renderMessageHtml,
   renderMissionCard,
@@ -51,6 +54,8 @@ import {
   renderRosterList,
   renderScopedTokensList,
   renderScopesKanban,
+  renderSpendBreakdown,
+  renderWorktreesList,
 } from './views.js';
 import {
   attachRunnerSSE,
@@ -122,7 +127,16 @@ const state = {
   unreadByChannel: {},
   unreadBelow: 0,
   claims: [],
-  claimsViewMode: localStorage.getItem('ahub_claims_view') === 'kanban' ? 'kanban' : 'list',
+  claimsViewMode: ['kanban', 'worktrees'].includes(localStorage.getItem('ahub_claims_view'))
+    ? localStorage.getItem('ahub_claims_view')
+    : 'list',
+  worktrees: [],
+  worktreesIsGit: true,
+  worktreesRepoRoot: '',
+  worktreesLoading: false,
+  selectedWorktreeDiffId: null,
+  selectedWorktreeDiff: null,
+  worktreeConflict: null,
   kanbanReleasedExpanded: false,
   draggingScopeKey: null,
   readyClaimKeys: new Set(),
@@ -130,6 +144,15 @@ const state = {
   ledgerTab: 'findings',
   ledgerMemory: [],
   ledgerHandoffs: [],
+  ledgerSecrets: [],
+  revealedSecrets: new Map(),
+  usageData: null,
+  settingsWebhook: null,
+  settingsBackups: null,
+  webhookTestResult: null,
+  webhookSaving: false,
+  webhookTesting: false,
+  notifiedEventKeys: new Set(),
   boardMessages: [],
   boardClaims: [],
   boardFindings: [],
@@ -273,6 +296,10 @@ function populateAgentControls() {
   $('findingOwnerSelect').innerHTML = optionsHtml;
   $('findingOwnerSelect').value = ids.includes(prevFindingOwner) ? prevFindingOwner : state.currentSender;
 
+  if ($('wtAgentList')) {
+    $('wtAgentList').innerHTML = ids.map((id) => `<option value="${escHtml(id)}"></option>`).join('');
+  }
+
   const room = state.channel;
   const mentionableIds = ids.filter((id) => {
     if (id === state.currentSender) return false;
@@ -372,6 +399,10 @@ async function selectWorkspace(nextWsId, { load = true } = {}) {
   state.pinnedOnly = false;
   state.unreadDividerSeq = null;
   state.replyTo = null;
+  state.selectedWorktreeDiffId = null;
+  state.selectedWorktreeDiff = null;
+  state.worktreeConflict = null;
+  clearRevealedSecrets();
   $('pinnedToggleBtn')?.setAttribute('aria-pressed', 'false');
   $('replyBanner')?.classList.add('hidden');
   clearScreenshot('room');
@@ -387,10 +418,12 @@ async function selectWorkspace(nextWsId, { load = true } = {}) {
   if (load) {
     if (state.view === 'board') await loadBoardData();
     else if (state.view === 'radar') await loadRadarData();
-    else if (state.view === 'claims') await loadClaims();
-    else if (state.view === 'findings') await loadFindings();
+    else if (state.view === 'claims') {
+      if (state.claimsViewMode === 'worktrees') await loadWorktrees();
+      else await loadClaims();
+    } else if (state.view === 'findings') await loadFindings();
     else await loadMessages();
-    await Promise.all([loadOverview(), loadAttention()]);
+    await Promise.all([loadOverview(), loadAttention(), loadUsageData()]);
   }
 }
 
@@ -947,11 +980,24 @@ function updateDocumentTitle() {
   );
   const unread = unreadChannels + (state.unreadBelow || 0);
   const approvals = runnerSnapshot().approvals.length;
-  document.title = formatWindowTitle({
-    hubName: state.workspaceId !== 'default' ? `${currentWorkspace().name} · ${state.publicConfig.hubName || 'Agent Hub'}` : state.publicConfig.hubName || 'Agent Hub',
+  const attention = Math.max(0, Number(state.attention?.count || 0));
+  const hubBase = state.publicConfig.hubName || 'Agent Hub';
+  const hubName = state.workspaceId !== 'default' ? `${currentWorkspace().name} · ${hubBase}` : hubBase;
+  const nextTitle = formatWindowTitle({
+    hubName,
     approvals,
     unread,
+    attention,
   });
+  document.title = nextTitle;
+  try {
+    const tauriWin = window.__TAURI__?.window?.getCurrentWindow?.();
+    if (tauriWin && typeof tauriWin.setTitle === 'function') {
+      tauriWin.setTitle(nextTitle).catch?.(() => {});
+    }
+  } catch {
+    /* browser environment */
+  }
 }
 
 function syncMarkAllReadBtn() {
@@ -1147,7 +1193,11 @@ function renderAboutDialog(info) {
     );
   }
   if ($('aboutValTotals')) {
-    $('aboutValTotals').textContent = `${Number(counts.channels || 0)} channels · ${Number(counts.messages || 0)} messages · ${Number(counts.agents || 0)} agents · ${Number(counts.claims || 0)} scopes · ${Number(counts.findings || 0)} ledger items`;
+    const secretsPart = counts.secrets != null ? ` · ${Number(counts.secrets)} secrets` : '';
+    $('aboutValTotals').textContent = `${Number(counts.channels || 0)} channels · ${Number(counts.messages || 0)} messages · ${Number(counts.agents || 0)} agents · ${Number(counts.claims || 0)} scopes · ${Number(counts.findings || 0)} ledger items${secretsPart}`;
+  }
+  if ($('aboutValSpend')) {
+    $('aboutValSpend').textContent = formatCompactSpend(state.usageData);
   }
 
   const safeHref = (u, fallback) => (typeof u === 'string' && /^https:\/\//i.test(u) ? u : fallback);
@@ -1195,11 +1245,52 @@ function openAboutDialog() {
   }
   if (state.aboutInfo) renderAboutDialog(state.aboutInfo);
   if (!dlg.open) dlg.showModal();
+  loadUsageData().catch(() => {});
   loadAboutInfo({ allowHealthFallback: true })
     .then((fresh) => {
       if (fresh && dlg.open) renderAboutDialog(fresh);
     })
     .catch(() => {});
+}
+
+function renderUsageTelemetry() {
+  const compact = formatCompactSpend(state.usageData);
+  if ($('agentsSpendText')) $('agentsSpendText').textContent = compact;
+  if ($('aboutValSpend')) $('aboutValSpend').textContent = compact;
+  const breakdownHtml = renderSpendBreakdown(state.usageData);
+  if ($('agentsSpendBody')) $('agentsSpendBody').innerHTML = breakdownHtml;
+  if ($('usageDialog')?.open && $('usageDialogBody')) {
+    $('usageDialogBody').innerHTML = breakdownHtml;
+  }
+  lastKitchenBarHtml = null;
+  renderKitchenBarUI();
+}
+
+async function loadUsageData() {
+  try {
+    const wsQs = encodeURIComponent(state.workspaceId || 'default');
+    const data = await api(`/api/usage?workspace_id=${wsQs}`);
+    if (data && typeof data === 'object') {
+      state.usageData = data;
+      renderUsageTelemetry();
+      return data;
+    }
+  } catch {
+    /* endpoint optional before backend loads */
+  }
+  return null;
+}
+
+function openUsageDialog() {
+  const dlg = $('usageDialog');
+  if (!dlg) return;
+  closeMobileDrawers();
+  if ($('aboutDialog')?.open) $('aboutDialog').close();
+  if ($('usageDialogBody')) {
+    $('usageDialogBody').innerHTML = renderSpendBreakdown(state.usageData);
+  }
+  if (!dlg.open) dlg.showModal();
+  loadUsageData().catch(() => {});
 }
 
 async function checkForAboutUpdates() {
@@ -1351,15 +1442,30 @@ function renderPlaybookStrip() {
 }
 
 function syncClaimsViewToggle() {
-  const isKanban = state.claimsViewMode === 'kanban';
-  $('claimViewListBtn')?.classList.toggle('active', !isKanban);
-  $('claimViewListBtn')?.setAttribute('aria-pressed', String(!isKanban));
+  const mode = state.claimsViewMode || 'list';
+  const isList = mode === 'list';
+  const isKanban = mode === 'kanban';
+  const isWorktrees = mode === 'worktrees';
+  $('claimViewListBtn')?.classList.toggle('active', isList);
+  $('claimViewListBtn')?.setAttribute('aria-pressed', String(isList));
   $('claimViewKanbanBtn')?.classList.toggle('active', isKanban);
   $('claimViewKanbanBtn')?.setAttribute('aria-pressed', String(isKanban));
+  $('claimViewWorktreesBtn')?.classList.toggle('active', isWorktrees);
+  $('claimViewWorktreesBtn')?.setAttribute('aria-pressed', String(isWorktrees));
+
+  $('claimsFilterControls')?.classList.toggle('hidden', isWorktrees);
+  $('toggleClaimFormBtn')?.classList.toggle('hidden', isWorktrees);
+  $('refreshWorktreesBtn')?.classList.toggle('hidden', !isWorktrees);
+  $('toggleWorktreeFormBtn')?.classList.toggle('hidden', !isWorktrees);
+  if (isWorktrees) {
+    $('newClaimForm')?.classList.add('hidden');
+  } else {
+    $('newWorktreeForm')?.classList.add('hidden');
+  }
 }
 
 function setClaimsViewMode(mode) {
-  const next = mode === 'kanban' ? 'kanban' : 'list';
+  const next = ['list', 'kanban', 'worktrees'].includes(mode) ? mode : 'list';
   state.claimsViewMode = next;
   try {
     localStorage.setItem('ahub_claims_view', next);
@@ -1367,6 +1473,10 @@ function setClaimsViewMode(mode) {
     /* ignore */
   }
   syncClaimsViewToggle();
+  if (next === 'worktrees') {
+    loadWorktrees();
+    return;
+  }
   if (next === 'kanban' && $('claimStatusFilter')?.value === 'active') {
     $('claimStatusFilter').value = 'all';
     loadClaims();
@@ -1375,7 +1485,58 @@ function setClaimsViewMode(mode) {
   renderClaims();
 }
 
+async function loadWorktrees() {
+  state.worktreesLoading = true;
+  if (state.view === 'claims' && state.claimsViewMode === 'worktrees') renderClaims();
+  try {
+    const wsQs = encodeURIComponent(state.workspaceId || 'default');
+    const data = await api(`/api/worktrees?workspace_id=${wsQs}`);
+    state.worktreesIsGit = data?.is_git !== false;
+    state.worktreesRepoRoot = String(data?.repo_root || '');
+    state.worktrees = Array.isArray(data?.worktrees) ? data.worktrees : [];
+    if (
+      state.selectedWorktreeDiffId &&
+      !state.worktrees.some((w) => String(w.id || w.slug || w.name || w.branch || w.path || '') === state.selectedWorktreeDiffId)
+    ) {
+      state.selectedWorktreeDiffId = null;
+      state.selectedWorktreeDiff = null;
+    }
+  } catch (err) {
+    state.worktrees = [];
+    state.worktreesIsGit = false;
+    if (err?.status && err.status !== 404) showToast(err.message, 'error');
+  } finally {
+    state.worktreesLoading = false;
+    if (state.view === 'claims' && state.claimsViewMode === 'worktrees') renderClaims();
+  }
+}
+
 function renderClaims() {
+  syncClaimsViewToggle();
+  if (state.claimsViewMode === 'worktrees') {
+    const q = state.search.trim().toLowerCase();
+    const visibleWorktrees = q
+      ? state.worktrees.filter((w) =>
+          `${w.id || ''} ${w.branch || ''} ${w.agent || ''} ${w.path || ''} ${w.head || ''}`.toLowerCase().includes(q),
+        )
+      : state.worktrees;
+    if (!state.worktreesIsGit) {
+      $('claimsCount').textContent = 'Not a git repo';
+    } else {
+      const managedCount = visibleWorktrees.filter((w) => w && !w.is_main).length;
+      $('claimsCount').textContent = `${managedCount} ${managedCount === 1 ? 'worktree' : 'worktrees'}`;
+    }
+    $('claimsList').innerHTML = renderWorktreesList({
+      isGit: state.worktreesIsGit,
+      repoRoot: state.worktreesRepoRoot,
+      worktrees: visibleWorktrees,
+      selectedDiffId: state.selectedWorktreeDiffId,
+      selectedDiff: state.selectedWorktreeDiff,
+      conflictError: state.worktreeConflict,
+      loading: state.worktreesLoading,
+    });
+    return;
+  }
   const readyCount = state.claims.filter((c) => state.readyClaimKeys.has(c.scope_key) || c.is_ready === true).length;
   const baseCount = `${state.claims.length} ${state.claims.length === 1 ? 'scope' : 'scopes'}`;
   $('claimsCount').textContent = readyCount > 0 ? `${baseCount} · ${readyCount} ready` : baseCount;
@@ -1443,6 +1604,7 @@ function toggleSoundCues() {
 }
 
 function renderAttention() {
+  updateDocumentTitle();
   const slot = $('attentionStrip');
   if (!slot) return;
   // Hide Attention strip on Command Board where Needs You owns attention
@@ -1739,6 +1901,19 @@ async function decideProposal(seq, decision, note = '', cardEl = null) {
   }
 }
 
+function clearRevealedSecrets(secretName = null) {
+  if (secretName != null) {
+    const cur = state.revealedSecrets.get(secretName);
+    if (cur?.timerId) clearTimeout(cur.timerId);
+    state.revealedSecrets.delete(secretName);
+    return;
+  }
+  for (const entry of state.revealedSecrets.values()) {
+    if (entry?.timerId) clearTimeout(entry.timerId);
+  }
+  state.revealedSecrets.clear();
+}
+
 function syncLedgerTabUi() {
   const tab = state.ledgerTab || 'findings';
   document.querySelectorAll('[data-ledger-tab]').forEach((btn) => {
@@ -1749,18 +1924,25 @@ function syncLedgerTabUi() {
   $('ledgerFindingsFilters')?.classList.toggle('hidden', tab !== 'findings');
   $('toggleFindingFormBtn')?.classList.toggle('hidden', tab !== 'findings');
   $('ledgerAddMemoryBtn')?.classList.toggle('hidden', tab !== 'memory');
+  $('ledgerAddSecretBtn')?.classList.toggle('hidden', tab !== 'secrets');
   if (tab !== 'findings') $('newFindingForm')?.classList.add('hidden');
+  if (tab !== 'secrets') {
+    $('newSecretForm')?.classList.add('hidden');
+    clearRevealedSecrets();
+  }
   if ($('ledgerFindingsBadge')) $('ledgerFindingsBadge').textContent = String(state.findings.length);
   if ($('ledgerMemoryBadge')) $('ledgerMemoryBadge').textContent = String(state.ledgerMemory.length);
   if ($('ledgerHandoffsBadge')) $('ledgerHandoffsBadge').textContent = String(state.ledgerHandoffs.length);
+  if ($('ledgerSecretsBadge')) $('ledgerSecretsBadge').textContent = String(state.ledgerSecrets.length);
 }
 
 function setLedgerTab(tab) {
-  const next = ['findings', 'memory', 'handoffs'].includes(tab) ? tab : 'findings';
+  const next = ['findings', 'memory', 'handoffs', 'secrets'].includes(tab) ? tab : 'findings';
   state.ledgerTab = next;
   syncLedgerTabUi();
   if (next === 'findings') renderFindings();
   else if (next === 'memory') loadLedgerMemory();
+  else if (next === 'secrets') loadLedgerSecrets();
   else loadLedgerHandoffs();
 }
 
@@ -1775,6 +1957,17 @@ function renderFindings() {
   if (tab === 'handoffs') {
     $('findingCount').textContent = `${state.ledgerHandoffs.length} ${state.ledgerHandoffs.length === 1 ? 'handoff' : 'handoffs'}`;
     $('findingsList').innerHTML = renderLedgerHandoffsList(state.ledgerHandoffs, state);
+    return;
+  }
+  if (tab === 'secrets') {
+    const q = state.search.trim().toLowerCase();
+    const visible = q
+      ? state.ledgerSecrets.filter((s) =>
+          `${s.name || ''} ${s.description || ''} ${(s.allowed_agents || []).join(' ')}`.toLowerCase().includes(q),
+        )
+      : state.ledgerSecrets;
+    $('findingCount').textContent = `${visible.length} ${visible.length === 1 ? 'secret' : 'secrets'}`;
+    $('findingsList').innerHTML = renderLedgerSecretsList(visible, { revealed: state.revealedSecrets });
     return;
   }
   $('findingCount').textContent = `${state.findings.length} ${state.findings.length === 1 ? 'entry' : 'entries'}`;
@@ -1819,6 +2012,7 @@ function renderKitchenBarUI() {
     providerInfo: snap.info,
     liveRun,
     runnersEnabled: snap.enabled,
+    usage: state.usageData,
   });
   if (!html) {
     wrap.classList.add('hidden');
@@ -2229,6 +2423,16 @@ async function loadLedgerHandoffs() {
   renderFindings();
 }
 
+async function loadLedgerSecrets() {
+  try {
+    const res = await api('/api/secrets');
+    state.ledgerSecrets = Array.isArray(res?.secrets) ? res.secrets : [];
+  } catch {
+    state.ledgerSecrets = [];
+  }
+  renderFindings();
+}
+
 async function loadFindings() {
   const qs = new URLSearchParams({ workspace_id: state.workspaceId || 'default' });
   const proj = $('findingProjectFilter').value;
@@ -2259,6 +2463,11 @@ async function loadFindings() {
               .filter((m) => !q || `${m.subject || ''} ${m.body || ''} ${m.sender || ''}`.toLowerCase().includes(q))
               .reverse();
           })
+          .catch(() => {})
+      : Promise.resolve(),
+    state.ledgerTab === 'secrets' || state.ledgerSecrets.length === 0
+      ? api('/api/secrets')
+          .then((r) => { state.ledgerSecrets = Array.isArray(r?.secrets) ? r.secrets : []; })
           .catch(() => {})
       : Promise.resolve(),
   ]);
@@ -2332,6 +2541,7 @@ function jumpToMessage(seq) {
 // ---------------- View Navigation ----------------
 
 function switchView(view) {
+  if (state.view === 'findings' && view !== 'findings') clearRevealedSecrets();
   state.view = view;
   document.querySelectorAll('.view-tab').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
   $('viewChat').classList.toggle('hidden', view !== 'chat');
@@ -2349,7 +2559,10 @@ function switchView(view) {
   if (view === 'chat') renderPlaybookStrip();
   if (view === 'board') loadBoardData();
   if (view === 'radar') loadRadarData();
-  if (view === 'claims') loadClaims();
+  if (view === 'claims') {
+    if (state.claimsViewMode === 'worktrees') loadWorktrees();
+    else loadClaims();
+  }
   if (view === 'findings') loadFindings();
   closeMobileDrawers();
 }
@@ -2473,9 +2686,25 @@ function connectSSE() {
     if (isNew) {
       const actor = state.currentSender || state.publicConfig.defaultHuman || 'human';
       if (msg.sender !== actor) {
-        if (msg.kind === 'proposal') playCue('proposal');
-        else if (msg.kind === 'alert') playCue('alert');
-        else if (msg.kind === 'handoff' || messageMentionsActor(msg, actor)) playCue('mention');
+        if (msg.kind === 'proposal') {
+          playCue('proposal');
+          const key = `proposal:${msg.seq}`;
+          if (!state.notifiedEventKeys.has(key)) {
+            state.notifiedEventKeys.add(key);
+            sendDesktopNotification('proposal', msg, () => jumpToMessageInChannel(msg.seq, msg.channel));
+          }
+        } else if (msg.kind === 'alert') {
+          playCue('alert');
+        } else if (msg.kind === 'handoff' || messageMentionsActor(msg, actor)) {
+          playCue('mention');
+        }
+        if (messageMentionsActor(msg, actor)) {
+          const key = `mention:${msg.seq}`;
+          if (!state.notifiedEventKeys.has(key)) {
+            state.notifiedEventKeys.add(key);
+            sendDesktopNotification('owner_mention', msg, () => jumpToMessageInChannel(msg.seq, msg.channel));
+          }
+        }
       }
       if (msg.kind === 'proposal' || msg.ack_required || messageMentionsActor(msg, actor)) {
         loadAttention();
@@ -2659,20 +2888,21 @@ function connectSSE() {
     if (state.view === 'board') loadBoardData();
   });
 
+  es.addEventListener('usage_updated', () => {
+    loadUsageData().catch(() => {});
+  });
+
   es.addEventListener('owner_mention', (ev) => {
     try {
       const payload = JSON.parse(ev.data);
       playCue('mention');
-      sendDesktopNotification('owner_mention', payload, async () => {
-        if (payload.channel && payload.channel !== state.channel) {
-          state.channel = payload.channel;
-          switchView('chat');
-          await loadMessages();
-        } else {
-          switchView('chat');
-        }
-        if (payload.seq) jumpToMessage(Number(payload.seq));
-      });
+      const key = payload?.seq ? `mention:${payload.seq}` : '';
+      if (!key || !state.notifiedEventKeys.has(key)) {
+        if (key) state.notifiedEventKeys.add(key);
+        sendDesktopNotification('owner_mention', payload, () => {
+          jumpToMessageInChannel(Number(payload.seq), payload.channel || null);
+        });
+      }
     } catch {
       /* ignore malformed */
     }
@@ -2703,6 +2933,7 @@ function connectSSE() {
       } else if (data?.status === 'done') {
         playCue('done');
       }
+      loadUsageData().catch(() => {});
     } catch {
       /* ignore */
     }
@@ -2842,7 +3073,21 @@ async function executeSlashCommand(parsed) {
     return false;
   }
   if (parsed.command === 'help') {
-    showToast('Commands: /model, /effort, /speed, /context, /mode, /compare, /new, /stop, /inspect, /board, /claim, /memory, /keys, /about, /version', 'info', 6000);
+    showToast('Commands: /model, /effort, /speed, /context, /mode, /compare, /new, /stop, /inspect, /board, /secrets, /worktrees, /usage, /claim, /memory, /keys, /about, /version', 'info', 6000);
+    return true;
+  }
+  if (parsed.command === 'secrets') {
+    switchView('findings');
+    setLedgerTab('secrets');
+    return true;
+  }
+  if (parsed.command === 'worktrees') {
+    switchView('claims');
+    setClaimsViewMode('worktrees');
+    return true;
+  }
+  if (parsed.command === 'usage') {
+    openUsageDialog();
     return true;
   }
   if (parsed.command === 'keys') {
@@ -3392,6 +3637,46 @@ function buildPaletteItems(query) {
         run: () => openKitchenInspector(a.id),
       })),
     // Tools
+    {
+      group: 'Tools',
+      icon: 'key',
+      label: 'Open Secrets Vault',
+      meta: 'keychain',
+      keywords: 'secrets vault api keys keychain credentials acl',
+      run: () => {
+        switchView('findings');
+        setLedgerTab('secrets');
+      },
+    },
+    {
+      group: 'Tools',
+      icon: 'gitBranch',
+      label: 'Open Git Worktrees',
+      meta: 'git',
+      keywords: 'git worktrees branch diff merge isolation',
+      run: () => {
+        switchView('claims');
+        setClaimsViewMode('worktrees');
+      },
+    },
+    {
+      group: 'Tools',
+      icon: 'dollar',
+      label: 'View Spend & Usage',
+      meta: formatCompactSpend(state.usageData),
+      keywords: 'usage spend tokens budget cost dollar telemetry',
+      run: () => openUsageDialog(),
+    },
+    {
+      group: 'Tools',
+      icon: 'download',
+      label: 'Create Workspace Backup',
+      meta: 'snapshot',
+      keywords: 'backup snapshot sqlite vacuum download',
+      run: () => {
+        openSettingsDialog('data').then(() => createWorkspaceSnapshot());
+      },
+    },
     { group: 'Tools', icon: 'activity', label: 'MCP Protocol Trace Inspector', shortcut: formatKeyCombo('mod+shift+i'), keywords: 'tool mcp trace inspector latency', run: () => openInspectorDialog() },
     { group: 'Tools', icon: 'book', label: 'Add Memory Note', meta: 'memory', keywords: 'tool memory remember note', run: () => openMemoryDialog() },
     {
@@ -3601,10 +3886,17 @@ function renderSettingsModal() {
       effective: data.effective || state.publicConfig,
       activeWorkspace: currentWorkspace(),
     });
+  } else if (tab === 'webhooks') {
+    dynPane.innerHTML = renderWebhooksSettingsTab({
+      webhook: state.settingsWebhook || {},
+      testResult: state.webhookTestResult || null,
+      saving: Boolean(state.webhookSaving),
+      testing: Boolean(state.webhookTesting),
+    });
   } else if (tab === 'data') {
     dynPane.innerHTML = renderDataSettingsTab({
       dbStats: data.dbStats || {},
-      backups: data.backups || [],
+      backups: Array.isArray(state.settingsBackups) ? state.settingsBackups : data.backups || [],
       effective: data.effective || state.publicConfig,
       system: state.settingsSystem || state.boardSystem || null,
       lastBackup: state.settingsLastBackup || null,
@@ -3614,22 +3906,52 @@ function renderSettingsModal() {
 
 async function loadSettingsData({ refreshProviders = false } = {}) {
   const runnersOn = Boolean(state.publicConfig.runnersEnabled);
-  const [settingsRes, provRes, rulesRes, sysRes] = await Promise.all([
+  const [settingsRes, provRes, rulesRes, sysRes, webhooksRes, backupsRes] = await Promise.all([
     api('/api/settings').catch(() => null),
     runnersOn ? api(`/api/runner/providers${refreshProviders ? '?refresh=true' : ''}`).catch(() => null) : Promise.resolve(null),
     runnersOn ? api('/api/runner/rules').catch(() => null) : Promise.resolve(null),
     runnersOn ? api('/api/runner/system').catch(() => null) : Promise.resolve(null),
+    api('/api/webhooks').catch(() => null),
+    api('/api/backups').catch(() => null),
   ]);
   if (settingsRes) state.settingsData = settingsRes;
   if (provRes?.providers) state.settingsProviders = provRes.providers;
   if (rulesRes?.rules) state.settingsRules = rulesRes.rules;
   if (sysRes) state.settingsSystem = sysRes;
+  if (webhooksRes) state.settingsWebhook = webhooksRes.webhook || webhooksRes.config || webhooksRes;
+  if (backupsRes && Array.isArray(backupsRes.backups)) state.settingsBackups = backupsRes.backups;
   if ($('settingsDialog')?.open) renderSettingsModal();
+}
+
+async function createWorkspaceSnapshot() {
+  try {
+    const res = await api('/api/backups', { method: 'POST', body: '{}' });
+    const created = res?.backup || (res?.name ? res : null);
+    if (created) state.settingsLastBackup = created;
+    if (Array.isArray(res?.backups)) {
+      state.settingsBackups = res.backups;
+      if (state.settingsData) state.settingsData.backups = res.backups;
+    } else {
+      const listRes = await api('/api/backups').catch(() => null);
+      if (Array.isArray(listRes?.backups)) {
+        state.settingsBackups = listRes.backups;
+        if (state.settingsData) state.settingsData.backups = listRes.backups;
+      }
+    }
+    showToast(`Verified snapshot created${created?.name ? ` (${created.name})` : ''}`, 'success', 3500);
+    if ($('settingsDialog')?.open) renderSettingsModal();
+    return created;
+  } catch (err) {
+    showToast(err.message, 'error');
+    if ($('settingsDialog')?.open) renderSettingsModal();
+    return null;
+  }
 }
 
 async function openSettingsDialog(tab = 'general') {
   state.settingsTab = tab || 'general';
   state.settingsLastBackup = null;
+  state.webhookTestResult = null;
   renderSettingsModal();
   if (!$('settingsDialog').open) $('settingsDialog').showModal();
   await loadSettingsData();
@@ -3647,6 +3969,26 @@ function bindSettingsDialog() {
     if (!btn) return;
     state.settingsTab = btn.dataset.settingsTab;
     renderSettingsModal();
+  });
+  $('settingsTabGeneral')?.addEventListener('click', (e) => {
+    const jump = e.target.closest('[data-settings-jump-tab]');
+    if (!jump) return;
+    state.settingsTab = jump.dataset.settingsJumpTab;
+    renderSettingsModal();
+  });
+  $('settingsTabDynamic')?.addEventListener('change', (e) => {
+    const kindSel = e.target.closest('[data-webhook-kind]');
+    if (kindSel) {
+      const form = kindSel.closest('[data-settings-webhook-form]');
+      const tgWrap = form?.querySelector('[data-webhook-telegram-wrap]');
+      if (tgWrap) tgWrap.classList.toggle('hidden', kindSel.value !== 'telegram');
+      return;
+    }
+    const enToggle = e.target.closest('[data-settings-webhook-form] input[name="enabled"]');
+    if (enToggle) {
+      const lbl = enToggle.closest('.settings-switch')?.querySelector('span');
+      if (lbl) lbl.textContent = enToggle.checked ? 'Enabled' : 'Off';
+    }
   });
   $('setShowRoster')?.addEventListener('change', (e) => {
     setDesktopRosterVisible(e.target.checked);
@@ -3713,6 +4055,33 @@ function bindSettingsDialog() {
         showToast('Safety defaults saved', 'success');
       } catch (err) {
         showToast(err.message, 'error');
+      }
+      return;
+    }
+    const webhookForm = e.target.closest('[data-settings-webhook-form]');
+    if (webhookForm) {
+      e.preventDefault();
+      const enabled = webhookForm.querySelector('[name="enabled"]')?.checked === true;
+      const kind = webhookForm.querySelector('[name="kind"]')?.value || 'ntfy';
+      const url = webhookForm.querySelector('[name="url"]')?.value?.trim() || '';
+      const token = webhookForm.querySelector('[name="token"]')?.value || '';
+      const chat_id = webhookForm.querySelector('[name="chat_id"]')?.value?.trim() || '';
+      const events = [...webhookForm.querySelectorAll('[name="events"]:checked')].map((i) => i.value);
+      const payload = { enabled, kind, url, chat_id, events };
+      if (token.trim()) payload.token = token.trim();
+      state.webhookSaving = true;
+      state.webhookTestResult = null;
+      renderSettingsModal();
+      try {
+        const res = await api('/api/webhooks', { method: 'PUT', body: JSON.stringify(payload) });
+        state.settingsWebhook = res.webhook || res.config || res;
+        showToast(enabled ? 'Push webhooks saved and enabled' : 'Push webhook settings saved (OFF)', 'success');
+      } catch (err) {
+        state.webhookTestResult = { ok: false, message: err.message };
+        showToast(err.message, 'error');
+      } finally {
+        state.webhookSaving = false;
+        renderSettingsModal();
       }
     }
   });
@@ -3798,20 +4167,33 @@ function bindSettingsDialog() {
       else if (openOther.dataset.settingsOpen === 'agents') openAgentsModal();
       return;
     }
+    const testWebhookBtn = e.target.closest('[data-settings-test-webhook]');
+    if (testWebhookBtn) {
+      state.webhookTesting = true;
+      state.webhookTestResult = null;
+      renderSettingsModal();
+      try {
+        const res = await api('/api/webhooks/test', { method: 'POST', body: '{}' });
+        const ok = res?.ok !== false;
+        state.webhookTestResult = {
+          ok,
+          message: res?.message || (ok ? 'Test webhook delivered cleanly.' : res?.error || 'Webhook test failed.'),
+        };
+        showToast(state.webhookTestResult.message, ok ? 'success' : 'error', 3500);
+      } catch (err) {
+        state.webhookTestResult = { ok: false, message: err.message };
+        showToast(err.message, 'error', 4000);
+      } finally {
+        state.webhookTesting = false;
+        renderSettingsModal();
+      }
+      return;
+    }
     const backupBtn = e.target.closest('[data-settings-create-backup]');
     if (backupBtn) {
       backupBtn.disabled = true;
-      backupBtn.textContent = 'Backing up…';
-      try {
-        const res = await api('/api/backups', { method: 'POST', body: '{}' });
-        state.settingsLastBackup = res.backup;
-        if (state.settingsData && Array.isArray(res.backups)) state.settingsData.backups = res.backups;
-        showToast(`Verified backup created (${res.backup.name})`, 'success', 3500);
-      } catch (err) {
-        showToast(err.message, 'error');
-      } finally {
-        renderSettingsModal();
-      }
+      backupBtn.textContent = 'Creating…';
+      await createWorkspaceSnapshot();
       return;
     }
     const expBtn = e.target.closest('[data-settings-export]');
@@ -3915,6 +4297,12 @@ function bindEvents() {
   $('copyDiagBtn')?.addEventListener('click', async () => {
     const info = state.aboutInfo || (await loadAboutInfo({ allowHealthFallback: false })) || { version: state.serverVersion };
     await copyToClipboard(buildAboutDiagnosticsMarkdown(info), 'Sanitized diagnostics copied');
+  });
+  $('aboutOpenUsageBtn')?.addEventListener('click', () => openUsageDialog());
+  $('closeUsageBtn')?.addEventListener('click', () => $('usageDialog')?.close());
+  $('refreshUsageBtn')?.addEventListener('click', () => loadUsageData());
+  $('usageDialog')?.addEventListener('click', (e) => {
+    if (e.target === $('usageDialog')) $('usageDialog').close();
   });
 
   // New channel inline popover
@@ -4160,9 +4548,10 @@ function bindEvents() {
     const on = isDesktopNotifyEnabled() && typeof Notification !== 'undefined' && Notification.permission === 'granted';
     $('notifyToggleBtn').setAttribute('aria-pressed', String(on));
     $('notifyToggleBtn').classList.toggle('active-toggle', on);
+    if ($('notifyLabelText')) $('notifyLabelText').textContent = on ? 'Notifications: On' : 'Notifications: Off';
     $('notifyToggleBtn').title = on
-      ? 'Desktop notifications ON (mentions, approvals & errors when unfocused) — click to pause'
-      : 'Desktop notifications OFF — click to enable for mentions, approvals & errors';
+      ? 'Desktop notifications ON (Proposal Gates, Budget Alerts & @human mentions when hidden) — click to pause'
+      : 'Desktop notifications OFF — click to enable native OS alerts';
   }
   syncNotifyToggleBtn();
   $('notifyToggleBtn').addEventListener('click', async () => {
@@ -4190,7 +4579,10 @@ function bindEvents() {
     clearTimeout(state.searchDebounce);
     state.searchDebounce = setTimeout(() => {
       if (state.view === 'chat') loadMessages();
-      if (state.view === 'claims') loadClaims();
+      if (state.view === 'claims') {
+        if (state.claimsViewMode === 'worktrees') renderClaims();
+        else loadClaims();
+      }
       if (state.view === 'findings') loadFindings();
     }, 180);
   });
@@ -4199,7 +4591,10 @@ function bindEvents() {
     state.search = '';
     $('clearSearchBtn').classList.add('hidden');
     if (state.view === 'chat') loadMessages();
-    if (state.view === 'claims') loadClaims();
+    if (state.view === 'claims') {
+      if (state.claimsViewMode === 'worktrees') renderClaims();
+      else loadClaims();
+    }
     if (state.view === 'findings') loadFindings();
   });
 
@@ -4743,6 +5138,8 @@ function bindEvents() {
     }
     const openAll = e.target.closest('[data-open-agents]');
     if (openAll) return openAgentsModal();
+    const openUsage = e.target.closest('[data-open-usage]');
+    if (openUsage) return openUsageDialog();
     const quickAdd = e.target.closest('[data-quick-add-provider]');
     if (quickAdd) return openAgentsModal(null, quickAdd.dataset.quickAddProvider);
     const inspectBtn = e.target.closest('[data-inspect-agent]');
@@ -5272,11 +5669,49 @@ function bindEvents() {
     }
   });
 
-  // Claims View CRUD + List/Kanban toggle
+  // Claims View CRUD + List/Kanban/Worktrees toggle
   $('claimStatusFilter').addEventListener('change', loadClaims);
   $('claimProjectFilter').addEventListener('change', loadClaims);
   $('claimViewListBtn')?.addEventListener('click', () => setClaimsViewMode('list'));
   $('claimViewKanbanBtn')?.addEventListener('click', () => setClaimsViewMode('kanban'));
+  $('claimViewWorktreesBtn')?.addEventListener('click', () => setClaimsViewMode('worktrees'));
+  $('refreshWorktreesBtn')?.addEventListener('click', () => loadWorktrees());
+  $('toggleWorktreeFormBtn')?.addEventListener('click', () => {
+    $('newWorktreeForm')?.classList.toggle('hidden');
+    if (!$('newWorktreeForm')?.classList.contains('hidden')) $('wtAgentInput')?.focus();
+  });
+  $('cancelWorktreeFormBtn')?.addEventListener('click', () => {
+    $('newWorktreeForm')?.classList.add('hidden');
+  });
+  $('newWorktreeForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const agent = ($('wtAgentInput')?.value || '').trim().replace(/^@/, '');
+    const slug = ($('wtSlugInput')?.value || '').trim();
+    const base_branch = ($('wtBaseBranchInput')?.value || '').trim();
+    if (!agent || !slug) return;
+    const submitBtn = $('wtSubmitBtn');
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await api('/api/worktrees', {
+        method: 'POST',
+        body: JSON.stringify({
+          agent,
+          slug,
+          ...(base_branch ? { base_branch } : {}),
+          workspace_id: state.workspaceId || 'default',
+        }),
+      });
+      $('newWorktreeForm').reset();
+      $('newWorktreeForm').classList.add('hidden');
+      state.worktreeConflict = null;
+      showToast(`Worktree created for @${agent} (${slug})`, 'success');
+      await loadWorktrees();
+    } catch (err) {
+      showToast(err.message, 'error', 4200);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
   $('toggleClaimFormBtn').addEventListener('click', () => {
     $('newClaimForm').classList.toggle('hidden');
     $('claimConflictBanner').classList.add('hidden');
@@ -5354,6 +5789,107 @@ function bindEvents() {
       $('newClaimForm').classList.remove('hidden');
       $('claimConflictBanner').classList.add('hidden');
       $('claimTargetInput').focus();
+      return;
+    }
+    if (e.target.closest('[data-empty-action="edit-workspace"]')) {
+      openWorkspaceDialog('edit');
+      return;
+    }
+    if (e.target.closest('[data-empty-action="new-worktree"]')) {
+      $('newWorktreeForm')?.classList.remove('hidden');
+      $('wtAgentInput')?.focus();
+      return;
+    }
+    const copyPathBtn = e.target.closest('[data-copy-text]');
+    if (copyPathBtn) {
+      await copyToClipboard(copyPathBtn.dataset.copyText, `Copied ${copyPathBtn.dataset.copyText}`);
+      return;
+    }
+    const wtDiffBtn = e.target.closest('[data-wt-diff]');
+    if (wtDiffBtn) {
+      const id = wtDiffBtn.dataset.wtDiff;
+      if (state.selectedWorktreeDiffId === id) {
+        state.selectedWorktreeDiffId = null;
+        state.selectedWorktreeDiff = null;
+        renderClaims();
+        return;
+      }
+      wtDiffBtn.disabled = true;
+      try {
+        const wsQs = encodeURIComponent(state.workspaceId || 'default');
+        const res = await api(`/api/worktrees/${encodeURIComponent(id)}/diff?workspace_id=${wsQs}`);
+        state.selectedWorktreeDiffId = id;
+        state.selectedWorktreeDiff = res;
+        renderClaims();
+      } catch (err) {
+        showToast(err.message, 'error');
+        if (wtDiffBtn.isConnected) wtDiffBtn.disabled = false;
+      }
+      return;
+    }
+    const wtMergeBtn = e.target.closest('[data-wt-merge]');
+    if (wtMergeBtn) {
+      const id = wtMergeBtn.dataset.wtMerge;
+      wtMergeBtn.disabled = true;
+      state.worktreeConflict = null;
+      try {
+        const res = await api(`/api/worktrees/${encodeURIComponent(id)}/merge`, {
+          method: 'POST',
+          allowConflict: true,
+          body: JSON.stringify({
+            workspace_id: state.workspaceId || 'default',
+            strategy: 'merge',
+            remove_after: false,
+          }),
+        });
+        if (res.status === 409 || res.data?.conflict) {
+          const msg = res.data?.error || `Merge conflict on worktree "${id}" — main branch aborted cleanly via git merge --abort.`;
+          state.worktreeConflict = { id, message: msg };
+          showToast(msg, 'error', 5500);
+          renderClaims();
+          return;
+        }
+        showToast(`Merged worktree "${id}" cleanly`, 'success', 3000);
+        await loadWorktrees();
+      } catch (err) {
+        showToast(err.message, 'error', 4200);
+        if (wtMergeBtn.isConnected) wtMergeBtn.disabled = false;
+      }
+      return;
+    }
+    const wtRemBtn = e.target.closest('[data-wt-remove]');
+    if (wtRemBtn) {
+      if (!armDestructiveButton(wtRemBtn)) return;
+      const id = wtRemBtn.dataset.wtRemove;
+      const wsQs = encodeURIComponent(state.workspaceId || 'default');
+      try {
+        await api(`/api/worktrees/${encodeURIComponent(id)}?workspace_id=${wsQs}&force=false`, { method: 'DELETE' });
+        if (state.selectedWorktreeDiffId === id) {
+          state.selectedWorktreeDiffId = null;
+          state.selectedWorktreeDiff = null;
+        }
+        if (state.worktreeConflict?.id === id) state.worktreeConflict = null;
+        showToast(`Worktree "${id}" removed`, 'info', 2500);
+        await loadWorktrees();
+      } catch (err) {
+        if (err.status === 409 || /dirty|unmerged|modified/i.test(err.message || '')) {
+          if (window.confirm(`${err.message}\n\nForce-remove worktree "${id}" and discard uncommitted changes?`)) {
+            try {
+              await api(`/api/worktrees/${encodeURIComponent(id)}?workspace_id=${wsQs}&force=true`, { method: 'DELETE' });
+              if (state.selectedWorktreeDiffId === id) {
+                state.selectedWorktreeDiffId = null;
+                state.selectedWorktreeDiff = null;
+              }
+              showToast(`Worktree "${id}" force-removed`, 'info', 2500);
+              await loadWorktrees();
+            } catch (forceErr) {
+              showToast(forceErr.message, 'error');
+            }
+          }
+        } else {
+          showToast(err.message, 'error');
+        }
+      }
       return;
     }
     if (e.target.closest('[data-expand-released]')) {
@@ -5456,6 +5992,53 @@ function bindEvents() {
     }
   });
   $('ledgerAddMemoryBtn')?.addEventListener('click', () => openMemoryDialog());
+  $('ledgerAddSecretBtn')?.addEventListener('click', () => {
+    const form = $('newSecretForm');
+    if (!form) return;
+    const isHidden = form.classList.contains('hidden');
+    if (isHidden) {
+      form.reset();
+      if ($('secretNameInput')) $('secretNameInput').readOnly = false;
+      form.classList.remove('hidden');
+      $('secretNameInput')?.focus();
+    } else {
+      form.reset();
+      form.classList.add('hidden');
+    }
+  });
+  $('cancelSecretFormBtn')?.addEventListener('click', () => {
+    $('newSecretForm')?.reset();
+    $('newSecretForm')?.classList.add('hidden');
+  });
+  $('newSecretForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = ($('secretNameInput')?.value || '').trim();
+    const value = $('secretValueInput')?.value || '';
+    const description = ($('secretDescInput')?.value || '').trim();
+    const allowed_agents = ($('secretAllowedInput')?.value || '')
+      .split(',')
+      .map((s) => s.trim().replace(/^@/, '').toLowerCase())
+      .filter(Boolean);
+    if (!name || !value) return;
+    const btn = $('secretSubmitBtn');
+    if (btn) btn.disabled = true;
+    try {
+      await api('/api/secrets', {
+        method: 'POST',
+        body: JSON.stringify({ name, value, description, allowed_agents }),
+      });
+      $('newSecretForm').reset();
+      $('newSecretForm').classList.add('hidden');
+      clearRevealedSecrets(name);
+      showToast(`Secret "${name}" saved in OS Keychain`, 'success');
+      await loadLedgerSecrets();
+      loadAboutInfo().catch(() => {});
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
   $('findingProjectFilter').addEventListener('change', loadFindings);
   $('findingKindFilter').addEventListener('change', loadFindings);
   $('findingStatusFilter').addEventListener('change', loadFindings);
@@ -5543,8 +6126,86 @@ function bindEvents() {
         $('findingTitleInput').focus();
       } else if (act === 'add-memory') {
         openMemoryDialog();
+      } else if (act === 'add-secret') {
+        $('newSecretForm')?.reset();
+        $('newSecretForm')?.classList.remove('hidden');
+        $('secretNameInput')?.focus();
       } else if (act === 'handoff-playbook') {
         launchPlaybook('parallel-feature-split');
+      }
+      return;
+    }
+    const revealBtn = e.target.closest('[data-reveal-secret]');
+    if (revealBtn) {
+      const name = revealBtn.dataset.revealSecret;
+      revealBtn.disabled = true;
+      try {
+        const res = await api(`/api/secrets/${encodeURIComponent(name)}/reveal`, { method: 'POST', body: '{}' });
+        clearRevealedSecrets(name);
+        const timerId = setTimeout(() => {
+          clearRevealedSecrets(name);
+          if (state.view === 'findings' && state.ledgerTab === 'secrets') renderFindings();
+        }, 15000);
+        state.revealedSecrets.set(name, { value: String(res?.value ?? ''), timerId });
+        renderFindings();
+      } catch (err) {
+        showToast(err.message, 'error');
+        if (revealBtn.isConnected) revealBtn.disabled = false;
+      }
+      return;
+    }
+    const hideBtn = e.target.closest('[data-hide-secret]');
+    if (hideBtn) {
+      clearRevealedSecrets(hideBtn.dataset.hideSecret);
+      renderFindings();
+      return;
+    }
+    const copySecretBtn = e.target.closest('[data-copy-secret]');
+    if (copySecretBtn) {
+      const name = copySecretBtn.dataset.copySecret;
+      const existing = state.revealedSecrets.get(name);
+      if (existing && typeof existing.value === 'string') {
+        await copyToClipboard(existing.value, `Copied secret "${name}"`);
+        return;
+      }
+      copySecretBtn.disabled = true;
+      try {
+        const res = await api(`/api/secrets/${encodeURIComponent(name)}/reveal`, { method: 'POST', body: '{}' });
+        await copyToClipboard(String(res?.value ?? ''), `Copied secret "${name}"`);
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        if (copySecretBtn.isConnected) copySecretBtn.disabled = false;
+      }
+      return;
+    }
+    const editSecretBtn = e.target.closest('[data-edit-secret]');
+    if (editSecretBtn) {
+      const name = editSecretBtn.dataset.editSecret;
+      const sec = state.ledgerSecrets.find((s) => s.name === name);
+      if (!sec) return;
+      $('secretNameInput').value = sec.name || '';
+      $('secretValueInput').value = '';
+      $('secretDescInput').value = sec.description || '';
+      const rawAgents = Array.isArray(sec.allowed_agents) ? sec.allowed_agents.filter((a) => a && a !== '*') : [];
+      $('secretAllowedInput').value = rawAgents.join(', ');
+      $('newSecretForm')?.classList.remove('hidden');
+      $('newSecretForm')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      $('secretValueInput')?.focus();
+      return;
+    }
+    const delSecretBtn = e.target.closest('[data-delete-secret]');
+    if (delSecretBtn) {
+      if (!armDestructiveButton(delSecretBtn)) return;
+      const name = delSecretBtn.dataset.deleteSecret;
+      try {
+        await api(`/api/secrets/${encodeURIComponent(name)}`, { method: 'DELETE' });
+        clearRevealedSecrets(name);
+        showToast(`Secret "${name}" deleted`, 'info');
+        await loadLedgerSecrets();
+        loadAboutInfo().catch(() => {});
+      } catch (err) {
+        showToast(err.message, 'error');
       }
       return;
     }
@@ -5998,6 +6659,7 @@ async function bootstrap() {
     restoreChannelDraft(composerChannel());
     loadAboutInfo();
     loadAttention();
+    loadUsageData();
     loadMcpTraces();
     connectSSE();
   } catch {
@@ -6099,6 +6761,22 @@ initRunners({
   state,
   renderRoster,
   jumpToMessage,
+  updateDocumentTitle,
+  refreshUsageTelemetry() {
+    loadUsageData().catch(() => {});
+  },
+  onBudgetExceeded(payload) {
+    const aid = payload?.agent_id || payload?.agent || 'agent';
+    const cap = Number(payload?.max_budget_usd ?? payload?.maxBudgetUsd ?? 0);
+    playCue('alert');
+    showToast(`@${aid} paused — reached budget cap${cap > 0 ? ` ($${cap.toFixed(2)})` : ''}`, 'error', 5500);
+    loadUsageData().catch(() => {});
+    loadAttention().catch(() => {});
+    sendDesktopNotification('budget', payload || {}, () => {
+      if (payload?.seq) jumpToMessageInChannel(Number(payload.seq), payload.channel || null);
+      else openUsageDialog();
+    });
+  },
   openChannel(ch) {
     if (state.view !== 'chat' || (state.channel !== 'all' && state.channel !== ch)) {
       state.channel = ch;
@@ -6115,6 +6793,7 @@ initRunners({
     renderBoard();
     renderRadar();
     renderKitchenInspectorUI();
+    updateDocumentTitle();
   },
 });
 bootstrap();

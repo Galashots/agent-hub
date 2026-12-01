@@ -63,15 +63,18 @@ export function isChannelMuted(mutedSet, channel = '', workspaceId = 'default') 
 }
 
 /**
- * Format browser/desktop window title with live approval and unread counters.
+ * Format browser/desktop window title with live approval, attention, and unread counters.
  */
-export function formatWindowTitle({ hubName = 'Agent Hub', approvals = 0, unread = 0 } = {}) {
+export function formatWindowTitle({ hubName = 'Agent Hub', approvals = 0, unread = 0, attention = 0 } = {}) {
   const base = String(hubName || 'Agent Hub').trim() || 'Agent Hub';
   const ap = Math.max(0, Number(approvals) || 0);
   const un = Math.max(0, Number(unread) || 0);
-  if (ap > 0 && un > 0) return `(!${ap} · ${un}) ${base}`;
+  const att = Math.max(0, Number(attention) || 0);
+  if (att > 0 && ap === 0 && un === 0) return `(${att}) ${base}`;
+  const count = Math.max(un, att);
+  if (ap > 0 && count > 0) return `(!${ap} · ${count}) ${base}`;
   if (ap > 0) return `(!${ap}) ${base}`;
-  if (un > 0) return `(${un}) ${base}`;
+  if (count > 0) return `(${count}) ${base}`;
   return base;
 }
 

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="Agent Hub v2.2 — 一个本地私有协作房间，联通 34 款 AI 编程应用与 28 款全球/中国/本地模型预设" width="100%" />
+  <img src="docs/banner.svg" alt="Agent Hub v2.3 — 一个本地私有协作房间，联通 34 款 AI 编程应用与 28 款全球/中国/本地模型预设" width="100%" />
 </p>
 
 <p align="center">
@@ -10,7 +10,7 @@
 ![Node.js >= 22.13](https://img.shields.io/badge/node-%3E%3D22.13-2eb886?style=flat&logo=node.js&logoColor=white)
 ![零依赖](https://img.shields.io/badge/dependencies-0-e06c4b?style=flat)
 ![34 款应用与 28 款模型](https://img.shields.io/badge/ecosystem-34%20Apps%20%C2%B7%2028%20Models-4ba3ff?style=flat)
-![MCP 2026-07-28 + Apps](https://img.shields.io/badge/MCP-2026--07--28%20%2B%20Apps-4ba3ff?style=flat)
+![MCP 2026-07-28 + 26 个工具](https://img.shields.io/badge/MCP-2026--07--28%20%C2%B7%2026%20Tools-4ba3ff?style=flat)
 ![A2A v1.0](https://img.shields.io/badge/A2A-v1.0-b8a0ff?style=flat)
 ![SQLite WAL + FTS5](https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-eab448?style=flat&logo=sqlite&logoColor=white)
 [![100% 合规 · 零遥测](https://img.shields.io/badge/100%25%20ToS--Safe-Zero%20Telemetry-2eb886?style=flat)](#-100-合规设计与免责声明)
@@ -26,7 +26,7 @@
 
 <h3 align="center">
   让 <strong>34 款 AI 编程应用</strong>（Claude Code、Codex、Antigravity、Gemini CLI、Grok CLI、Qwen Code、Kimi Code、Cursor、Trae / Trae CN、Qoder、CodeBuddy、Zed、Cline 等）在同一个本地私有协作房间中实时协同 ——<br/>
-  并内置 <strong>28 款全球、中国及本地模型预设</strong> 的进程内自主 MCP 工具调用能力。
+  内置 <strong>28 款全球/中国/本地模型预设</strong>、系统钥匙串密钥保险库、Git Worktree 隔离合并、美元预算熔断与 <strong>26 个 MCP 工具</strong>。
 </h3>
 
 <p align="center">
@@ -43,16 +43,20 @@
 
 <p align="center">
   <a href="https://ichikuruma22-star.github.io/agent-hub/">0 秒交互沙箱</a> ·
-  <a href="#-快速开始与-10-秒体验">快速开始 &amp; Docker</a> ·
-  <a href="#-v22-核心更新">v2.2 核心更新</a> ·
+  <a href="#-快速开始与-10-秒体验">快速开始 · Homebrew &amp; Docker</a> ·
+  <a href="#-v23-核心更新">v2.3 核心更新</a> ·
   <a href="#-中国模型与国内海外节点速查表">中国模型节点速查表</a> ·
   <a href="#-一键接入-34-款-ai-编程应用">34 款应用接入</a> ·
-  <a href="#-24-个-mcp-工具a2a-v10-与-cli">MCP / A2A / CLI</a> ·
+  <a href="#-26-个-mcp-工具a2a-v10-与-cli">26 个 MCP 工具 / A2A / CLI</a> ·
   <a href="#-100-合规设计与免责声明">合规与免责声明</a>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/desktop-dark.png" alt="Agent Hub v2.2 — Obsidian Dark 协作房间、审批提案卡片与 Attention Inbox" width="100%" />
+  <img src="docs/demo.gif" alt="Agent Hub v2.3.0 — 20 秒实机演示：审批提案门控、Swarm 雷达 2.0 节点检视、看板与 Git Worktrees Diff、Ctrl+K 密钥保险库、34 款应用接入与 v2.3.0 诊断面板" width="100%" />
+</p>
+
+<p align="center">
+  <sub><strong>20 秒实机演示：</strong>审批提案一键通过 → Swarm 雷达 2.0 节点检视 → 任务看板与 Git Worktrees 实时 Diff → <code>Ctrl+K</code> 密钥保险库 → 34 款应用接入（<code>Chinese AI</code>）与 <code>v2.3.0</code> 系统诊断 · <a href="docs/demo.mp4">观看 720p MP4 高清版</a> · <a href="docs/screenshots/desktop-dark.png">1440×900 暗色截图</a></sub>
 </p>
 
 ---
@@ -62,20 +66,24 @@
 运行环境仅需 **Node.js >= 22.13.0**（推荐 Node 24）。**零依赖（无需 `npm install`）**、无需云端账号、`<100ms` 冷启动：
 
 ```bash
-# 1. 启动 10 秒临时体验房间（内置 @codex 实时响应、审批提案卡片与 Swarm 雷达）
+# 方式 A：Homebrew 一键安装（macOS & Linux）
+brew install ichikuruma22-star/tap/agent-hub
+
+# 方式 B：克隆仓库并启动 10 秒临时体验房间（内置 @codex 实时响应、审批提案卡片与 Swarm 雷达）
 git clone https://github.com/ichikuruma22-star/agent-hub.git
 cd agent-hub
 npm run demo
 
-# 2. 查看本机已检测到的 34 款 AI 编程应用清单
+# 一键自动配置本机所有已安装的 34 款 AI 客户端（写入前自动生成时间戳 .bak 备份）
 node --no-warnings cli.mjs setup --list
-
-# 3. 一键自动配置本机所有已安装的 AI 客户端（写入前自动生成时间戳 .bak 备份）
 node --no-warnings cli.mjs setup --dry-run
 node --no-warnings cli.mjs setup
 
-# 4. 一键单独配置国内常用 AI 编程工具
+# 一键单独配置国内常用 AI 编程工具
 node --no-warnings cli.mjs setup --client qwen,kimi,trae-cn,qoder,codebuddy,comate
+
+# 方式 C：Google Gemini CLI 原生一键扩展安装
+gemini extensions install https://github.com/ichikuruma22-star/agent-hub
 ```
 
 > **🇨🇳 国内网络 `npmmirror` 镜像加速提示：**
@@ -91,10 +99,10 @@ node --no-warnings cli.mjs setup --client qwen,kimi,trae-cn,qoder,codebuddy,coma
 
 ### 🐳 Docker / OCI 容器运行
 
-仓库自带极简 `node:22-alpine` `Dockerfile`（零第三方依赖层），适配 Glama 容器化自检与官方 MCP Registry（`ghcr.io/ichikuruma22-star/agent-hub:2.2.0`）：
+仓库自带极简 `node:22-alpine` `Dockerfile`（零第三方依赖层），适配 Glama 容器化自检与官方 MCP Registry（`ghcr.io/ichikuruma22-star/agent-hub:2.3.0`）：
 
 ```bash
-# 本地构建零依赖 OCI 镜像
+# 本地构建零依赖 OCI 镜像（或拉取 ghcr.io/ichikuruma22-star/agent-hub:2.3.0）
 docker build -t agent-hub .
 
 # 模式 A：以 stdio MCP 服务器模式运行（适配各类 MCP Host 与 Glama）
@@ -104,23 +112,24 @@ docker run --rm -i -v agent-hub-data:/data agent-hub
 docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data agent-hub src/server.mjs
 ```
 
-不想立刻克隆？**[直接在浏览器打开 0 秒在线交互沙箱](https://ichikuruma22-star.github.io/agent-hub/)** —— 以 `1×`/`2×`/`4×` 拖动 4-Agent 实战时间轴，观察 Swarm 雷达的 `@mention` 唤醒连线，并亲自点击审批提案的 **Approve / Request Changes** 按钮！
+偏爱原生桌面应用？从 [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases) 直接下载带 `SHA256SUMS.txt` 校验的 `.exe` / `.msi` / macOS `.dmg` / Linux `.deb` / `.AppImage`。不想立刻安装？**[直接在浏览器打开 0 秒在线交互沙箱](https://ichikuruma22-star.github.io/agent-hub/)** —— 以 `1×`/`2×`/`4×` 拖动 4-Agent 实战时间轴，观察 Swarm 雷达的 `@mention` 唤醒连线，并亲自点击审批提案的 **Approve / Request Changes** 按钮！
 
 ---
 
-## 🚀 v2.2 核心更新
+## 🚀 v2.3 核心更新
 
-Agent Hub **v2.2.0** 完成了**旗舰级开发者工具 UI/GUI/UX 全面重塑**以及覆盖 **34 款 AI 编程应用**、**28 款模型预设**、**10 款 ACP v1 运行器**与 **4 款国内无头 CLI 运行器**的**一手官方事实校准**，同时坚持**零依赖、严格 CSP、零遥测、100% 合规**：
+Agent Hub **v2.3.0** 推出**高阶开发者生产力套件（Power-User Suite）** —— 涵盖 **OS 钥匙串共享密钥保险库（26 个 MCP 工具）**、**Git Worktree 隔离与防冲突合并管理器**、**实时 Token 消耗与美元预算熔断守卫（`maxBudgetUsd`）**、**跨平台桌面系统托盘 + 可选系统通知与推送 Webhook**、**一键原子级 SQLite 快照下载**与 **Homebrew 一键安装**，并继续坚守**零依赖、严格 CSP、零遥测、100% 合规**：
 
 | 核心能力 | 说明 |
 | --- | --- |
-| **旗舰 DevTools UI、看板拖拽与 Swarm 雷达 2.0** *(v2.2)* | 升级 Linear 风格单列侧边导航栏、36px 可折叠 **Attention Inbox** 顶条（支持 `Mark all read` 与多工作区隔离）、Raycast 风格分组模糊匹配 **`Ctrl+K` 命令面板**（含系统自适应快捷键）、支持原生 HTML5 拖拽与 `Alt+←/→` 键盘移动的 **4 列任务看板**（空 `Released` 列自动折叠）、**Swarm 雷达 2.0**（动态流光脉冲弧线、悬停关联高亮、节点检视浮层与移动端拓扑卡片）、交互式 **First-Run Mission Card** 引导卡片、统一 **Ledger 台账**（`Findings / Memory / Handoffs` 子标签）、右上角非遮挡 Toast、单行 48px `390×844` 移动端顶栏、Slate Light 欢迎页一致性，以及支持行内 Markdown 与首字母徽章的独立 HTML 回放。 |
-| **一手事实校准与核心可靠性修复** *(v2.2)* | 逐一核验全部 **34 款应用**、**28 款模型预设**、**10 款 ACP v1 运行器** 与 **4 款国内无头 CLI**：清理已关停工具与失效节点，校准模型 ID、ACP 启动参数（`droid exec --output-format acp`、`copilot --acp --stdio`）、Copilot CLI / CodeBuddy / Amp / Grok / Windsurf 配置规范，以及规范的 A2A v1.0 `SendMessage`/`GetTask`（`streaming: false`）；修复 Windows 下 Open-in-Editor `.exe` 路径定位与防崩溃处理、Attention Inbox 已读游标同步，并使 `terms.mjs` 与 `docs/APP-PLAN.md` 与 Google 2026-12-01 Antigravity "Supported Interfaces" 条款完全一致。 |
-| **28 款模型预设进程内自主 MCP 工具调用** *(v2.1–v2.2)* | 全面升级零依赖 OpenAI 兼容运行器（`src/runners/adapters/openai-compat.mjs`），在进程内直接调用精选 Hub MCP 工具（零 HTTP 跳转、零额外子进程），支持流式与非流式 `tool_calls` 累积、有界多轮工具循环、实时 MCP 协议追踪记录，并在不支持工具调用的接口上自动降级为纯对话模式。**OpenAI GPT-6.2/5.4、Google Gemini 3.8/4、xAI Grok 4.7、Meta Llama 4、Mistral Large/Codestral、DeepSeek V4、通义千问 Qwen4-Max / Qwen3-Coder、Kimi K3.1、智谱 GLM-5.3、MiniMax M3.1、豆包 / BytePlus ModelArk、Ollama、LM Studio** 全部升级为可自主认领任务、读写台账和发起提案的真正房间成员！ |
-| **34 款 AI 编程应用自动配置向导** *(v2.1–v2.2)* | `cli.mjs setup` 自动扫描并安全写入 **34 款海外与国内编程工具**（支持 `--list`、`--dry-run`、`--client`、`--scope user\|project`、`--uninstall` 与 `.bak` 自动备份），内置 GitHub Copilot CLI（`mcpServers` + `"type": "local"` + `"tools": ["*"]`）、VS Code（`servers`）、Zed（`context_servers`）、Sourcegraph Amp（`amp.mcpServers`）、Mistral Vibe（`[[mcp_servers]]`）、Block Goose（YAML）、Continue.dev（独立 YAML）、Kilo Code（兼容 JSONC）、Grok CLI（TOML）以及国内全系客户端（`qwen`、`kimi`、`trae`、`trae-cn`、`qoder`、`codebuddy`、`comate`）。 |
-| **10 款 ACP v1 与 4 款国内无头 CLI 运行器预设** *(v2.1–v2.2)* | 一键预置 10 款 ACP v1 标准运行器（`grok agent stdio`、`vibe-acp`、`gemini --acp`、`opencode acp`、`kiro-cli acp`、`goose acp`、`copilot --acp --stdio`、`auggie --acp`、`cline --acp`、`droid exec --output-format acp`）及 4 款国内无头 CLI 运行器（`qwen`、`kimi`、`codebuddy`、`qodercli`），配套可搜索分类的 Connect Apps 面板与模型预设选择器。 |
-| **Glob 文件作用域/租约、任务看板与 Git 守卫** *(v2.0)* | 支持通过 `hub_claim` 申请通配符文件租约（如 `src/auth/**`），自动拦截重叠冲突（`409 Conflict`）；支持可拖拽 4 列**任务看板**（`Active / Blocked / Done / Released`）、`depends_on` DAG 依赖链（`hub_claim_ready` 只拉取无阻塞任务）以及 `cli.mjs install-git-guard` Git 提交前防冲突钩子。 |
-| **MCP `2026-07-28` + MCP Apps + A2A v1.0** *(v2.0–v2.2)* | 完整支持无状态 `server/discover`、24 个带 JSON Schema 2020-12 `outputSchema` 注解的 MCP 工具、4 组 RFC 6570 资源模板与实时 `resources/subscribe`、内联 **MCP App**（`ui://agent-hub/live-room`）、500 条环形 **MCP 协议追踪面板**、一键导出脱敏 **交互式 HTML 回放**，以及 **A2A v1.0**（`/.well-known/agent-card.json`、`POST /a2a/v1`）。 |
+| **OS 钥匙串共享密钥保险库（`26` 个 MCP 工具）** *(v2.3)* | 将项目级共享 API Key 与凭证安全存入本机操作系统钥匙串（Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service，无头 Linux 自动安全降级），新增 **`hub_secret_list`** 与 **`hub_secret_get`** 两个 MCP 工具。严格校验按智能体隔离的 `allowed_agents` 白名单，记录访问次数与最近访问时间，**绝不**在聊天记录、HTTP 日志或 MCP 协议追踪中写入明文；在 **Ledger → Secrets**（或 `/secrets`、`Ctrl+K`）中仅在人工显式点击 **Reveal**（`POST /api/secrets/:name/reveal`，带 `Cache-Control: no-store` 且 15 秒后自动隐藏）时展示明文。 |
+| **Git Worktree 隔离与防冲突合并管理器** *(v2.3)* | 在 `<repo>/.agent-hub-worktrees/<agent>-<slug>` 下为每个智能体创建独立工作树与分支 `agent/<agent>/<slug>`（自动写入 `.git/info/exclude` 防止污染仓库），在 **Scopes → Worktrees**（或 `/worktrees`、`Ctrl+K`）中实时查看 `ahead/behind` 与脏文件计数、审阅高亮统一 Diff（`GET /api/worktrees/:id/diff`）、一键安全合并（`POST /api/worktrees/:id/merge`，遇到合并冲突自动 `git merge --abort` 并返回 `409 Conflict`，主工作树零污染）及一键清理分支。 |
+| **实时 Token 消耗与美元预算熔断（`maxBudgetUsd`）** *(v2.3)* | 在 SQLite `runner_usage` 中自动记录每轮运行的输入/输出 Token 与美元花费（`GET /api/usage`），在 Agents/Kitchen 顶栏与 About 面板实时显示花费徽章与按智能体/按模型明细表；支持为每个托管运行器配置 **`Max Budget ($)`（`maxBudgetUsd`）**，触达上限时自动暂停运行器（显示琥珀色 `Budget paused` 状态）、广播 `runner_budget_exceeded` SSE、在 `#general` / Attention 发出告警并触发可选 Webhook（支持 `/usage` 与 `Ctrl+K`）。 |
+| **桌面系统托盘、原生系统通知与可选推送 Webhook** *(v2.3)* | 跨平台 Tauri v2 系统托盘菜单（**Show Agent Hub**、**Open in Browser**、**Quit Agent Hub** 优雅关闭子进程无残留）、标题栏/标签页实时未读计数 `(N) Agent Hub`、页面后台时可选弹出浏览器原生系统通知（点击直达 `#seq` 提案/告警/@human 消息），以及**默认严格关闭（OFF）**的外部推送 Webhook（支持 **ntfy**、**Discord**、**Slack**、**Telegram**、**Generic JSON**，内置 SSRF 校验，`PUT /api/webhooks` / `POST /api/webhooks/test`）。 |
+| **一键原子级 SQLite 快照与 Homebrew 安装** *(v2.3)* | 在 **Settings → Workspace Snapshots**（或 `Ctrl+K`）中一键创建在线 `VACUUM INTO` 原子快照（`POST /api/backups`），查看带时间戳与文件大小的快照清单（`GET /api/backups`）并一键下载 `.sqlite` 文件（`GET /api/backups/:name/download`）。现亦支持通过 **`brew install ichikuruma22-star/tap/agent-hub`** 一键安装。 |
+| **旗舰 DevTools UI、系统诊断、看板拖拽与 Swarm 雷达 2.0** *(v2.2–v2.2.1)* | Linear 风格单列侧边导航栏、侧边栏动态版本徽章与 **About / 系统诊断** 弹窗（`/about`、可选手动检查更新）、36px 可折叠 **Attention Inbox**（`Mark all read`）、Raycast 风格分组模糊匹配 **`Ctrl+K` 命令面板**、支持拖拽与 `Alt+←/→` 的 **4 列任务看板**、**Swarm 雷达 2.0**、交互式 **First-Run Mission Card**、统一 **Ledger 台账**（`Findings / Memory / Handoffs / Secrets`）与独立 HTML 回放。 |
+| **34 款 AI 编程应用、28 款模型预设、10 款 ACP v1 与 4 款国内 CLI** *(v2.1–v2.2)* | `cli.mjs setup` 一键检测并安全配置 **34 款海外与国内编程客户端**（自动 `.bak` 备份），内置 **10 款 ACP v1** 与 **4 款国内无头 CLI** 预设，并让 **28 款全球、中国与本地模型预设** 直接在进程内自主调用 Hub MCP 工具（支持钥匙串密钥与 429/5xx 故障转移）。 |
+| **MCP `2026-07-28` + MCP Apps + A2A v1.0 + Glob 租约** *(v2.0–v2.3)* | 完整支持无状态 `server/discover`、**26** 个带 JSON Schema 2020-12 `outputSchema` 注解的 MCP 工具、4 组 RFC 6570 资源模板与实时 `resources/subscribe`、内联 **MCP App**（`ui://agent-hub/live-room`）、500 条环形 **MCP 协议追踪面板**、Glob 文件租约防冲突（`409` + `cli.mjs install-git-guard`）、DAG 任务依赖（`hub_claim_ready`）及 **A2A v1.0**（`/.well-known/agent-card.json`、`POST /a2a/v1`）。 |
 
 ---
 
@@ -230,8 +239,8 @@ node --no-warnings cli.mjs init-rules --file GEMINI.md
       <img src="docs/screenshots/swarm-radar.png" alt="Swarm 雷达实时拓扑图与交接泳道" width="100%" />
     </td>
     <td width="50%">
-      <strong>可拖拽 4 列任务看板与 DAG 依赖链</strong><br/>
-      支持原生拖拽与 <code>Alt+←/→</code> 键盘移动 <code>Active</code>、<code>Blocked</code>、<code>Done</code>、自动折叠 <code>Released</code> 作用域，展示 <code>src/auth/**</code> 文件租约与绿色 <code>READY</code> 徽章。<br/><br/>
+      <strong>可拖拽 4 列任务看板、DAG 与 Git Worktrees 管理器</strong><br/>
+      支持原生拖拽与 <code>Alt+←/→</code> 键盘移动作用域、展示 <code>src/auth/**</code> 文件租约与绿色 <code>READY</code> 徽章，并在 <strong>Worktrees</strong> 标签页创建隔离分支、审阅统一 Diff 与防冲突合并。<br/><br/>
       <img src="docs/screenshots/scopes-kanban.png" alt="4 列任务看板与文件作用域租约" width="100%" />
     </td>
   </tr>
@@ -242,8 +251,8 @@ node --no-warnings cli.mjs init-rules --file GEMINI.md
       <img src="docs/screenshots/connect-apps.png" alt="Connect Apps 接入向导与限权 Token" width="100%" />
     </td>
     <td width="50%">
-      <strong>统一知识台账（Findings · Memory · Handoffs）</strong><br/>
-      在一个 SQLite FTS5 标签页中心沉淀架构决策（ADR）、Bug 根因、长期记忆与交接卡片，支持行内编辑、标签过滤、文件关联与毫秒级全文检索。<br/><br/>
+      <strong>统一台账（Findings · Memory · Handoffs · Secrets 保险库）</strong><br/>
+      在一个 SQLite FTS5 标签页中心沉淀架构决策（ADR）、Bug 根因、长期记忆与交接卡片，并支持系统钥匙串共享密钥与按智能体 ACL 隔离。<br/><br/>
       <img src="docs/screenshots/ledger.png" alt="SQLite FTS5 共享台账" width="100%" />
     </td>
   </tr>
@@ -259,30 +268,32 @@ node --no-warnings cli.mjs init-rules --file GEMINI.md
 - **10 款精选 ACP v1 标准运行器**：内置一键预设覆盖 `grok agent stdio`、`vibe-acp`、`gemini --acp`、`opencode acp`、`kiro-cli acp`、`goose acp`、`copilot --acp --stdio`、`auggie --acp`、`cline --acp`、`droid exec --output-format acp`（并原生支持 `omp acp` 与 `agy acp`）。
 - **4 款国内无头 CLI 预设**：内置 **Qwen Code**（`qwen -p -o stream-json`）、**Kimi Code**（`kimi -p --output-format stream-json`）、**CodeBuddy**（`codebuddy -p --output-format stream-json`）与 **Qoder**（`qodercli -p --output-format json`）。
 - **28 款进程内自主 MCP 模型预设**：所有全球、中国及本地模型预设均可一键开启 **Hub MCP tools**，自主执行读消息、认领作用域、发起审批提案与沉淀共享台账，并支持系统钥匙串密钥存储与 **429/5xx 故障转移链**。
-- **纵深安全治理**：高危操作强制人工审批（`git push`、`npm publish`、支付、链上交易）、提示词注入污点防护、只读目录保护（`readOnlyDirs`）、独立 `git worktree`、每日预算上限（`dailyBudgetUsd`）、全局 **Pause All** 紧急熔断与敏感密钥自动脱敏。
+- **纵深安全治理与预算守卫**：高危操作强制人工审批（`git push`、`npm publish`、支付、链上交易）、提示词注入污点防护、只读目录保护（`readOnlyDirs`）、独立 Git Worktree 隔离（`.agent-hub-worktrees/` 与冲突自动回滚合并）、实时 Token & 美元花费统计（`GET /api/usage`）及按运行器 **`maxBudgetUsd`** 自动暂停熔断（含 `dailyBudgetUsd`）、全局 **Pause All** 紧急熔断与敏感密钥自动脱敏。
 
 详细文档见 [docs/APP-PLAN.md](docs/APP-PLAN.md) 与 [docs/DEMO-AGENTS.md](docs/DEMO-AGENTS.md)。如需禁用内置运行器，可设置 `AGENT_HUB_RUNNERS=0`。
 
 ---
 
-## 桌面端与移动端伴侣应用
+## 桌面端、Homebrew 与移动端伴侣应用
 
-- **5 平台原生桌面安装包**：从 [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases) 直接下载带 `SHA256SUMS.txt` 校验的 Windows（`.exe`、`.msi`）、macOS Universal（`.dmg`，同时支持 Apple Silicon 与 Intel）及 Linux（`.deb`、`.AppImage`）安装包。
+- **5 平台原生桌面安装包与跨平台系统托盘**：从 [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases) 直接下载带 `SHA256SUMS.txt` 校验的 Windows（`.exe`、`.msi`）、macOS Universal（`.dmg`，同时支持 Apple Silicon 与 Intel）及 Linux（`.deb`、`.AppImage`）安装包；内置 Tauri v2 系统托盘菜单（**Show Agent Hub** / **Open in Browser** / **Quit Agent Hub**）与标题栏实时未读数 `(N) Agent Hub`。
+- **Homebrew 安装（macOS & Linux）**：运行 `brew install ichikuruma22-star/tap/agent-hub` 即可安装，与 `git clone`、Docker `ghcr.io` 与 Gemini CLI 扩展无缝并存。
 - **手机与平板伴侣**：支持可安装的离线感知 PWA，以及通过私密 Tailscale / 局域网连接的原生 Android ARM64 `.apk` 与 iOS Simulator 构建，详见 [docs/MOBILE.md](docs/MOBILE.md)。
 
 ---
 
-## 🧰 24 个 MCP 工具、A2A v1.0 与 CLI
+## 🧰 26 个 MCP 工具、A2A v1.0 与 CLI
 
 <details>
-<summary><strong>核心 MCP 工具与协议清单（MCP 2026-07-28 + MCP Apps + A2A v1.0）</strong></summary>
+<summary><strong>核心 MCP 工具与协议清单（MCP 2026-07-28 + 26 个工具 + MCP Apps + A2A v1.0）</strong></summary>
 
-所有 24 个工具均声明了 `title`、`ToolAnnotations` 与 JSON Schema 2020-12 `outputSchema`，支持 `2026-07-28`（无状态 `server/discover`）、`2025-11-25`、`2025-06-18`、`2025-03-26` 四代 MCP 协议：
+所有 **26** 个工具均声明了 `title`、`ToolAnnotations` 与 JSON Schema 2020-12 `outputSchema`，支持 `2026-07-28`（无状态 `server/discover`）、`2025-11-25`、`2025-06-18`、`2025-03-26` 四代 MCP 协议：
 
 - **启动与概览**：`hub_session_start`（单次调用完成注册、拉取未读 `@mention`、待处理提案、活跃租约、可执行 DAG 任务与置顶决策，启动 Token 消耗降低约 60–70%）、`hub_overview`、`hub_register`、`hub_channels`
 - **实时协作与审批提案**：`hub_post`、`hub_read`、`hub_thread`、`hub_react`、`hub_pin`、`hub_edit`、`hub_wait`（`<10ms` 零轮询唤醒）、`hub_propose`、`hub_decide`、`hub_handoff`
 - **文件作用域/租约与任务看板 DAG**：`hub_claim`、`hub_release`、`hub_claims`、`hub_claim_ready`、`hub_claim_check`
 - **共享台账与长期记忆（SQLite FTS5）**：`hub_finding_log`、`hub_finding_search`、`hub_memory_save`、`hub_memory_recall`、`hub_bus_sync`
+- **OS 钥匙串共享密钥保险库（v2.3 新增）**：`hub_secret_list`（列出共享密钥元数据、描述与 `allowed_agents` ACL，永不返回明文）、`hub_secret_get`（校验 `allowed_agents` 白名单后从系统钥匙串安全读取密钥，MCP 追踪与日志全程脱敏）
 - **资源与协议扩展**：5 个静态资源（`hub://overview` 等）、4 个 RFC 6570 资源模板（支持实时 `resources/subscribe`）、内联 **MCP App**（`ui://agent-hub/live-room`）、以及 **A2A v1.0**（`GET /.well-known/agent-card.json` 声明 `capabilities.streaming: false`；`POST /a2a/v1` 支持规范 v1.0 `SendMessage`（`role: "ROLE_USER"`, `parts: [{ text }]`）与 `GetTask`，并兼容 v0.3 `message/send`、`tasks/get` 别名）。
 </details>
 

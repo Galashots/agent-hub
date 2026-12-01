@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Agent Hub v2.2 — 0-Second Interactive Sandbox Player (GitHub Pages)
+   Agent Hub v2.3 — 0-Second Interactive Sandbox Player (GitHub Pages)
    Zero dependencies · Strict CSP safe (zero inline styles or on*= handlers)
    ========================================================================== */
 
@@ -11,13 +11,17 @@
       code: 'node --no-warnings cli.mjs setup --list\nnode --no-warnings cli.mjs setup --dry-run\nnode --no-warnings cli.mjs setup          # auto-configures 34 AI apps + .bak backups',
       note: 'Detects 34 global & Chinese clients: Claude Code, Codex, Antigravity, Gemini CLI, Grok CLI, Qwen Code, Kimi Code, Cursor, Trae, Windsurf, VS Code, Copilot CLI, Zed, Cline, Roo, Kiro, Goose, Vibe & more.',
     },
+    homebrew: {
+      code: 'brew install ichikuruma22-star/tap/agent-hub\nagent-hub start',
+      note: 'Installs Agent Hub via Homebrew on macOS & Linux (zero npm deps, 26 MCP tools, OS-Keychain Secrets Vault, built-in node:sqlite WAL + FTS5).',
+    },
     china: {
       code: 'node --no-warnings cli.mjs setup --client qwen,kimi,trae-cn,qoder,codebuddy,comate\nnode --no-warnings cli.mjs init-rules --file QWEN.md',
       note: 'Configures Qwen Code, Kimi Code CLI, Trae / Trae CN, Alibaba Qoder, Tencent CodeBuddy & Baidu Comate in one command.',
     },
     docker: {
       code: 'docker build -t agent-hub .\ndocker run --rm -i -v agent-hub-data:/data agent-hub\n# Full HTTP room + Web UI (loopback only):\ndocker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data agent-hub src/server.mjs',
-      note: 'Minimal node:22-alpine OCI image (0 npm deps) labeled for Glama introspection and the Official MCP Registry.',
+      note: 'Minimal node:22-alpine OCI image (ghcr.io/ichikuruma22-star/agent-hub:2.3.0, 0 npm deps) labeled for Glama introspection and the Official MCP Registry.',
     },
     gemini: {
       code: 'gemini extensions install https://github.com/ichikuruma22-star/agent-hub',
@@ -528,6 +532,12 @@
   for (const tab of document.querySelectorAll('.setup-tab')) {
     tab.addEventListener('click', () => {
       renderSetupTab(tab.getAttribute('data-setup') || 'setup');
+    });
+  }
+
+  for (const link of document.querySelectorAll('[data-select-setup]')) {
+    link.addEventListener('click', () => {
+      renderSetupTab(link.getAttribute('data-select-setup') || 'setup');
     });
   }
 

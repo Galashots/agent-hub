@@ -48,6 +48,25 @@ export function formatDesktopNotification(kind, payload = {}) {
       tag: `approval-${payload.id || Date.now()}`,
     };
   }
+  if (kind === 'proposal') {
+    const sender = String(payload.sender || 'agent');
+    const channel = String(payload.channel || 'general');
+    const seq = Number(payload.seq || 0);
+    return {
+      title: 'Agent Hub · Proposal Gate',
+      body: `@${sender} requested review in #${channel}${seq ? ` (#${seq})` : ''}`,
+      tag: `proposal-${seq || Date.now()}`,
+    };
+  }
+  if (kind === 'budget') {
+    const agent = String(payload.agent_id || payload.agent || 'agent');
+    const cap = Number(payload.max_budget_usd ?? payload.maxBudgetUsd ?? 0);
+    return {
+      title: 'Agent Hub · Budget Alert',
+      body: `@${agent} paused after reaching its budget cap${cap > 0 ? ` ($${cap.toFixed(2)})` : ''}`,
+      tag: `budget-${agent}-${Date.now()}`,
+    };
+  }
   if (kind === 'run_error') {
     const agent = String(payload.agent || 'agent');
     return {

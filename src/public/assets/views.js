@@ -125,6 +125,7 @@ export function avatar(agent, config, status, human) {
 }
 
 function presence(agent, managed) {
+  if (managed?.state?.budget_paused || managed?.state?.status === 'budget_paused') return 'budget_paused';
   const status = managed?.state?.status || agent.status || 'offline';
   if (status === 'running') return 'working';
   if (status === 'waiting') return 'listening';
@@ -132,7 +133,8 @@ function presence(agent, managed) {
   return status;
 }
 
-const statusText = (status) => status === 'awaiting_approval' ? 'needs approval' : status;
+const statusText = (status) =>
+  status === 'awaiting_approval' ? 'needs approval' : status === 'budget_paused' ? 'Budget paused' : status;
 
 export function agentBadges(agent, config, human) {
   if (agent.id === human || agent.id === 'system') return '';
@@ -1252,6 +1254,376 @@ export function renderLedgerHandoffsList(messages = [], state = {}) {
       `;
     })
     .join('');
+}
+
+export function renderLedgerSecretsList(secrets = [], { revealed = new Map() } = {}) {
+  const list = Array.isArray(secrets) ? secrets : [];
+  if (!list.length) {
+    return `
+      <div class="empty-state">
+        <h3>No shared secrets stored yet</h3>
+        <p>Keep API keys and credentials in your OS Keychain with per-agent access control — zero plaintext ever touches chat logs or MCP traces.</p>
+        <div class="empty-state-actions">
+          <button type="button" class="btn-primary btn-xs" data-empty-action="add-secret">${iconSvg('plus')}<span>Add First Secret</span></button>
+        </div>
+      </div>
+    `;
+  }
+  const getRevealed = (name) => {
+    if (revealed instanceof Map) return revealed.get(name) || null;
+    if (revealed && typeof revealed === 'object') return revealed[name] || null;
+    return null;
+  };
+  return list
+    .map((s) => {
+      const name = String(s.name || '');
+      const rawAllowed = Array.isArray(s.allowed_agents)
+        ? s.allowed_agents.map((a) => String(a || '').trim().replace(/^@/, '')).filter(Boolean)
+        : [];
+      const isAllAgents = !rawAllowed.length || rawAllowed.includes('*');
+      const allowed = isAllAgents ? [] : rawAllowed;
+      const scopePills = allowed.length
+        ? allowed.map((a) => `<span class="tag-pill">@${escHtml(a)}</span>`).join('')
+        : '<span class="tag-pill st-active">All agents</span>';
+      const count = Math.max(0, Number(s.access_count || 0));
+      const accessLabel =
+        count > 0
+          ? `${count} ${count === 1 ? 'access' : 'accesses'}${s.last_accessed_at ? ` · last used ${formatRelativeTime(s.last_accessed_at)}` : ''}`
+          : 'Never accessed';
+      const rev = getRevealed(name);
+      const isRevealed = Boolean(rev && typeof rev.value === 'string');
+      const valueRow = isRevealed
+        ? `<div class="secret-value-bar is-revealed">
+             <code class="secret-reveal-val">${escHtml(rev.value)}</code>
+             <span class="tag-pill sev-medium">Auto-hides in 15s</span>
+           </div>`
+        : `<div class="secret-value-bar">
+             <span class="secret-masked-dots" aria-label="Secret hidden">••••••••••••</span>
+             <span class="mono-meta">${s.has_value === false ? 'Keychain entry missing' : 'Stored in OS Keychain'}</span>
+           </div>`;
+
+      return `
+        <article class="entry-row secret-card" data-secret-name="${escHtml(name)}">
+          <div class="entry-head">
+            <div class="entry-title-group">
+              <span class="secret-key-icon" aria-hidden="true">${iconSvg('key')}</span>
+              <code class="secret-name-code">${escHtml(name)}</code>
+            </div>
+            <div class="entry-badges">
+              ${scopePills}
+            </div>
+          </div>
+          <div class="entry-body">
+            ${s.description ? `<div class="entry-detail-line">${escHtml(s.description)}</div>` : ''}
+            ${valueRow}
+          </div>
+          <div class="entry-foot">
+            <div class="entry-meta-items">
+              <span>${escHtml(accessLabel)}</span>
+              ${s.updated_at ? `<span>updated: ${escHtml(formatRelativeTime(s.updated_at))}</span>` : ''}
+            </div>
+            <div class="entry-actions">
+              ${
+                isRevealed
+                  ? `<button type="button" class="btn-secondary btn-xs" data-hide-secret="${escHtml(name)}">${iconSvg('eyeOff')}<span>Hide</span></button>`
+                  : `<button type="button" class="btn-secondary btn-xs" data-reveal-secret="${escHtml(name)}">${iconSvg('eye')}<span>Reveal</span></button>`
+              }
+              <button type="button" class="btn-secondary btn-xs" data-copy-secret="${escHtml(name)}">${iconSvg('copy')}<span>Copy</span></button>
+              <button type="button" class="btn-secondary btn-xs" data-edit-secret="${escHtml(name)}">Update</button>
+              <button type="button" class="btn-danger btn-xs" data-delete-secret="${escHtml(name)}">Delete</button>
+            </div>
+          </div>
+        </article>
+      `;
+    })
+    .join('');
+}
+
+function renderUnifiedDiffLines(diffText, maxLines = 360) {
+  const raw = String(diffText || '');
+  if (!raw.trim()) return '<p class="mono-meta wt-diff-empty">No diff changes between this worktree and its base branch.</p>';
+  const allLines = raw.split('\n');
+  const sliced = allLines.slice(0, maxLines);
+  const rows = sliced
+    .map((line) => {
+      let cls = 'ctx';
+      if (line.startsWith('diff --git ') || line.startsWith('--- ') || line.startsWith('+++ ') || line.startsWith('index ')) cls = 'meta';
+      else if (line.startsWith('@@')) cls = 'hunk';
+      else if (line.startsWith('+')) cls = 'add';
+      else if (line.startsWith('-')) cls = 'del';
+      return `<div class="diff-line ${cls}"><span class="diff-code">${escHtml(line || ' ')}</span></div>`;
+    })
+    .join('');
+  const truncNote =
+    allLines.length > maxLines
+      ? `<div class="wt-diff-trunc mono-meta">Showing first ${maxLines} of ${allLines.length} diff lines.</div>`
+      : '';
+  return `<div class="kitchen-diff-code wt-diff-code" role="region" aria-label="Worktree unified diff">${rows}</div>${truncNote}`;
+}
+
+export function renderWorktreesList({
+  isGit = true,
+  repoRoot = '',
+  worktrees = [],
+  selectedDiffId = null,
+  selectedDiff = null,
+  conflictError = null,
+  loading = false,
+} = {}) {
+  if (loading && !worktrees.length) {
+    return `<div class="empty-state compact"><p class="mono-meta">Scanning Git worktrees…</p></div>`;
+  }
+  if (!isGit) {
+    return `
+      <div class="empty-state">
+        <h3>Not a Git repository</h3>
+        <p>The active session folder is not a Git repository. Set a Git project folder in Session Settings to isolate parallel agents in dedicated worktrees.</p>
+        <div class="empty-state-actions">
+          <button type="button" class="btn-secondary btn-xs" data-empty-action="edit-workspace">${iconSvg('sliders')}<span>Session Settings</span></button>
+        </div>
+      </div>
+    `;
+  }
+  const list = Array.isArray(worktrees) ? worktrees : [];
+  const managedCount = list.filter((w) => w && (w.managed || !w.is_main)).length;
+
+  const emptyManagedCallout =
+    managedCount === 0
+      ? `<div class="empty-state compact wt-empty-banner">
+           <h3>No agent worktrees yet</h3>
+           <p>Spin up an isolated branch &amp; folder under <code>.agent-hub-worktrees/</code> so parallel agents can edit, test, diff, and merge safely without collisions.</p>
+           <div class="empty-state-actions">
+             <button type="button" class="btn-primary btn-xs" data-empty-action="new-worktree">${iconSvg('plus')}<span>New Worktree</span></button>
+           </div>
+         </div>`
+      : '';
+
+  if (!list.length) return emptyManagedCallout;
+
+  const cards = list
+    .map((wt) => {
+      const id = String(wt.id || wt.slug || wt.name || wt.branch || wt.path || '');
+      const isMain = Boolean(wt.is_main);
+      const isManaged = Boolean(wt.managed) && !isMain;
+      const canOperate = !isMain;
+      const hue = wt.agent ? agentHueClass(wt.agent) : '';
+      const branchLabel = wt.branch || (wt.head ? `detached@${String(wt.head).slice(0, 7)}` : 'detached');
+      const ahead = Math.max(0, Number(wt.ahead || 0));
+      const behind = Math.max(0, Number(wt.behind || 0));
+      const dirty = Math.max(0, Number(wt.dirty_count || 0));
+      const syncPill =
+        ahead > 0 || behind > 0
+          ? `<span class="tag-pill wt-ahead-behind" title="${ahead} ahead, ${behind} behind base">${ahead > 0 ? `↑${ahead}` : ''}${ahead > 0 && behind > 0 ? ' ' : ''}${behind > 0 ? `↓${behind}` : ''}</span>`
+          : '<span class="tag-pill">synced</span>';
+      const dirtyPill =
+        dirty > 0
+          ? `<span class="tag-pill sev-medium">${dirty} ${dirty === 1 ? 'modified' : 'modified'}</span>`
+          : '<span class="tag-pill st-active">clean</span>';
+      const diffOpen = selectedDiffId === id;
+      const diffPanel =
+        diffOpen && selectedDiff
+          ? `<div class="kitchen-diff-box wt-diff-panel">
+               <div class="kitchen-diff-head">
+                 <div class="kitchen-diff-head-row">
+                   <span class="mono-meta kitchen-diff-stats">${escHtml(
+                     `${Number(selectedDiff.files_changed || 0)} ${Number(selectedDiff.files_changed || 0) === 1 ? 'file' : 'files'} · +${Number(selectedDiff.additions || 0)} -${Number(selectedDiff.deletions || 0)}${selectedDiff.base_branch ? ` vs ${selectedDiff.base_branch}` : ''}`,
+                   )}</span>
+                   <button type="button" class="btn-secondary btn-xs" data-wt-diff="${escHtml(id)}">Close Diff</button>
+                 </div>
+               </div>
+               ${renderUnifiedDiffLines(selectedDiff.diff ?? selectedDiff.patch ?? '')}
+             </div>`
+          : '';
+      const conflictHtml =
+        conflictError && conflictError.id === id
+          ? `<div class="conflict-banner wt-conflict-box" role="alert">
+               <span>${escHtml(conflictError.message || 'Merge conflict detected — main tree aborted cleanly via git merge --abort.')}</span>
+             </div>`
+          : '';
+
+      return `
+        <article class="entry-row worktree-card ${hue}${isMain ? ' is-main-worktree' : ''}" data-wt-id="${escHtml(id)}">
+          <div class="entry-head">
+            <div class="entry-title-group">
+              <span class="wt-branch-pill">${iconSvg('gitBranch')}<code>${escHtml(branchLabel)}</code></span>
+              ${wt.agent ? `<span class="tag-pill">@${escHtml(wt.agent)}</span>` : ''}
+            </div>
+            <div class="entry-badges">
+              ${isMain ? '<span class="tag-pill st-done">main</span>' : isManaged ? '<span class="tag-pill">managed</span>' : '<span class="tag-pill">linked</span>'}
+              ${syncPill}
+              ${dirtyPill}
+              ${wt.head ? `<span class="tag-pill mono-meta">${escHtml(String(wt.head).slice(0, 7))}</span>` : ''}
+            </div>
+          </div>
+          <div class="entry-body">
+            ${wt.path ? `<div class="scope-paths-row"><button type="button" class="file-chip" data-copy-text="${escHtml(wt.path)}" title="Click to copy worktree path">${iconSvg('folder')}<span>${escHtml(wt.path)}</span></button></div>` : ''}
+            ${conflictHtml}
+            ${diffPanel}
+          </div>
+          <div class="entry-foot">
+            <div class="entry-meta-items">
+              ${repoRoot && isMain ? `<span>repo root</span>` : `<span>id: ${escHtml(id)}</span>`}
+            </div>
+            <div class="entry-actions">
+              ${
+                canOperate
+                  ? `<button type="button" class="btn-secondary btn-xs" data-wt-diff="${escHtml(id)}">${diffOpen ? 'Hide Diff' : 'View Diff'}</button>
+                     <button type="button" class="btn-primary btn-xs" data-wt-merge="${escHtml(id)}">${iconSvg('gitMerge')}<span>Merge</span></button>
+                     ${isManaged ? `<button type="button" class="btn-danger btn-xs" data-wt-remove="${escHtml(id)}">Remove</button>` : '<span class="mono-meta">External worktree</span>'}`
+                  : '<span class="mono-meta">Primary checkout (protected)</span>'
+              }
+            </div>
+          </div>
+        </article>
+      `;
+    })
+    .join('');
+
+  return `${emptyManagedCallout}${cards}`;
+}
+
+function fmtSpendUsd(v) {
+  const n = Number(v || 0);
+  if (!Number.isFinite(n) || n < 0.0001) return '$0.00';
+  return `$${n.toFixed(n < 0.01 ? 4 : 2)}`;
+}
+
+function fmtSpendTok(n) {
+  const v = Number(n || 0);
+  if (!Number.isFinite(v) || v <= 0) return '0';
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
+  return String(Math.round(v));
+}
+
+export function formatCompactSpend(usage) {
+  if (!usage || typeof usage !== 'object') return '$0.00 · 0 tok';
+  const usd = Number(usage.total_cost_usd ?? usage.totals?.spent_usd ?? 0);
+  const inTok = Number(usage.total_input_tokens ?? usage.totals?.input_tokens ?? 0);
+  const outTok = Number(usage.total_output_tokens ?? usage.totals?.output_tokens ?? 0);
+  return `${fmtSpendUsd(usd)} · ${fmtSpendTok(inTok + outTok)} tok`;
+}
+
+export function renderSpendBreakdown(usage) {
+  if (!usage || typeof usage !== 'object') {
+    return `<div class="empty-state compact"><p class="mono-meta">No spend telemetry recorded yet.</p></div>`;
+  }
+  const totalUsd = Number(usage.total_cost_usd ?? usage.totals?.spent_usd ?? 0);
+  const inTok = Number(usage.total_input_tokens ?? usage.totals?.input_tokens ?? 0);
+  const outTok = Number(usage.total_output_tokens ?? usage.totals?.output_tokens ?? 0);
+  const turns = Number(usage.turns ?? usage.totals?.runs ?? 0);
+  const byAgent = Array.isArray(usage.by_agent) ? usage.by_agent : [];
+  const byModel = Array.isArray(usage.by_model) ? usage.by_model : [];
+
+  const kpisHtml = `
+    <div class="usage-kpis spend-kpis">
+      <div class="usage-kpi">
+        <span class="mono-meta">Total Spend</span>
+        <strong>${escHtml(fmtSpendUsd(totalUsd))}</strong>
+        <span class="mono-meta">${turns} ${turns === 1 ? 'turn' : 'turns'}</span>
+      </div>
+      <div class="usage-kpi">
+        <span class="mono-meta">Total Tokens</span>
+        <strong>${escHtml(fmtSpendTok(inTok + outTok))}</strong>
+        <span class="mono-meta">${escHtml(fmtSpendTok(inTok))} in · ${escHtml(fmtSpendTok(outTok))} out</span>
+      </div>
+      <div class="usage-kpi">
+        <span class="mono-meta">Active Agents</span>
+        <strong>${byAgent.length}</strong>
+        <span class="mono-meta">${byModel.length} ${byModel.length === 1 ? 'model' : 'models'}</span>
+      </div>
+    </div>
+  `;
+
+  if (!byAgent.length && !byModel.length && turns === 0 && totalUsd === 0) {
+    return `${kpisHtml}<div class="empty-state compact"><p class="mono-meta">No runner turns recorded for this workspace yet. Usage and budget progress appear live after each completed turn.</p></div>`;
+  }
+
+  const agentRows = byAgent
+    .map((a) => {
+      const cost = Number(a.cost_usd ?? a.spent_usd ?? 0);
+      const tok = Number(a.input_tokens || 0) + Number(a.output_tokens || 0);
+      const count = Number(a.turns ?? a.runs ?? 0);
+      const cap = a.max_budget_usd != null ? Number(a.max_budget_usd) : a.daily_budget_usd != null ? Number(a.daily_budget_usd) : null;
+      const exceeded = Boolean(a.budget_paused || a.exceeded || (cap != null && cap > 0 && cost >= cap));
+      const pct = cap != null && cap > 0 ? Math.min(100, Math.round((cost / cap) * 100)) : 0;
+      const meterCls = exceeded ? 'is-exceeded' : pct >= 80 ? 'is-warn' : '';
+      const budgetCell =
+        cap != null && cap > 0
+          ? `<div class="spend-budget-cell">
+               <div class="spend-budget-head">
+                 <span class="mono-meta">${escHtml(`${fmtSpendUsd(cost)} / $${cap.toFixed(2)}`)}</span>
+                 ${exceeded ? '<span class="tag-pill sev-medium budget-paused-pill">Budget paused</span>' : `<span class="mono-meta">${pct}%</span>`}
+               </div>
+               <progress class="usage-meter ${meterCls}" value="${pct}" max="100" aria-label="Budget progress for @${escHtml(a.agent_id)}"></progress>
+             </div>`
+          : '<span class="mono-meta">No cap</span>';
+      return `<tr>
+        <td><strong>@${escHtml(a.agent_id)}</strong></td>
+        <td class="mono-meta spend-num">${count}</td>
+        <td class="mono-meta spend-num">${escHtml(fmtSpendTok(tok))}</td>
+        <td class="mono-meta spend-num"><strong>${escHtml(fmtSpendUsd(cost))}</strong></td>
+        <td>${budgetCell}</td>
+      </tr>`;
+    })
+    .join('');
+
+  const modelRows = byModel
+    .map((m) => {
+      const cost = Number(m.cost_usd ?? 0);
+      const tok = Number(m.input_tokens || 0) + Number(m.output_tokens || 0);
+      const count = Number(m.turns ?? 0);
+      return `<tr>
+        <td><code>${escHtml(m.model || 'default')}</code></td>
+        <td class="mono-meta">${escHtml(m.provider || '—')}</td>
+        <td class="mono-meta spend-num">${count}</td>
+        <td class="mono-meta spend-num">${escHtml(fmtSpendTok(tok))}</td>
+        <td class="mono-meta spend-num"><strong>${escHtml(fmtSpendUsd(cost))}</strong></td>
+      </tr>`;
+    })
+    .join('');
+
+  const agentTable = byAgent.length
+    ? `<section class="spend-section">
+         <h3 class="spend-section-title">Per-Agent Spend &amp; Budget Guard</h3>
+         <div class="spend-table-wrap">
+           <table class="spend-table">
+             <thead>
+               <tr>
+                 <th scope="col">Agent</th>
+                 <th scope="col" class="spend-num">Turns</th>
+                 <th scope="col" class="spend-num">Tokens</th>
+                 <th scope="col" class="spend-num">Spend</th>
+                 <th scope="col">Budget Cap</th>
+               </tr>
+             </thead>
+             <tbody>${agentRows}</tbody>
+           </table>
+         </div>
+       </section>`
+    : '';
+
+  const modelTable = byModel.length
+    ? `<section class="spend-section">
+         <h3 class="spend-section-title">Per-Model Spend</h3>
+         <div class="spend-table-wrap">
+           <table class="spend-table">
+             <thead>
+               <tr>
+                 <th scope="col">Model</th>
+                 <th scope="col">Provider</th>
+                 <th scope="col" class="spend-num">Turns</th>
+                 <th scope="col" class="spend-num">Tokens</th>
+                 <th scope="col" class="spend-num">Spend</th>
+               </tr>
+             </thead>
+             <tbody>${modelRows}</tbody>
+           </table>
+         </div>
+       </section>`
+    : '';
+
+  return `<div class="spend-breakdown">${kpisHtml}${agentTable}${modelTable}</div>`;
 }
 
 export function renderScopedTokensList(tokens = []) {

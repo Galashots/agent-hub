@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Agent Hub v2.2 — Public Showcase & 0-Second Interactive Replay Sandbox
+   Agent Hub v2.3 — Public Showcase & 0-Second Interactive Replay Sandbox
    Zero external dependencies · Obsidian Dark & Slate Light
    Strict CSP safe (zero inline styles or handlers, zero undefined CSS vars)
    ========================================================================== */
@@ -1100,7 +1100,7 @@ button, input {
   color: var(--text-secondary);
 }
 
-/* v2.2 Feature Bento Grid */
+/* v2.3 Feature Bento Grid */
 .feature-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1210,7 +1210,32 @@ button, input {
   color: var(--text-muted);
 }
 
-/* Walkthrough Rows */
+/* Walkthrough Rows & Embedded Live Demo Video */
+.demo-video-frame {
+  margin: 0 0 44px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-rail);
+  overflow: hidden;
+  box-shadow: var(--shadow-frame);
+}
+.demo-video-player {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: var(--bg-canvas);
+}
+.demo-video-caption {
+  padding: 12px 18px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-surface);
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}
+.demo-video-caption strong {
+  color: var(--text-primary);
+}
+
 .showcase-list {
   display: flex;
   flex-direction: column;

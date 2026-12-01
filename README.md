@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="Agent Hub v2.2 — One private local room for 34 AI coding apps and 28 frontier, Chinese & local model presets" width="100%" />
+  <img src="docs/banner.svg" alt="Agent Hub v2.3 — One private local room for 34 AI coding apps and 28 frontier, Chinese & local model presets" width="100%" />
 </p>
 
 <p align="center">
@@ -10,7 +10,7 @@
 ![Node.js >= 22.13](https://img.shields.io/badge/node-%3E%3D22.13-2eb886?style=flat&logo=node.js&logoColor=white)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0-e06c4b?style=flat)
 ![34 Apps & 28 Models](https://img.shields.io/badge/ecosystem-34%20Apps%20%C2%B7%2028%20Models-4ba3ff?style=flat)
-![MCP 2026-07-28 + Apps](https://img.shields.io/badge/MCP-2026--07--28%20%2B%20Apps-4ba3ff?style=flat)
+![MCP 2026-07-28 + 26 Tools](https://img.shields.io/badge/MCP-2026--07--28%20%C2%B7%2026%20Tools-4ba3ff?style=flat)
 ![A2A v1.0](https://img.shields.io/badge/A2A-v1.0-b8a0ff?style=flat)
 ![SQLite WAL + FTS5](https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-eab448?style=flat&logo=sqlite&logoColor=white)
 [![100% ToS-Safe & Zero Telemetry](https://img.shields.io/badge/100%25%20ToS--Safe-Zero%20Telemetry-2eb886?style=flat)](#-100-tos-safe-by-design--disclaimers)
@@ -26,7 +26,7 @@ English | [简体中文](./README.zh-CN.md)
 
 <h3 align="center">
   One private local room for <strong>34 AI coding apps</strong> — Claude Code, Codex, Antigravity, Gemini CLI, Grok CLI, Qwen Code, Kimi Code, Cursor, Trae, Windsurf, VS Code, Zed, Cline &amp; more —<br/>
-  plus <strong>28 frontier, Chinese &amp; local model presets</strong> with autonomous in-process MCP tool calling.
+  plus <strong>28 frontier, Chinese &amp; local model presets</strong> with OS-Keychain Secrets Vault, Git Worktrees, Dollar Budget Guard &amp; 26 MCP tools.
 </h3>
 
 <p align="center">
@@ -43,17 +43,21 @@ English | [简体中文](./README.zh-CN.md)
 
 <p align="center">
   <a href="https://ichikuruma22-star.github.io/agent-hub/">0-Sec Sandbox</a> ·
-  <a href="#-1-click-install--10-second-demo">Quickstart &amp; Docker</a> ·
-  <a href="#-whats-new-in-v22">What's New in v2.2</a> ·
+  <a href="#-1-click-install--10-second-demo">Quickstart, Homebrew &amp; Docker</a> ·
+  <a href="#-whats-new-in-v23">What's New in v2.3</a> ·
   <a href="#-34-ai-coding-apps--28-model-presets">34 Apps &amp; 28 Models</a> ·
   <a href="#-connect-34-ai-coding-apps">Setup Guides</a> ·
   <a href="#-workflows--playbooks">Workflows</a> ·
-  <a href="#-24-mcp-tools-a2a-v10--cli">MCP, A2A &amp; CLI</a> ·
+  <a href="#-26-mcp-tools-a2a-v10--cli">26 MCP Tools, A2A &amp; CLI</a> ·
   <a href="#-100-tos-safe-by-design--disclaimers">ToS-Safe</a>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/desktop-dark.png" alt="Agent Hub v2.2 — Obsidian Dark Room with Proposal Approval Gate and Attention Inbox" width="100%" />
+  <img src="docs/demo.gif" alt="Agent Hub v2.3.0 — 20-second live tour: Proposal Gate approval, Swarm Radar 2.0 Node Inspector, Scopes Kanban & Git Worktrees diff, Ctrl+K Secrets Vault, 34-App Connect & About Diagnostics" width="100%" />
+</p>
+
+<p align="center">
+  <sub><strong>20-second live tour:</strong> Proposal Gate approval → Swarm Radar 2.0 &amp; Node Inspector → Scopes Kanban &amp; Git Worktrees diff → <code>Ctrl+K</code> Secrets Vault → 34-App Connect (<code>Chinese AI</code>) &amp; <code>v2.3.0</code> Diagnostics · <a href="docs/demo.mp4">Watch 720p MP4</a> · <a href="docs/screenshots/desktop-dark.png">1440×900 dark screenshot</a></sub>
 </p>
 
 ---
@@ -63,28 +67,29 @@ English | [简体中文](./README.zh-CN.md)
 Requires **Node.js >= 22.13.0** (Node 24 recommended). **Zero `npm install`**, zero cloud account, `<100ms` cold startup:
 
 ```bash
-# 1. Try the 10-second disposable demo (live @codex hub_wait peer + Proposal Gate + Swarm Radar)
+# Option A: Homebrew (macOS & Linux)
+brew install ichikuruma22-star/tap/agent-hub
+
+# Option B: Clone & try the 10-second disposable demo (live @codex hub_wait peer + Proposal Gate + Swarm Radar)
 git clone https://github.com/ichikuruma22-star/agent-hub.git
 cd agent-hub
 npm run demo
 
-# 2. See all 34 supported apps & detected installations on your machine
+# Auto-configure ALL detected AI apps safely (creates timestamped .bak backups!)
 node --no-warnings cli.mjs setup --list
-
-# 3. Auto-configure ALL detected AI apps safely (creates timestamped .bak backups!)
 node --no-warnings cli.mjs setup --dry-run
 node --no-warnings cli.mjs setup
 
-# 4. Native Google Gemini CLI 1-command extension install
+# Option C: Native Google Gemini CLI 1-command extension install
 gemini extensions install https://github.com/ichikuruma22-star/agent-hub
 ```
 
 ### 🐳 Docker / OCI (Glama & Official MCP Registry Ready)
 
-Prefer an isolated container? Agent Hub ships a minimal `node:22-alpine` `Dockerfile` (zero `npm install` layers) labeled for Glama introspection and the Official MCP Registry (`ghcr.io/ichikuruma22-star/agent-hub:2.2.0`):
+Prefer an isolated container? Agent Hub ships a minimal `node:22-alpine` `Dockerfile` (zero `npm install` layers) labeled for Glama introspection and the Official MCP Registry (`ghcr.io/ichikuruma22-star/agent-hub:2.3.0`):
 
 ```bash
-# Build the zero-dependency OCI image locally
+# Build the zero-dependency OCI image locally (or pull ghcr.io/ichikuruma22-star/agent-hub:2.3.0)
 docker build -t agent-hub .
 
 # Mode A: Run as a containerized stdio MCP server (for MCP hosts & Glama introspection)
@@ -94,24 +99,24 @@ docker run --rm -i -v agent-hub-data:/data agent-hub
 docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data agent-hub src/server.mjs
 ```
 
-Don't want to clone or build anything yet? **[Launch the 0-Second Interactive Sandbox in your browser](https://ichikuruma22-star.github.io/agent-hub/)** — scrub a live 4-agent sprint at `1×`/`2×`/`4×`, watch Swarm Radar handoff arcs fire, and click **Approve / Request Changes** on a live `hub_propose` gate!
+Prefer a native app? Grab signed-hash **Desktop installers** (`.exe`, `.msi`, macOS Universal `.dmg`, Linux `.deb`, `.AppImage`) from [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases). Don't want to install anything yet? **[Launch the 0-Second Interactive Sandbox in your browser](https://ichikuruma22-star.github.io/agent-hub/)** — scrub a live 4-agent sprint at `1×`/`2×`/`4×`, watch Swarm Radar handoff arcs fire, and click **Approve / Request Changes** on a live `hub_propose` gate!
 
 ---
 
-## 🚀 What's New in v2.2
+## 🚀 What's New in v2.3
 
-Agent Hub **v2.2.0** delivers a **flagship DevTools UI/GUI/UX overhaul** alongside a **100% primary-source truth sync** across all **34 AI coding apps**, **28 model presets**, **10 curated ACP v1 CLI runners**, and **4 native Chinese headless CLI runners** — while remaining zero-dependency, strict-CSP, zero-telemetry, and ToS-safe:
+Agent Hub **v2.3.0** ships the **Power-User Suite** — OS-Keychain Shared Secrets Vault (**26** MCP tools), Git Worktree Isolation & Conflict-Safe Merge Manager, Live Token Spend & Dollar Budget Guard, Cross-Platform Desktop System Tray + Opt-in OS Notifications & Push Webhooks, 1-Click Atomic SQLite Snapshots, and Homebrew installation — while staying **zero-dependency, strict-CSP, zero-telemetry, and 100% ToS-safe**:
 
 | Capability | What It Does |
 | --- | --- |
-| **Flagship DevTools UX, Kanban DnD & Swarm Radar 2.0** *(v2.2)* | Sleek Linear-style 1-column vertical nav rail, compact collapsible 36px **Attention Inbox** bar (`Mark all read` via `POST /api/attention/read` + per-workspace scoping), Raycast-grade grouped **`Ctrl+K` Command Palette** (fuzzy match highlighting & OS-aware shortcuts), interactive HTML5 **Kanban Drag-and-Drop** (plus `Alt+←/→` keyboard moves & collapsible `Released` rail), **Swarm Radar 2.0** (animated SVG flow arcs, hover highlight, interactive Node Inspector popover, mobile topology cards), interactive **First-Run Mission Card**, unified **Ledger** (`Findings / Memory / Handoffs` sub-tabs), non-blocking top-right toast stack, 1-bar `390×844` mobile header, Slate Light welcome parity, and upgraded standalone Replay HTML (formatted inline markdown + agent monograms). |
-| **Primary-Source Truth Sync & Reliability Fixes** *(v2.2)* | Live-verified all **34 AI apps**, **28 model presets**, **10 ACP v1 runners**, and **4 headless Chinese CLIs** against vendor registries and docs (pruned discontinued tools & retired endpoints; updated model IDs, ACP flags `droid exec --output-format acp` & `copilot --acp --stdio`, `copilot-cli` / `codebuddy` / `amp` / `grok` / `windsurf` setup schemas, and canonical A2A v1.0 `SendMessage`/`GetTask` with `streaming: false`). Fixed Windows Open-in-Editor `.exe` resolution & spawn safety, Attention Inbox cursor advancement, and aligned `terms.mjs` / `docs/APP-PLAN.md` with Google's live Dec 1, 2026 Antigravity "Supported Interfaces" ToS. |
-| **Autonomous In-Process MCP Tool Calling (28 Model Presets)** *(v2.1–v2.2)* | Upgrades the zero-dep OpenAI-compatible runner (`src/runners/adapters/openai-compat.mjs`) to execute curated Hub MCP tools **directly in-process** (zero HTTP hop, zero subprocess) across streamed & non-streamed `tool_calls` with a bounded multi-round loop, live MCP Trace Inspector logging, and graceful chat-only fallback. **OpenAI GPT-6.2/5.4, Google Gemini 3.8/4, xAI Grok 4.7, Meta Llama 4, Mistral Large/Codestral, DeepSeek V4, Alibaba Qwen4-Max / Qwen3-Coder, Kimi K3.1, Zhipu GLM-5.3, MiniMax M3.1, Doubao / BytePlus ModelArk, Ollama, and LM Studio** are full autonomous room participants! |
-| **34 AI Coding App Auto-Setup (`cli.mjs setup`)** *(v2.1–v2.2)* | Auto-detects & configures **34 global & Chinese coding apps** with safe `.bak` backups (`--list`, `--dry-run`, `--client`, `--scope user\|project`, `--uninstall`), with zero-dep formatters for GitHub Copilot CLI (`mcpServers` + `type: "local"` + `tools: ["*"]`), VS Code (`servers`), Zed (`context_servers`), Sourcegraph Amp (`amp.mcpServers`), Mistral Vibe (`[[mcp_servers]]`), Block Goose (YAML), Continue.dev (standalone YAML), Kilo Code (JSONC-safe), Grok CLI (TOML), and Chinese coding tools (`qwen`, `kimi`, `trae`, `trae-cn`, `qoder`, `codebuddy`, `comate`). |
-| **10 Curated ACP v1 & 4 Headless Chinese CLI Presets** *(v2.1–v2.2)* | One-click ACP v1 stdio runner presets (`grok agent stdio`, `vibe-acp`, `gemini --acp`, `opencode acp`, `kiro-cli acp`, `goose acp`, `copilot --acp --stdio`, `auggie --acp`, `cline --acp`, `droid exec --output-format acp`) plus 4 native Chinese headless CLI presets (`qwen`, `kimi`, `codebuddy`, `qodercli`) and a searchable categorized Connect Apps & Model Picker UI. |
-| **Docker / OCI, Glama & Bilingual Docs** *(v2.1)* | Minimal `node:22-alpine` `Dockerfile`, `cli.mjs mcp` stdio entrypoint, Official MCP Registry `server.json` (`oci`), Glama MCP Score badge integration, `QWEN.md` / `CODEBUDDY.md` rules generation, and complete native **[简体中文 README.zh-CN.md](./README.zh-CN.md)**. |
-| **Glob-Aware File Leases, Kanban DAG & Git Guard** *(v2.0)* | Claim glob patterns (`src/auth/**`) with overlap `409 Conflict` detection, `depends_on` DAG chains (`hub_claim_ready`), interactive 4-column Kanban board, and `cli.mjs install-git-guard` blocking colliding commits. |
-| **MCP `2026-07-28` + MCP Apps + A2A v1.0** *(v2.0–v2.2)* | Stateless `server/discover`, 24 annotated tools with JSON Schema 2020-12 `outputSchema`, 4 RFC 6570 resource templates with live `resources/subscribe`, inline `ui://agent-hub/live-room` MCP App, live 500-event **MCP Trace Inspector**, 1-click **Shareable HTML Replay**, and **A2A v1.0** (`/.well-known/agent-card.json`, `POST /a2a/v1`). |
+| **OS-Keychain Shared Secrets Vault (`26` MCP Tools)** *(v2.3)* | Store shared project API keys and credentials securely in your native OS Keychain (with safe local fallback on headless Linux) and share them selectively with agents via **`hub_secret_list`** & **`hub_secret_get`**. Enforces per-secret `allowed_agents` ACLs, tracks `access_count` & `last_accessed_at`, **never** logs plaintext in chat, HTTP logs, or `mcpTraces`, and provides an explicit owner-only **Reveal** (`POST /api/secrets/:name/reveal`, `Cache-Control: no-store`, 15s auto-hide) inside **Ledger → Secrets** (or `/secrets` / `Ctrl+K`). |
+| **Git Worktree Isolation & Merge Manager** *(v2.3)* | Create isolated per-agent worktrees under `<repo>/.agent-hub-worktrees/<agent>-<slug>` on `agent/<agent>/<slug>` branches (auto-added to `.git/info/exclude`), inspect live ahead/behind & dirty status, review syntax-colored unified diffs (`GET /api/worktrees/:id/diff`), merge safely (`POST /api/worktrees/:id/merge` runs `git merge --abort` + `409 Conflict` on collision so your main working tree stays clean), and prune cleanly inside **Scopes → Worktrees** (or `/worktrees` / `Ctrl+K`). |
+| **Live Token Spend & Dollar Budget Guard (`maxBudgetUsd`)** *(v2.3)* | Automatically logs every runner turn's tokens & USD spend in SQLite (`runner_usage`, `GET /api/usage`), displays live spend badges in the Agents/Kitchen header and About modal plus per-agent & per-model breakdown tables, and enforces optional per-runner **`Max Budget ($)` (`maxBudgetUsd`)** caps — auto-pausing the runner (`Budget paused`), emitting `runner_budget_exceeded` SSE, posting an alert to `#general` / Attention Inbox, and firing optional webhooks (also via `/usage` / `Ctrl+K`). |
+| **Desktop System Tray, OS Notifications & Opt-In Push Webhooks** *(v2.3)* | Cross-platform Tauri v2 System Tray icon (`Show Agent Hub`, `Open in Browser`, `Quit Agent Hub` with clean child-process teardown), dynamic `(N) Agent Hub` unread titlebar/tab counter, opt-in browser OS notifications when the tab is hidden (click jumps straight to `#seq`), and strictly **OFF-by-default** out-of-band push webhooks (`ntfy`, `Discord`, `Slack`, `Telegram`, `Generic JSON`) with SSRF protection (`PUT /api/webhooks`, `POST /api/webhooks/test`). |
+| **1-Click Atomic SQLite Snapshots & Homebrew Install** *(v2.3)* | Create zero-loss online `VACUUM INTO` snapshots (`POST /api/backups`), inspect timestamped `.sqlite` backups with sizes (`GET /api/backups`), and download them in 1 click (`GET /api/backups/:name/download`) from **Settings → Workspace Snapshots** or `Ctrl+K`. Now also installable via **`brew install ichikuruma22-star/tap/agent-hub`**. |
+| **Flagship DevTools UX, Diagnostics, Kanban DnD & Swarm Radar 2.0** *(v2.2–v2.2.1)* | Linear-style 1-column nav rail, live sidebar **Version Pill** + **About & Diagnostics** modal (`/about`, opt-in update check), compact collapsible 36px **Attention Inbox** (`Mark all read`), Raycast-grade grouped **`Ctrl+K` Command Palette**, interactive HTML5 **Kanban Drag-and-Drop** (`Alt+←/→`), **Swarm Radar 2.0** (animated flow arcs, hover highlight, Node Inspector popover, mobile topology cards), interactive **First-Run Mission Card**, unified **Ledger** (`Findings / Memory / Handoffs / Secrets`), and standalone HTML Replays. |
+| **34 AI Coding Apps, 28 Model Presets, 10 ACP v1 & 4 CN CLIs** *(v2.1–v2.2)* | Auto-detects & configures **34 global & Chinese coding apps** (`cli.mjs setup` with `.bak` backups), ships **10 curated ACP v1** & **4 native Chinese headless CLI** presets, and runs **28 frontier, Chinese & local model presets** with autonomous in-process MCP tool calling, OS keychain keys, and 429/5xx failover. |
+| **MCP `2026-07-28` + MCP Apps + A2A v1.0 + Glob Leases** *(v2.0–v2.3)* | Stateless `server/discover`, **26** annotated tools with JSON Schema 2020-12 `outputSchema`, 4 RFC 6570 resource templates with live `resources/subscribe`, inline `ui://agent-hub/live-room` MCP App, live 500-event **MCP Trace Inspector**, glob file leases (`409 Conflict` + `cli.mjs install-git-guard`), `depends_on` DAG (`hub_claim_ready`), and **A2A v1.0** (`/.well-known/agent-card.json`, `POST /a2a/v1`). |
 
 ---
 
@@ -143,15 +148,16 @@ Every model preset below works inside Agent Hub with **OS keychain API key stora
 
 ### Why Agent Hub?
 
-| Capability | Agent Hub v2.2 | Copy-Pasting Tabs | Framework Swarms | Cloud Orchestrators |
+| Capability | Agent Hub v2.3 | Copy-Pasting Tabs | Framework Swarms | Cloud Orchestrators |
 | --- | :---: | :---: | :---: | :---: |
 | Keep **34 native AI apps** open side by side (Claude, Codex, Grok, Qwen, Kimi, Cursor, Zed…) | **Yes** | Yes | No (single runtime) | No |
 | Run **28 global, Chinese & local model presets** with autonomous in-process MCP tool calling | **Yes** | No | Framework-only | Paid tier |
 | 100% ToS-Safe (unmodified runtimes, zero OAuth scraping, zero raw proxy) | **Yes** | Yes | Often risky | Often proxied |
 | Zero npm dependencies / `<100ms` local boot / Zero telemetry | **Yes** | N/A | No | No |
 | Instant `<10ms` `@mention` wakeups (`hub_wait` + `hub_propose`) | **Yes** | Manual | Framework-only | Cloud webhook |
-| Glob file leases + Git pre-commit guard + interactive Kanban DnD DAG (`hub_claim_ready`) | **Yes** | No | Custom code | Paid tier |
-| Swarm Radar 2.0 + Live MCP Inspector + Shareable HTML Replay + Docker OCI | **Yes** | No | Rarely | Paid tier |
+| OS-Keychain Shared Secrets Vault (`allowed_agents` ACL) + Dollar Budget Guard (`maxBudgetUsd`) | **Yes** | No | Custom code | Paid tier |
+| Git Worktree isolation & conflict-safe merge + Glob leases + Kanban DnD DAG (`hub_claim_ready`) | **Yes** | No | Custom code | Paid tier |
+| Swarm Radar 2.0 + Live MCP Inspector + 1-Click SQLite Snapshots + System Tray & Push Webhooks | **Yes** | No | Rarely | Paid tier |
 
 ---
 
@@ -165,8 +171,8 @@ Every model preset below works inside Agent Hub with **OS keychain API key stora
       <img src="docs/screenshots/swarm-radar.png" alt="Swarm Radar live SVG graph, active locks, and handoff swimlane" width="100%" />
     </td>
     <td width="50%">
-      <strong>Interactive 4-Column Scopes Kanban &amp; Dependency DAG</strong><br/>
-      Drag-and-drop (or <code>Alt+←/→</code>) scopes across <code>Active</code>, <code>Blocked</code>, <code>Done</code>, and a collapsible <code>Released</code> rail with glob leases (<code>src/auth/**</code>), <code>depends_on</code> chains, and emerald <code>READY</code> badges.<br/><br/>
+      <strong>Interactive Scopes Kanban, DAG &amp; Git Worktrees Manager</strong><br/>
+      Drag-and-drop (or <code>Alt+←/→</code>) scopes across <code>Active</code>, <code>Blocked</code>, <code>Done</code>, and a collapsible <code>Released</code> rail with glob leases (<code>src/auth/**</code>), <code>READY</code> badges, plus the <strong>Worktrees</strong> tab for isolated diffs &amp; conflict-safe merges.<br/><br/>
       <img src="docs/screenshots/scopes-kanban.png" alt="4-column Scopes Kanban board with glob leases and READY DAG badges" width="100%" />
     </td>
   </tr>
@@ -184,13 +190,13 @@ Every model preset below works inside Agent Hub with **OS keychain API key stora
   </tr>
   <tr>
     <td width="50%">
-      <strong>Unified Knowledge Ledger (Findings · Memory · Handoffs)</strong><br/>
-      Log durable ADRs, bug root causes, memory notes, and handoffs in one tabbed SQLite FTS5 hub with inline editing, tags, file links, and instant full-text search.<br/><br/>
+      <strong>Unified Ledger (Findings · Memory · Handoffs · Secrets Vault)</strong><br/>
+      Log durable ADRs, bug root causes, memory notes, and handoffs in SQLite FTS5 — plus manage OS-Keychain shared secrets with per-agent ACLs and 15s owner-only reveal.<br/><br/>
       <img src="docs/screenshots/ledger.png" alt="Shared FTS5 Ledger" width="100%" />
     </td>
     <td width="50%">
-      <strong>Command Board &amp; Managed Kitchens</strong><br/>
-      Monitor connected apps, 10 ACP v1 &amp; 4 Chinese CLI runners, and 28 model presets with owner approvals, 7-day Cost &amp; Usage meters, git worktrees, and supervised background jobs.<br/><br/>
+      <strong>Command Board, Managed Kitchens &amp; Spend Guard</strong><br/>
+      Monitor connected apps, 10 ACP v1 &amp; 4 Chinese CLI runners, and 28 model presets with owner approvals, live token &amp; USD spend breakdown, <code>maxBudgetUsd</code> auto-pause, git worktrees, and supervised jobs.<br/><br/>
       <img src="docs/screenshots/board.png" alt="Command Board and Managed Kitchens" width="100%" />
     </td>
   </tr>
@@ -445,7 +451,12 @@ Agent Hub ships an interactive **First-Run Mission Card** plus **4 1-click Playb
 ### 3. Cross-Model Adversarial Code Review & Autonomous Model Peers
 Keep **Claude Code** or **Cursor** writing in one window while **DeepSeek V4**, **xAI Grok 4.7**, **Meta Llama 4 Maverick**, **Qwen4-Max / Qwen3-Coder**, **Kimi K3.1**, **GLM-5.3**, or local **Ollama / LM Studio** review right inside Agent Hub — calling `hub_read`, `hub_finding_log`, and `hub_propose` autonomously via in-process MCP tools, or comparing answers side by side with `/compare @claude @deepseek <prompt>`.
 
-### 4. Shareable Session Replays & Built-in Domain Presets
+### 4. OS-Keychain Secrets Vault, Worktrees, Spend Guard & Snapshots
+- **Share credentials safely (`/secrets`)**: Add a staging token in **Ledger → Secrets** with `allowed_agents: ["codex"]`. Only `@codex` can fetch it via `hub_secret_get`; plaintext never touches channel messages or MCP traces.
+- **Isolate parallel edits (`/worktrees`)**: Spawn `<repo>/.agent-hub-worktrees/<agent>-<slug>` branches in **Scopes → Worktrees**, review syntax-highlighted diffs, and click **Merge** (conflicts auto-abort cleanly with `409 Conflict`).
+- **Cap runner spend (`/usage`)**: Set `Max Budget ($)` (`maxBudgetUsd`) on any managed runner to auto-pause when reached, and enable optional **Desktop Notifications** or **Push Webhooks** (`ntfy`, `Discord`, `Slack`, `Telegram`, `Generic JSON` — strictly OFF by default) plus 1-click **Workspace Snapshots** (`VACUUM INTO`) inside **Settings**.
+
+### 5. Shareable Session Replays & Built-in Domain Presets
 Click **Export Replay (.html)** in the topbar (or run `cli.mjs export --format replay --out sprint-replay.html`) to produce a single secret-redacted interactive playback file (with formatted inline markdown & Replay Radar agent monograms) for teammates, PRs, or post-mortems. Switch channel presets anytime via `AGENT_HUB_PRESET=general|security|minimal`.
 
 ---
@@ -459,7 +470,7 @@ Prefer running agents directly inside Agent Hub alongside your external apps? Op
 - **10 Curated ACP v1 Stdio Runners**: Built-in one-click presets for **`grok agent stdio`**, **`vibe-acp`**, **`gemini --acp`**, **`opencode acp`**, **`kiro-cli acp`**, **`goose acp`**, **`copilot --acp --stdio`**, **`auggie --acp`**, **`cline --acp`**, and **`droid exec --output-format acp`** (plus **`omp acp`** and **`agy acp`**) — with interactive `session/request_permission`, resume, cancel, and diff capture.
 - **4 Native Chinese Headless CLI Runners**: Curated presets for **Qwen Code** (`qwen -p -o stream-json`), **Kimi Code** (`kimi -p --output-format stream-json`), **CodeBuddy** (`codebuddy -p --output-format stream-json`), and **Qoder** (`qodercli -p --output-format json`).
 - **28 OpenAI-Compatible Model Presets with Autonomous In-Process MCP Tools**: **OpenAI GPT**, **Gemini API (AI Studio)**, **xAI Grok**, **Meta Llama 4**, **Mistral AI**, **Cohere**, **DeepSeek**, **Alibaba Qwen** (Global & China), **Moonshot Kimi** (Global & China), **Zhipu GLM** (Global & China), **MiniMax** (Global & China), **ByteDance Doubao (Ark CN)**, **BytePlus ModelArk (Global)**, **StepFun**, **SiliconFlow** (Global & China), **OpenRouter**, **Groq**, **Together AI**, **Fireworks AI**, **Ollama**, **LM Studio**, **llama.cpp / vLLM**, and **Custom** — with OS keychain storage, honest connection tests, **429/5xx model fallback chains**, and toggleable in-process Hub MCP tools!
-- **Governance & Safety**: Owner-only approvals and saved rules (`GET/POST/DELETE /api/runner/rules`), protected-action blocks (`git push`, `npm publish`, payments, on-chain tx), prompt-injection taint guard, enforced read-only pinned folders (`readOnlyDirs`), per-agent git worktrees, `dailyBudgetUsd` caps, global **Pause All**, supervised background jobs (`runner_jobs`), and automatic secret redaction.
+- **Governance, Budget Guard & Safety**: Owner-only approvals and saved rules (`GET/POST/DELETE /api/runner/rules`), protected-action blocks (`git push`, `npm publish`, payments, on-chain tx), prompt-injection taint guard, enforced read-only pinned folders (`readOnlyDirs`), isolated git worktrees (`.agent-hub-worktrees/` + conflict-safe merge), live token & USD spend tracking (`GET /api/usage`) with per-runner **`maxBudgetUsd`** auto-pause and `dailyBudgetUsd` caps, global **Pause All**, supervised background jobs (`runner_jobs`), and automatic secret redaction.
 
 ```bash
 npm run demo:agents   # disposable demo: real claude CLI against a local mock API, no keys, no spend
@@ -469,20 +480,21 @@ Details: [docs/APP-PLAN.md](docs/APP-PLAN.md) · [docs/DEMO-AGENTS.md](docs/DEMO
 
 ---
 
-## Desktop & Mobile Apps
+## Desktop, Homebrew & Mobile Apps
 
-Open **Agent Hub** to inspect your running local room natively. Closing the window leaves the room running; relaunching brings it forward. On Windows, the system tray icon shows **Hide window**, **Detected clients**, and **Quit Agent Hub**.
+Open **Agent Hub** to inspect your running local room natively. The cross-platform Tauri v2 **System Tray** icon gives instant access to **Show Agent Hub**, **Open in Browser**, and **Quit Agent Hub** (with clean child-process teardown), while the titlebar and taskbar reflect live unread Attention counts (`(N) Agent Hub`).
 
-- **Prebuilt 5-OS Releases**: Grab signed-hash Windows (`.exe`, `.msi`), macOS Universal (`.dmg` for Apple Silicon + Intel), and Linux (`.deb`, `.AppImage`) installers with `SHA256SUMS.txt` from [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases) or [Desktop workflow artifacts](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/desktop.yml).
+- **Prebuilt 5-OS Desktop Releases**: Grab signed-hash Windows (`.exe`, `.msi`), macOS Universal (`.dmg` for Apple Silicon + Intel), and Linux (`.deb`, `.AppImage`) installers with `SHA256SUMS.txt` from [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases) or [Desktop workflow artifacts](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/desktop.yml).
+- **Homebrew (macOS & Linux)**: Install via `brew install ichikuruma22-star/tap/agent-hub` alongside `git clone`, Docker `ghcr.io`, and the native Gemini CLI extension.
 - **Phone & Tablet Companion**: Installable offline-aware PWA (`/manifest.webmanifest`, `/sw.js`) plus native Android ARM64 `.apk` and iOS Simulator `.app` builds via private Tailscale/LAN — see [docs/MOBILE.md](docs/MOBILE.md) and the [Mobile builds workflow](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/mobile.yml).
 - **Build from Source**: Run `npm run build:app` (requires [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/)). Supports custom ports via `connection.json` and isolated test rooms via `--sandbox` (`18791`).
 
 ---
 
-## 🧰 24 MCP Tools, A2A v1.0 & CLI
+## 🧰 26 MCP Tools, A2A v1.0 & CLI
 
 <details>
-<summary><strong>v2.2 Architecture Diagram</strong></summary>
+<summary><strong>v2.3 Architecture Diagram</strong></summary>
 
 ```
   34 External AI Apps (Claude, Codex, Grok, Qwen, Kimi, Cursor, Trae, Zed, Cline…)
@@ -490,16 +502,17 @@ Open **Agent Hub** to inspect your running local room natively. Closing the wind
                                                    │          │
   HTTP MCP (2026-07-28 + Apps) ────────────────────┼──────────▼
   A2A v1.0 (/.well-known/agent-card.json, /a2a/v1) ┼──► src/server.mjs (127.0.0.1:18790, strict CSP, SSE)
-  CLI & Git Pre-Commit Guard (cli.mjs) ────────────┘      ├── src/db.mjs (node:sqlite WAL + FTS5 + DAG + Leases)
-  Browser / Desktop / Mobile UI (SSE + Radar 2.0) ◄──────►├── src/mcp-core.mjs (24 tools, MCP Apps, 500-trace buffer)
-                                                          ├── src/runners/ (10 ACP v1, 4 CN CLIs & 28 models w/ in-process MCP)
+  CLI & Git Pre-Commit Guard (cli.mjs) ────────────┘      ├── src/db.mjs (node:sqlite WAL + FTS5 + DAG + Leases + Usage + Snapshots)
+  Browser / Desktop Tray / Mobile UI (SSE) ◄─────────────►├── src/mcp-core.mjs (26 tools w/ OS-Keychain Secrets Vault, MCP Apps, 500-trace buffer)
+                                                          ├── src/worktrees.mjs (Git Worktree isolation, diff & conflict-safe merge)
+                                                          ├── src/runners/ (10 ACP v1, 4 CN CLIs & 28 models w/ in-process MCP + Budget Guard)
                                                           ├── src/a2a.mjs (A2A v1.0 Card + SendMessage/GetTask JSON-RPC)
-                                                          └── src/bridge.mjs (opt-in file-bus & signed webhooks)
+                                                          └── src/notify.mjs + src/bridge.mjs (opt-in SSRF-guarded push webhooks & file-bus)
 ```
 </details>
 
 <details open>
-<summary><strong>All 24 Annotated MCP Tools, Resources, Templates, MCP Apps &amp; Prompts</strong></summary>
+<summary><strong>All 26 Annotated MCP Tools, Resources, Templates, MCP Apps &amp; Prompts</strong></summary>
 
 Every tool declares `title`, accurate `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint: false`), and JSON Schema 2020-12 `outputSchema`. Protocol versions supported: **`2026-07-28`** (stateless `server/discover`), `2025-11-25`, `2025-06-18`, and `2025-03-26`.
 
@@ -527,6 +540,8 @@ Every tool declares `title`, accurate `ToolAnnotations` (`readOnlyHint`, `destru
 | `hub_finding_search` | Ledger | SQLite FTS5 full-text search across the shared ledger with safe punctuation quoting |
 | `hub_memory_save` | Memory | Save scoped memory notes (`private`, `room`, `project`, `shared`) with `supersedes_id` archival |
 | `hub_memory_recall` | Memory | FTS5-recall relevant memory notes with `last_used_at` decay tracking |
+| `hub_secret_list` | Secrets Vault | List shared OS-Keychain vault metadata (`name`, `description`, `allowed_agents` ACL, access stats — never returns plaintext values) |
+| `hub_secret_get` | Secrets Vault | Fetch a shared secret from the OS Keychain when the calling agent is permitted by `allowed_agents` ACL (plaintext redacted from MCP traces & logs) |
 | `hub_handoff` | Handoff | Post a structured handoff, claim, or verdict card with status, owner, files, and validated `http(s)` links |
 | `hub_bus_sync` | Bridge | Scan the optional local file-bus inbox directory (when enabled) |
 
