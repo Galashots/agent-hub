@@ -12,7 +12,7 @@
     <h1>Agent Hub</h1>
     <p class="subtitle">Connect to your private Agent Hub room over Tailscale, WireGuard, or home LAN.</p>
 
-    <form id="connectForm" class="form" autocomplete="off">
+    <form id="connectForm" class="form" autocomplete="off" novalidate>
       <label class="field">
         <span>Room URL</span>
         <input
@@ -26,6 +26,7 @@
       <p id="status" class="status" role="status" aria-live="polite"></p>
       <div class="actions">
         <button type="submit" id="connectBtn" class="btn-primary">Connect to room</button>
+        <button type="button" id="openAnywayBtn" class="btn-secondary hidden">Open anyway</button>
         <button type="button" id="clearBtn" class="btn-secondary hidden">Forget saved URL</button>
       </div>
     </form>

@@ -1338,7 +1338,17 @@ export class HubDB {
 
   // ---------------- Messages, Mentions, Reactions & Threads ----------------
 
-  getLatestSeq() {
+  getLatestSeq(workspaceId = null) {
+    const cleanWs =
+      workspaceId && String(workspaceId).trim() && String(workspaceId).trim().toLowerCase() !== 'all'
+        ? String(workspaceId).trim().toLowerCase()
+        : null;
+    if (cleanWs) {
+      const r = this.db
+        .prepare('SELECT COALESCE(MAX(m.seq), 0) AS seq FROM messages m JOIN channels c ON c.name = m.channel WHERE c.workspace_id = ?')
+        .get(cleanWs);
+      return Number(r?.seq || 0);
+    }
     const r = this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM messages').get();
     return Number(r?.seq || 0);
   }
@@ -1728,6 +1738,7 @@ export class HubDB {
         this.db
           .prepare('INSERT OR REPLACE INTO message_acks (seq, agent_id, acked_at) VALUES (?, ?, ?)')
           .run(num, normAgent, ts);
+        this.setCursor(normAgent, num);
       }
     }
     return { added, message: this.getMessage(num) };
@@ -1744,6 +1755,7 @@ export class HubDB {
     this.db
       .prepare('INSERT OR REPLACE INTO message_acks (seq, agent_id, acked_at) VALUES (?, ?, ?)')
       .run(num, normAgent, ts);
+    this.setCursor(normAgent, num);
     return {
       ok: true,
       seq: num,
@@ -1786,6 +1798,8 @@ export class HubDB {
         'UPDATE messages SET proposal_status = ?, proposal_decided_by = ?, proposal_decision_note = ?, proposal_decided_at = ? WHERE seq = ?',
       )
       .run(cleanDecision, decider, cleanNote, ts, num);
+    // Advance decider's cursor to at least this seq so decided proposals never resurrect as unread mentions.
+    this.setCursor(decider, num);
     return {
       ok: true,
       seq: num,
@@ -1797,13 +1811,25 @@ export class HubDB {
     };
   }
 
-  getAttentionSummary(humanAgent = this.defaultHuman) {
+  getAttentionSummary(humanAgent = this.defaultHuman, opts = {}) {
     const human = normalizeAgent(humanAgent || this.defaultHuman, this.aliases) || this.defaultHuman;
-    const proposalRows = this.db
-      .prepare(
-        "SELECT * FROM messages WHERE deleted_at IS NULL AND kind = 'proposal' AND (proposal_status IS NULL OR proposal_status = 'pending') ORDER BY seq DESC LIMIT 50",
-      )
-      .all();
+    const rawWs = typeof opts === 'string' ? opts : (opts?.workspaceId ?? opts?.workspace_id ?? null);
+    const workspaceId =
+      rawWs && String(rawWs).trim() && String(rawWs).trim().toLowerCase() !== 'all'
+        ? String(rawWs).trim().toLowerCase()
+        : null;
+
+    const proposalRows = workspaceId
+      ? this.db
+          .prepare(
+            "SELECT m.* FROM messages m JOIN channels c_ws ON c_ws.name = m.channel WHERE m.deleted_at IS NULL AND m.kind = 'proposal' AND (m.proposal_status IS NULL OR m.proposal_status = 'pending') AND c_ws.workspace_id = ? ORDER BY m.seq DESC LIMIT 50",
+          )
+          .all(workspaceId)
+      : this.db
+          .prepare(
+            "SELECT * FROM messages WHERE deleted_at IS NULL AND kind = 'proposal' AND (proposal_status IS NULL OR proposal_status = 'pending') ORDER BY seq DESC LIMIT 50",
+          )
+          .all();
     const proposals = this.hydrateMessages(proposalRows);
     const proposalSeqs = new Set(proposals.map((p) => p.seq));
 
@@ -1811,19 +1837,32 @@ export class HubDB {
     const unread_mentions = this.readMessages({
       since_seq: cursor,
       delivered_for: human,
+      workspace_id: workspaceId,
       limit: 50,
     }).filter((m) => m.sender !== human && !proposalSeqs.has(m.seq));
 
-    const ackRows = this.db
-      .prepare('SELECT * FROM messages WHERE deleted_at IS NULL AND ack_required = 1 ORDER BY seq DESC LIMIT 100')
-      .all();
-    const pending_acks = this.hydrateMessages(ackRows).filter((m) => m.awaiting_ack.length > 0);
+    const ackRows = workspaceId
+      ? this.db
+          .prepare(
+            'SELECT m.* FROM messages m JOIN channels c_ws ON c_ws.name = m.channel WHERE m.deleted_at IS NULL AND m.ack_required = 1 AND c_ws.workspace_id = ? ORDER BY m.seq DESC LIMIT 100',
+          )
+          .all(workspaceId)
+      : this.db
+          .prepare('SELECT * FROM messages WHERE deleted_at IS NULL AND ack_required = 1 ORDER BY seq DESC LIMIT 100')
+          .all();
+    const pending_acks = this.hydrateMessages(ackRows).filter(
+      (m) => m.sender !== human && Array.isArray(m.awaiting_ack) && m.awaiting_ack.includes(human),
+    );
 
-    const blocked_claims = this.listClaims({ status: 'blocked' });
+    const blocked_claims = this.listClaims({ status: 'blocked', workspace_id: workspaceId });
     const count = proposals.length + unread_mentions.length + pending_acks.length + blocked_claims.length;
 
     return {
       count,
+      agent: human,
+      cursor,
+      latest_seq: this.getLatestSeq(workspaceId),
+      workspace_id: workspaceId || 'all',
       proposals,
       unread_mentions,
       pending_acks,
@@ -3109,7 +3148,7 @@ export class HubDB {
 
     const styleBody = [
       ':root{--bg:#0d1117;--panel:#161b22;--border:#2b313a;--text:#e6edf3;--muted:#8b949e;--accent:#3b9eff;--ok:#2eb886;--warn:#d49b35;--err:#e06c4b;--chip:#21262d;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}',
-      'html.light{--bg:#f6f8fa;--panel:#ffffff;--border:#d0d7de;--text:#1f2328;--muted:#59636e;--accent:#0969da;--ok:#1a7f37;--warn:#9a6700;--err:#cf222e;--chip:#eaeef2}',
+      'html.light{--bg:#f5f7fa;--panel:#ffffff;--border:#d0d7de;--text:#1f2328;--muted:#59636e;--accent:#0969da;--ok:#1a7f37;--warn:#9a6700;--err:#cf222e;--chip:#e4e9f0}',
       '*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 var(--sans)}',
       '.wrap{max-width:1040px;margin:0 auto;padding:20px 16px 48px}',
       '.top{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:14px 16px;background:var(--panel);border:1px solid var(--border);border-radius:12px;margin-bottom:14px}',
@@ -3122,17 +3161,26 @@ export class HubDB {
       '.scrubber{flex:1;min-width:160px;accent-color:var(--accent)}',
       '.counter{font:600 12px var(--mono);color:var(--muted);min-width:74px;text-align:right}',
       '.radar-box{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:10px;margin-bottom:14px}',
-      '.radar-svg{width:100%;height:190px;display:block}',
-      '.radar-edge{fill:none;stroke:var(--accent);stroke-width:2;stroke-linecap:round;opacity:.85}',
+      '.radar-svg{width:100%;height:220px;display:block}',
+      '.radar-spoke{stroke:var(--border);stroke-width:1;stroke-dasharray:3 4;opacity:.45}',
+      '.radar-edge{fill:none;stroke:var(--accent);stroke-width:2.25;stroke-linecap:round;opacity:.9}',
       '.radar-edge-old{fill:none;stroke:var(--border);stroke-width:1.25;opacity:.45}',
-      '.radar-node{fill:var(--panel);stroke:var(--border);stroke-width:2}',
-      '.radar-node-active{stroke:var(--accent);stroke-width:3}',
-      '.radar-label{fill:var(--text);font:600 11px var(--sans);text-anchor:middle}',
+      '.radar-hub{fill:var(--chip);stroke:var(--accent);stroke-width:2}',
+      '.radar-hub-title{fill:var(--text);font:700 11px var(--mono);text-anchor:middle;letter-spacing:.08em}',
+      '.radar-hub-sub{fill:var(--muted);font:600 9.5px var(--sans);text-anchor:middle}',
+      '.radar-node{fill:var(--chip);stroke:var(--border);stroke-width:2}',
+      '.radar-node-active{fill:var(--panel);stroke:var(--accent);stroke-width:3}',
+      '.radar-glyph{fill:var(--text);font:700 11px var(--mono);text-anchor:middle;dominant-baseline:central}',
+      '.radar-glyph-active{fill:var(--accent)}',
+      '.radar-label{fill:var(--muted);font:600 11px var(--sans);text-anchor:middle}',
+      '.radar-label-active{fill:var(--text)}',
       '.feed{display:flex;flex-direction:column;gap:10px}',
       '.msg{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px 14px}',
       '.msg-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:6px;font-size:12px;color:var(--muted)}',
       '.sender{font-weight:700;color:var(--text)}.seq{font-family:var(--mono);font-size:11px}',
       '.subj{font-weight:600;margin:0 0 4px;font-size:14px}.body{margin:0;white-space:pre-wrap;word-break:break-word;font-size:13.5px}',
+      '.inline-code{font:12.5px var(--mono);padding:1px 5px;border-radius:5px;background:var(--chip);border:1px solid var(--border)}',
+      '.inline-bold{font-weight:700;color:var(--text)}',
       '.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}',
       '.chip{font:11px var(--mono);padding:2px 7px;border-radius:6px;background:var(--chip);border:1px solid var(--border);color:var(--muted)}',
       '.proposal{margin-top:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--warn);background:var(--chip);font-size:12px}',
@@ -3161,6 +3209,49 @@ export class HubDB {
       '  let timer = null;',
       '  scrubber.max = String(msgs.length);',
       '  scrubber.value = String(idx);',
+      '  const MONOGRAMS = {',
+      '    claude: "CL", codex: "CX", gemini: "GM", antigravity: "AG", agy: "AG",',
+      '    cursor: "CR", human: "HU", system: "SY", deepseek: "DS", qwen: "QW",',
+      '    kimi: "KM", grok: "GK", windsurf: "WS", copilot: "CP", opencode: "OC",',
+      '    mistral: "MV", vibe: "MV", cline: "CN", goose: "GS", kiro: "KR",',
+      '    droid: "DR", auggie: "AU", codebuddy: "CB", qoder: "QD", glm: "GL",',
+      '    minimax: "MM", doubao: "DB", ollama: "OL", omp: "OM"',
+      '  };',
+      '  function agentMonogram(agent) {',
+      '    const rawId = String((agent && agent.id) || "?").trim().toLowerCase();',
+      '    if (MONOGRAMS[rawId]) return MONOGRAMS[rawId];',
+      '    const base = rawId.replace(/[0-9]+$/, "");',
+      '    if (MONOGRAMS[base]) return MONOGRAMS[base];',
+      '    const parts = rawId.split(/[-_\\s]+/).filter(Boolean);',
+      '    if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();',
+      '    return rawId.slice(0, 2).toUpperCase() || "?";',
+      '  }',
+      '  function appendInlineMarkdown(parent, rawText) {',
+      '    const text = String(rawText || "");',
+      '    const re = /`([^`\\r\\n]+)`|\\*\\*([^*\\r\\n]+?)\\*\\*/g;',
+      '    let last = 0;',
+      '    let match;',
+      '    while ((match = re.exec(text)) !== null) {',
+      '      if (match.index > last) {',
+      '        parent.appendChild(document.createTextNode(text.slice(last, match.index)));',
+      '      }',
+      '      if (match[1] !== undefined) {',
+      '        const code = document.createElement("code");',
+      '        code.className = "inline-code";',
+      '        code.textContent = match[1];',
+      '        parent.appendChild(code);',
+      '      } else if (match[2] !== undefined) {',
+      '        const strong = document.createElement("strong");',
+      '        strong.className = "inline-bold";',
+      '        strong.textContent = match[2];',
+      '        parent.appendChild(strong);',
+      '      }',
+      '      last = re.lastIndex;',
+      '    }',
+      '    if (last < text.length) {',
+      '      parent.appendChild(document.createTextNode(text.slice(last)));',
+      '    }',
+      '  }',
       '  const agentSet = new Map();',
       '  for (const a of agents) agentSet.set(a.id, a);',
       '  for (const m of msgs) {',
@@ -3171,7 +3262,7 @@ export class HubDB {
       '  }',
       '  const nodeList = Array.from(agentSet.values()).slice(0, 12);',
       '  const pos = new Map();',
-      '  const cx = 440, cy = 95, rx = 310, ry = 64;',
+      '  const cx = 440, cy = 104, rx = 316, ry = 72;',
       '  nodeList.forEach((a, i) => {',
       '    const ang = (Math.PI * 2 * i) / Math.max(1, nodeList.length) - Math.PI / 2;',
       '    pos.set(a.id, { x: Math.round(cx + Math.cos(ang) * rx), y: Math.round(cy + Math.sin(ang) * ry) });',
@@ -3185,6 +3276,10 @@ export class HubDB {
       '    while (radarSvg.firstChild) radarSvg.removeChild(radarSvg.firstChild);',
       '    const latest = visible.length ? visible[visible.length - 1] : null;',
       '    const recent = visible.slice(-8);',
+      '    for (const a of nodeList) {',
+      '      const p = pos.get(a.id);',
+      '      radarSvg.appendChild(svgEl("line", { x1: cx, y1: cy, x2: p.x, y2: p.y, class: "radar-spoke" }));',
+      '    }',
       '    for (const m of recent) {',
       '      const from = pos.get(m.sender);',
       '      if (!from) continue;',
@@ -3198,11 +3293,22 @@ export class HubDB {
       '        radarSvg.appendChild(svgEl("path", { d, class: m === latest ? "radar-edge" : "radar-edge-old" }));',
       '      }',
       '    }',
+      '    radarSvg.appendChild(svgEl("circle", { cx, cy, r: 30, class: "radar-hub" }));',
+      '    const hubTitle = svgEl("text", { x: cx, y: cy - 3, class: "radar-hub-title" });',
+      '    hubTitle.textContent = "HUB";',
+      '    radarSvg.appendChild(hubTitle);',
+      '    const hubSub = svgEl("text", { x: cx, y: cy + 12, class: "radar-hub-sub" });',
+      '    hubSub.textContent = nodeList.length + " peers";',
+      '    radarSvg.appendChild(hubSub);',
       '    for (const a of nodeList) {',
       '      const p = pos.get(a.id);',
       '      const active = latest && (latest.sender === a.id || (latest.mentions || []).includes(a.id) || (latest.to || []).includes(a.id));',
-      '      radarSvg.appendChild(svgEl("circle", { cx: p.x, cy: p.y, r: active ? 18 : 14, class: active ? "radar-node radar-node-active" : "radar-node" }));',
-      '      const lbl = svgEl("text", { x: p.x, y: p.y + 30, class: "radar-label" });',
+      '      const r = active ? 19 : 16;',
+      '      radarSvg.appendChild(svgEl("circle", { cx: p.x, cy: p.y, r, class: active ? "radar-node radar-node-active" : "radar-node" }));',
+      '      const glyph = svgEl("text", { x: p.x, y: p.y, class: active ? "radar-glyph radar-glyph-active" : "radar-glyph" });',
+      '      glyph.textContent = agentMonogram(a);',
+      '      radarSvg.appendChild(glyph);',
+      '      const lbl = svgEl("text", { x: p.x, y: p.y + r + 13, class: active ? "radar-label radar-label-active" : "radar-label" });',
       '      lbl.textContent = "@" + a.id;',
       '      radarSvg.appendChild(lbl);',
       '    }',
@@ -3248,7 +3354,7 @@ export class HubDB {
       '      }',
       '      const body = document.createElement("p");',
       '      body.className = "body";',
-      '      body.textContent = m.body || "";',
+      '      appendInlineMarkdown(body, m.body || "");',
       '      card.appendChild(body);',
       '      if (m.kind === "proposal" || m.proposal_status) {',
       '        const pbox = document.createElement("div");',
@@ -3357,7 +3463,7 @@ export class HubDB {
       '    <span id="counter" class="counter">0 / 0</span>',
       '  </section>',
       '  <section class="radar-box" aria-label="Swarm interaction radar">',
-      '    <svg id="radarSvg" class="radar-svg" viewBox="0 0 880 190" role="img" aria-label="Agent interaction graph"></svg>',
+      '    <svg id="radarSvg" class="radar-svg" viewBox="0 0 880 220" role="img" aria-label="Agent interaction graph"></svg>',
       '  </section>',
       '  <main id="feed" class="feed"></main>',
       '</div>',

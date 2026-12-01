@@ -49,25 +49,30 @@
       <nav class="view-nav" aria-label="Primary views">
         <button type="button" class="view-tab active" data-view="chat">
           <span class="tab-icon" data-icon="chat"></span>
-          <span>Rooms</span>
+          <span class="view-tab-label">Rooms</span>
+          <span class="nav-shortcut" aria-hidden="true">1</span>
         </button>
         <button type="button" class="view-tab" data-view="board">
           <span class="tab-icon" data-icon="grid"></span>
-          <span>Board</span>
+          <span class="view-tab-label">Board</span>
           <span id="boardBadge" class="nav-badge hidden">0</span>
+          <span class="nav-shortcut" aria-hidden="true">2</span>
         </button>
         <button type="button" class="view-tab" data-view="claims">
           <span class="tab-icon" data-icon="lock"></span>
-          <span>Scopes</span>
+          <span class="view-tab-label">Scopes</span>
           <span id="claimsBadge" class="nav-badge hidden">0</span>
+          <span class="nav-shortcut" aria-hidden="true">3</span>
         </button>
         <button type="button" class="view-tab" data-view="findings">
           <span class="tab-icon" data-icon="book"></span>
-          <span id="ledgerTabLabel">Ledger</span>
+          <span id="ledgerTabLabel" class="view-tab-label">Ledger</span>
+          <span class="nav-shortcut" aria-hidden="true">4</span>
         </button>
         <button type="button" class="view-tab view-tab-radar" data-view="radar">
           <span class="tab-icon" data-icon="radar"></span>
-          <span>Radar</span>
+          <span class="view-tab-label">Radar</span>
+          <span class="nav-shortcut" aria-hidden="true">5</span>
         </button>
       </nav>
 
@@ -136,11 +141,15 @@
         </div>
 
         <div class="topbar-right">
-          <div class="search-shell">
+          <div id="searchShell" class="search-shell">
             <span class="search-icon" data-icon="search"></span>
             <input id="searchBox" class="search-input" type="search" placeholder="Search… (/)" aria-label="Search messages and ledger" />
             <button type="button" id="clearSearchBtn" class="search-clear hidden" aria-label="Clear search">&times;</button>
           </div>
+
+          <button type="button" id="mobileSearchToggle" class="ghost-icon-btn mobile-only" aria-label="Search messages" aria-expanded="false" aria-controls="searchShell">
+            <span data-icon="search"></span>
+          </button>
 
           <button type="button" id="updateAvailableBtn" class="update-pill hidden" title="Agent Hub was updated — click to reload">
             <span id="updateAvailableText">Update ready · Reload</span>
@@ -151,32 +160,60 @@
             <span id="approvalsPillText">0 approvals</span>
           </button>
 
-          <button type="button" id="chatFiltersToggle" class="btn-secondary btn-xs chat-only" aria-expanded="false" aria-controls="chatFilterBar">Filters</button>
+          <button type="button" id="chatFiltersToggle" class="btn-secondary btn-xs chat-only desktop-topbar-tool" aria-expanded="false" aria-controls="chatFilterBar">Filters</button>
 
-          <button type="button" id="memoryBtn" class="btn-secondary btn-xs" title="Memory notes agents can recall">Memory</button>
+          <button type="button" id="memoryBtn" class="btn-secondary btn-xs desktop-topbar-tool" title="Memory notes agents can recall">Memory</button>
 
-          <button type="button" id="inspectorToggleBtn" class="ghost-icon-btn" title="MCP Protocol Trace Inspector (Ctrl+Shift+I)" aria-label="Open MCP protocol inspector">
+          <button type="button" id="inspectorToggleBtn" class="ghost-icon-btn desktop-topbar-tool" title="MCP Protocol Trace Inspector (Ctrl+Shift+I)" aria-label="Open MCP protocol inspector">
             <span data-icon="activity"></span>
             <span id="inspectorCountPill" class="mini-count hidden">0</span>
           </button>
 
-          <button type="button" id="soundToggleBtn" class="ghost-icon-btn" aria-pressed="false" title="Toggle audio cues (Ctrl+Shift+M)" aria-label="Toggle audio cues">
+          <button type="button" id="soundToggleBtn" class="ghost-icon-btn desktop-topbar-tool" aria-pressed="false" title="Toggle audio cues (Ctrl+Shift+M)" aria-label="Toggle audio cues">
             <span id="soundToggleIcon" data-icon="volumeOff"></span>
           </button>
 
-          <button type="button" id="exportReplayBtn" class="btn-secondary btn-xs" title="Export self-contained interactive HTML replay">
+          <button type="button" id="exportReplayBtn" class="btn-secondary btn-xs desktop-topbar-tool" title="Export self-contained interactive HTML replay">
             <span data-icon="play"></span>
             <span class="hide-narrow">Replay</span>
-          </button>
-
-          <button type="button" id="settingsBtn" class="ghost-icon-btn" title="Settings (Ctrl+,)" aria-label="Open settings">
-            <span data-icon="settings"></span>
           </button>
 
           <button type="button" id="rosterToggleBtn" class="ghost-icon-btn roster-toggle-all" title="Show or hide agent roster" aria-label="Toggle agent roster">
             <span data-icon="users"></span>
             <span id="onlineCountPill" class="mini-count">0</span>
           </button>
+
+          <div class="mobile-overflow-wrap mobile-only">
+            <button type="button" id="mobileMoreBtn" class="ghost-icon-btn" aria-label="More workspace actions" aria-haspopup="menu" aria-expanded="false" aria-controls="mobileOverflowMenu">
+              <svg class="icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+            </button>
+            <div id="mobileOverflowMenu" class="mobile-overflow-menu hidden" role="menu" aria-label="More workspace actions">
+              <button type="button" id="mobileFiltersBtn" class="mobile-overflow-item chat-only" data-mobile-proxy="chatFiltersToggle" role="menuitem">
+                <span data-icon="sliders"></span>
+                <span>Filters</span>
+              </button>
+              <button type="button" class="mobile-overflow-item" data-mobile-proxy="memoryBtn" role="menuitem">
+                <span data-icon="book"></span>
+                <span>Memory</span>
+              </button>
+              <button type="button" class="mobile-overflow-item" data-mobile-proxy="inspectorToggleBtn" role="menuitem">
+                <span data-icon="activity"></span>
+                <span>MCP Inspector</span>
+              </button>
+              <button type="button" class="mobile-overflow-item" data-mobile-proxy="soundToggleBtn" role="menuitem">
+                <span data-icon="volume"></span>
+                <span id="mobileSoundLabel">Audio cues</span>
+              </button>
+              <button type="button" class="mobile-overflow-item" data-mobile-proxy="exportReplayBtn" role="menuitem">
+                <span data-icon="play"></span>
+                <span>Export Replay</span>
+              </button>
+              <button type="button" id="settingsBtn" class="mobile-overflow-item" role="menuitem" title="Settings (Ctrl+,)" aria-label="Open settings">
+                <span data-icon="settings"></span>
+                <span>Settings</span>
+              </button>
+            </div>
+          </div>
         </div>
       </header>
 
@@ -311,8 +348,23 @@
 
       <!-- LEDGER / KNOWLEDGE VIEW -->
       <section id="viewFindings" class="pane hidden" aria-label="Shared ledger">
+        <div class="ledger-subtabs" role="tablist" aria-label="Ledger sections">
+          <button type="button" class="ledger-subtab active" data-ledger-tab="findings" role="tab" aria-selected="true">
+            <span>Findings</span>
+            <span id="ledgerFindingsBadge" class="subtab-count">0</span>
+          </button>
+          <button type="button" class="ledger-subtab" data-ledger-tab="memory" role="tab" aria-selected="false">
+            <span>Memory</span>
+            <span id="ledgerMemoryBadge" class="subtab-count">0</span>
+          </button>
+          <button type="button" class="ledger-subtab" data-ledger-tab="handoffs" role="tab" aria-selected="false">
+            <span>Handoffs</span>
+            <span id="ledgerHandoffsBadge" class="subtab-count">0</span>
+          </button>
+        </div>
+
         <div class="pane-toolbar">
-          <div class="toolbar-group">
+          <div id="ledgerFindingsFilters" class="toolbar-group">
             <select id="findingProjectFilter" class="field-select" aria-label="Filter by project">
               <option value="all">All projects</option>
             </select>
@@ -346,8 +398,12 @@
               <option value="info">Info</option>
             </select>
           </div>
-          <div class="toolbar-group">
+          <div class="toolbar-group ledger-toolbar-right">
             <span id="findingCount" class="mono-meta"></span>
+            <button type="button" id="ledgerAddMemoryBtn" class="btn-primary btn-sm hidden">
+              <span data-icon="plus"></span>
+              <span>Add Memory</span>
+            </button>
             <button type="button" id="toggleFindingFormBtn" class="btn-primary btn-sm">
               <span data-icon="plus"></span>
               <span>Add Entry</span>
@@ -695,7 +751,7 @@
               <div class="settings-row-item">
                 <div>
                   <strong>Color Theme</strong>
-                  <p class="mono-meta">Switch between Obsidian Dark and Drafting Paper Light.</p>
+                  <p class="mono-meta">Switch between Obsidian Dark and Slate Light.</p>
                 </div>
                 <button type="button" id="themeToggleBtn" class="btn-secondary btn-xs" aria-label="Switch color theme">
                   <span id="themeIcon" data-icon="sun"></span>
@@ -892,7 +948,7 @@
           </label>
           <div class="connect-search-shell">
             <span class="search-icon" data-icon="search"></span>
-            <input id="connectSearchInput" class="connect-search-input" type="search" placeholder="Search 28+ apps &amp; models — Grok, Qwen, DeepSeek, Trae, Zed, Cline..." aria-label="Search supported apps and models" autocomplete="off" />
+            <input id="connectSearchInput" class="connect-search-input" type="search" placeholder="Search 34+ apps &amp; models — Grok, Qwen, DeepSeek, Trae, Zed, Cline…" aria-label="Search supported apps and models" autocomplete="off" />
             <button type="button" id="connectSearchClear" class="search-clear hidden" aria-label="Clear app search">&times;</button>
           </div>
         </div>
@@ -1046,7 +1102,7 @@
               <option value="">Choose…</option>
               <option value="cloud-project">My own Google Cloud project (Pay As You Go)</option>
               <option value="enterprise">A Gemini Enterprise license</option>
-              <option value="consumer">A personal plan (free, Google AI Pro or Ultra): not allowed here</option>
+              <option value="consumer">A personal plan (free, Google AI Pro or Ultra — Supported Interfaces)</option>
             </select>
           </label>
 
@@ -1058,7 +1114,7 @@
               </div>
               <div class="preset-search-shell">
                 <span class="search-icon" data-icon="search"></span>
-                <input id="acPresetSearch" class="preset-search-input" type="search" placeholder="Filter 25+ providers — Grok, Llama, DeepSeek, Qwen, Ollama…" aria-label="Filter model provider presets" autocomplete="off" />
+                <input id="acPresetSearch" class="preset-search-input" type="search" placeholder="Filter 28+ providers — Grok, Llama, DeepSeek, Qwen, Ollama…" aria-label="Filter model provider presets" autocomplete="off" />
               </div>
             </div>
             <div id="acPresetTiles" class="preset-tiles" role="group" aria-label="Model presets"></div>
@@ -1230,10 +1286,16 @@
     <div class="palette-card">
       <div class="palette-search-row">
         <span data-icon="search"></span>
-        <input id="paletteInput" class="palette-input" type="text" placeholder="Jump to channel, view, or action…" autocomplete="off" />
+        <input id="paletteInput" class="palette-input" type="text" placeholder="Type a command, channel, agent, or #seq…" autocomplete="off" />
         <span class="kbd-mini">ESC</span>
       </div>
       <div id="paletteList" class="palette-list" role="listbox"></div>
+      <div class="palette-footer" aria-hidden="true">
+        <span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span>
+        <span><kbd>↵</kbd> Run</span>
+        <span><code>#42</code> Jump to seq</span>
+        <span><kbd>Esc</kbd> Close</span>
+      </div>
     </div>
   </dialog>
 
@@ -1292,9 +1354,9 @@
           <h3>Navigation &amp; Tools</h3>
           <dl class="shortcuts-list">
             <div><dt><kbd>Ctrl</kbd>+<kbd>K</kbd> / <kbd>⌘</kbd>+<kbd>K</kbd></dt><dd>Command palette (type <code>#123</code> to jump to a message)</dd></div>
-            <div><dt><kbd>Mod</kbd>+<kbd>1</kbd> .. <kbd>5</kbd></dt><dd>Switch views: Rooms, Board, Scopes, Ledger, Radar (also <kbd>Alt</kbd>+<kbd>1</kbd>..<kbd>5</kbd>)</dd></div>
-            <div><dt><kbd>Mod</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd></dt><dd>Toggle MCP Protocol Trace Inspector</dd></div>
-            <div><dt><kbd>Mod</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd></dt><dd>Toggle audio notification cues</dd></div>
+            <div><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>1</kbd> .. <kbd>5</kbd></dt><dd>Switch views: Rooms, Board, Scopes, Ledger, Radar (also <kbd>Alt</kbd>+<kbd>1</kbd>..<kbd>5</kbd>)</dd></div>
+            <div><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd></dt><dd>Toggle MCP Protocol Trace Inspector</dd></div>
+            <div><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd></dt><dd>Toggle audio notification cues</dd></div>
             <div><dt><kbd>/</kbd> / <kbd>c</kbd></dt><dd>Focus search box / focus room composer</dd></div>
             <div><dt><kbd>?</kbd> / <kbd>Esc</kbd></dt><dd>Shortcuts guide / close drawer or cancel edit</dd></div>
           </dl>

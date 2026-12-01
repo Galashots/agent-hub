@@ -110,7 +110,7 @@ const EMBLEMS = new Map(Object.entries({
   qwen: 'cloud', 'qwen-cn': 'cloud', moonshot: 'moon', kimi: 'moon', 'kimi-cn': 'moon',
   zhipu: 'prism', glm: 'prism', 'glm-cn': 'prism', minimax: 'sparkles', 'minimax-cn': 'sparkles',
   doubao: 'cloud', 'doubao-intl': 'cloud', stepfun: 'wave', siliconflow: 'grid', 'siliconflow-cn': 'grid',
-  yi: 'prism', xai: 'zap', grok: 'zap', 'meta-llama': 'sparkles', mistral: 'zap', vibe: 'zap',
+  xai: 'zap', grok: 'zap', 'meta-llama': 'sparkles', mistral: 'zap', vibe: 'zap',
   cohere: 'prism', openrouter: 'grid', groq: 'zap', together: 'users', fireworks: 'sparkles',
   lmstudio: 'bot', ollama: 'bot', llamacpp: 'bot', openai: 'terminal',
 }));
@@ -212,8 +212,15 @@ export function renderRoomStage(state, managed, runs) {
 }
 
 export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
+  const emptyCtaHtml = `<div class="roster-empty-cta">
+    <p class="roster-empty-copy">No external or built-in agents active yet.</p>
+    <div class="roster-empty-actions">
+      <button type="button" class="btn-primary btn-xs" data-roster-action="connect">${iconSvg('plug')}<span>Connect App</span></button>
+      <button type="button" class="btn-secondary btn-xs" data-roster-action="agents">${iconSvg('plus')}<span>Add Agent</span></button>
+    </div>
+  </div>`;
   if (!agents.length) {
-    return `<div class="empty-state"><h3>No agents yet</h3><p>Click <strong>Agents</strong> to run Claude, Codex or Antigravity inside the hub, or connect an AI app via MCP.</p></div>`;
+    return emptyCtaHtml;
   }
   const order = { waiting: 0, working: 1, online: 2, idle: 3, offline: 4 };
   const sorted = agents.slice().sort((a, b) => {
@@ -249,6 +256,8 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
           ? `<button type="button" class="btn-secondary btn-xs agent-restore-btn" data-restore-agent="${escHtml(a.id)}" title="Restore @${escHtml(a.id)} to Hub">Restore</button>`
           : `<button type="button" class="ghost-icon-btn agent-remove-btn" data-remove-agent="${escHtml(a.id)}" title="Remove @${escHtml(a.id)} from Hub" aria-label="Remove @${escHtml(a.id)} from Hub">${iconSvg('close')}</button>`
         : '';
+      const badgesHtml = `${agentBadges(a, m?.config, defaultHuman)}${excludedBadge}`;
+      const actionBtnsHtml = `${a.id !== defaultHuman ? `<button type="button" class="ghost-icon-btn agent-inspect-btn" data-inspect-agent="${escHtml(a.id)}" title="Inspect @${escHtml(a.id)} kitchen &amp; session" aria-label="Inspect @${escHtml(a.id)}">${iconSvg('sliders')}</button>` : ''}${a.id !== defaultHuman && !removed ? `<button type="button" class="ghost-icon-btn agent-mention-btn" data-insert-mention="${escHtml(a.id)}" title="Mention @${escHtml(a.id)}" aria-label="Mention @${escHtml(a.id)}">@</button>` : ''}${externalActionBtn}${configBtn}`;
       return `
         <article class="agent-card ${hue} ${status === 'offline' ? 'is-offline' : ''}" data-agent-id="${escHtml(a.id)}">
           <div class="agent-top">
@@ -263,13 +272,12 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
           </div>
           ${a.focus || a.role ? `<div class="agent-focus" title="${escHtml(a.focus || a.role)}">${escHtml(a.focus || a.role)}</div>` : ''}
           <div class="agent-foot">
-            ${agentBadges(a, m?.config, defaultHuman)}${excludedBadge}
-            <span class="agent-foot-id">@${escHtml(a.id)} · ${escHtml(clientAndModel)}</span>
-            <span class="agent-foot-time">${escHtml(formatRelativeTime(a.last_seen))}</span>
-            ${a.id !== defaultHuman ? `<button type="button" class="ghost-icon-btn agent-inspect-btn" data-inspect-agent="${escHtml(a.id)}" title="Inspect @${escHtml(a.id)} kitchen &amp; session" aria-label="Inspect @${escHtml(a.id)}">${iconSvg('sliders')}</button>` : ''}
-            ${a.id !== defaultHuman && !removed ? `<button type="button" class="ghost-icon-btn agent-mention-btn" data-insert-mention="${escHtml(a.id)}" title="Mention @${escHtml(a.id)}" aria-label="Mention @${escHtml(a.id)}">@</button>` : ''}
-            ${externalActionBtn}
-            ${configBtn}
+            <div class="agent-foot-info">
+              <span class="agent-foot-id" title="@${escHtml(a.id)} · ${escHtml(clientAndModel)}">@${escHtml(a.id)} · ${escHtml(clientAndModel)}</span>
+              ${badgesHtml ? `<span class="agent-foot-badges">${badgesHtml}</span>` : ''}
+              <span class="agent-foot-time">${escHtml(formatRelativeTime(a.last_seen))}</span>
+            </div>
+            ${actionBtnsHtml ? `<div class="agent-foot-actions">${actionBtnsHtml}</div>` : ''}
           </div>
         </article>
       `;
@@ -281,7 +289,8 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
   const othersBlock = others.length
     ? `<details class="roster-collapsed"><summary class="roster-group">You and retired agents <span class="mono-meta">${others.length}</span></summary>${others.map(card).join('')}</details>`
     : '';
-  return group('In this app', inApp) + group('Connected apps', external) + othersBlock;
+  const leadEmpty = !inApp.length && !external.length ? emptyCtaHtml : '';
+  return leadEmpty + group('In this app', inApp) + group('Connected apps', external) + othersBlock;
 }
 
 export function renderMessageHtml(m, state, { grouped = false, inThread = false } = {}) {
@@ -661,7 +670,6 @@ const PROVIDER_LABEL = {
   kimi: 'Kimi',
   codebuddy: 'CodeBuddy',
   qoder: 'Qoder',
-  iflow: 'iFlow',
   vibe: 'Vibe',
 };
 
@@ -769,6 +777,9 @@ export function renderClaimsList(claims, readyKeys = new Set()) {
       <div class="empty-state">
         <h3>No matching scope claims</h3>
         <p>Claim a file, feature, or subsystem before starting work so parallel AI agents never edit the same thing twice.</p>
+        <div class="empty-state-actions">
+          <button type="button" class="btn-primary btn-xs" data-empty-action="claim-scope">${iconSvg('plus')}<span>Claim First Scope</span></button>
+        </div>
       </div>
     `;
   }
@@ -846,14 +857,28 @@ const KANBAN_COLUMNS = [
 
 /**
  * Render the 4-column Scopes Kanban board (Active, Blocked, Done, Released)
- * with glob path chips, READY DAG badge, dependency pills, and transition controls.
+ * with drag-and-drop, Alt+Arrow keyboard moves, auto-collapsed empty Released rail,
+ * glob path chips, READY DAG badge, dependency pills, and single-line card footers.
  */
-export function renderScopesKanban(claims = [], readyKeys = new Set()) {
+export function renderScopesKanban(claims = [], readyKeys = new Set(), { releasedExpanded = false } = {}) {
   const list = Array.isArray(claims) ? claims : [];
   const readySet = normalizeReadySet(readyKeys);
+  const releasedCount = list.filter((c) => String(c?.status || 'active').toLowerCase() === 'released').length;
+  const collapseReleased = releasedCount === 0 && !releasedExpanded;
 
   const colsHtml = KANBAN_COLUMNS.map((col) => {
     const colItems = list.filter((c) => String(c?.status || 'active').toLowerCase() === col.key);
+    const isCollapsed = col.key === 'released' && collapseReleased;
+
+    if (isCollapsed) {
+      return `<section class="kanban-col kanban-col-${col.key} is-collapsed" data-kanban-col="${col.key}" aria-label="${col.label} scopes (collapsed, drop here to release)">
+        <button type="button" class="kanban-collapsed-rail" data-expand-released="1" title="Expand Released column or drag a scope here to release">
+          <span class="kanban-col-title">${col.label}</span>
+          <span class="kanban-col-count mono-meta">0</span>
+        </button>
+      </section>`;
+    }
+
     const cardsHtml = colItems.length
       ? colItems
           .map((c) => {
@@ -881,18 +906,18 @@ export function renderScopesKanban(claims = [], readyKeys = new Set()) {
               : '';
             const transitions =
               col.key === 'active'
-                ? `<button type="button" class="btn-secondary btn-xs" data-claim-status="done" data-key="${escHtml(c.scope_key)}">Done</button>
-                   <button type="button" class="btn-secondary btn-xs" data-claim-status="blocked" data-key="${escHtml(c.scope_key)}">Block</button>
-                   <button type="button" class="btn-secondary btn-xs" data-claim-status="released" data-key="${escHtml(c.scope_key)}">Release</button>`
+                ? `<button type="button" class="btn-secondary btn-xs kanban-act-btn" data-claim-status="done" data-key="${escHtml(c.scope_key)}" title="Mark Done">Done</button>
+                   <button type="button" class="btn-secondary btn-xs kanban-act-btn" data-claim-status="blocked" data-key="${escHtml(c.scope_key)}" title="Mark Blocked">Block</button>
+                   <button type="button" class="btn-secondary btn-xs kanban-act-btn" data-claim-status="released" data-key="${escHtml(c.scope_key)}" title="Release scope">Rel</button>`
                 : col.key === 'blocked'
-                  ? `<button type="button" class="btn-secondary btn-xs" data-claim-status="active" data-key="${escHtml(c.scope_key)}">Unblock</button>
-                     <button type="button" class="btn-secondary btn-xs" data-claim-status="done" data-key="${escHtml(c.scope_key)}">Done</button>`
+                  ? `<button type="button" class="btn-secondary btn-xs kanban-act-btn" data-claim-status="active" data-key="${escHtml(c.scope_key)}" title="Move to Active">Unblock</button>
+                     <button type="button" class="btn-secondary btn-xs kanban-act-btn" data-claim-status="done" data-key="${escHtml(c.scope_key)}" title="Mark Done">Done</button>`
                   : col.key === 'done'
-                    ? `<button type="button" class="btn-secondary btn-xs" data-claim-status="active" data-key="${escHtml(c.scope_key)}">Re-open</button>
-                       <button type="button" class="btn-secondary btn-xs" data-claim-status="released" data-key="${escHtml(c.scope_key)}">Release</button>`
-                    : `<button type="button" class="btn-secondary btn-xs" data-claim-status="active" data-key="${escHtml(c.scope_key)}">Re-open</button>`;
+                    ? `<button type="button" class="btn-secondary btn-xs kanban-act-btn" data-claim-status="active" data-key="${escHtml(c.scope_key)}" title="Re-open scope">Re-open</button>
+                       <button type="button" class="btn-secondary btn-xs kanban-act-btn" data-claim-status="released" data-key="${escHtml(c.scope_key)}" title="Release scope">Release</button>`
+                    : `<button type="button" class="btn-secondary btn-xs kanban-act-btn" data-claim-status="active" data-key="${escHtml(c.scope_key)}" title="Re-open scope">Re-open</button>`;
 
-            return `<article class="kanban-card ${hue}" data-claim-id="${c.id}" data-scope-key="${escHtml(c.scope_key)}">
+            return `<article class="kanban-card ${hue}" draggable="true" tabindex="0" data-claim-id="${c.id}" data-scope-key="${escHtml(c.scope_key)}" data-claim-current-status="${col.key}" aria-label="${escHtml(c.target)} (${col.label}) — drag or press Alt+Left/Right to move">
               <div class="kanban-card-head">
                 <strong class="kanban-card-title">${escHtml(c.target)}</strong>
                 <div class="kanban-card-badges">${readyBadge}${prioBadge}${leaseBadge}</div>
@@ -907,27 +932,40 @@ export function renderScopesKanban(claims = [], readyKeys = new Set()) {
               ${pathsHtml}
               ${depsHtml}
               <div class="kanban-card-foot">
-                <span class="mono-meta">${escHtml(formatRelativeTime(c.updated_at))}</span>
+                <span class="mono-meta kanban-card-time">${escHtml(formatRelativeTime(c.updated_at))}</span>
                 <div class="kanban-card-actions">
                   ${transitions}
-                  <button type="button" class="btn-danger btn-xs" data-delete-claim="${c.id}" title="Delete scope">&times;</button>
+                  <button type="button" class="btn-danger btn-xs kanban-del-btn" data-delete-claim="${c.id}" title="Delete scope" aria-label="Delete ${escHtml(c.target)}">&times;</button>
                 </div>
               </div>
             </article>`;
           })
           .join('')
-      : `<div class="kanban-empty mono-meta">No ${col.label.toLowerCase()} scopes</div>`;
+      : col.key === 'active' && !list.length
+        ? `<div class="kanban-empty">
+             <span class="mono-meta">No scopes yet</span>
+             <button type="button" class="btn-primary btn-xs" data-empty-action="claim-scope">${iconSvg('plus')}<span>Claim First Scope</span></button>
+           </div>`
+        : `<div class="kanban-empty mono-meta">Drop scope here</div>`;
+
+    const collapseBtn =
+      col.key === 'released' && colItems.length === 0
+        ? `<button type="button" class="ghost-icon-btn kanban-collapse-btn" data-expand-released="1" title="Collapse empty Released column" aria-label="Collapse Released column">${iconSvg('close')}</button>`
+        : '';
 
     return `<section class="kanban-col kanban-col-${col.key}" data-kanban-col="${col.key}" aria-label="${col.label} scopes">
       <header class="kanban-col-head">
         <span class="kanban-col-title">${col.label}</span>
-        <span class="kanban-col-count mono-meta">${colItems.length}</span>
+        <div class="kanban-col-head-right">
+          <span class="kanban-col-count mono-meta">${colItems.length}</span>
+          ${collapseBtn}
+        </div>
       </header>
       <div class="kanban-col-body">${cardsHtml}</div>
     </section>`;
   }).join('');
 
-  return `<div class="kanban-grid" role="region" aria-label="Scopes Kanban board">${colsHtml}</div>`;
+  return `<div class="kanban-grid${collapseReleased ? ' has-collapsed-released' : ''}" role="region" aria-label="Scopes Kanban board">${colsHtml}</div>`;
 }
 
 export const PLAYBOOK_TEMPLATES = [
@@ -996,12 +1034,57 @@ export function renderPlaybookCards() {
   return `<div class="playbook-grid" role="region" aria-label="Multi-agent playbooks">${cards}</div>`;
 }
 
+/**
+ * Render the First-Run Mission Card for rooms with zero non-system messages.
+ */
+export function renderMissionCard({ runnersEnabled = true, playbooksOpen = false } = {}) {
+  return `<section class="mission-card" aria-label="Quick start">
+    <div class="mission-card-head">
+      <h2 class="mission-title">Start coordinating in this room</h2>
+      <p class="mission-sub">Connect your local AI coding apps, spawn built-in models, or launch a structured playbook.</p>
+    </div>
+    <div class="mission-action-list">
+      <button type="button" class="mission-action-row" data-mission-action="connect">
+        <span class="mission-action-icon">${iconSvg('plug')}</span>
+        <span class="mission-action-copy">
+          <strong>Connect External AI Apps</strong>
+          <span>Link Claude Code, Codex, Antigravity, Cursor, or 34+ local MCP tools</span>
+        </span>
+        <span class="mission-action-cue mono-meta">Setup →</span>
+      </button>
+      ${
+        runnersEnabled
+          ? `<button type="button" class="mission-action-row" data-mission-action="agents">
+              <span class="mission-action-icon">${iconSvg('bot')}</span>
+              <span class="mission-action-copy">
+                <strong>Spawn Built-in Agent</strong>
+                <span>Run CLI, ACP, or 28+ frontier &amp; local models inside Agent Hub</span>
+              </span>
+              <span class="mission-action-cue mono-meta">Agents →</span>
+            </button>`
+          : ''
+      }
+      <button type="button" class="mission-action-row${playbooksOpen ? ' is-active' : ''}" data-mission-action="playbooks" aria-expanded="${playbooksOpen ? 'true' : 'false'}">
+        <span class="mission-action-icon">${iconSvg('sparkles')}</span>
+        <span class="mission-action-copy">
+          <strong>Run a Playbook</strong>
+          <span>Load a 1-click parallel feature split, code review, compare, or audit prompt</span>
+        </span>
+        <span class="mission-action-cue mono-meta">${playbooksOpen ? 'Showing ↓' : 'Templates →'}</span>
+      </button>
+    </div>
+  </section>`;
+}
+
 export function renderFindingsList(findings, presetLabels = {}) {
   if (!findings.length) {
     return `
       <div class="empty-state">
         <h3>No matching ledger entries</h3>
         <p>Log shared architecture decisions, bug discoveries, research notes, or findings so every connected agent can search them with FTS5.</p>
+        <div class="empty-state-actions">
+          <button type="button" class="btn-primary btn-xs" data-empty-action="log-finding">${iconSvg('plus')}<span>Log First Entry</span></button>
+        </div>
       </div>
     `;
   }
@@ -1052,6 +1135,117 @@ export function renderFindingsList(findings, presetLabels = {}) {
                   .join('')}
               </select>
               <button type="button" class="btn-danger btn-xs" data-delete-finding="${f.id}">Delete</button>
+            </div>
+          </div>
+        </article>
+      `;
+    })
+    .join('');
+}
+
+export function renderLedgerMemoryList(notes = []) {
+  const list = Array.isArray(notes) ? notes : [];
+  if (!list.length) {
+    return `
+      <div class="empty-state">
+        <h3>No saved memory notes</h3>
+        <p>Save durable room, project, shared, or per-agent facts so connected agents recall context without repeating explanations.</p>
+        <div class="empty-state-actions">
+          <button type="button" class="btn-primary btn-xs" data-empty-action="add-memory">${iconSvg('plus')}<span>Add Memory Note</span></button>
+        </div>
+      </div>
+    `;
+  }
+  return list
+    .map((n) => {
+      const scopeLabel =
+        n.scope === 'room'
+          ? `Room #${n.channel || 'general'}`
+          : n.scope === 'project'
+            ? `Project`
+            : n.scope === 'shared'
+              ? 'All agents'
+              : `Only @${n.agent_id || 'agent'}`;
+      return `
+        <article class="entry-row${n.archived ? ' is-archived' : ''}" data-memory-id="${Number(n.id)}">
+          <div class="entry-head">
+            <div class="entry-title-group">
+              <span class="tag-pill">${escHtml(scopeLabel)}</span>
+              ${n.project_dir ? `<code class="scope-path-chip">${escHtml(n.project_dir)}</code>` : ''}
+              ${n.archived ? '<span class="tag-pill">archived</span>' : ''}
+            </div>
+            <div class="entry-badges">
+              <span class="mono-meta">#${Number(n.id)} · ${escHtml(formatRelativeTime(n.created_at))}</span>
+            </div>
+          </div>
+          <div class="entry-body">
+            <div class="entry-detail-line">${escHtml(n.content || '')}</div>
+          </div>
+          <div class="entry-foot">
+            <div class="entry-meta-items">
+              ${n.source ? `<span>source: ${escHtml(n.source)}</span>` : ''}
+              ${n.last_used_at && n.last_used_at !== n.created_at ? `<span>recalled ${escHtml(formatRelativeTime(n.last_used_at))}</span>` : ''}
+            </div>
+            <div class="entry-actions">
+              <button type="button" class="btn-secondary btn-xs" data-ledger-archive-mem="${Number(n.id)}" data-archived="${n.archived ? '1' : '0'}">${n.archived ? 'Restore' : 'Archive'}</button>
+              <button type="button" class="btn-danger btn-xs" data-ledger-del-mem="${Number(n.id)}">Delete</button>
+            </div>
+          </div>
+        </article>
+      `;
+    })
+    .join('');
+}
+
+export function renderLedgerHandoffsList(messages = [], state = {}) {
+  const list = (Array.isArray(messages) ? messages : []).filter((m) => m && !m.deleted_at);
+  if (!list.length) {
+    return `
+      <div class="empty-state">
+        <h3>No handoffs recorded yet</h3>
+        <p>Structured handoffs, proposals, and decisions posted across channels appear here for quick audit and follow-up.</p>
+        <div class="empty-state-actions">
+          <button type="button" class="btn-primary btn-xs" data-empty-action="handoff-playbook">${iconSvg('sparkles')}<span>Launch Handoff Playbook</span></button>
+        </div>
+      </div>
+    `;
+  }
+  const channels = Array.isArray(state?.channels) ? state.channels : [];
+  return list
+    .map((m) => {
+      const hue = agentHueClass(m.sender);
+      const chObj = channels.find((c) => c.name === m.channel);
+      const chLabel = chObj?.display_name || m.channel || 'general';
+      const targets = [...new Set([...(m.to || []), ...(m.mentions || [])])].filter(Boolean);
+      const targetStr = targets.length ? ` → ${targets.map((t) => `@${t}`).join(', ')}` : '';
+      const doneCount = Array.isArray(m.reactions?.done) ? m.reactions.done.length : 0;
+      const statusBadge =
+        m.kind === 'proposal' && m.proposal_status
+          ? `<span class="tag-pill proposal-pill proposal-pill-${escHtml(m.proposal_status)}">${escHtml(String(m.proposal_status).replace(/_/g, ' '))}</span>`
+          : doneCount > 0
+            ? `<span class="tag-pill st-done">done</span>`
+            : `<span class="tag-pill tag-kind-${escHtml(m.kind || 'handoff')}">${escHtml(m.kind || 'handoff')}</span>`;
+      const bodyPreview = String(m.body || '').replace(/\s+/g, ' ').trim();
+      return `
+        <article class="entry-row ${hue}" data-handoff-seq="${Number(m.seq)}">
+          <div class="entry-head">
+            <div class="entry-title-group">
+              <button type="button" class="tag-pill clickable" data-jump-seq="${Number(m.seq)}" data-jump-ch="${escHtml(m.channel || '')}">#${Number(m.seq)}</button>
+              <span class="entry-title">${escHtml(m.subject || bodyPreview.slice(0, 88) || 'Handoff')}</span>
+            </div>
+            <div class="entry-badges">
+              <span class="tag-pill">#${escHtml(chLabel)}</span>
+              ${statusBadge}
+            </div>
+          </div>
+          ${bodyPreview ? `<div class="entry-body"><div class="entry-detail-line">${escHtml(bodyPreview.slice(0, 260))}${bodyPreview.length > 260 ? '…' : ''}</div></div>` : ''}
+          <div class="entry-foot">
+            <div class="entry-meta-items">
+              <span>@${escHtml(m.sender)}${escHtml(targetStr)}</span>
+              <span>${escHtml(formatRelativeTime(m.created_at))}</span>
+            </div>
+            <div class="entry-actions">
+              <button type="button" class="btn-secondary btn-xs" data-jump-seq="${Number(m.seq)}" data-jump-ch="${escHtml(m.channel || '')}">Jump to room</button>
             </div>
           </div>
         </article>
@@ -1120,7 +1314,6 @@ export const CONNECT_APPS = [
   { id: 'qoder', label: 'Qoder IDE & CLI', shortLabel: 'Qoder', vendor: 'Alibaba', categories: ['china', 'ide', 'cli'], format: 'JSON', cliClient: true, keywords: 'alibaba qoder tongyi lingma qodercli china' },
   { id: 'codebuddy', label: 'CodeBuddy', shortLabel: 'CodeBuddy', vendor: 'Tencent', categories: ['china', 'ide', 'cli'], format: 'JSON', cliClient: true, keywords: 'tencent codebuddy china ide cli' },
   { id: 'comate', label: 'Baidu Comate', shortLabel: 'Baidu Comate', vendor: 'Baidu', categories: ['china', 'cli', 'ide'], format: 'JSON', cliClient: true, keywords: 'baidu comate wenxin ernie china comatecli' },
-  { id: 'iflow', label: 'iFlow CLI', shortLabel: 'iFlow CLI', vendor: 'Alibaba / Xinliu', categories: ['china', 'cli'], format: 'JSON', cliClient: true, keywords: 'alibaba xinliu iflow china cli' },
   // Global IDEs, Extensions & Terminal CLIs
   { id: 'cline', label: 'Cline', shortLabel: 'Cline', vendor: 'Cline', categories: ['popular', 'ide', 'cli'], format: 'JSON', cliClient: true, keywords: 'cline vscode extension cli acp claude-dev' },
   { id: 'zed', label: 'Zed Editor', shortLabel: 'Zed', vendor: 'Zed', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'zed editor context_servers rust acp' },
@@ -1144,7 +1337,7 @@ export const CONNECT_APPS = [
   { id: 'cli', label: 'CLI & Auto-Setup', shortLabel: 'CLI', vendor: 'Agent Hub', categories: ['protocol'], format: 'CLI', cliClient: false, keywords: 'cli setup wizard post wait claim replay' },
   { id: 'agents-md', label: 'AGENTS.md / Rules', shortLabel: 'AGENTS.md', vendor: 'Universal', categories: ['protocol'], format: 'Markdown', cliClient: false, keywords: 'agents.md claude.md gemini.md qwen.md codebuddy.md rules init-rules' },
   { id: 'a2a', label: 'A2A v1.0', shortLabel: 'A2A v1.0', vendor: 'Protocol', categories: ['protocol'], format: 'HTTP', cliClient: false, keywords: 'a2a agent2agent agent-card well-known json-rpc' },
-  { id: 'model-apis', label: 'Model APIs (25+)', shortLabel: 'Model APIs', vendor: 'OpenAI-Compat', categories: ['protocol'], format: 'API', cliClient: false, keywords: 'models api grok llama deepseek qwen kimi glm zhipu minimax doubao mistral cohere openrouter groq together fireworks ollama lmstudio vllm llamacpp stepfun siliconflow yi' },
+  { id: 'model-apis', label: 'Model APIs (28+)', shortLabel: 'Model APIs', vendor: 'OpenAI-Compat', categories: ['protocol'], format: 'API', cliClient: false, keywords: 'models api grok llama deepseek qwen kimi glm zhipu minimax doubao mistral cohere openrouter groq together fireworks ollama lmstudio vllm llamacpp stepfun siliconflow' },
 ];
 
 export function filterConnectApps(category = 'popular', query = '') {
@@ -1244,7 +1437,7 @@ export function renderConnectDetails(snippet, { runnersEnabled = false } = {}) {
   const byoCtaHtml =
     snippet.id === 'model-apis' && runnersEnabled
       ? `<div class="connect-byo-cta">
-          <span>Ready to add xAI Grok, Meta Llama 4, DeepSeek V4, Qwen3-Coder, Kimi K3.1, GLM-5.4, MiniMax M3.1, Ollama, or LM Studio with autonomous Hub MCP tools?</span>
+          <span>Ready to add xAI Grok, Meta Llama 4, DeepSeek V4, Qwen3-Coder / Qwen4-Max, Kimi K3.1, GLM-5.3, MiniMax M3.1, Ollama, or LM Studio with autonomous Hub MCP tools?</span>
           <button type="button" class="btn-primary btn-xs" data-open-byo-models="1">Open Agents → Model APIs</button>
         </div>`
       : '';
@@ -1503,9 +1696,9 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'codebuddy') {
     return buildResult({
-      meta: '~/.codebuddy/mcp.json -> mcpServers · 100% ToS-safe local MCP',
-      paths: { win: '%USERPROFILE%\\.codebuddy\\mcp.json', mac: '~/.codebuddy/mcp.json', linux: '~/.codebuddy/mcp.json', project: '.codebuddy/mcp.json' },
-      specialNote: 'Tencent CodeBuddy IDE & CLI (@tencent-ai/codebuddy-code). Override path with CODEBUDDY_CONFIG_DIR; rules live in CODEBUDDY.md.',
+      meta: '~/.codebuddy/.mcp.json or .mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      paths: { win: '%USERPROFILE%\\.codebuddy\\.mcp.json', mac: '~/.codebuddy/.mcp.json', linux: '~/.codebuddy/.mcp.json', project: '.mcp.json' },
+      specialNote: 'Tencent CodeBuddy IDE & CLI (@tencent-ai/codebuddy-code) reads ~/.codebuddy/.mcp.json (user) and .mcp.json (project); legacy ~/.codebuddy/mcp.json is deprecated. Rules live in CODEBUDDY.md.',
       code: stdMcpServersJson(),
     });
   }
@@ -1514,14 +1707,6 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
       meta: '~/.comate/mcp.json -> mcpServers · 100% ToS-safe local MCP',
       paths: { win: '%USERPROFILE%\\.comate\\mcp.json', mac: '~/.comate/mcp.json', linux: '~/.comate/mcp.json', project: '.comate/mcp.json' },
       specialNote: 'Baidu Comate (文心快码) CLI (`comatecli`) and IDE plugin (also checks .baidu-comate/mcp.json).',
-      code: stdMcpServersJson(),
-    });
-  }
-  if (client === 'iflow') {
-    return buildResult({
-      meta: '~/.iflow/settings.json -> mcpServers · 100% ToS-safe local MCP',
-      paths: { win: '%USERPROFILE%\\.iflow\\settings.json', mac: '~/.iflow/settings.json', linux: '~/.iflow/settings.json', project: '.iflow/settings.json' },
-      specialNote: 'Alibaba / Xinliu iFlow CLI (`@iflow-ai/iflow-cli`). Also supports `iflow mcp add-json --scope user` and rules in IFLOW.md.',
       code: stdMcpServersJson(),
     });
   }
@@ -1615,8 +1800,8 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'amp') {
     return buildResult({
-      meta: '~/.config/amp/settings.json -> "amp.mcpServers" · 100% ToS-safe local MCP',
-      paths: { win: '%USERPROFILE%\\.config\\amp\\settings.json', mac: '~/.config/amp/settings.json', linux: '~/.config/amp/settings.json', project: '.amp/settings.json' },
+      meta: '~/.config/amp/settings.json (%APPDATA%\\amp\\settings.json on Win) -> "amp.mcpServers" · 100% ToS-safe local MCP',
+      paths: { win: '%APPDATA%\\amp\\settings.json', mac: '~/.config/amp/settings.json', linux: '~/.config/amp/settings.json', project: '.amp/settings.json' },
       specialNote: 'Sourcegraph Amp expects the dotted top-level key "amp.mcpServers" inside settings.json (override with AMP_SETTINGS_FILE).',
       code: JSON.stringify(
         {
@@ -1650,7 +1835,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
     return buildResult({
       meta: '~/.factory/mcp.json -> mcpServers · 100% ToS-safe local MCP',
       paths: { win: '%USERPROFILE%\\.factory\\mcp.json', mac: '~/.factory/mcp.json', linux: '~/.factory/mcp.json', project: '.factory/mcp.json' },
-      specialNote: 'Factory Droid supports `droid mcp add` and native ACP (`droid --acp`) inside Agent Hub.',
+      specialNote: 'Factory Droid supports `droid mcp add` and native ACP (`droid exec --output-format acp`) inside Agent Hub.',
       code: stdMcpServersJson(),
     });
   }
@@ -1666,8 +1851,8 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
     return buildResult({
       meta: '~/.copilot/mcp-config.json -> mcpServers · 100% ToS-safe local MCP',
       paths: { win: '%USERPROFILE%\\.copilot\\mcp-config.json', mac: '~/.copilot/mcp-config.json', linux: '~/.copilot/mcp-config.json', project: '.github/mcp.json' },
-      specialNote: 'Standalone GitHub Copilot CLI (`copilot`). Supports native ACP (`copilot --acp`) inside Agent Hub.',
-      code: stdMcpServersJson({ type: 'stdio' }),
+      specialNote: 'Standalone GitHub Copilot CLI (`copilot`) uses "mcpServers" with "type": "local" and "tools": ["*"], plus native ACP (`copilot --acp --stdio`).',
+      code: stdMcpServersJson({ type: 'local', tools: ['*'] }),
     });
   }
   if (client === 'continue') {
@@ -1728,15 +1913,15 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
     const curlTok = tok || '$AGENT_HUB_TOKEN';
     return buildResult({
       meta: 'A2A v1.0 Agent Card & JSON-RPC 2.0 Interop · 100% ToS-safe local endpoint',
-      specialNote: 'Any A2A v1.0 orchestrator can discover Agent Hub capabilities at /.well-known/agent-card.json and dispatch room messages over JSON-RPC.',
-      code: `# 1. Fetch A2A v1.0 Agent Card:\ncurl -s "${baseUrl}/.well-known/agent-card.json"\n\n# 2. Send a task/message to the room via A2A JSON-RPC:\ncurl -X POST "${baseUrl}/a2a/v1" \\\n  -H "Authorization: Bearer ${curlTok}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"@${cleanAgent} status check"}]}}}'`,
+      specialNote: 'Canonical A2A v1.0 uses SendMessage / GetTask (legacy v0.3 aliases message/send and tasks/get are also accepted). Discover capabilities at /.well-known/agent-card.json.',
+      code: `# 1. Fetch A2A v1.0 Agent Card:\ncurl -s "${baseUrl}/.well-known/agent-card.json"\n\n# 2. Send a message via canonical A2A v1.0 SendMessage (v0.3 alias: message/send):\ncurl -X POST "${baseUrl}/a2a/v1" \\\n  -H "Authorization: Bearer ${curlTok}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"contextId":"general","message":{"role":"ROLE_USER","parts":[{"text":"@${cleanAgent} status check"}]}}}'\n\n# 3. Read task or channel history via GetTask (v0.3 alias: tasks/get):\ncurl -X POST "${baseUrl}/a2a/v1" \\\n  -H "Authorization: Bearer ${curlTok}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"channel":"general","historyLength":10}}'`,
     });
   }
   if (client === 'model-apis') {
     return buildResult({
-      meta: '25+ Global, Chinese & Local OpenAI-Compatible Models with In-Process Hub MCP Tools',
+      meta: '28+ Global, Chinese & Local OpenAI-Compatible Models with In-Process Hub MCP Tools',
       specialNote: 'Domestic vs international keys and Coding Plan keys (e.g. sk-sp-*) vs standard pay-as-you-go API keys are not interchangeable. Store keys safely in your OS keychain inside Agents.',
-      code: `# Built-in Agents → OpenAI-compatible endpoint (BYO / Local) with Autonomous Hub MCP Tools:\n# Global Frontier:  xAI Grok (api.x.ai/v1) · Meta Llama 4 (api.llama.com/compat/v1)\n#                   Mistral AI (api.mistral.ai/v1) · Cohere · OpenAI · Gemini API\n# Chinese Frontier: DeepSeek V4 (api.deepseek.com/v1) · Alibaba Qwen3-Coder (DashScope Global/CN)\n#                   Moonshot Kimi K3.1 (moonshot.ai / .cn) · Zhipu GLM-5.4 (z.ai / bigmodel.cn)\n#                   MiniMax M3.1 (minimax.io / minimaxi.com) · ByteDance Doubao (Ark CN / BytePlus)\n#                   StepFun · SiliconFlow (Global/CN) · 01.AI Yi\n# Routers & Fast:   OpenRouter (openrouter/auto-code) · Groq · Together AI · Fireworks AI\n# Local / Offline:  Ollama (127.0.0.1:11434/v1) · LM Studio (127.0.0.1:1234/v1) · llama.cpp / vLLM\n\n# Zero proxy, zero subprocess: enabled models call hub_read, hub_claim, hub_propose, and hub_finding_log in-process.`,
+      code: `# Built-in Agents → OpenAI-compatible endpoint (BYO / Local) with Autonomous Hub MCP Tools:\n# Global Frontier:  xAI Grok (api.x.ai/v1) · Meta Llama 4 (api.llama.com/compat/v1)\n#                   Mistral AI (api.mistral.ai/v1) · Cohere · OpenAI · Gemini API\n# Chinese Frontier: DeepSeek V4 (api.deepseek.com/v1) · Alibaba Qwen3-Coder / Qwen4-Max (DashScope Global/CN)\n#                   Moonshot Kimi K3.1 (moonshot.ai / .cn) · Zhipu GLM-5.3 (z.ai / bigmodel.cn)\n#                   MiniMax M3.1 (minimax.io / minimaxi.com) · ByteDance Doubao (Ark CN / BytePlus)\n#                   StepFun · SiliconFlow (Global/CN)\n# Routers & Fast:   OpenRouter (openrouter/auto-code) · Groq · Together AI · Fireworks AI\n# Local / Offline:  Ollama (127.0.0.1:11434/v1) · LM Studio (127.0.0.1:1234/v1) · llama.cpp / vLLM\n\n# Zero proxy, zero subprocess: enabled models call hub_read, hub_claim, hub_propose, and hub_finding_log in-process.`,
     });
   }
   if (client === 'agents-md') {
@@ -1753,8 +1938,8 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
     vendor: 'Agent Hub',
     format: 'CLI',
     setupCmd: '',
-    meta: 'Zero-dependency CLI & 28+ app auto-setup wizard · 100% ToS-safe local MCP',
-    specialNote: 'Use `--list` to inspect all 28+ supported apps and `--dry-run` before writing configs (automatic .bak backups included).',
-    code: `# List all 28+ supported apps & detected install status:\nnode "${cliPath}" setup --list\n\n# Auto-detect and configure installed AI clients (with .bak backups):\nnode "${cliPath}" setup --dry-run\n\n# Post to #general and wake @codex:\n${envPrefix}node "${cliPath}" post general --from ${cleanAgent} "@codex ready for review"\n\n# Block until mentioned (zero polling):\n${envPrefix}node "${cliPath}" wait ${cleanAgent} --timeout 60\n\n# Claim a glob-leased scope:\n${envPrefix}node "${cliPath}" claim "src/auth.ts" --owner ${cleanAgent} --project app\n\n# Export an interactive shareable HTML replay:\n${envPrefix}node "${cliPath}" export --format replay --out replay.html`,
+    meta: 'Zero-dependency CLI & 34+ app auto-setup wizard · 100% ToS-safe local MCP',
+    specialNote: 'Use `--list` to inspect all 34 supported apps and `--dry-run` before writing configs (automatic .bak backups included).',
+    code: `# List all 34 supported apps & detected install status:\nnode "${cliPath}" setup --list\n\n# Auto-detect and configure installed AI clients (with .bak backups):\nnode "${cliPath}" setup --dry-run\n\n# Post to #general and wake @codex:\n${envPrefix}node "${cliPath}" post general --from ${cleanAgent} "@codex ready for review"\n\n# Block until mentioned (zero polling):\n${envPrefix}node "${cliPath}" wait ${cleanAgent} --timeout 60\n\n# Claim a glob-leased scope:\n${envPrefix}node "${cliPath}" claim auth-rotation --paths "src/auth/**" --owner ${cleanAgent} --project app\n\n# Export an interactive shareable HTML replay:\n${envPrefix}node "${cliPath}" export --format replay --out replay.html`,
   });
 }

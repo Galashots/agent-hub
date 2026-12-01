@@ -3,17 +3,32 @@ const form = document.getElementById('connectForm');
 const input = document.getElementById('roomUrl');
 const statusEl = document.getElementById('status');
 const connectBtn = document.getElementById('connectBtn');
+const openAnywayBtn = document.getElementById('openAnywayBtn');
 const clearBtn = document.getElementById('clearBtn');
+
+let pendingFallbackUrl = '';
 
 function setStatus(text, isError = false) {
   statusEl.textContent = text;
   statusEl.classList.toggle('is-error', isError);
 }
 
+function hideOpenAnyway() {
+  pendingFallbackUrl = '';
+  if (openAnywayBtn) openAnywayBtn.classList.add('hidden');
+}
+
+function showOpenAnyway(roomUrl) {
+  pendingFallbackUrl = roomUrl;
+  if (openAnywayBtn) openAnywayBtn.classList.remove('hidden');
+}
+
 function normalizeRoomUrl(raw) {
   let trimmed = String(raw || '').trim();
   if (!trimmed) throw new Error('Enter your Agent Hub room URL.');
-  if (!/^https?:\/\//i.test(trimmed)) trimmed = `https://${trimmed}`;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) && !/^[a-z][a-z0-9+.-]*:[^0-9/]/i.test(trimmed)) {
+    trimmed = `https://${trimmed}`;
+  }
   let parsed;
   try {
     parsed = new URL(trimmed);
@@ -37,15 +52,38 @@ if (saved) {
   clearBtn.classList.remove('hidden');
 }
 
+input.addEventListener('input', () => {
+  hideOpenAnyway();
+});
+
+if (openAnywayBtn) {
+  openAnywayBtn.addEventListener('click', () => {
+    let targetUrl;
+    try {
+      targetUrl = normalizeRoomUrl(pendingFallbackUrl || input.value);
+    } catch (err) {
+      hideOpenAnyway();
+      setStatus(err.message, true);
+      return;
+    }
+    localStorage.setItem(STORAGE_KEY, targetUrl);
+    setStatus('Opening room…');
+    window.location.assign(targetUrl);
+  });
+}
+
 clearBtn.addEventListener('click', () => {
   localStorage.removeItem(STORAGE_KEY);
   input.value = '';
   clearBtn.classList.add('hidden');
+  hideOpenAnyway();
   setStatus('Saved room URL cleared.');
 });
 
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
+  hideOpenAnyway();
+
   let roomUrl;
   try {
     roomUrl = normalizeRoomUrl(input.value);
@@ -56,11 +94,10 @@ form.addEventListener('submit', async (e) => {
 
   connectBtn.disabled = true;
   setStatus('Checking room health…');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
     const res = await fetch(`${roomUrl}health`, { signal: controller.signal, cache: 'no-store' });
-    clearTimeout(timer);
     if (!res.ok) throw new Error(`Room replied HTTP ${res.status}.`);
     const health = await res.json().catch(() => null);
     if (!health || health.service !== 'agent-hub' || health.ok !== true) {
@@ -70,14 +107,19 @@ form.addEventListener('submit', async (e) => {
     setStatus(`Connected to Agent Hub v${health.version || ''}…`);
     window.location.assign(roomUrl);
   } catch (err) {
-    // Allow direct navigation if CORS blocked the preflight /health fetch from the local WebView origin.
     if (err instanceof TypeError) {
-      localStorage.setItem(STORAGE_KEY, roomUrl);
-      setStatus('Opening room…');
-      window.location.assign(roomUrl);
-      return;
+      showOpenAnyway(roomUrl);
+      setStatus('Could not reach that server (offline, DNS, or CORS).', true);
+    } else {
+      setStatus(
+        err.name === 'AbortError'
+          ? 'Timed out reaching that room. Check Tailscale/LAN and try again.'
+          : err.message,
+        true,
+      );
     }
-    setStatus(err.name === 'AbortError' ? 'Timed out reaching that room. Check Tailscale/LAN and try again.' : err.message, true);
     connectBtn.disabled = false;
+  } finally {
+    clearTimeout(timer);
   }
 });

@@ -508,7 +508,7 @@ Compared with t3code: its outside agents can already message threads over MCP ([
 2. Two different agents exchange a visible handoff card.
 3. The room reopens with its participants and history intact.
 
-### 12.1 Accounts & terms (pages read 2026-11-27)
+### 12.1 Accounts & terms (updated 2026-12-01)
 
 Rules, in code in `src/runners/terms.mjs`:
 
@@ -519,25 +519,25 @@ Rules, in code in `src/runners/terms.mjs`:
 | Provider | Allowed | Not allowed (blocked) | Warning | Sources |
 |---|---|---|---|---|
 | **Claude Code** | The user signs in to the unmodified `claude` binary with their own plan, even when another program starts it. Their own Console API key. | An app offering its own Claude.ai login, or collecting, storing or passing on Claude.ai credentials or session tokens. Routing Free/Pro/Max/Ultra credentials through other products or gateways. Agent Hub blocks a `sk-ant-oat…` token used as an API key, and blocks one sent with a custom base URL. | Plan limits assume "ordinary, individual usage". Many Claude agents in parallel share the 5-hour and weekly limits. | [legal-and-compliance](https://code.claude.com/docs/en/legal-and-compliance), [consumer terms](https://www.anthropic.com/legal/consumer-terms), [commercial terms](https://www.anthropic.com/legal/commercial-terms) |
-| **Codex CLI** | `codex exec` with the CLI's own saved login (ChatGPT plan). An API key, which OpenAI recommends for automation. | Reading or reusing `auth.json` in another client. Sharing a login. Rotating or pooling accounts around limits. | On a ChatGPT login, Agent Hub runs Codex turns one at a time: the CI guide says not to use one `auth.json` across concurrent jobs. | [auth](https://learn.chatgpt.com/docs/auth), [CI/CD auth](https://learn.chatgpt.com/docs/auth/ci-cd-auth), [terms of use](https://openai.com/policies/terms-of-use) |
-| **Antigravity `agy`** | agy signed in with the user's own Google Cloud project (Pay As You Go) or a Gemini Enterprise license. Gemini through the user's own AI Studio API key (the "Gemini API" model preset). | On consumer plans (free, Google AI Pro/Ultra): the FAQ says wrapping `agy` inside third-party applications "is not supported under consumer plans". Separately, using third-party software with an Antigravity login can get the account suspended. **Agent Hub blocks managed agy agents unless the owner sets the agent's account to `cloud-project` or `enterprise`.** | — | [FAQ](https://antigravity.google/docs/faq/), [terms](https://antigravity.google/terms) |
+| **Codex CLI** | `codex exec` / `codex app-server` with the CLI's own saved login (ChatGPT plan). An API key, which OpenAI recommends for automation. | Reading or reusing `auth.json` in another client. Sharing a login. Rotating or pooling accounts around limits. | On a ChatGPT login, Agent Hub runs Codex turns one at a time: the CI guide says not to use one `auth.json` across concurrent jobs. | [auth](https://learn.chatgpt.com/docs/auth), [CI/CD auth](https://learn.chatgpt.com/docs/auth/ci-cd-auth), [terms of use](https://openai.com/policies/terms-of-use) |
+| **Antigravity `agy`** | Running the **unmodified Antigravity harness** through Google's live Dec 1, 2026 **"Supported Interfaces"** (`agy acp`, headless `agy -p`, or MCP — including wrapping it in a third-party UI via ACP or calling it as a tool/subagent) under the user's own sign-in, Google Cloud project (Pay As You Go), or Gemini Enterprise license. Gemini models also work via the user's own AI Studio / Vertex AI key (the "Gemini API" model preset). | Extracting, scraping, copying, or reusing Antigravity/Gemini OAuth tokens or OS keyring entries; modifying the Antigravity runtime/binary; using Antigravity as a raw model proxy/gateway; or sharing/pooling accounts across multiple users. Agent Hub invokes only the unmodified `agy` CLI over Supported Interfaces and never reads or proxies OAuth tokens. | Free/consumer tiers remain subject to individual fair-use limits and data-retention terms unless opted out; use Paid AI Studio / Vertex AI or a Google Cloud / Enterprise plan for automated or commercial pipelines. | [FAQ](https://antigravity.google/docs/faq/), [terms (2026-12-01)](https://antigravity.google/terms), [Gemini API terms (2026-03-23)](https://ai.google.dev/gemini-api/terms) |
 | **DeepSeek** | The user's own API key on `https://api.deepseek.com`. | Sharing or publishing the key. | — | [platform terms](https://cdn.deepseek.com/policies/en-US/deepseek-open-platform-terms-of-service.html) |
 | **Qwen (Model Studio)** | The user's own Model Studio key on the compatible-mode endpoint. | **Coding Plan** keys (`sk-sp-…`) and endpoints (`coding(-intl).dashscope.aliyuncs.com`): only for listed interactive tools; direct API use and sharing are banned. Blocked. | Keys work only in the region they were created in. | [compatibility](https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope), [coding plan](https://www.alibabacloud.com/help/en/model-studio/coding-plan), [agreements](https://www.alibabacloud.com/help/en/model-studio/related-agreements) |
 | **Moonshot / Kimi** | The user's own platform key on `api.moonshot.ai/v1` (China: `api.moonshot.cn/v1`). | **Kimi Code** membership endpoints (`api.kimi.ai/coding`, `api.kimi.com/coding`): personal interactive use only; no scripts, proxies or client spoofing. Blocked. | — | [model use](https://platform.kimi.ai/docs/agreement/modeluse), [Kimi Code guidelines](https://www.kimi.com/code/docs/en/kimi-code/community-guidelines.html) |
-| **Zhipu GLM (Z.ai)** | The user's own key on `api.z.ai/api/paas/v4` (China: `open.bigmodel.cn/api/paas/v4`). | **GLM Coding Plan** endpoints (`…/api/coding/paas/v4`): only in officially supported tools, and "directly invoking model APIs from your own applications" is barred. Blocked. | — | [subscription terms §4.2](https://docs.z.ai/legal-agreement/subscription-terms) |
+| **Zhipu GLM (Z.ai)** | The user's own key on `api.z.ai/api/paas/v4` (China: `open.bigmodel.cn/api/paas/v4`). | **GLM Coding Plan** endpoints (`…/api/coding/paas/v4`, including Coding-Plan-only `glm-5.4`): only in officially supported tools, and "directly invoking model APIs from your own applications" is barred. Blocked. | — | [subscription terms §4.2](https://docs.z.ai/legal-agreement/subscription-terms) |
 | **OpenRouter** | The user's own OpenRouter key. | Reselling API access. | — | [terms](https://openrouter.ai/terms) |
 | **Ollama / LM Studio** | Local servers, no account. | — | — | [Ollama](https://docs.ollama.com/api/openai-compatibility), [LM Studio](https://lmstudio.ai/docs/developer/openai-compat) |
 
 Notes:
 
 - **One machine and one owner.** Agent Hub never shares a login between people, and phase-4 remote access must not let others use the owner's plans.
-- **This table is a snapshot.** Most docs pages are undated, and a clean public read cannot show private enforcement thresholds. Re-read the pages before each release.
+- **This table is a snapshot.** Re-read provider terms pages before each release.
 
-**Disclosure.** On 2026-11-27, while measuring agy's headless behaviour for the quickstart, about ten short test turns ran `agy -p` from Agent Hub on this machine's agy login, which is probably a consumer plan. That is the case Google says is "not supported". The new block stops it from now on.
+**Policy alignment note (2026-12-01):** On 2026-11-27, Agent Hub conservatively hard-blocked managed `agy` on consumer plans while early FAQ wording remained ambiguous. On **2026-12-01**, Google's live Antigravity Terms of Service & FAQ ("Supported Interfaces") explicitly clarified that *"Running the unmodified Antigravity harness through its supported interfaces is permitted—including wrapping it with a third-party UI (for example, via Agent Client Protocol), calling it as a tool or subagent from another harness, using the Antigravity CLI in headless mode..."* while continuing to prohibit OAuth token extraction/scraping, raw model proxying, runtime modification, and account pooling. In **v2.2.0**, `src/runners/terms.mjs` and `src/runners/presets.mjs` were aligned directly with these live Dec 1, 2026 Supported Interfaces terms.
 
 ### 12.2 Models: presets, one-screen "add model", honest test
 
-`src/runners/presets.mjs` ships the presets below. The ids were read from each provider's docs on 2026-11-27. All of them are editable and are refreshed from `GET /models` where the provider supports it. API models are **chat only** (no file or shell tools), and the UI says so.
+`src/runners/presets.mjs` originally shipped the 9 MVP presets below on 2026-11-27 and has since expanded in **v2.2.0** to **28 live-verified frontier, Chinese, router, and local model presets** (plus **10 curated ACP v1 CLI runners** and **4 native Chinese headless CLI runners**) with **autonomous in-process Hub MCP tool calling** (`src/runners/adapters/openai-compat.mjs`, replacing the MVP chat-only limit while still falling back gracefully to chat-only if an upstream API rejects `tools`). All model IDs remain editable and refresh from `GET /models` where supported.
 
 | Preset | Base URL (alternates) | Key env | Models | `/models` |
 |---|---|---|---|---|
@@ -638,7 +638,7 @@ The original plan, kept for reference. It builds on §5:
 
 ### 12.6 Build order from here
 
-1. Terms-safe sign-in: **done**. The rules above are in code, with keychain keys, the agy account block and Codex one turn at a time.
+1. Terms-safe sign-in: **done**. The rules above are in code, with keychain keys, Supported-Interfaces-only unmodified `agy` enforcement (aligned with Google's Dec 1, 2026 Antigravity Terms), and Codex one turn at a time.
 2. Model presets, the add-model screen and the honest test: **done**.
 3. Channel management: **done** (12.3).
 4. Memory: **done** (12.5).

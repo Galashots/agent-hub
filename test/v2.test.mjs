@@ -18,6 +18,7 @@ import {
   setupClients,
   upsertTomlSection,
 } from '../cli.mjs';
+import { buildAgentCard } from '../src/a2a.mjs';
 import { VERSION, loadConfig, resolveDefaultDataDir } from '../src/config.mjs';
 import { leasePatternsOverlap, normalizeLeasePath, pathMatchesLeasePattern } from '../src/db.mjs';
 import {
@@ -594,7 +595,7 @@ test('v2 Proposal Approval Gate: hub_propose(wait:true) parks and wakes in <1s o
     assert.equal(woke2.json.result.structuredContent.decision, 'changes_requested');
     assert.equal(woke2.json.result.structuredContent.decision_note, 'Keep cookie helper intact');
 
-    // 3f. ack_required surfaces in attention.pending_acks and clears once acknowledged
+    // 3f. ack_required surfaces in recipient's attention.pending_acks (never nagging sender) and clears once acknowledged
     const ackPost = await (
       await fetch(`${ctx.url}/api/messages`, {
         method: 'POST',
@@ -608,16 +609,22 @@ test('v2 Proposal Approval Gate: hub_propose(wait:true) parks and wakes in <1s o
         }),
       })
     ).json();
-    const attAckBefore = await (await fetch(`${ctx.url}/api/attention`, { headers: ctx.owner })).json();
-    assert.ok(attAckBefore.pending_acks.some((m) => m.seq === ackPost.message.seq));
+    const attAckHuman = await (await fetch(`${ctx.url}/api/attention`, { headers: ctx.owner })).json();
+    assert.equal(
+      attAckHuman.pending_acks.some((m) => m.seq === ackPost.message.seq),
+      false,
+      'sender (human) must not be nagged by their own ack_required message',
+    );
+    const attAckCodexBefore = await (await fetch(`${ctx.url}/api/attention?agent=codex`, { headers: ctx.owner })).json();
+    assert.ok(attAckCodexBefore.pending_acks.some((m) => m.seq === ackPost.message.seq));
 
     await ctx.mcpRpc(
       'tools/call',
       { name: 'hub_react', arguments: { seq: ackPost.message.seq, reaction: 'ack', agent: 'codex' } },
       { protocolVersion: '2026-07-28', agent: 'codex' },
     );
-    const attAckAfter = await (await fetch(`${ctx.url}/api/attention`, { headers: ctx.owner })).json();
-    assert.equal(attAckAfter.pending_acks.some((m) => m.seq === ackPost.message.seq), false);
+    const attAckCodexAfter = await (await fetch(`${ctx.url}/api/attention?agent=codex`, { headers: ctx.owner })).json();
+    assert.equal(attAckCodexAfter.pending_acks.some((m) => m.seq === ackPost.message.seq), false);
   } finally {
     await ctx.cleanup();
   }
@@ -1065,11 +1072,11 @@ test('v2 Sandboxed Open-File: rejects path traversal, external files, symlinks o
 });
 
 // ---------------------------------------------------------------------------
-// 8. CLI v2.1, Setup Wizard (35 apps + TOML idempotency + .bak + --uninstall),
+// 8. CLI v2.2, Setup Wizard (34 apps + TOML idempotency + .bak + --uninstall),
 //    init-rules, install-git-guard, Zero ExperimentalWarning & resolveDefaultDataDir
 // ---------------------------------------------------------------------------
 
-test('v2 CLI & Packaging: zero ExperimentalWarning without --no-warnings, resolveDefaultDataDir fallback, setup (35 apps + TOML + .bak + uninstall), init-rules & install-git-guard', async () => {
+test('v2 CLI & Packaging: zero ExperimentalWarning without --no-warnings, resolveDefaultDataDir fallback, setup (34 apps + TOML + .bak + uninstall), init-rules & install-git-guard', async () => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-cli-v2-'));
   const fakeHome = path.join(scratch, 'home');
   const fakeAppData = path.join(fakeHome, 'AppData', 'Roaming');
@@ -1111,7 +1118,7 @@ test('v2 CLI & Packaging: zero ExperimentalWarning without --no-warnings, resolv
       else process.env.AGENT_HUB_PORT = prevPort;
     }
 
-    // 8c. CLI subprocess `setup --dry-run --all --json` in isolated temp home (all 35 apps, zero writes)
+    // 8c. CLI subprocess `setup --dry-run --all --json` in isolated temp home (all 34 apps, zero writes)
     const dryCli = await execFileAsync(
       process.execPath,
       [CLI_PATH, 'setup', '--dry-run', '--all', '--json', '--dir', fakeProj],
@@ -1131,7 +1138,7 @@ test('v2 CLI & Packaging: zero ExperimentalWarning without --no-warnings, resolv
     assert.equal(dryReport.ok, true);
     assert.equal(dryReport.dry_run, true);
     const dryClients = new Set(dryReport.results.map((r) => r.client));
-    assert.equal(SUPPORTED_SETUP_CLIENTS.length, 35);
+    assert.equal(SUPPORTED_SETUP_CLIENTS.length, 34);
     for (const c of SUPPORTED_SETUP_CLIENTS) {
       assert.ok(dryClients.has(c), `setup --dry-run missing client ${c}`);
     }
@@ -1160,7 +1167,7 @@ test('v2 CLI & Packaging: zero ExperimentalWarning without --no-warnings, resolv
       detectCli: false,
     });
     assert.equal(install1.ok, true);
-    assert.equal(install1.results.length, 36, '35 apps + 1 detected legacy Antigravity path');
+    assert.equal(install1.results.length, 35, '34 apps + 1 detected legacy Antigravity path');
     const codexResult1 = install1.results.find((r) => r.client === 'codex');
     assert.equal(codexResult1.status, 'updated');
     assert.ok(codexResult1.backup && fs.existsSync(codexResult1.backup), 'Codex update must create .bak backup');
@@ -1523,11 +1530,11 @@ test('v2 Frontend modules: Swarm Radar, MCP Inspector, Attention Inbox, Scopes K
 });
 
 // ---------------------------------------------------------------------------
-// 11. v2.1 35-App Setup & Formatters (Vibe, Kilo JSONC, Zed, Amp, Goose YAML,
+// 11. v2.2 34-App Setup & Formatters (Vibe, Kilo JSONC, Zed, Amp, Goose YAML,
 //     Continue YAML, Grok TOML), Qwen httpUrl, init-rules --all & cli.mjs mcp
 // ---------------------------------------------------------------------------
 
-test('v2.1 35-App Setup & Formatters: idempotent round-trip + .bak + sibling preservation + --uninstall, Qwen httpUrl, init-rules --all & cli.mjs mcp stdio', async () => {
+test('v2.2 34-App Setup & Formatters: idempotent round-trip + .bak + sibling preservation + --uninstall, Qwen httpUrl, init-rules --all & cli.mjs mcp stdio', async () => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-v21-setup-'));
   const fakeHome = path.join(scratch, 'home');
   const fakeAppData = path.join(fakeHome, 'AppData', 'Roaming');
@@ -1541,7 +1548,9 @@ test('v2.1 35-App Setup & Formatters: idempotent round-trip + .bak + sibling pre
   const zedPath = isWin
     ? path.join(fakeAppData, 'Zed', 'settings.json')
     : path.join(fakeHome, '.config', 'zed', 'settings.json');
-  const ampPath = path.join(fakeHome, '.config', 'amp', 'settings.json');
+  const ampPath = isWin
+    ? path.join(fakeAppData, 'amp', 'settings.json')
+    : path.join(fakeHome, '.config', 'amp', 'settings.json');
   const goosePath = isWin
     ? path.join(fakeAppData, 'Block', 'goose', 'config', 'config.yaml')
     : path.join(fakeHome, '.config', 'goose', 'config.yaml');
@@ -1593,14 +1602,14 @@ test('v2.1 35-App Setup & Formatters: idempotent round-trip + .bak + sibling pre
       'model = "grok-4.7"\n\n[mcp_servers.existing]\ncommand = "node"\nargs = ["existing.js"]\n',
     );
 
-    // 11a. listSetupClients detects all 35 catalog entries across 3 groups
+    // 11a. listSetupClients detects all 34 catalog entries across 3 groups
     const listing = listSetupClients({
       homeDir: fakeHome,
       appDataDir: fakeAppData,
       cwd: fakeProj,
       detectCli: false,
     });
-    assert.equal(listing.total, 35);
+    assert.equal(listing.total, 34);
     assert.deepEqual(
       listing.groups.map((g) => g.id),
       ['core', 'chinese', 'global'],
@@ -2074,14 +2083,14 @@ test('v2.1 OpenAICompatSession: streamed SSE delta.tool_calls -> real hub_post i
 });
 
 // ---------------------------------------------------------------------------
-// 13. v2.1 29 Model Presets + 10 ACP + 5 CLI Presets & GET /api/runner/presets
+// 13. v2.2 28 Model Presets + 10 ACP + 4 CLI Presets & GET /api/runner/presets
 // ---------------------------------------------------------------------------
 
-test('v2.1 Presets: 29 MODEL_PRESETS pass checkTerms() with valid groups, 10 ACP + 5 CLI presets, and GET /api/runner/presets', async () => {
+test('v2.2 Presets: 28 MODEL_PRESETS pass checkTerms() with valid groups, 10 ACP + 4 CLI presets, and GET /api/runner/presets', async () => {
   const validGroups = new Set(['frontier', 'china', 'router', 'local']);
-  assert.equal(MODEL_PRESETS.length, 29);
+  assert.equal(MODEL_PRESETS.length, 28);
   assert.equal(ACP_PRESETS.length, 10);
-  assert.equal(CLI_PRESETS.length, 5);
+  assert.equal(CLI_PRESETS.length, 4);
 
   const seenIds = new Set();
   const seenGroups = new Set();
@@ -2125,9 +2134,9 @@ test('v2.1 Presets: 29 MODEL_PRESETS pass checkTerms() with valid groups, 10 ACP
     const res = await fetch(`${ctx.url}/api/runner/presets`, { headers: ctx.bearer });
     assert.equal(res.status, 200);
     const body = await res.json();
-    assert.equal(body.presets.length, 29);
+    assert.equal(body.presets.length, 28);
     assert.equal(body.acpPresets.length, 10);
-    assert.equal(body.cliPresets.length, 5);
+    assert.equal(body.cliPresets.length, 4);
     for (const ap of body.acpPresets) {
       assert.equal(typeof ap.id, 'string');
       assert.equal(typeof ap.command, 'string');
@@ -2144,12 +2153,12 @@ test('v2.1 Presets: 29 MODEL_PRESETS pass checkTerms() with valid groups, 10 ACP
 });
 
 // ---------------------------------------------------------------------------
-// 14. v2.1 Registry, Docker & Bilingual Manifests
+// 14. v2.2 Registry, Docker & Bilingual Manifests
 // ---------------------------------------------------------------------------
 
-test('v2.1 Registry & Docker Manifests: server.json, gemini-extension.json, Dockerfile & README.md Glama + zh-CN links', () => {
+test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dockerfile & README.md Glama + zh-CN links', () => {
   const serverJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'server.json'), 'utf8'));
-  assert.equal(serverJson.version, '2.1.0');
+  assert.equal(serverJson.version, '2.2.0');
   assert.equal(serverJson.version, VERSION);
   assert.ok(
     typeof serverJson.description === 'string' && serverJson.description.length > 0 && serverJson.description.length <= 100,
@@ -2157,10 +2166,10 @@ test('v2.1 Registry & Docker Manifests: server.json, gemini-extension.json, Dock
   );
   assert.equal(serverJson.repository?.id, '1472760710');
   assert.equal(serverJson.packages?.[0]?.registryType, 'oci');
-  assert.match(serverJson.packages?.[0]?.identifier || '', /:2\.1\.0$/);
+  assert.match(serverJson.packages?.[0]?.identifier || '', /:2\.2\.0$/);
 
   const geminiExt = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'gemini-extension.json'), 'utf8'));
-  assert.equal(geminiExt.version, '2.1.0');
+  assert.equal(geminiExt.version, '2.2.0');
   assert.equal(geminiExt.version, VERSION);
   assert.equal(geminiExt.mcpServers?.['agent-hub']?.cwd, '${extensionPath}');
 
@@ -2197,6 +2206,639 @@ test('v2.1 Registry & Docker Manifests: server.json, gemini-extension.json, Dock
   });
   assert.ok(a2aSnip.code.includes('http://127.0.0.1:18790/a2a/v1'), 'A2A snippet must target /a2a/v1');
   assert.doesNotMatch(a2aSnip.code, /\/a2a["'\s]/, 'A2A snippet must not point to bare /a2a');
+});
+
+// ---------------------------------------------------------------------------
+// 15. v2.2.0 Attention Inbox Regression: POST /api/attention/read, zero-zombie
+//     decideProposal(), workspace-scoped GET /api/attention & pending_acks sender filter
+// ---------------------------------------------------------------------------
+
+test('v2.2.0 Attention Inbox: POST /api/attention/read, zero-zombie decideProposal, workspace scoping & sender excluded from pending_acks', async () => {
+  const ctx = await startTestHub();
+  try {
+    // Mint a scoped token for @claude to verify POST /api/attention/read identity boundary
+    const minted = await (
+      await fetch(`${ctx.url}/api/tokens`, {
+        method: 'POST',
+        headers: ctx.owner,
+        body: JSON.stringify({ agent_id: 'claude', label: 'v22-attention-scope' }),
+      })
+    ).json();
+    const claudeScoped = { Authorization: `Bearer ${minted.token}`, 'Content-Type': 'application/json' };
+
+    // Create an isolated second workspace `alpha`
+    const wsCreated = await (
+      await fetch(`${ctx.url}/api/workspaces`, {
+        method: 'POST',
+        headers: ctx.owner,
+        body: JSON.stringify({ id: 'alpha', name: 'Alpha Session' }),
+      })
+    ).json();
+    const alphaChan = wsCreated.starter_channel.name;
+    assert.equal(wsCreated.workspace.id, 'alpha');
+
+    // 15a. Zero-zombie decideProposal(): proposal mentioning @human clears both proposals AND unread_mentions
+    const propPost = await (
+      await fetch(`${ctx.url}/api/messages`, {
+        method: 'POST',
+        headers: ctx.bearer,
+        body: JSON.stringify({
+          channel: 'work',
+          sender: 'claude',
+          to: ['human'],
+          kind: 'proposal',
+          subject: 'Ship v2.2.0 Attention Inbox',
+          body: '@human please approve v2.2.0 attention cursor fix',
+        }),
+      })
+    ).json();
+    const propSeq = propPost.message.seq;
+
+    const attBeforeDecide = await (
+      await fetch(`${ctx.url}/api/attention?workspace_id=default`, { headers: ctx.owner })
+    ).json();
+    assert.ok(attBeforeDecide.proposals.some((p) => p.seq === propSeq), 'pending proposal must appear in default workspace');
+    assert.equal(
+      attBeforeDecide.unread_mentions.some((m) => m.seq === propSeq),
+      false,
+      'pending proposal must not be double-counted in unread_mentions',
+    );
+    assert.ok(attBeforeDecide.cursor < propSeq, 'cursor starts behind newly posted proposal');
+
+    const decRes = await fetch(`${ctx.url}/api/messages/${propSeq}/decide`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ decision: 'approved', note: 'LGTM' }),
+    });
+    assert.equal(decRes.status, 200);
+
+    const attAfterDecide = await (
+      await fetch(`${ctx.url}/api/attention?workspace_id=default`, { headers: ctx.owner })
+    ).json();
+    assert.equal(attAfterDecide.proposals.some((p) => p.seq === propSeq), false, 'decided proposal must clear');
+    assert.equal(
+      attAfterDecide.unread_mentions.some((m) => m.seq === propSeq),
+      false,
+      'decideProposal() must advance decider cursor so zero zombie unread_mentions remain',
+    );
+    assert.ok(attAfterDecide.cursor >= propSeq);
+
+    // 15b. Sender excluded from pending_acks; recipient sees pending_acks & ack advances cursor cleanly
+    const humanToCodex = await (
+      await fetch(`${ctx.url}/api/messages`, {
+        method: 'POST',
+        headers: ctx.owner,
+        body: JSON.stringify({
+          channel: 'work',
+          sender: 'human',
+          to: ['codex'],
+          body: '@codex please ack deploy notes',
+          ack_required: true,
+        }),
+      })
+    ).json();
+    const claudeToHuman = await (
+      await fetch(`${ctx.url}/api/messages`, {
+        method: 'POST',
+        headers: ctx.bearer,
+        body: JSON.stringify({
+          channel: 'work',
+          sender: 'claude',
+          to: ['human'],
+          body: '@human please ack audit summary',
+          ack_required: true,
+        }),
+      })
+    ).json();
+
+    const attHuman = await (await fetch(`${ctx.url}/api/attention?workspace_id=default`, { headers: ctx.owner })).json();
+    assert.equal(
+      attHuman.pending_acks.some((m) => m.seq === humanToCodex.message.seq),
+      false,
+      'human must never be nagged for an ack_required message sent by human',
+    );
+    assert.ok(
+      attHuman.pending_acks.some((m) => m.seq === claudeToHuman.message.seq),
+      'human must see pending_ack for ack_required message addressed to human',
+    );
+
+    const attClaude = await (
+      await fetch(`${ctx.url}/api/attention?agent=claude&workspace_id=default`, { headers: ctx.owner })
+    ).json();
+    assert.equal(
+      attClaude.pending_acks.some((m) => m.seq === claudeToHuman.message.seq),
+      false,
+      'sender (claude) must be excluded from pending_acks',
+    );
+    const attCodex = await (
+      await fetch(`${ctx.url}/api/attention?agent=codex&workspace_id=default`, { headers: ctx.owner })
+    ).json();
+    assert.ok(attCodex.pending_acks.some((m) => m.seq === humanToCodex.message.seq));
+
+    // Acknowledging via reaction advances cursor and clears both pending_acks and unread_mentions
+    const ackReact = await fetch(`${ctx.url}/api/messages/${claudeToHuman.message.seq}/reactions`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ agent: 'human', reaction: 'ack' }),
+    });
+    assert.equal(ackReact.status, 200);
+    const attHumanPostAck = await (
+      await fetch(`${ctx.url}/api/attention?workspace_id=default`, { headers: ctx.owner })
+    ).json();
+    assert.equal(attHumanPostAck.pending_acks.some((m) => m.seq === claudeToHuman.message.seq), false);
+    assert.equal(attHumanPostAck.unread_mentions.some((m) => m.seq === claudeToHuman.message.seq), false);
+
+    // 15c. Workspace-scoped GET /api/attention + POST /api/attention/read
+    const alphaMention = await (
+      await fetch(`${ctx.url}/api/messages`, {
+        method: 'POST',
+        headers: ctx.bearer,
+        body: JSON.stringify({
+          channel: alphaChan,
+          sender: 'codex',
+          to: ['human'],
+          body: '@human check alpha workspace mention',
+        }),
+      })
+    ).json();
+    const alphaProp = await (
+      await fetch(`${ctx.url}/api/messages`, {
+        method: 'POST',
+        headers: ctx.bearer,
+        body: JSON.stringify({
+          channel: alphaChan,
+          sender: 'codex',
+          to: ['human'],
+          kind: 'proposal',
+          subject: 'Alpha-only proposal',
+          body: 'Only belongs in alpha workspace',
+        }),
+      })
+    ).json();
+
+    const attDefaultScoped = await (
+      await fetch(`${ctx.url}/api/attention?workspace_id=default`, { headers: ctx.owner })
+    ).json();
+    assert.equal(attDefaultScoped.workspace_id, 'default');
+    assert.equal(attDefaultScoped.unread_mentions.some((m) => m.seq === alphaMention.message.seq), false);
+    assert.equal(attDefaultScoped.proposals.some((p) => p.seq === alphaProp.message.seq), false);
+
+    const attAlphaScoped = await (
+      await fetch(`${ctx.url}/api/attention?workspace_id=alpha`, { headers: ctx.owner })
+    ).json();
+    assert.equal(attAlphaScoped.workspace_id, 'alpha');
+    assert.ok(attAlphaScoped.unread_mentions.some((m) => m.seq === alphaMention.message.seq));
+    assert.ok(attAlphaScoped.proposals.some((p) => p.seq === alphaProp.message.seq));
+
+    // POST /api/attention/read rejects invalid seq (400) and cross-agent scoped token (403)
+    const badSeqRes = await fetch(`${ctx.url}/api/attention/read`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ seq: -5 }),
+    });
+    assert.equal(badSeqRes.status, 400);
+
+    const crossAgentRes = await fetch(`${ctx.url}/api/attention/read`, {
+      method: 'POST',
+      headers: claudeScoped,
+      body: JSON.stringify({ agent: 'human' }),
+    });
+    assert.equal(crossAgentRes.status, 403);
+
+    // Owner POST /api/attention/read clears alpha unread_mentions cleanly
+    const readRes = await fetch(`${ctx.url}/api/attention/read`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ workspace_id: 'alpha' }),
+    });
+    assert.equal(readRes.status, 200);
+    const readJson = await readRes.json();
+    assert.equal(readJson.ok, true);
+    assert.equal(readJson.agent, 'human');
+    assert.ok(readJson.cursor >= alphaProp.message.seq);
+    assert.equal(readJson.unread_mentions.length, 0);
+
+    const attAlphaAfterRead = await (
+      await fetch(`${ctx.url}/api/attention?workspace_id=alpha`, { headers: ctx.owner })
+    ).json();
+    assert.equal(attAlphaAfterRead.unread_mentions.length, 0);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 16. v2.2.0 Windows Editor Resolution & Non-Crashing POST /api/open-file
+// ---------------------------------------------------------------------------
+
+test('v2.2.0 Open-File Editor Resolution: win32 3-parent lookup, POSIX shim exclusion, %dp0% JS shim & non-crashing spawn failure', async () => {
+  const ctx = await startTestHub();
+  const sandboxTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-v22-openfile-'));
+  const wsDir = path.join(sandboxTmp, 'workspace');
+  fs.mkdirSync(wsDir, { recursive: true });
+  const allowedFile = path.join(wsDir, 'allowed.mjs');
+  fs.writeFileSync(allowedFile, 'export const v22 = true;\n', 'utf8');
+  const metacharFile = path.join(wsDir, 'safe&meta.txt');
+  fs.writeFileSync(metacharFile, 'metachar test\n', 'utf8');
+
+  const prevPath = process.env.PATH;
+  try {
+    const wsRes = await (
+      await fetch(`${ctx.url}/api/workspaces`, {
+        method: 'POST',
+        headers: ctx.owner,
+        body: JSON.stringify({ name: 'OpenFile v22', cwd: wsDir }),
+      })
+    ).json();
+    const wsId = wsRes.workspace.id;
+
+    if (process.platform === 'win32') {
+      // 16a. Extensionless POSIX bash shim MUST be excluded on win32
+      const posixOnlyDir = path.join(sandboxTmp, 'posix-only');
+      fs.mkdirSync(posixOnlyDir, { recursive: true });
+      fs.writeFileSync(path.join(posixOnlyDir, 'cursor'), '#!/bin/sh\necho posix\n', 'utf8');
+      process.env.PATH = posixOnlyDir;
+
+      const dryPosix = await (
+        await fetch(`${ctx.url}/api/open-file`, {
+          method: 'POST',
+          headers: ctx.owner,
+          body: JSON.stringify({ file_path: 'allowed.mjs', workspace_id: wsId, dry_run: true }),
+        })
+      ).json();
+      assert.equal(dryPosix.ok, true);
+      assert.equal(dryPosix.editor, null, 'POSIX extensionless shim must never be selected on win32');
+      assert.deepEqual(dryPosix.available_editors, []);
+
+      // 16b. 3-parent lookup: <root>/Cursor.exe found from <root>/resources/app/bin/cursor.cmd
+      // Dummy non-PE Cursor.exe guarantees spawn failure -> HTTP 500 JSON without crashing Node, and cursor.cmd is NOT run!
+      const cursorRoot = path.join(sandboxTmp, 'cursor-install');
+      const cursorBin = path.join(cursorRoot, 'resources', 'app', 'bin');
+      const cmdMarker = path.join(sandboxTmp, 'cmd-should-not-run.txt');
+      fs.mkdirSync(cursorBin, { recursive: true });
+      fs.writeFileSync(path.join(cursorRoot, 'Cursor.exe'), 'NOT_A_VALID_WIN32_PE_BINARY', 'utf8');
+      fs.writeFileSync(path.join(cursorBin, 'cursor.cmd'), `@echo off\r\necho RAN > "${cmdMarker}"\r\n`, 'utf8');
+      process.env.PATH = cursorBin;
+
+      const dry3Parent = await (
+        await fetch(`${ctx.url}/api/open-file`, {
+          method: 'POST',
+          headers: ctx.owner,
+          body: JSON.stringify({ file_path: 'allowed.mjs', workspace_id: wsId, editor: 'cursor', dry_run: true }),
+        })
+      ).json();
+      assert.equal(dry3Parent.ok, true);
+      assert.equal(dry3Parent.editor, 'cursor');
+
+      const failSpawn = await fetch(`${ctx.url}/api/open-file`, {
+        method: 'POST',
+        headers: ctx.owner,
+        body: JSON.stringify({ file_path: 'allowed.mjs', workspace_id: wsId, editor: 'cursor' }),
+      });
+      assert.equal(failSpawn.status, 500, 'invalid 3-parent Cursor.exe spawn must return HTTP 500 JSON');
+      const failBody = await failSpawn.json();
+      assert.equal(failBody.ok, false);
+      assert.match(failBody.error, /Failed to launch cursor/i);
+      assert.equal(fs.existsSync(cmdMarker), false, '3-parent Cursor.exe must be chosen ahead of cursor.cmd fallback');
+
+      // Server process MUST stay completely healthy after spawn failure
+      const health = await fetch(`${ctx.url}/health`);
+      assert.equal(health.status, 200);
+
+      // 16c. npm-style %dp0% JS shim resolution spawns via process.execPath directly (even without node on PATH)
+      const jsShimDir = path.join(sandboxTmp, 'js-shim');
+      const jsOut = path.join(sandboxTmp, 'fake-code-argv.json');
+      fs.mkdirSync(jsShimDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(jsShimDir, 'fake-code.mjs'),
+        `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(jsOut)}, JSON.stringify(process.argv.slice(2)), 'utf8');\n`,
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(jsShimDir, 'code.cmd'),
+        '@echo off\r\nSET "dp0=%~dp0"\r\n"%_prog%" "%dp0%\\fake-code.mjs" %*\r\n',
+        'utf8',
+      );
+      process.env.PATH = jsShimDir;
+
+      const jsLaunch = await fetch(`${ctx.url}/api/open-file`, {
+        method: 'POST',
+        headers: ctx.owner,
+        body: JSON.stringify({ file_path: 'allowed.mjs', workspace_id: wsId, editor: 'code', line: 12 }),
+      });
+      assert.equal(jsLaunch.status, 200);
+      for (let i = 0; i < 40 && !fs.existsSync(jsOut); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(fs.existsSync(jsOut), true, '%dp0% JS shim target must run via process.execPath');
+      const argvRecorded = JSON.parse(fs.readFileSync(jsOut, 'utf8'));
+      assert.equal(argvRecorded[0], '--goto');
+      assert.ok(argvRecorded[1].endsWith(':12'), `expected :12 goto target, got ${argvRecorded[1]}`);
+
+      // 16d. .cmd fallback refuses shell metacharacters (&, |, etc.) in file path
+      const cmdFallbackDir = path.join(sandboxTmp, 'cmd-fallback');
+      fs.mkdirSync(cmdFallbackDir, { recursive: true });
+      fs.writeFileSync(path.join(cmdFallbackDir, 'zed.cmd'), '@echo off\r\nexit /b 0\r\n', 'utf8');
+      process.env.PATH = cmdFallbackDir;
+
+      const metaRes = await fetch(`${ctx.url}/api/open-file`, {
+        method: 'POST',
+        headers: ctx.owner,
+        body: JSON.stringify({ file_path: 'safe&meta.txt', workspace_id: wsId, editor: 'zed' }),
+      });
+      assert.equal(metaRes.status, 500);
+      const metaJson = await metaRes.json();
+      assert.equal(metaJson.ok, false);
+      assert.match(metaJson.error, /shell metacharacters/i);
+    } else {
+      // Non-win32 fallback: non-executable file on PATH returns 500 JSON without crashing Hub
+      const badBin = path.join(sandboxTmp, 'bad-bin');
+      fs.mkdirSync(badBin, { recursive: true });
+      const badCursor = path.join(badBin, 'cursor');
+      fs.writeFileSync(badCursor, 'not-executable\n', 'utf8');
+      fs.chmodSync(badCursor, 0o644);
+      process.env.PATH = badBin;
+
+      const failSpawn = await fetch(`${ctx.url}/api/open-file`, {
+        method: 'POST',
+        headers: ctx.owner,
+        body: JSON.stringify({ file_path: 'allowed.mjs', workspace_id: wsId, editor: 'cursor' }),
+      });
+      assert.equal(failSpawn.status, 500);
+      const failBody = await failSpawn.json();
+      assert.equal(failBody.ok, false);
+      assert.equal((await fetch(`${ctx.url}/health`)).status, 200);
+    }
+  } finally {
+    process.env.PATH = prevPath;
+    await ctx.cleanup();
+    fs.rmSync(sandboxTmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 17. v2.2.0 Fact & Schema Integrity: zero retired/dead IDs, exact CLI setup
+//     schemas, ACP commands, A2A streaming:false, MCP _meta clientInfo & Replay HTML
+// ---------------------------------------------------------------------------
+
+test('v2.2.0 Verified Schemas & Fact Integrity: zero dead/retired IDs, exact setup formats, ACP flags, A2A streaming:false, MCP _meta clientInfo & Replay markdown/monograms', async () => {
+  // 17a. Zero hallucinated, retired, or shut-down IDs across presets & setup clients
+  const banned = new Set([
+    'gemini-3.5-pro',
+    'grok-code-fast-1',
+    'o4-mini',
+    'mistral-vibe-cli-latest',
+    'glm-5.4',
+    'yi',
+    'iflow',
+  ]);
+  for (const p of MODEL_PRESETS) {
+    assert.equal(banned.has(p.id), false, `banned preset id found in MODEL_PRESETS: ${p.id}`);
+    assert.equal(banned.has(p.defaultModel), false, `banned defaultModel on ${p.id}: ${p.defaultModel}`);
+    for (const m of p.models || []) {
+      assert.equal(banned.has(m), false, `banned model id on ${p.id}: ${m}`);
+    }
+  }
+  for (const c of CLI_PRESETS) {
+    assert.equal(banned.has(c.id), false, `banned id in CLI_PRESETS: ${c.id}`);
+    assert.equal(banned.has(c.provider), false, `banned provider in CLI_PRESETS: ${c.provider}`);
+    assert.equal(banned.has(c.command), false, `banned command in CLI_PRESETS: ${c.command}`);
+  }
+  for (const a of ACP_PRESETS) {
+    assert.equal(banned.has(a.id), false, `banned id in ACP_PRESETS: ${a.id}`);
+    assert.equal(banned.has(a.command), false, `banned command in ACP_PRESETS: ${a.command}`);
+  }
+  for (const sc of SUPPORTED_SETUP_CLIENTS) {
+    assert.equal(banned.has(sc), false, `banned client in SUPPORTED_SETUP_CLIENTS: ${sc}`);
+  }
+
+  // 17b. Verified ACP commands: droid & copilot
+  const droidAcp = ACP_PRESETS.find((p) => p.id === 'droid');
+  assert.ok(droidAcp, 'droid ACP preset missing');
+  assert.equal(droidAcp.command, 'droid');
+  assert.deepEqual(droidAcp.args, ['exec', '--output-format', 'acp']);
+  assert.equal(droidAcp.commandLine, 'droid exec --output-format acp');
+
+  const copilotAcp = ACP_PRESETS.find((p) => p.id === 'copilot');
+  assert.ok(copilotAcp, 'copilot ACP preset missing');
+  assert.equal(copilotAcp.command, 'copilot');
+  assert.deepEqual(copilotAcp.args, ['--acp', '--stdio']);
+  assert.equal(copilotAcp.commandLine, 'copilot --acp --stdio');
+
+  // 17c. Exact CLI setup schemas: copilot-cli, codebuddy, grok HTTP TOML, amp win32, windsurf global-only
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-v22-schemas-'));
+  const fakeHome = path.join(scratch, 'home');
+  const fakeAppData = path.join(fakeHome, 'AppData', 'Roaming');
+  const fakeProj = path.join(scratch, 'project');
+  fs.mkdirSync(fakeAppData, { recursive: true });
+  fs.mkdirSync(fakeProj, { recursive: true });
+
+  let ctx = null;
+  try {
+    // copilot-cli user & project configs include type: 'local' & tools: ['*']
+    const copilotUser = setupClients({
+      homeDir: fakeHome,
+      appDataDir: fakeAppData,
+      cwd: fakeProj,
+      clients: 'copilot-cli',
+      scope: 'user',
+      dryRun: false,
+      detectCli: false,
+    });
+    assert.equal(copilotUser.ok, true);
+    const copilotUserPath = path.join(fakeHome, '.copilot', 'mcp-config.json');
+    assert.equal(copilotUser.results[0].path, copilotUserPath);
+    const copilotUserJson = JSON.parse(fs.readFileSync(copilotUserPath, 'utf8'));
+    assert.equal(copilotUserJson.mcpServers['agent-hub'].type, 'local');
+    assert.deepEqual(copilotUserJson.mcpServers['agent-hub'].tools, ['*']);
+
+    const copilotProj = setupClients({
+      homeDir: fakeHome,
+      appDataDir: fakeAppData,
+      cwd: fakeProj,
+      clients: 'copilot-cli',
+      scope: 'project',
+      dryRun: false,
+      detectCli: false,
+    });
+    assert.equal(copilotProj.ok, true);
+    const copilotProjPath = path.join(fakeProj, '.github', 'mcp.json');
+    assert.equal(copilotProj.results[0].path, copilotProjPath);
+    const copilotProjJson = JSON.parse(fs.readFileSync(copilotProjPath, 'utf8'));
+    assert.equal(copilotProjJson.mcpServers['agent-hub'].type, 'local');
+    assert.deepEqual(copilotProjJson.mcpServers['agent-hub'].tools, ['*']);
+
+    const copilotHttp = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, 'mcp-config', '--client', 'copilot-cli', '--transport', 'http'],
+      { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '' } },
+    );
+    const copilotHttpJson = JSON.parse(copilotHttp.stdout.slice(copilotHttp.stdout.indexOf('{')));
+    assert.equal(copilotHttpJson.mcpServers['agent-hub'].type, 'http');
+    assert.deepEqual(copilotHttpJson.mcpServers['agent-hub'].tools, ['*']);
+
+    // codebuddy writes canonical ~/.codebuddy/.mcp.json (user) & .mcp.json (project)
+    const cbUser = setupClients({
+      homeDir: fakeHome,
+      appDataDir: fakeAppData,
+      cwd: fakeProj,
+      clients: 'codebuddy',
+      scope: 'user',
+      dryRun: false,
+      detectCli: false,
+    });
+    assert.equal(cbUser.ok, true);
+    assert.equal(cbUser.results[0].path, path.join(fakeHome, '.codebuddy', '.mcp.json'));
+    assert.equal(fs.existsSync(path.join(fakeHome, '.codebuddy', '.mcp.json')), true);
+    assert.equal(fs.existsSync(path.join(fakeHome, '.codebuddy', 'mcp.json')), false);
+
+    const cbProj = setupClients({
+      homeDir: fakeHome,
+      appDataDir: fakeAppData,
+      cwd: fakeProj,
+      clients: 'codebuddy',
+      scope: 'project',
+      dryRun: false,
+      detectCli: false,
+    });
+    assert.equal(cbProj.ok, true);
+    assert.equal(cbProj.results[0].path, path.join(fakeProj, '.mcp.json'));
+
+    // grok HTTP TOML uses `headers = { Authorization = ... }` (never `http_headers`)
+    const grokHttp = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, 'mcp-config', '--client', 'grok', '--transport', 'http'],
+      { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '' } },
+    );
+    assert.equal(grokHttp.stderr.trim(), '');
+    assert.match(grokHttp.stdout, /^headers = \{ Authorization = /m);
+    assert.doesNotMatch(grokHttp.stdout, /\bhttp_headers\b/);
+
+    const codexHttp = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, 'mcp-config', '--client', 'codex', '--transport', 'http'],
+      { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '' } },
+    );
+    assert.match(codexHttp.stdout, /^http_headers = \{ Authorization = /m);
+
+    // amp uses %APPDATA%\amp\settings.json on win32 and ~/.config/amp/settings.json on linux/darwin
+    const winList = listSetupClients({
+      platform: 'win32',
+      homeDir: fakeHome,
+      appDataDir: fakeAppData,
+      cwd: fakeProj,
+      detectCli: false,
+    });
+    const linuxList = listSetupClients({
+      platform: 'linux',
+      homeDir: fakeHome,
+      appDataDir: fakeAppData,
+      cwd: fakeProj,
+      detectCli: false,
+    });
+    const darwinList = listSetupClients({
+      platform: 'darwin',
+      homeDir: fakeHome,
+      appDataDir: fakeAppData,
+      cwd: fakeProj,
+      detectCli: false,
+    });
+    assert.equal(winList.clients.find((c) => c.id === 'amp').path, path.join(fakeAppData, 'amp', 'settings.json'));
+    assert.equal(linuxList.clients.find((c) => c.id === 'amp').path, path.join(fakeHome, '.config', 'amp', 'settings.json'));
+    assert.equal(darwinList.clients.find((c) => c.id === 'amp').path, path.join(fakeHome, '.config', 'amp', 'settings.json'));
+
+    // windsurf is global-only (user scope only; project scope cleanly skipped)
+    const projList = listSetupClients({
+      homeDir: fakeHome,
+      appDataDir: fakeAppData,
+      cwd: fakeProj,
+      scope: 'project',
+      detectCli: false,
+    });
+    const wsClient = projList.clients.find((c) => c.id === 'windsurf');
+    assert.equal(wsClient.supportsProject, false);
+    assert.equal(wsClient.path, null);
+    const wsProjSetup = setupClients({
+      homeDir: fakeHome,
+      appDataDir: fakeAppData,
+      cwd: fakeProj,
+      clients: 'windsurf',
+      scope: 'project',
+      dryRun: true,
+      detectCli: false,
+    });
+    assert.equal(wsProjSetup.results[0].status, 'skipped');
+    assert.match(wsProjSetup.results[0].reason, /--scope user/);
+
+    // 17d. A2A card capabilities.streaming === false (both unit & HTTP)
+    const unitCard = buildAgentCard({}, 'http://127.0.0.1:18790');
+    assert.equal(unitCard.capabilities.streaming, false);
+
+    ctx = await startTestHub();
+    const liveCard = await (await fetch(`${ctx.url}/.well-known/agent-card.json`)).json();
+    assert.equal(liveCard.capabilities.streaming, false);
+
+    // 17e. MCP 2026-07-28 server/discover reads _meta['io.modelcontextprotocol/clientInfo'].name
+    const metaDisc = await ctx.mcpRpc(
+      'server/discover',
+      {
+        _meta: {
+          'io.modelcontextprotocol/clientInfo': {
+            name: 'mcp-2026-meta-client',
+            version: '2.2.0',
+          },
+        },
+      },
+      { agent: 'gemini' },
+    );
+    assert.equal(metaDisc.status, 200);
+    const agentsAfterDisc = await (await fetch(`${ctx.url}/api/agents`, { headers: ctx.bearer })).json();
+    const gemRow = agentsAfterDisc.agents.find((a) => a.id === 'gemini');
+    assert.ok(gemRow, 'gemini row must exist after server/discover');
+    assert.equal(gemRow.client, 'mcp-2026-meta-client');
+
+    // 17f. exportReplayHtml: inline bold/code DOM renderer + Radar monograms + exact SHA-256 CSP
+    await fetch(`${ctx.url}/api/messages`, {
+      method: 'POST',
+      headers: ctx.bearer,
+      body: JSON.stringify({
+        channel: 'work',
+        sender: 'claude',
+        to: ['codex'],
+        body: 'Verify **bold-check** and `inline_code_check()` safely without <script>alert(1)</script> for @codex.',
+      }),
+    });
+    const replayRes = await fetch(`${ctx.url}/api/export?format=replay&channel=work`, { headers: ctx.bearer });
+    assert.equal(replayRes.status, 200);
+    const replayCsp = replayRes.headers.get('content-security-policy') || '';
+    const replayHtml = await replayRes.text();
+
+    assert.ok(!replayCsp.includes('unsafe-inline'), 'Replay CSP must never allow unsafe-inline');
+    assert.ok(!replayCsp.includes('unsafe-eval'), 'Replay CSP must never allow unsafe-eval');
+    const styleMatch = /<style>([\s\S]*?)<\/style>/.exec(replayHtml);
+    const scriptMatches = [...replayHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    assert.ok(styleMatch && scriptMatches.length === 1);
+    const expectedStyleHash = crypto.createHash('sha256').update(styleMatch[1], 'utf8').digest('base64');
+    const expectedScriptHash = crypto.createHash('sha256').update(scriptMatches[0][1], 'utf8').digest('base64');
+    assert.ok(replayCsp.includes(`'sha256-${expectedStyleHash}'`), 'Replay CSP header style-src hash must match');
+    assert.ok(replayCsp.includes(`'sha256-${expectedScriptHash}'`), 'Replay CSP header script-src hash must match');
+    assert.ok(replayHtml.includes(`'sha256-${expectedStyleHash}'`), 'Replay meta CSP style-src hash must match');
+    assert.ok(replayHtml.includes(`'sha256-${expectedScriptHash}'`), 'Replay meta CSP script-src hash must match');
+
+    // Pure DOM inline markdown renderer (bold + code, zero innerHTML) & Radar monograms + Hub node
+    const replayJs = scriptMatches[0][1];
+    assert.equal(replayJs.includes('innerHTML'), false, 'Replay HTML must never use innerHTML');
+    assert.ok(replayJs.includes('appendInlineMarkdown'), 'Replay HTML must render inline markdown');
+    assert.ok(replayJs.includes('createElement("strong")') && replayJs.includes('inline-bold'));
+    assert.ok(replayJs.includes('createElement("code")') && replayJs.includes('inline-code'));
+    assert.ok(replayJs.includes('agentMonogram') && replayJs.includes('claude: "CL"') && replayJs.includes('codex: "CX"'));
+    assert.ok(replayJs.includes('radar-hub') && replayJs.includes('radar-glyph'));
+    assert.ok(replayHtml.includes('bold-check') && replayHtml.includes('inline_code_check()'));
+    assert.equal(replayHtml.includes('<script>alert(1)</script>'), false, 'Raw script tags in message body must be safely escaped in embedded JSON');
+  } finally {
+    if (ctx) await ctx.cleanup();
+    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  }
 });
 
 

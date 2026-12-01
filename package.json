@@ -1,8 +1,8 @@
 {
   "name": "agent-hub",
   "mcpName": "io.github.ichikuruma22-star/agent-hub",
-  "version": "2.1.0",
-  "description": "One private, zero-dependency local room, MCP 2026-07-28 + MCP Apps server, A2A v1.0 card, and live Web UI connecting 28+ AI coding apps and 25+ frontier, Chinese & local models.",
+  "version": "2.2.0",
+  "description": "One private, zero-dependency local room, MCP 2026-07-28 + MCP Apps server, A2A v1.0 card, and live Web UI connecting 34 AI coding apps and 28 frontier, Chinese & local models.",
   "license": "MIT",
   "type": "module",
   "repository": {
@@ -32,12 +32,14 @@
     "server.json",
     "glama.json",
     "smithery.yaml",
+    "Dockerfile",
     "src/",
     "scripts/",
     "docs/",
     "test/fixtures/",
     "LICENSE",
     "README.md",
+    "README.zh-CN.md",
     "SECURITY.md"
   ],
   "scripts": {

@@ -1,5 +1,5 @@
 // Accounts & terms: what each provider allows a local app like Agent Hub to do, and the checks that
-// enforce it. Pages read 2026-11-27; see docs/APP-PLAN.md "Accounts & terms" for the per-provider table.
+// enforce it. Pages read 2026-12-01; see docs/APP-PLAN.md "Accounts & terms" for the per-provider table.
 //
 // Ground rules:
 //   1. Agent Hub only launches each vendor's official, unmodified CLI, which signs in with the user's own
@@ -40,14 +40,19 @@ export const PROVIDER_TERMS = {
   },
   antigravity: {
     label: 'Antigravity CLI (agy)',
-    signIn: 'The agy binary signs in itself. Allowed here only with a Google Cloud project (Pay As You Go) or a Gemini Enterprise license.',
-    allowed: ['agy signed in with your own Google Cloud project (Pay As You Go) or a Gemini Enterprise license.', 'Gemini models through your own AI Studio API key (the "Gemini API" model preset).'],
-    forbidden: [
-      'Wrapping agy inside third-party applications on a consumer plan (free, Google AI Pro/Ultra): "not supported under consumer plans".',
-      'Using third-party software with an Antigravity login; Google says this can suspend the account.',
+    signIn: 'The unmodified agy binary signs in itself via Google Antigravity Supported Interfaces (ACP, headless CLI, or MCP) with your own Google account, Google Cloud project (Pay As You Go), or Gemini Enterprise license.',
+    allowed: [
+      'Running the unmodified Antigravity harness (`agy acp` or `agy -p`) through its Supported Interfaces (ACP, headless CLI, MCP) with your own individual account, Google Cloud project (Pay As You Go), or Gemini Enterprise license (Dec 1, 2026 Antigravity Terms).',
+      'Gemini models through your own AI Studio API key (the "Gemini API" model preset, Mar 23, 2026 Gemini API terms).',
     ],
-    warnings: [],
-    sources: ['https://antigravity.google/docs/faq/', 'https://antigravity.google/terms'],
+    forbidden: [
+      'Extracting, copying, or reusing Antigravity or Google OAuth/session tokens outside the unmodified agy binary.',
+      'Proxying raw Antigravity model endpoints, modifying or patching the agy runtime, or sharing/pooling accounts to bypass quota limits.',
+    ],
+    warnings: [
+      'Use only the official, unmodified agy binary via its Supported Interfaces (ACP / headless CLI / MCP); never extract tokens, proxy raw endpoints, modify the runtime, or pool accounts.',
+    ],
+    sources: ['https://antigravity.google/terms', 'https://antigravity.google/docs/faq/'],
   },
   'openai-compat': {
     label: 'API model (BYO key)',
@@ -105,14 +110,6 @@ export const PROVIDER_TERMS = {
     warnings: ['Headless per-turn mode cannot prompt for interactive approvals.'],
     sources: [],
   },
-  iflow: {
-    label: 'iFlow CLI',
-    signIn: 'The unmodified `iflow` binary signs in itself using your iFlow account.',
-    allowed: ['Official iFlow CLI (`iflow -p`) under your own login.'],
-    forbidden: ['Extracting or reusing CLI login tokens outside iFlow.'],
-    warnings: ['Headless per-turn mode cannot prompt for interactive approvals.'],
-    sources: [],
-  },
 };
 
 /** Account types an owner can declare for agy (Agent Hub cannot see which login agy holds). */
@@ -131,16 +128,6 @@ export function looksLikeClaudeOAuth(value) {
 export function checkTerms(config, { resolveKey = () => '' } = {}) {
   const warnings = [];
   const p = config.provider;
-  if (p === 'antigravity') {
-    if (!['cloud-project', 'enterprise'].includes(config.agyAccount)) {
-      return {
-        block:
-          'Google does not support wrapping agy in other applications on consumer plans (free, Google AI Pro/Ultra), and says it can suspend the account (https://antigravity.google/docs/faq/). ' +
-          'Sign agy in with your own Google Cloud project (Pay As You Go) or a Gemini Enterprise license and set this agent\'s account to match, or use Gemini through the "Gemini API" model preset with your own AI Studio key.',
-        warnings,
-      };
-    }
-  }
   const key = (() => {
     try {
       return resolveKey() || '';
@@ -148,6 +135,24 @@ export function checkTerms(config, { resolveKey = () => '' } = {}) {
       return '';
     }
   })();
+  if (p === 'antigravity') {
+    // Dec 1, 2026 Antigravity "Supported Interfaces" terms permit running the unmodified agy binary
+    // via ACP, headless CLI, or MCP across consumer, Cloud project, and Enterprise plans.
+    // Keep hard bans on raw model proxying (custom baseUrl), OAuth token extraction, and coding-plan keys.
+    if (config.baseUrl) {
+      return {
+        block:
+          'Routing Antigravity through a custom baseUrl or raw model proxy is prohibited under Antigravity terms (https://antigravity.google/terms). ' +
+          'Run the unmodified agy binary directly via its Supported Interfaces (ACP / headless CLI / MCP), or use the "Gemini API" preset with your own AI Studio API key.',
+        warnings,
+      };
+    }
+    const kind = blockedKeyKind(key);
+    if (kind) return { block: `That key is ${kind}.`, warnings };
+    if (looksLikeClaudeOAuth(key)) {
+      return { block: 'That key is a Claude subscription (OAuth) token and may not be passed to an Antigravity agent.', warnings };
+    }
+  }
   if (p === 'omp') {
     if (!config.apiKeyEnv && !config.apiKeyRef && !config.baseUrl) {
       return {
@@ -164,7 +169,7 @@ export function checkTerms(config, { resolveKey = () => '' } = {}) {
       return { block: 'That key is a Claude subscription (OAuth) token. Anthropic allows it only inside Claude Code itself, never inside omp (https://code.claude.com/docs/en/legal-and-compliance). Use a Console API key.', warnings };
     }
   }
-  if (p === 'acp' || ['qwen', 'kimi', 'codebuddy', 'qoder', 'iflow'].includes(p)) {
+  if (p === 'acp' || ['qwen', 'kimi', 'codebuddy', 'qoder'].includes(p)) {
     const ep = config.baseUrl ? blockedEndpoint(config.baseUrl) : null;
     if (ep) return { block: `${ep.why} (${ep.source})`, warnings };
     const kind = blockedKeyKind(key);

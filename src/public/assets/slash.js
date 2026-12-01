@@ -11,11 +11,11 @@ export const SLASH_COMMANDS = [
   { name: 'new', usage: '/new [@agent]', desc: 'Start a fresh native session for the chef' },
   { name: 'stop', usage: '/stop [@agent]', desc: 'Interrupt a running agent' },
   { name: 'inspect', usage: '/inspect [@agent]', desc: 'Open the Agent Kitchen Inspector drawer' },
-  { name: 'board', usage: '/board', desc: 'Open the Command Board view' },
+  { name: 'board', usage: '/board', desc: 'Open the Command Board view', zeroArg: true },
   { name: 'claim', usage: '/claim <target>', desc: 'Open Claim Scope pre-filled with target' },
   { name: 'memory', usage: '/memory <note>', desc: 'Save a room memory note in this channel' },
-  { name: 'keys', usage: '/keys', desc: 'Open the keyboard shortcuts & commands cheatsheet' },
-  { name: 'help', usage: '/help', desc: 'List available slash commands' },
+  { name: 'keys', usage: '/keys', desc: 'Open the keyboard shortcuts & commands cheatsheet', zeroArg: true },
+  { name: 'help', usage: '/help', desc: 'List available slash commands', zeroArg: true },
 ];
 
 const VALUE_SUGGESTIONS = {
@@ -41,10 +41,11 @@ export function matchSlashCommands(rawInput) {
   if (!/\s/.test(rest)) {
     const q = rest.toLowerCase();
     return SLASH_COMMANDS.filter((c) => c.name.startsWith(q)).map((c) => ({
-      insert: `/${c.name} `,
+      insert: c.zeroArg ? `/${c.name}` : `/${c.name} `,
       title: `/${c.name}`,
       hint: c.desc,
       usage: c.usage,
+      zeroArg: Boolean(c.zeroArg),
     }));
   }
   const parts = rest.split(/\s+/);

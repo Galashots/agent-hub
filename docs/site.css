@@ -1,6 +1,6 @@
 /* ==========================================================================
-   Agent Hub v2.1 — Public Showcase & 0-Second Interactive Replay Sandbox
-   Zero external dependencies · Obsidian Dark & Drafting Paper Light
+   Agent Hub v2.2 — Public Showcase & 0-Second Interactive Replay Sandbox
+   Zero external dependencies · Obsidian Dark & Slate Light
    Strict CSP safe (zero inline styles or handlers, zero undefined CSS vars)
    ========================================================================== */
 
@@ -1005,7 +1005,7 @@ button, input {
   flex-wrap: wrap;
 }
 
-/* Universal 28+ Apps & 25+ Models Ecosystem */
+/* Universal 34+ Apps & 28+ Models Ecosystem */
 .eco-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1100,7 +1100,7 @@ button, input {
   color: var(--text-secondary);
 }
 
-/* v2.1 Feature Bento Grid */
+/* v2.2 Feature Bento Grid */
 .feature-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

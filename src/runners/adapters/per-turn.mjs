@@ -2,8 +2,7 @@
 //   - Codex (`codex exec --json`)
 //   - Antigravity (`agy -p --output-format stream-json`)
 //   - Chinese coding CLIs: Qwen Code (`qwen -p <text> -o stream-json`), Kimi Code (`kimi -p <text> --output-format stream-json`),
-//     CodeBuddy (`codebuddy -p <text> --output-format stream-json`), Qoder (`qodercli -p <text> --output-format json`),
-//     iFlow (`iflow -p <text>`).
+//     CodeBuddy (`codebuddy -p <text> --output-format stream-json`), Qoder (`qodercli -p <text> --output-format json`).
 //
 // Each turn spawns one process that prints JSONL/JSON/text and exits; the conversation continues via
 // the CLI's own resume id when supported. These CLIs cannot ask for approvals in headless mode, so
@@ -18,7 +17,7 @@ const CODEX_SANDBOX = { 'read-only': 'read-only', 'auto-edits': 'workspace-write
 const AGY_MODE = { plan: 'plan', 'auto-edits': 'accept-edits', auto: 'auto' };
 const MAX_ARG_PROMPT = 24000; // stay well under the Windows 32k command-line limit
 
-export const CHINESE_CLI_PROVIDERS = Object.freeze(['qwen', 'kimi', 'codebuddy', 'qoder', 'iflow']);
+export const CHINESE_CLI_PROVIDERS = Object.freeze(['qwen', 'kimi', 'codebuddy', 'qoder']);
 
 /** TOML literal string ('...') when possible, so Windows paths need no escaping. */
 function tomlString(s) {
@@ -114,12 +113,6 @@ export function buildQoderArgs(config, prompt) {
   return args;
 }
 
-export function buildIflowArgs(config, prompt) {
-  const args = ['-p', prompt.slice(-MAX_ARG_PROMPT)];
-  if (config.model) args.push('--model', config.model);
-  return args;
-}
-
 export function buildPerTurnArgs(kind, config, prompt, opts = {}) {
   switch (kind) {
     case 'codex':
@@ -134,8 +127,6 @@ export function buildPerTurnArgs(kind, config, prompt, opts = {}) {
       return buildCodebuddyArgs(config, prompt, opts);
     case 'qoder':
       return buildQoderArgs(config, prompt, opts);
-    case 'iflow':
-      return buildIflowArgs(config, prompt, opts);
     default:
       return ['-p', prompt.slice(-MAX_ARG_PROMPT)];
   }
@@ -335,7 +326,7 @@ export class PerTurnSession extends EventEmitter {
     this.agyAllowHubMcp = agyAllowHubMcp; // pre-approve this hub's own MCP server (see buildAgyArgs)
     this.mcpConfigFile = mcpConfigFile; // e.g. CodeBuddy --mcp-config
     this.systemPrompt = systemPrompt;
-    this.kind = kind; // 'codex' | 'antigravity' | 'qwen' | 'kimi' | 'codebuddy' | 'qoder' | 'iflow'
+    this.kind = kind; // 'codex' | 'antigravity' | 'qwen' | 'kimi' | 'codebuddy' | 'qoder'
     this.codexMcp = codexMcp; // { disableMcp: [], hubMcp: {command, args} | null }
     this.config = config;
     this.command = command;
@@ -388,17 +379,9 @@ export class PerTurnSession extends EventEmitter {
     if (this.kind === 'codex') child.stdin.end(text);
     else child.stdin.end();
     const emit = (name, payload) => this.emit(name, payload);
-    const isPlainTextCli = this.kind === 'iflow';
     const isChineseCli = CHINESE_CLI_PROVIDERS.includes(this.kind);
     const rl = readline.createInterface({ input: child.stdout });
     rl.on('line', (line) => {
-      if (isPlainTextCli) {
-        const chunk = (state.wroteText ? '\n' : '') + line;
-        state.wroteText = true;
-        state.resultText += chunk;
-        emit('text', { delta: chunk });
-        return;
-      }
       const t = line.trim();
       if (!t) return;
       if (this.kind === 'qoder') state.rawStdout += `${line}\n`;

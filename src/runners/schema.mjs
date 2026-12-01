@@ -82,7 +82,7 @@ export const PROVIDERS = {
     label: 'Qwen Code CLI',
     command: 'qwen',
     status: 'experimental',
-    models: ['', 'qwen3-coder-plus', 'qwen3-coder-flash', 'qwen3.7-max'],
+    models: ['', 'qwen4-max', 'qwen3-coder-plus', 'qwen3-coder-flash', 'qwen3.7-max'],
     efforts: [''],
     speeds: ['standard'],
     contexts: ['default'],
@@ -133,20 +133,6 @@ export const PROVIDERS = {
     defaultRole: 'qoder',
     notes: 'Per-turn headless Alibaba Qoder CLI (`qodercli -p <text> --output-format json`).',
   },
-  iflow: {
-    id: 'iflow',
-    label: 'iFlow CLI',
-    command: 'iflow',
-    status: 'experimental',
-    models: [''],
-    efforts: [''],
-    speeds: ['standard'],
-    contexts: ['default'],
-    approvalModes: ['read-only', 'auto-edits'],
-    interactiveApprovals: false,
-    defaultRole: 'iflow',
-    notes: 'Per-turn headless Alibaba iFlow CLI (`iflow -p <text>`).',
-  },
   'openai-compat': {
     id: 'openai-compat',
     label: 'OpenAI-compatible endpoint (BYO)',
@@ -159,7 +145,7 @@ export const PROVIDERS = {
     approvalModes: ['read-only'],
     interactiveApprovals: false,
     defaultRole: 'byo',
-    notes: 'Streams /chat/completions from 25+ global, Chinese & local providers (xAI Grok, Meta Llama, DeepSeek, Qwen, Kimi, GLM, MiniMax, Doubao, Mistral, Cohere, OpenRouter, Groq, Together, Fireworks, Ollama, LM Studio, llama.cpp/vLLM…). Supports autonomous in-process Agent Hub MCP tool calling when hubTools is enabled, with graceful chat-only fallback.',
+    notes: 'Streams /chat/completions from 28 global, Chinese & local providers (xAI Grok, Meta Llama, DeepSeek, Qwen, Kimi, GLM, MiniMax, Doubao, StepFun, SiliconFlow, Mistral, Cohere, OpenRouter, Groq, Together, Fireworks, Ollama, LM Studio, llama.cpp/vLLM…). Supports autonomous in-process Agent Hub MCP tool calling when hubTools is enabled, with graceful chat-only fallback.',
   },
 };
 
@@ -326,8 +312,8 @@ export function normalizeAgentConfig(input = {}, existing = null) {
     throw new Error('apiKeyRef must look like keychain:<name> (a-z, 0-9, ., - and _)');
   }
   const apiKeyRef = apiKeyRefRaw;
-  // agy: which Google account type its CLI is signed in with (Agent Hub cannot see it). Managed agy
-  // agents run only for cloud-project or enterprise; see src/runners/terms.mjs.
+  // agy: optional Google account type label (consumer, cloud-project, or enterprise). Unmodified agy via
+  // Supported Interfaces (ACP / headless CLI / MCP) is allowed across plans per Dec 1, 2026 terms; see src/runners/terms.mjs.
   const agyAccount = providerId === 'antigravity' ? pickEnum(merged.agyAccount, ['', 'consumer', 'cloud-project', 'enterprise'], '', 'agyAccount') : '';
   const apiKeyEnv = String(merged.apiKeyEnv ?? '').trim();
   if (apiKeyEnv && !ENV_NAME_RE.test(apiKeyEnv)) throw new Error('apiKeyEnv must be an environment variable NAME (e.g. OPENROUTER_API_KEY), not the key itself');

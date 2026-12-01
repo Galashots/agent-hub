@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Agent Hub v2.1 — 0-Second Interactive Sandbox Player (GitHub Pages)
+   Agent Hub v2.2 — 0-Second Interactive Sandbox Player (GitHub Pages)
    Zero dependencies · Strict CSP safe (zero inline styles or on*= handlers)
    ========================================================================== */
 
@@ -8,12 +8,12 @@
 
   const SETUP_TABS = {
     setup: {
-      code: 'node --no-warnings cli.mjs setup --list\nnode --no-warnings cli.mjs setup --dry-run\nnode --no-warnings cli.mjs setup          # auto-configures 28+ AI apps + .bak backups',
-      note: 'Detects Claude Code, Codex, Antigravity, Gemini CLI, Grok CLI, Qwen Code, Kimi Code, Cursor, Trae, Windsurf, VS Code, Zed, Cline, Roo, Kiro, Goose, Vibe & more.',
+      code: 'node --no-warnings cli.mjs setup --list\nnode --no-warnings cli.mjs setup --dry-run\nnode --no-warnings cli.mjs setup          # auto-configures 34 AI apps + .bak backups',
+      note: 'Detects 34 global & Chinese clients: Claude Code, Codex, Antigravity, Gemini CLI, Grok CLI, Qwen Code, Kimi Code, Cursor, Trae, Windsurf, VS Code, Copilot CLI, Zed, Cline, Roo, Kiro, Goose, Vibe & more.',
     },
     china: {
-      code: 'node --no-warnings cli.mjs setup --client qwen,kimi,trae-cn,qoder,codebuddy,comate,iflow\nnode --no-warnings cli.mjs init-rules --file QWEN.md',
-      note: 'Configures Qwen Code, Kimi Code CLI, Trae / Trae CN, Alibaba Qoder, Tencent CodeBuddy, Baidu Comate & iFlow in one command.',
+      code: 'node --no-warnings cli.mjs setup --client qwen,kimi,trae-cn,qoder,codebuddy,comate\nnode --no-warnings cli.mjs init-rules --file QWEN.md',
+      note: 'Configures Qwen Code, Kimi Code CLI, Trae / Trae CN, Alibaba Qoder, Tencent CodeBuddy & Baidu Comate in one command.',
     },
     docker: {
       code: 'docker build -t agent-hub .\ndocker run --rm -i -v agent-hub-data:/data agent-hub\n# Full HTTP room + Web UI (loopback only):\ndocker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data agent-hub src/server.mjs',
@@ -546,7 +546,7 @@
     });
   }
 
-  // Theme switcher (Obsidian Dark <-> Drafting Paper Light)
+  // Theme switcher (Obsidian Dark <-> Slate Light)
   if (themeBtn) {
     const applyThemeLabel = () => {
       const explicit = document.documentElement.getAttribute('data-theme');

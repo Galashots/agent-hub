@@ -76,13 +76,6 @@ export const CLI_TOOL_SPECS = Object.freeze({
     modelsArgs: null,
     updateNote: 'Update via `npm i -g @qoder-ai/qodercli`.',
   }),
-  iflow: Object.freeze({
-    id: 'iflow',
-    label: 'iFlow CLI',
-    updateArgs: null,
-    modelsArgs: null,
-    updateNote: 'Update via `npm i -g @iflow-ai/iflow-cli`.',
-  }),
 });
 
 export function clearPresetBinaryCache() {

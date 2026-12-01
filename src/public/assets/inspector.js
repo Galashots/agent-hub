@@ -160,10 +160,11 @@ function shortSnippet(text, max = 56) {
 }
 
 /**
- * Render the compact Attention Inbox strip above the chat feed.
+ * Render the compact 36px collapsible Attention Inbox bar above the workspace.
+ * Shows top priority chips inline, a "+N more" expandable popover, and a "Mark all read" action.
  * Returns empty string when there are no actionable items.
  */
-export function renderAttentionStrip(attention) {
+export function renderAttentionStrip(attention, { expanded = false } = {}) {
   const count = Number(attention?.count || 0);
   if (!attention || !(count > 0)) return '';
 
@@ -173,7 +174,7 @@ export function renderAttentionStrip(attention) {
   const proposals = Array.isArray(attention.proposals) ? attention.proposals : [];
   for (const p of proposals) {
     if (!p || p.seq == null) continue;
-    const snip = shortSnippet(p.subject || p.body, 48);
+    const snip = shortSnippet(p.subject || p.body, 40);
     items.push(
       `<button type="button" class="attention-item attention-proposal" data-jump-seq="${Number(p.seq)}" data-jump-ch="${escHtml(p.channel || '')}" title="Review proposal #${Number(p.seq)} from @${escHtml(p.sender || 'agent')}">
         <span class="attention-kind">Proposal</span>
@@ -208,7 +209,7 @@ export function renderAttentionStrip(attention) {
       : [];
   for (const m of mentions) {
     if (!m || m.seq == null) continue;
-    const snip = shortSnippet(m.subject || m.body, 44);
+    const snip = shortSnippet(m.subject || m.body, 36);
     items.push(
       `<button type="button" class="attention-item attention-mention" data-jump-seq="${Number(m.seq)}" data-jump-ch="${escHtml(m.channel || '')}" title="Jump to mention #${Number(m.seq)}">
         <span class="attention-kind">Mention</span>
@@ -236,28 +237,48 @@ export function renderAttentionStrip(attention) {
     items.push(
       `<button type="button" class="attention-item attention-blocked" data-open-claims="1" data-scope-key="${escHtml(c.scope_key || '')}" title="Open Scopes view to unblock ${escHtml(c.target || c.scope_key || 'scope')}">
         <span class="attention-kind">Blocked</span>
-        <span class="attention-item-text">${escHtml(shortSnippet(c.target || c.scope_key, 42))}${c.owner ? ` (@${escHtml(c.owner)})` : ''}</span>
+        <span class="attention-item-text">${escHtml(shortSnippet(c.target || c.scope_key, 36))}${c.owner ? ` (@${escHtml(c.owner)})` : ''}</span>
       </button>`,
     );
   }
 
-  const MAX_VISIBLE = 8;
-  const visible = items.slice(0, MAX_VISIBLE);
-  const overflow = items.length - visible.length;
-  const overflowTag =
+  const MAX_INLINE = 3;
+  const visible = items.slice(0, MAX_INLINE);
+  const overflow = Math.max(0, items.length - visible.length);
+  const overflowBtn =
     overflow > 0
-      ? `<button type="button" class="attention-item attention-more" data-open-board="1">+${overflow} more</button>`
+      ? `<button type="button" class="attention-item attention-more" data-attention-toggle="1" aria-expanded="${expanded ? 'true' : 'false'}" aria-controls="attentionPopover">+${overflow} more</button>`
       : '';
   const fallbackItem = !visible.length
     ? `<button type="button" class="attention-item attention-approval" data-open-board="1"><span class="attention-item-text">Review ${count} pending ${count === 1 ? 'item' : 'items'}</span></button>`
     : '';
+  const popoverHtml =
+    overflow > 0 && expanded
+      ? `<div id="attentionPopover" class="attention-popover" role="region" aria-label="All attention items">
+          <div class="attention-popover-head">
+            <span class="mono-meta">All ${items.length} attention items</span>
+            <button type="button" class="ghost-icon-btn attention-popover-close" data-attention-toggle="1" aria-label="Collapse attention popover">${iconSvg('close')}</button>
+          </div>
+          <div class="attention-popover-list">${items.join('')}</div>
+        </div>`
+      : '';
 
-  return `<div class="attention-strip" role="region" aria-label="Attention inbox">
-    <div class="attention-head">
-      <span class="attention-icon">${iconSvg('bell')}</span>
-      <strong class="attention-title">Needs attention</strong>
-      <span class="attention-count-pill">${count}</span>
+  return `<div class="attention-strip${expanded && overflow > 0 ? ' is-expanded' : ''}" role="region" aria-label="Attention inbox">
+    <div class="attention-bar-row">
+      <div class="attention-head">
+        <span class="attention-icon">${iconSvg('bell')}</span>
+        <strong class="attention-title">Attention</strong>
+        <span class="attention-count-pill">${count}</span>
+      </div>
+      <div class="attention-items">${visible.join('')}${fallbackItem}</div>
+      <div class="attention-bar-actions">
+        ${overflowBtn}
+        <button type="button" class="btn-ghost-xs attention-read-btn" data-attention-mark-read="1" title="Mark unread attention items read">
+          ${iconSvg('check')}
+          <span>Mark all read</span>
+        </button>
+      </div>
     </div>
-    <div class="attention-items">${visible.join('')}${overflowTag}${fallbackItem}</div>
+    ${popoverHtml}
   </div>`;
 }

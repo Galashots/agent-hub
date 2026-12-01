@@ -63,35 +63,68 @@ function readCachedPathDir(dir) {
   return entries;
 }
 
+function isRegularFile(filePath) {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+const WIN_CMD_UNSAFE_RE = /[&|<>^%!\r\n"]/;
+
 function resolveEditorExecutable(candidatePath, spec, platform = process.platform) {
-  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(candidatePath)) {
+  if (platform !== 'win32') {
     return { file: candidatePath, prefixArgs: [] };
   }
+  if (/\.(exe|com)$/i.test(candidatePath)) {
+    return { file: candidatePath, prefixArgs: [] };
+  }
+  if (!/\.(cmd|bat)$/i.test(candidatePath)) {
+    // On Windows, never select extensionless POSIX bash shims (they fail with ENOENT under shell: false).
+    return null;
+  }
   const dir = path.dirname(candidatePath);
+  const searchDirs = [
+    ...new Set([
+      dir,
+      path.resolve(dir, '..'),
+      path.resolve(dir, '..', '..'),
+      path.resolve(dir, '..', '..', '..'),
+    ]),
+  ];
   for (const exeName of spec.exeNames || []) {
-    const parentExe = path.join(dir, '..', exeName);
-    if (fs.existsSync(parentExe)) return { file: parentExe, prefixArgs: [] };
-    const siblingExe = path.join(dir, exeName);
-    if (fs.existsSync(siblingExe)) return { file: siblingExe, prefixArgs: [] };
+    for (const candidateDir of searchDirs) {
+      const exePath = path.join(candidateDir, exeName);
+      if (isRegularFile(exePath)) return { file: exePath, prefixArgs: [] };
+    }
   }
   try {
     const shim = fs.readFileSync(candidatePath, 'utf8');
-    const jsMatch = /"%(?:~?dp0|dp0)%\\([^"]+?\.(?:m?js|cjs))"/i.exec(shim);
+    const exeMatch = /"%(?:~?dp0|dp0)%[\\/]([^"]+?\.(?:exe|com))"/i.exec(shim);
+    if (exeMatch) {
+      const exePath = path.resolve(dir, exeMatch[1]);
+      if (isRegularFile(exePath)) return { file: exePath, prefixArgs: [] };
+    }
+    const jsMatch = /"%(?:~?dp0|dp0)%[\\/]([^"]+?\.(?:m?js|cjs))"/i.exec(shim);
     if (jsMatch) {
-      const script = path.join(dir, jsMatch[1]);
-      if (fs.existsSync(script)) return { file: process.execPath, prefixArgs: [script] };
+      const script = path.resolve(dir, jsMatch[1]);
+      if (isRegularFile(script)) return { file: process.execPath, prefixArgs: [script] };
     }
   } catch {
     /* ignore */
   }
-  return null;
+  // Fallback: invoke the .cmd/.bat shim via cmd.exe /d /c call (validated against metacharacters before spawn).
+  const comspec = process.env.ComSpec || 'cmd.exe';
+  return { file: comspec, prefixArgs: ['/d', '/c', 'call', candidatePath], viaCmd: true };
 }
 
 function detectInstalledEditors(env = process.env, platform = process.platform) {
   const rawPath = String(env.PATH || env.Path || '');
   const dirs = [...new Set(rawPath.split(path.delimiter).map((d) => d.trim()).filter(Boolean))];
   const dirMaps = dirs.map((dir) => ({ dir, entries: readCachedPathDir(dir) }));
-  const exts = platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
+  // On Windows, NEVER select extensionless POSIX bash shims (ext === '').
+  const exts = platform === 'win32' ? ['.exe', '.com', '.cmd', '.bat'] : [''];
   const found = [];
 
   for (const spec of ALLOWED_EDITORS) {
@@ -587,8 +620,13 @@ export function createHubServer(options = {}) {
   let bridge = null;
   let runner = null;
 
-  function getAttentionPayload() {
-    const summary = db.getAttentionSummary(config.defaultHuman);
+  function getAttentionPayload({ agent = config.defaultHuman, workspaceId = null } = {}) {
+    const cleanAgent = normalizeAgent(agent || config.defaultHuman, config.aliases) || config.defaultHuman;
+    const cleanWs =
+      workspaceId && String(workspaceId).trim() && String(workspaceId).trim().toLowerCase() !== 'all'
+        ? String(workspaceId).trim().toLowerCase()
+        : null;
+    const summary = db.getAttentionSummary(cleanAgent, { workspaceId: cleanWs });
     let runnerApprovals = [];
     if (runner?.store && typeof runner.store.listApprovals === 'function') {
       try {
@@ -1428,7 +1466,44 @@ export function createHubServer(options = {}) {
 
       // ---------------- Attention Inbox, MCP Traces & Open-File ----------------
       if (req.method === 'GET' && pathname === '/api/attention') {
-        return sendJson(res, 200, getAttentionPayload());
+        const rawAgent = urlObj.searchParams.get('agent') || '';
+        const targetAgent = boundAgent
+          ? requireBoundMatch(rawAgent, 'agent')
+          : normalizeAgent(rawAgent, config.aliases) || config.defaultHuman;
+        const workspaceId = urlObj.searchParams.get('workspace_id') || urlObj.searchParams.get('workspaceId') || null;
+        return sendJson(res, 200, getAttentionPayload({ agent: targetAgent, workspaceId }));
+      }
+
+      if (req.method === 'POST' && pathname === '/api/attention/read') {
+        const body = await readJsonBody(req);
+        const rawAgent = body?.agent || '';
+        const targetAgent = boundAgent
+          ? requireBoundMatch(rawAgent, 'agent')
+          : normalizeAgent(rawAgent || config.defaultHuman, config.aliases) || config.defaultHuman;
+        const rawWs = body?.workspace_id ?? body?.workspaceId ?? null;
+        const workspaceId =
+          rawWs && String(rawWs).trim() && String(rawWs).trim().toLowerCase() !== 'all'
+            ? String(rawWs).trim().toLowerCase()
+            : null;
+        let targetSeq;
+        if (body?.seq !== undefined && body?.seq !== null && body?.seq !== '') {
+          const parsedSeq = Number(body.seq);
+          if (!Number.isInteger(parsedSeq) || parsedSeq < 0) {
+            throw new HttpError(400, 'seq must be a non-negative integer');
+          }
+          targetSeq = parsedSeq;
+        } else {
+          targetSeq = db.getLatestSeq(workspaceId);
+        }
+        const cursor = db.setCursor(targetAgent, targetSeq);
+        broadcastAttention();
+        const summary = getAttentionPayload({ agent: targetAgent, workspaceId });
+        return sendJson(res, 200, {
+          ok: true,
+          agent: targetAgent,
+          cursor,
+          ...summary,
+        });
       }
 
       if (pathname === '/api/mcp/traces') {
@@ -1543,16 +1618,52 @@ export function createHubServer(options = {}) {
         }
 
         const args = [...chosen.prefixArgs, ...chosen.gotoArgs(targetReal, lineNum)];
-        try {
-          const child = spawn(chosen.file, args, {
-            detached: true,
-            stdio: 'ignore',
-            windowsHide: true,
-            shell: false,
+        if (chosen.viaCmd && args.some((a) => WIN_CMD_UNSAFE_RE.test(String(a)))) {
+          return sendJson(res, 500, {
+            ok: false,
+            error: `Cannot safely launch ${chosen.id} via .cmd shim for path containing shell metacharacters`,
           });
-          child.unref();
+        }
+        try {
+          await new Promise((resolve, reject) => {
+            let settled = false;
+            const done = (fn, val) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              fn(val);
+            };
+            const timer = setTimeout(() => done(resolve), 1500);
+            timer.unref?.();
+            let child;
+            try {
+              child = spawn(chosen.file, args, {
+                detached: true,
+                stdio: 'ignore',
+                windowsHide: true,
+                shell: false,
+              });
+            } catch (err) {
+              return done(reject, err);
+            }
+            // Attach error handler BEFORE unref() so async spawn errors (e.g. ENOENT) never crash Node.
+            child.on('error', (err) => {
+              if (!settled) done(reject, err);
+            });
+            child.once('spawn', () => {
+              try {
+                child.unref();
+              } catch {
+                /* ignore */
+              }
+              done(resolve);
+            });
+          });
         } catch (err) {
-          throw new HttpError(500, `Failed to launch ${chosen.id}: ${err?.message || err}`);
+          return sendJson(res, 500, {
+            ok: false,
+            error: `Failed to launch ${chosen.id}: ${err?.message || err}`,
+          });
         }
         return sendJson(res, 200, {
           ok: true,

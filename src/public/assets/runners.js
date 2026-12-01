@@ -919,7 +919,23 @@ function bindByo() {
     const t = e.target.closest('[data-preset]');
     if (!t) return;
     if (t.dataset.preset === rs.preset && t.dataset.preset !== 'custom') return;
-    $('acModel').value = '';
+    const prevPreset = presetFor(rs.preset);
+    const nextPreset = presetFor(t.dataset.preset);
+    const prevModel = $('acModel').value.trim();
+    const prevKnownModels = new Set([prevPreset?.defaultModel, ...(prevPreset?.models || [])].filter(Boolean));
+    const nextModels = [...new Set([nextPreset?.defaultModel, ...(nextPreset?.models || [])].filter(Boolean))];
+    const nextIsLocalOrCustom =
+      nextPreset?.group === 'local' ||
+      nextPreset?.isLocal === true ||
+      nextPreset?.id === 'custom' ||
+      !nextModels.length;
+    if (nextIsLocalOrCustom) {
+      // Preserve user-entered model names when clicking local/custom presets like Ollama / LM Studio / llama.cpp.
+      if (!prevModel && nextPreset?.defaultModel) $('acModel').value = nextPreset.defaultModel;
+      else if (prevModel && prevKnownModels.has(prevModel) && nextPreset?.defaultModel) $('acModel').value = nextPreset.defaultModel;
+    } else if (!prevModel || prevKnownModels.has(prevModel)) {
+      $('acModel').value = '';
+    }
     applyPreset(t.dataset.preset, {});
   });
   $('acHubTools')?.addEventListener('change', () => {

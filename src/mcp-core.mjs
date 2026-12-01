@@ -1863,7 +1863,9 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
   try {
     if (method === 'server/discover') {
       if (effectiveDefault) {
-        runtime.db.touchAgent(effectiveDefault, 'online', params?.clientInfo?.name || 'mcp');
+        const clientName =
+          params?._meta?.['io.modelcontextprotocol/clientInfo']?.name || params?.clientInfo?.name || 'mcp';
+        runtime.db.touchAgent(effectiveDefault, 'online', clientName);
         runtime.broadcastEvent('agents_updated', { agents: runtime.db.listAgents(runtime.getActiveWaiters()) });
       }
       return {

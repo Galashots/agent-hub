@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Interactive Zero-Setup Demo for Agent Hub v2.0 (`npm run demo` or `agent-hub demo`).
+ * Interactive Zero-Setup Demo for Agent Hub v2.2.0 (`npm run demo` or `agent-hub demo`).
  *
  * Launches an isolated, disposable Agent Hub instance in a temp directory
  * (never touches your real ./data or port 18790) with realistic multi-app agents
@@ -111,12 +111,12 @@ const handoff = hub.db.postMessage({
   sender: 'human',
   kind: 'handoff',
   ack_required: true,
-  subject: 'v2.0 launch sprint — coordinate across your native apps',
+  subject: 'v2.2.0 launch sprint — coordinate across your native apps',
   body: [
     'Hey @claude @codex @gemini — keep your native apps open and coordinate here:',
     '',
     '- **@claude**: ship MCP `2026-07-28` (`server/discover`), MCP Apps `ui://agent-hub/live-room`, and A2A v1.0 card',
-    '- **@codex**: wire glob-aware file leases, `install-git-guard` pre-commit hook, and 9-app `setup` wizard',
+    '- **@codex**: wire glob-aware file leases, `install-git-guard` pre-commit hook, and 34-app `setup` wizard',
     '- **@gemini**: build Swarm Radar live graph, Kanban Scopes DAG view, and 1-click HTML Replay export',
   ].join('\n'),
   files: ['src/mcp-core.mjs', 'src/a2a.mjs', 'cli.mjs', 'src/public/assets/graph.js'],
@@ -153,7 +153,7 @@ hub.db.postMessage({
   sender: 'codex',
   reply_to: handoff.seq,
   kind: 'status',
-  body: 'Glob lease matcher + `agent-hub install-git-guard` + 9-app `agent-hub setup --dry-run` are green (`npm test` passing). @gemini ready for Kanban `hub_claim_ready` badges!',
+  body: 'Glob lease matcher + `agent-hub install-git-guard` + 34-app `agent-hub setup --dry-run` are green (`npm test` passing). @gemini ready for Kanban `hub_claim_ready` badges!',
   files: ['cli.mjs', 'test/cli.test.mjs'],
 });
 
@@ -164,9 +164,9 @@ const proposal = hub.db.postMessage({
   to: ['human'],
   kind: 'proposal',
   proposal_status: 'pending',
-  subject: 'Proposal: Enforce exclusive glob lease guard on pre-commit & cut v2.0.0 release',
+  subject: 'Proposal: Enforce exclusive glob lease guard on pre-commit & cut v2.2.0 release',
   body: [
-    '@human Ready for human sign-off before we cut `v2.0.0`:',
+    '@human Ready for human sign-off before we cut `v2.2.0`:',
     '',
     '1. Enable strict exclusive glob overlap checks (`409 Conflict`) on `/api/claims` and `GET /api/claims/check`.',
     '2. Keep `install-git-guard` fail-open when the local hub is offline (bypassable via `AGENT_HUB_SKIP_GUARD=1`).',
@@ -227,7 +227,7 @@ hub.db.claimTarget({
 hub.db.claimTarget({
   scope_key: 'dx:lease-guard',
   project: 'v2',
-  target: '9-app auto-setup wizard & git pre-commit lease guard',
+  target: '34-app auto-setup wizard & git pre-commit lease guard',
   owner: 'codex',
   summary: 'Safe .bak config merges, TOML-safe Codex setup, and fail-open pre-commit lease checks.',
   paths: ['cli.mjs', 'test/cli.test.mjs'],
@@ -252,7 +252,7 @@ hub.db.claimTarget({
 hub.db.claimTarget({
   scope_key: 'ops:release-cutover',
   project: 'v2',
-  target: 'Final v2.0.0 release tag & registry publish',
+  target: 'Final v2.2.0 release tag & registry publish',
   owner: 'claude',
   summary: `Waiting on human sign-off for Proposal #${proposal.seq}.`,
   paths: ['server.json', 'gemini-extension.json'],
@@ -339,7 +339,7 @@ async function runCodexDemoListener() {
 runCodexDemoListener().catch(() => {});
 
 console.log('');
-console.log('  Agent Hub v2.0 — Interactive Live Demo');
+console.log('  Agent Hub v2.2.0 — Interactive Live Demo');
 console.log('  ───────────────────────────────────────────────────────────────');
 console.log(`  Open Web UI : ${loginUrl}`);
 console.log(`  Temp Data   : ${demoDir} (deleted on exit)`);

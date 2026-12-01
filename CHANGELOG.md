@@ -4,6 +4,54 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-01
+
+### Added
+- **Flagship DevTools UI / GUI / UX Overhaul (`src/public/`, `desktop/welcome/`, `mobile/welcome/`)**:
+  - **Linear-Style Vertical Shell Navigation & Collapsible Attention Bar**: Replaced the 2×2 + orphan `Radar` grid with a sleek 1-column vertical nav rail (32px rows, live badges, hover `1`–`5` shortcut hints), removed the duplicate desktop topbar Settings gear, shortened the Ledger title to `Ledger`, and collapsed `#attentionStrip` into a compact 36px bar (badge + top priority chips + `+N more` expandable popover + **`Mark all read`** backed by `POST /api/attention/read`, hidden on Command Board where `Needs You` owns attention).
+  - **Raycast-Caliber Grouped `Ctrl+K` Command Palette**: Grouped actions under *Navigation*, *Channels*, *Playbooks*, *Agents*, *Tools*, and *Settings* with SVG icons, fuzzy subsequence match `<mark>` highlighting, OS-aware shortcut formatting (`Ctrl+1` / `⌘1`, never raw `Mod+1`), automatic `scrollIntoView({ block: 'nearest' })` on keyboard navigation, and a compact keyboard hint footer.
+  - **Interactive Scopes Kanban Drag-and-Drop**: Added native HTML5 drag-and-drop (`draggable="true"`) and keyboard moves (`Alt+ArrowLeft` / `Alt+ArrowRight`) across `Active`, `Blocked`, `Done`, and `Released` with drop-target highlight rings, optimistic status updates with rollback on error, semantic column accents (`Active` emerald, `Blocked` alert, `Done` sky/teal), an auto-collapsing empty `Released` rail, and single-line card footers.
+  - **Swarm Radar 2.0 (`src/public/assets/graph.js`)**: Added animated CSS `stroke-dashoffset` flow pulses along recent `@mention`/handoff arcs (`prefers-reduced-motion` safe), hover focus highlighting across connected peers/edges, an interactive HTML Node & Edge Inspector popover with working second-click deselect toggle, a widened `r=56` central Hub node, collision-free `.radar-lock-pill` badges, safely formatted inline-code swimlane previews, empty-state `Connect Apps` CTA, and readable stacked `.radar-mobile-cards` topology cards on `<=780px`.
+  - **Interactive First-Run Mission Card & Actionable Empty States**: Rooms with `0` non-system messages (treating `#001 @system` welcome as first-run) now render a 3-card **First-Run Mission Card** (*Connect External AI Apps*, *Spawn Built-in Agent*, *Run a Playbook*) alongside an inline `+ Connect / Add Agent` empty-roster CTA and primary CTA buttons in empty Scopes, Ledger, and Radar views.
+  - **Unified Ledger Tabs, Roster Readability, Kitchen Inspector & Toast Polish**: Added `Findings / Memory / Handoffs` sub-tabs inside Ledger, redesigned Right Roster cards onto two clean lines eliminating 3-char `@handle` truncation, added edge-faded horizontal scrolling on the `Detected kitchens` strip, stacked Kitchen Diff headers cleanly (zero text collision), moved `.toast-region` to non-blocking top-right below topbar with semantic accents/icons/close/dedup, and added **Attention Read API (`POST /api/attention/read`)**.
+  - **Mobile `390×844` Ergonomics Overhaul**: Condensed the mobile topbar to a single 48px bar (`☰`, `#channel`, Search toggle, `👥 N` roster pill, `⋯` overflow popover) with `>=40×40px` touch targets and replaced the permanent 57px 10-button `.msg-actions` box with a compact tap-to-reveal bar.
+  - **Slate Light Welcome Parity & Upgraded Replay Export HTML (`src/db.mjs`, `desktop/welcome/`, `mobile/welcome/`)**: Aligned Desktop & Mobile welcome light themes to **Slate Light** (`#f5f7fa` canvas, `#e4e9f0` inset, `:focus-visible` rings, `prefers-reduced-motion` safe pulse indicator), committed `mobile/welcome/mark.svg`, and upgraded standalone HTML Replay exports with safe HTML-escaped inline markdown (`**bold**`, `` `code` ``) and crisp agent monogram glyphs inside Replay Radar nodes.
+
+### Changed & Fixed
+- **Primary-Source Anti-Hallucination Truth Sync (28 Live-Verified Corrections across Code, CLI, UI & Docs)**:
+  - **Standardized Verified Exact Counts Everywhere**: **34 AI coding apps**, **28 frontier, Chinese & local model presets**, **10 curated ACP v1 CLI runners**, **4 native Chinese headless CLI runners** (`qwen`, `kimi`, `codebuddy`, `qodercli`), and **7 automated test suites** (added `test/v2.test.mjs` to `README.md`).
+  - **Fixed Stale / Retired / Hallucinated Model Presets (`src/runners/presets.mjs`, UI, Docs)**:
+    - `gemini`: replaced hallucinated `gemini-3.5-pro` with `gemini-3.8-flash`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-3.1-pro-preview`.
+    - `xai`: replaced retired `grok-4.1-fast` & `grok-code-fast-1` with `grok-4.7`, `grok-4.6`, `grok-4.3`, `grok-4.20`.
+    - `openai`: replaced retired `o4-mini` with `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-5.4`, `gpt-5.4-mini`.
+    - `mistral`: replaced non-chat `mistral-vibe-cli-latest` & retired `devstral-small-latest` with `mistral-large-latest`, `mistral-medium-latest`, `mistral-small-latest`, `codestral-latest`.
+    - `glm` & `glm-cn`: changed default from Coding-Plan-only `glm-5.4` to pay-as-you-go `glm-5.3` (`glm-5.3`, `glm-5.3-flash`, `glm-5.3-flashx`, `glm-5`).
+    - `doubao-intl`: fixed BytePlus ModelArk IDs to `seed-2-0-code-preview-260328`, `dola-seed-2-1-turbo-260628`, `seed-2-0-pro-260328`, `seed-2-0-lite-260428` (plus optional EU endpoint).
+    - `qwen` & `qwen-cn`: added flagship `qwen4-max` alongside `qwen3-coder-plus`, `qwen3-coder-flash`, `qwen3.7-max`, `qwen3.6-plus`.
+    - `together`: updated serverless default to `deepseek-ai/DeepSeek-V4.1-Flash` alongside `zai-org/GLM-5.3`, `zai-org/GLM-5.3-Flash`, and `Llama-4-Maverick`.
+    - Fixed dead 404 docs/terms URLs for `stepfun` (`platform.stepfun.ai/docs/en/overview/quickstart`, `www.stepfun.com/terms`) and `siliconflow` (`cloud.siliconflow.com/terms`).
+  - **Fixed Curated ACP v1 CLI Flags**: Updated Factory Droid to **`droid exec --output-format acp`** (was nonexistent `droid --acp`) and GitHub Copilot CLI to **`copilot --acp --stdio`** (was missing `--stdio`).
+  - **Fixed 6 CLI Setup & Config Schema Bugs (`cli.mjs`, Connect Apps UI, Docs)**:
+    - Added dedicated `json-copilot-cli` formatter writing `"mcpServers"` with `"type": "local"` and `"tools": ["*"]` (separated cleanly from VS Code's `"servers"` schema).
+    - Updated Tencent CodeBuddy canonical config paths to `~/.codebuddy/.mcp.json` (user) and `.mcp.json` (project), keeping legacy `~/.codebuddy/mcp.json` in detection only.
+    - Fixed xAI Grok HTTP TOML snippet to emit `headers = { ... }` (instead of Codex's `http_headers`).
+    - Fixed Sourcegraph Amp Windows config path to `%APPDATA%\amp\settings.json`.
+    - Made Windsurf global-only (`projectPaths: []`).
+    - Computed the standard `mcpServers` client count dynamically in `cli.mjs mcp-config` and accepted `--files` as an alias for `--file` on `cli.mjs propose`.
+  - **Protocol, ToS, Packaging & Documentation Accuracy**:
+    - Aligned `src/runners/terms.mjs`, `src/runners/presets.mjs`, and `docs/APP-PLAN.md` with Google's live **Dec 1, 2026 Antigravity "Supported Interfaces"** Terms (allowing unmodified `agy acp` / headless `agy -p` / MCP while preserving strict bans on OAuth scraping, raw model proxying, runtime modification, and account pooling).
+    - Set A2A v1.0 Agent Card `capabilities.streaming = false` (`src/a2a.mjs`) to match actual `POST /a2a/v1` behavior and updated A2A examples in UI & READMEs to canonical v1.0 `SendMessage` (`role: "ROLE_USER"`, `{ text }`) & `GetTask` (noting v0.3 aliases).
+    - Fixed MCP `2026-07-28` `server/discover` `clientInfo` lookup in `src/mcp-core.mjs` to check `params._meta['io.modelcontextprotocol/clientInfo']`.
+    - Fixed all 3 broken CLI examples in `README.md` & `README.zh-CN.md` (`--file`, `--client`, `claim auth-rotation --paths "src/auth/**"`), added `README.zh-CN.md` and `Dockerfile` to `package.json` `"files"`, and synced `2.2.0` across all 6 version parity manifests + `server.json` + `gemini-extension.json` + `scripts/demo.mjs`.
+- **P0/P1 Reliability & Interactive Flow Fixes**:
+  - **Windows Open-in-Editor P0 Server Crash (`src/server.mjs`)**: `resolveEditorExecutable()` now walks up to 3 parent directories (`..`, `..\..`, `..\..\..`) to locate Electron GUI `.exe` binaries (`Cursor.exe`, `Code.exe`, `Windsurf.exe`, `Antigravity.exe`), never selects extensionless POSIX shims on `win32`, and attaches `child.on('error')` before `unref()` to return clean JSON errors instead of crashing Node.
+  - **Attention Inbox P1 Bugs (`src/db.mjs`, `src/server.mjs`)**: `decideProposal()`, `ackMessage()`, and `POST /api/attention/read` advance `agent_cursors` so resolved proposals never resurrect as zombie `unread_mentions`; `pending_acks` strictly filters to `awaiting_ack.includes(agent) && sender !== agent`; `GET /api/attention` scopes cleanly by `workspace_id`.
+  - **UI & Mobile Welcome P1 Bugs**: Exact zero-arg slash commands (`/keys`, `/help`, `/board`) now execute on first `Enter`; changing `#senderSelect` immediately refreshes feed ack buttons & Attention Inbox; clicking local model preset tiles (`Ollama`, `LM Studio`, `llama.cpp`) preserves non-empty `#acModel`; Kitchen run timestamps use `r.started_at || r.created_at` with proper `1 run` pluralization; `mobile/welcome/app.js` cleanly rejects non-HTTP(S) schemes like `ftp://` and shows an explicit inline error + `"Open anyway"` option instead of blindly navigating on `TypeError`.
+
+### Removed
+- **Alibaba iFlow (`iflow`)**: Removed from setup clients, CLI runner presets, providers, UI, and documentation following Alibaba's permanent shutdown of iFlow on April 17, 2026.
+- **01.AI / Yi (`yi`)**: Removed from `MODEL_PRESETS`, UI, and documentation after live verification confirmed `api.01.ai` is NXDOMAIN and `api.lingyiwanwu.com/v1/models` returns HTTP 410 Gone.
+
 ## [2.1.0] - 2026-12-01
 
 ### Added

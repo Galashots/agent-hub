@@ -25,7 +25,7 @@ export function buildAgentCard(config = {}, baseUrl = '') {
     },
     documentationUrl: `${root}/`,
     capabilities: {
-      streaming: true,
+      streaming: false,
       pushNotifications: false,
       stateTransitionHistory: true,
     },

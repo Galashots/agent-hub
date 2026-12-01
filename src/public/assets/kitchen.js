@@ -205,7 +205,6 @@ export function mapDetectedClientTab(name) {
   if (s.includes('qoder') || s.includes('lingma')) return 'qoder';
   if (s.includes('codebuddy')) return 'codebuddy';
   if (s.includes('comate')) return 'comate';
-  if (s.includes('iflow')) return 'iflow';
   if (/\bgrok\b/.test(s)) return 'grok';
   if (/\bvibe\b/.test(s) || s.includes('mistral')) return 'vibe';
   if (s.includes('lm studio') || s.includes('lmstudio')) return 'lmstudio';
@@ -503,9 +502,11 @@ export function renderRunDiff(diff, { runId = '' } = {}) {
       : '';
   return `<div class="kitchen-diff-box">
     <div class="kitchen-diff-head">
-      <span class="mono-meta">${escHtml(`${files.length} file${files.length === 1 ? '' : 's'} · +${Number(diff.added || 0)} -${Number(diff.deleted || 0)}${diff.truncated ? ' (truncated)' : ''}`)}</span>
+      <div class="kitchen-diff-head-row">
+        <span class="mono-meta kitchen-diff-stats">${escHtml(`${files.length} file${files.length === 1 ? '' : 's'} · +${Number(diff.added || 0)} -${Number(diff.deleted || 0)}${diff.truncated ? ' (truncated)' : ''}`)}</span>
+        ${revertControl}
+      </div>
       <span class="diff-review-tip mono-meta">Click any line to attach review chip</span>
-      ${revertControl}
     </div>
     ${filesHtml ? `<div class="kitchen-diff-files">${filesHtml}</div>` : ''}
     ${lines ? `<div class="kitchen-diff-code" role="region" aria-label="Unified diff">${lines}</div>` : ''}
@@ -605,7 +606,7 @@ export function renderKitchenInspector({
       const loaded = (s.mcp.loads || []).length ? s.mcp.loads.join(', ') : 'Hub MCP only';
       specs.push(['MCP servers', loaded]);
     }
-    if (totalCost >= 0.0001) specs.push(['Recent spend', `${fmtUsd(totalCost)} (${runs.length} runs)`]);
+    if (totalCost >= 0.0001) specs.push(['Recent spend', `${fmtUsd(totalCost)} (${runs.length} ${runs.length === 1 ? 'run' : 'runs'})`]);
     const agentUsage = Array.isArray(usage?.by_agent) ? usage.by_agent.find((u) => u.agent_id === agent.id) : null;
     if (agentUsage) {
       const capStr = agentUsage.daily_budget_usd != null ? ` / $${Number(agentUsage.daily_budget_usd).toFixed(2)} cap` : '';
@@ -614,7 +615,7 @@ export function renderKitchenInspector({
       const tokTotal = Number(agentUsage.input_tokens || 0) + Number(agentUsage.output_tokens || 0);
       if (tokTotal > 0 || agentUsage.runs > 0) {
         const tokPart = tokTotal > 0 ? ` · ${fmtTokens(tokTotal)} tok` : '';
-        specs.push([`${usage.days || 7}d usage`, `${agentUsage.runs} runs · ${fmtUsd(agentUsage.spent_usd) || '$0.00'}${tokPart}`]);
+        specs.push([`${usage.days || 7}d usage`, `${agentUsage.runs} ${agentUsage.runs === 1 ? 'run' : 'runs'} · ${fmtUsd(agentUsage.spent_usd) || '$0.00'}${tokPart}`]);
       }
     }
   } else {
@@ -718,7 +719,7 @@ export function renderKitchenInspector({
       const dur = fmtDuration(r.started_at, r.ended_at);
       const cost = fmtUsd(r.cost_usd);
       const toks = fmtTokens(Number(r.input_tokens || 0) + Number(r.output_tokens || 0));
-      const meta = [r.channel ? `#${r.channel}` : '', dur, cost, toks ? `${toks} tok` : '', formatRelativeTime(r.created_at)].filter(Boolean).join(' · ');
+      const meta = [r.channel ? `#${r.channel}` : '', dur, cost, toks ? `${toks} tok` : '', formatRelativeTime(r.started_at || r.created_at)].filter(Boolean).join(' · ');
       const jump = r.reply_seq
         ? `<button type="button" class="tag-pill clickable" data-jump-seq="${Number(r.reply_seq)}">#${Number(r.reply_seq)}</button>`
         : r.trigger_seq

@@ -5,7 +5,7 @@ import { bindChannelMenu } from './channel-menu.js';
 import { bindSwarmGraphEvents, renderSwarmGraph } from './graph.js';
 import { hydrateIcons, iconSvg } from './icons.js';
 import { renderAttentionStrip, renderMcpInspector } from './inspector.js';
-import { createKeyRegistry } from './keys.js';
+import { createKeyRegistry, formatKeyCombo } from './keys.js';
 import {
   renderDetectedClients,
   renderKitchenBar,
@@ -40,8 +40,11 @@ import {
   renderConnectCategories,
   renderConnectDetails,
   renderFindingsList,
+  renderLedgerHandoffsList,
+  renderLedgerMemoryList,
   renderMessageFeed,
   renderMessageHtml,
+  renderMissionCard,
   renderPlaybookCards,
   renderRosterList,
   renderScopedTokensList,
@@ -118,13 +121,20 @@ const state = {
   unreadBelow: 0,
   claims: [],
   claimsViewMode: localStorage.getItem('ahub_claims_view') === 'kanban' ? 'kanban' : 'list',
+  kanbanReleasedExpanded: false,
+  draggingScopeKey: null,
   readyClaimKeys: new Set(),
   findings: [],
+  ledgerTab: 'findings',
+  ledgerMemory: [],
+  ledgerHandoffs: [],
   boardMessages: [],
   boardClaims: [],
   boardFindings: [],
   radarFilterAgent: 'all',
   attention: null,
+  attentionExpanded: false,
+  missionPlaybooksOpen: false,
   mcpTraces: [],
   mcpTraceFilter: { query: '', agent: 'all' },
   diffChips: [],
@@ -581,10 +591,10 @@ function updateHeader() {
       ? `${ws.name} · Prevent duplicate work across parallel agents`
       : labels.claimsSubtitle || 'Prevent duplicate work across parallel agents';
   } else if (state.view === 'findings') {
-    $('topTitle').textContent = labels.ledgerTitle || 'Shared Knowledge & Notes Ledger';
+    $('topTitle').textContent = 'Ledger';
     $('topTopic').textContent = state.workspaceId !== 'default'
-      ? `${ws.name} · Searchable notes, decisions, and findings`
-      : labels.ledgerSubtitle || 'Searchable notes, decisions, and findings across all agents';
+      ? `${ws.name} · Searchable findings, memory notes, and handoffs`
+      : labels.ledgerSubtitle || 'Searchable findings, memory notes, and handoffs across all agents';
   } else if (state.channel === 'all') {
     $('topTitle').textContent = '* all channels';
     $('topTopic').textContent = state.workspaceId !== 'default'
@@ -854,6 +864,9 @@ function bindMemoryDialog() {
     ++memoryListRequest;
     clearTimeout(searchTimer);
     searchTimer = setTimeout(loadMemoryList, 200);
+  });
+  $('memoryDialog')?.addEventListener('close', () => {
+    if (state.view === 'findings') loadLedgerMemory();
   });
   $('memoryList').addEventListener('click', async (e) => {
     const arch = e.target.closest('[data-archive-note]');
@@ -1145,19 +1158,35 @@ function renderMessages({ stickToBottom = false } = {}) {
   }
 }
 
-function renderPlaybookStrip() {
-  const strip = $('playbookStrip');
-  if (!strip) return;
+function isFirstRunRoom() {
   const hasFilters = Boolean(
     state.search.trim() || state.pinnedOnly || state.mentionsOnly || (state.kindFilter && state.kindFilter !== 'all'),
   );
-  const show = state.view === 'chat' && state.messages.length === 0 && !hasFilters;
+  if (state.view !== 'chat' || hasFilters) return false;
+  const nonSystemCount = (state.messages || []).filter((m) => m && m.sender !== 'system' && !m.deleted_at).length;
+  return nonSystemCount === 0;
+}
+
+function renderPlaybookStrip() {
+  const strip = $('playbookStrip');
+  if (!strip) return;
+  const show = isFirstRunRoom();
   strip.classList.toggle('hidden', !show);
   if (show) {
-    strip.innerHTML = `<div class="playbook-strip-head">
-      <h3>${iconSvg('sparkles')}<span>Quick-Start Multi-Agent Playbooks</span></h3>
-      <span class="mono-meta">1-click composer templates</span>
-    </div>${renderPlaybookCards()}`;
+    const missionHtml = renderMissionCard({
+      runnersEnabled: Boolean(state.publicConfig.runnersEnabled),
+      playbooksOpen: state.missionPlaybooksOpen,
+    });
+    const playbooksHtml = state.missionPlaybooksOpen
+      ? `<div id="missionPlaybooksWrap" class="mission-playbooks-wrap">
+          <div class="playbook-strip-head">
+            <h3>${iconSvg('sparkles')}<span>Quick-Start Multi-Agent Playbooks</span></h3>
+            <span class="mono-meta">1-click composer templates</span>
+          </div>
+          ${renderPlaybookCards()}
+        </div>`
+      : '';
+    strip.innerHTML = missionHtml + playbooksHtml;
   } else if (strip.innerHTML) {
     strip.innerHTML = '';
   }
@@ -1193,9 +1222,41 @@ function renderClaims() {
   const baseCount = `${state.claims.length} ${state.claims.length === 1 ? 'scope' : 'scopes'}`;
   $('claimsCount').textContent = readyCount > 0 ? `${baseCount} · ${readyCount} ready` : baseCount;
   if (state.claimsViewMode === 'kanban') {
-    $('claimsList').innerHTML = renderScopesKanban(state.claims, state.readyClaimKeys);
+    $('claimsList').innerHTML = renderScopesKanban(state.claims, state.readyClaimKeys, {
+      releasedExpanded: state.kanbanReleasedExpanded,
+    });
   } else {
     $('claimsList').innerHTML = renderClaimsList(state.claims, state.readyClaimKeys);
+  }
+}
+
+async function moveClaimStatus(scopeKey, nextStatus) {
+  const key = String(scopeKey || '').trim();
+  const targetStatus = String(nextStatus || '').trim().toLowerCase();
+  if (!key || !['active', 'blocked', 'done', 'released'].includes(targetStatus)) return;
+  const existing = state.claims.find((c) => c.scope_key === key);
+  const prevStatus = existing ? existing.status : null;
+  if (prevStatus === targetStatus) return;
+
+  // Optimistic update for responsive Kanban DnD & keyboard transitions
+  if (existing) {
+    existing.status = targetStatus;
+    if (targetStatus === 'released') state.kanbanReleasedExpanded = true;
+    renderClaims();
+  }
+  try {
+    await api('/api/claims/release', {
+      method: 'POST',
+      body: JSON.stringify({ scope_key: key, status: targetStatus }),
+    });
+    showToast(`Scope marked ${targetStatus}`, 'success', 2000);
+    await Promise.all([loadClaims(), loadOverview(), loadAttention()]);
+  } catch (err) {
+    if (existing && prevStatus) {
+      existing.status = prevStatus;
+      renderClaims();
+    }
+    showToast(err.message, 'error');
   }
 }
 
@@ -1212,6 +1273,8 @@ function syncSoundToggleBtn() {
     : 'Audio cues OFF (Ctrl+Shift+M) — click to enable micro-chimes';
   const icon = $('soundToggleIcon');
   if (icon) icon.innerHTML = iconSvg(on ? 'volume' : 'volumeOff');
+  const mobLabel = $('mobileSoundLabel');
+  if (mobLabel) mobLabel.textContent = on ? 'Audio cues: ON' : 'Audio cues: OFF';
 }
 
 function toggleSoundCues() {
@@ -1224,9 +1287,42 @@ function toggleSoundCues() {
 function renderAttention() {
   const slot = $('attentionStrip');
   if (!slot) return;
-  const html = renderAttentionStrip(state.attention);
+  // Hide Attention strip on Command Board where Needs You owns attention
+  if (state.view === 'board') {
+    slot.innerHTML = '';
+    slot.classList.add('hidden');
+    return;
+  }
+  const html = renderAttentionStrip(state.attention, { expanded: state.attentionExpanded });
   slot.innerHTML = html;
   slot.classList.toggle('hidden', !html);
+}
+
+async function markAttentionRead() {
+  const actor = state.currentSender || state.publicConfig.defaultHuman || 'human';
+  const payload = {
+    agent: actor,
+    workspace_id: state.workspaceId || 'default',
+  };
+  try {
+    const res = await api('/api/attention/read', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    state.attentionExpanded = false;
+    if (res && typeof res.count === 'number') {
+      state.attention = res;
+      renderAttention();
+    } else if (res?.attention && typeof res.attention.count === 'number') {
+      state.attention = res.attention;
+      renderAttention();
+    } else {
+      await loadAttention();
+    }
+    showToast('Attention items marked read', 'success', 2000);
+  } catch (err) {
+    showToast(err.message || 'Could not clear attention items', 'error');
+  }
 }
 
 async function loadAttention() {
@@ -1315,11 +1411,28 @@ function renderRadar() {
   };
   container.innerHTML = renderSwarmGraph(radarState);
   bindSwarmGraphEvents(container, {
-    onSelectAgent(agentId, { source } = {}) {
+    onSelectAgent(agentId) {
       state.radarFilterAgent = agentId || 'all';
-      if (source === 'node' && agentId && state.agents.some((a) => a.id === agentId)) {
+    },
+    onInspectAgent(agentId) {
+      if (agentId && state.agents.some((a) => a.id === agentId)) {
         openKitchenInspector(agentId);
       }
+    },
+    onMentionAgent(agentId) {
+      if (!agentId) return;
+      switchView('chat');
+      const box = $('msgInput');
+      box.value = `${box.value}${box.value && !/\s$/.test(box.value) ? ' ' : ''}@${agentId} `;
+      syncComposerRows(box, 2, 8);
+      persistCurrentDraft();
+      updateNotifyBar();
+      renderKitchenBarUI();
+      box.focus();
+      box.setSelectionRange(box.value.length, box.value.length);
+    },
+    onConnect() {
+      openConnectDialog();
     },
     onJumpSeq(seq, ch) {
       jumpToMessageInChannel(seq, ch || null);
@@ -1468,7 +1581,44 @@ async function decideProposal(seq, decision, note = '', cardEl = null) {
   }
 }
 
+function syncLedgerTabUi() {
+  const tab = state.ledgerTab || 'findings';
+  document.querySelectorAll('[data-ledger-tab]').forEach((btn) => {
+    const active = btn.dataset.ledgerTab === tab;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  });
+  $('ledgerFindingsFilters')?.classList.toggle('hidden', tab !== 'findings');
+  $('toggleFindingFormBtn')?.classList.toggle('hidden', tab !== 'findings');
+  $('ledgerAddMemoryBtn')?.classList.toggle('hidden', tab !== 'memory');
+  if (tab !== 'findings') $('newFindingForm')?.classList.add('hidden');
+  if ($('ledgerFindingsBadge')) $('ledgerFindingsBadge').textContent = String(state.findings.length);
+  if ($('ledgerMemoryBadge')) $('ledgerMemoryBadge').textContent = String(state.ledgerMemory.length);
+  if ($('ledgerHandoffsBadge')) $('ledgerHandoffsBadge').textContent = String(state.ledgerHandoffs.length);
+}
+
+function setLedgerTab(tab) {
+  const next = ['findings', 'memory', 'handoffs'].includes(tab) ? tab : 'findings';
+  state.ledgerTab = next;
+  syncLedgerTabUi();
+  if (next === 'findings') renderFindings();
+  else if (next === 'memory') loadLedgerMemory();
+  else loadLedgerHandoffs();
+}
+
 function renderFindings() {
+  syncLedgerTabUi();
+  const tab = state.ledgerTab || 'findings';
+  if (tab === 'memory') {
+    $('findingCount').textContent = `${state.ledgerMemory.length} ${state.ledgerMemory.length === 1 ? 'note' : 'notes'}`;
+    $('findingsList').innerHTML = renderLedgerMemoryList(state.ledgerMemory);
+    return;
+  }
+  if (tab === 'handoffs') {
+    $('findingCount').textContent = `${state.ledgerHandoffs.length} ${state.ledgerHandoffs.length === 1 ? 'handoff' : 'handoffs'}`;
+    $('findingsList').innerHTML = renderLedgerHandoffsList(state.ledgerHandoffs, state);
+    return;
+  }
   $('findingCount').textContent = `${state.findings.length} ${state.findings.length === 1 ? 'entry' : 'entries'}`;
   $('findingsList').innerHTML = renderFindingsList(state.findings, state.publicConfig.labels);
 }
@@ -1891,6 +2041,36 @@ async function loadClaims() {
   renderClaims();
 }
 
+async function loadLedgerMemory() {
+  const qs = new URLSearchParams();
+  if (state.search.trim()) qs.set('query', state.search.trim());
+  try {
+    const res = await api(`/api/memory?${qs.toString()}`);
+    state.ledgerMemory = Array.isArray(res?.memory) ? res.memory : [];
+  } catch {
+    state.ledgerMemory = [];
+  }
+  renderFindings();
+}
+
+async function loadLedgerHandoffs() {
+  const wsQs = encodeURIComponent(state.workspaceId || 'default');
+  try {
+    const res = await api(`/api/messages?limit=80&mark_read=false&workspace_id=${wsQs}`);
+    const q = state.search.trim().toLowerCase();
+    state.ledgerHandoffs = (res?.messages || [])
+      .filter((m) => m && !m.deleted_at && ['handoff', 'proposal', 'decision'].includes(String(m.kind || '').toLowerCase()))
+      .filter((m) => {
+        if (!q) return true;
+        return `${m.subject || ''} ${m.body || ''} ${m.sender || ''}`.toLowerCase().includes(q);
+      })
+      .reverse();
+  } catch {
+    state.ledgerHandoffs = [];
+  }
+  renderFindings();
+}
+
 async function loadFindings() {
   const qs = new URLSearchParams({ workspace_id: state.workspaceId || 'default' });
   const proj = $('findingProjectFilter').value;
@@ -1903,7 +2083,27 @@ async function loadFindings() {
   if (sev && sev !== 'all') qs.set('severity', sev);
   if (state.search.trim()) qs.set('query', state.search.trim());
 
-  const data = await api(`/api/findings?${qs.toString()}`);
+  const [data] = await Promise.all([
+    api(`/api/findings?${qs.toString()}`),
+    state.ledgerTab === 'memory'
+      ? api(`/api/memory${state.search.trim() ? `?query=${encodeURIComponent(state.search.trim())}` : ''}`)
+          .then((r) => { state.ledgerMemory = Array.isArray(r?.memory) ? r.memory : []; })
+          .catch(() => {})
+      : state.ledgerMemory.length === 0
+        ? api('/api/memory').then((r) => { state.ledgerMemory = Array.isArray(r?.memory) ? r.memory : []; }).catch(() => {})
+        : Promise.resolve(),
+    state.ledgerTab === 'handoffs' || state.ledgerHandoffs.length === 0
+      ? api(`/api/messages?limit=80&mark_read=false&workspace_id=${encodeURIComponent(state.workspaceId || 'default')}`)
+          .then((r) => {
+            const q = state.search.trim().toLowerCase();
+            state.ledgerHandoffs = (r?.messages || [])
+              .filter((m) => m && !m.deleted_at && ['handoff', 'proposal', 'decision'].includes(String(m.kind || '').toLowerCase()))
+              .filter((m) => !q || `${m.subject || ''} ${m.body || ''} ${m.sender || ''}`.toLowerCase().includes(q))
+              .reverse();
+          })
+          .catch(() => {})
+      : Promise.resolve(),
+  ]);
   state.findings = data.findings || [];
   if (data.projects) {
     state.projects = data.projects;
@@ -1987,6 +2187,8 @@ function switchView(view) {
   $('jumpBottomBtn').classList.add('hidden');
   renderChannels();
   updateHeader();
+  renderAttention();
+  if (view === 'chat') renderPlaybookStrip();
   if (view === 'board') loadBoardData();
   if (view === 'radar') loadRadarData();
   if (view === 'claims') loadClaims();
@@ -2729,7 +2931,7 @@ function updateMentionAutocomplete() {
       $('mentionPopup').innerHTML = state.slashMatches
         .map(
           (c, i) =>
-            `<button type="button" class="mention-option ${i === state.mentionIdx ? 'selected' : ''}" data-pick-slash="${escHtml(c.insert)}">
+            `<button type="button" class="mention-option ${i === state.mentionIdx ? 'selected' : ''}" data-pick-slash="${escHtml(c.insert)}" data-zero-arg="${c.zeroArg ? '1' : '0'}">
                <span class="mention-who"><strong>${escHtml(c.title)}</strong></span>
                <span class="mono-meta">${escHtml(c.hint)}</span>
              </button>`,
@@ -2924,34 +3126,126 @@ function openConnectDialog() {
 
 // ---------------- Command Palette (Ctrl+K) ----------------
 
+const PALETTE_GROUPS = ['Jump', 'Navigation', 'Channels', 'Playbooks', 'Agents', 'Tools', 'Settings'];
+
+function fuzzyMatch(text, query) {
+  const src = String(text || '');
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return { score: 0, indices: [] };
+  const lower = src.toLowerCase();
+  const subIdx = lower.indexOf(q);
+  if (subIdx !== -1) {
+    const indices = Array.from({ length: q.length }, (_, k) => subIdx + k);
+    const wordStart = subIdx === 0 || /[\s#/@:_-]/.test(lower[subIdx - 1]);
+    return { score: 120 + (wordStart ? 30 : 0) - subIdx, indices };
+  }
+  const indices = [];
+  let qi = 0;
+  let score = 0;
+  let prev = -2;
+  for (let i = 0; i < lower.length && qi < q.length; i++) {
+    if (lower[i] === q[qi]) {
+      indices.push(i);
+      score += i === prev + 1 ? 14 : 6;
+      if (i === 0 || /[\s#/@:_-]/.test(lower[i - 1])) score += 10;
+      prev = i;
+      qi++;
+    }
+  }
+  if (qi < q.length) return null;
+  return { score: score - Math.min(20, lower.length * 0.2), indices };
+}
+
+function highlightFuzzy(text, indices) {
+  const src = String(text || '');
+  if (!indices || !indices.length) return escHtml(src);
+  const hitSet = new Set(indices);
+  let out = '';
+  let inMark = false;
+  for (let i = 0; i < src.length; i++) {
+    const hit = hitSet.has(i);
+    if (hit && !inMark) {
+      out += '<mark class="palette-match">';
+      inMark = true;
+    } else if (!hit && inMark) {
+      out += '</mark>';
+      inMark = false;
+    }
+    out += escHtml(src[i]);
+  }
+  if (inMark) out += '</mark>';
+  return out;
+}
+
 function buildPaletteItems(query) {
-  const q = query.trim().toLowerCase();
+  const q = query.trim();
   const seqJump = parseSeqJumpQuery(query);
-  const items = [
+  const rawItems = [
     ...(seqJump != null
-      ? [{ label: `Jump to message #${seqJump}`, hint: 'seq', run: () => { switchView('chat'); jumpToMessage(seqJump); } }]
+      ? [{ group: 'Jump', icon: 'arrowDown', label: `Jump to message #${seqJump}`, meta: 'seq', run: () => { switchView('chat'); jumpToMessage(seqJump); } }]
       : []),
-    { label: 'View: Rooms (All channels)', hint: 'Mod+1', run: () => selectChannel('all') },
-    { label: 'View: Command Board (Kitchen Floor & Approvals)', hint: 'Mod+2', run: () => switchView('board') },
-    { label: 'View: Work Scopes & Claims', hint: 'Mod+3', run: () => switchView('claims') },
-    { label: `View: ${state.publicConfig.labels?.ledgerTitle || 'Shared Ledger'}`, hint: 'Mod+4', run: () => switchView('findings') },
-    { label: 'View: Swarm Radar (Live Agent Graph & Swimlane)', hint: 'Mod+5', run: () => switchView('radar') },
-    { label: 'Tool: MCP Protocol Trace Inspector', hint: 'Mod+Shift+I', run: () => openInspectorDialog() },
-    { label: 'Action: Open Multi-Agent Playbooks Launcher', hint: 'playbooks', run: () => openPlaybooksDialog() },
+    // Navigation
+    { group: 'Navigation', icon: 'chat', label: 'Rooms (All channels)', shortcut: formatKeyCombo('mod+1'), keywords: 'view rooms chat stream', run: () => selectChannel('all') },
+    { group: 'Navigation', icon: 'grid', label: 'Command Board (Kitchen Floor & Approvals)', shortcut: formatKeyCombo('mod+2'), keywords: 'view board approvals kitchen', run: () => switchView('board') },
+    { group: 'Navigation', icon: 'lock', label: 'Work Scopes & Claims', shortcut: formatKeyCombo('mod+3'), keywords: 'view scopes claims kanban leases', run: () => switchView('claims') },
+    { group: 'Navigation', icon: 'book', label: 'Ledger (Findings, Memory & Handoffs)', shortcut: formatKeyCombo('mod+4'), keywords: 'view ledger findings memory handoffs', run: () => switchView('findings') },
+    { group: 'Navigation', icon: 'radar', label: 'Swarm Radar (Live Agent Graph & Swimlane)', shortcut: formatKeyCombo('mod+5'), keywords: 'view radar graph topology', run: () => switchView('radar') },
+    // Channels
+    ...workspaceChannels().map((c) => ({
+      group: 'Channels',
+      icon: c.archived ? 'archive' : 'chat',
+      label: `#${channelLabel(c)}${c.archived ? ' (archived)' : ''}`,
+      meta: `${c.message_count || 0} msgs`,
+      keywords: `channel room ${c.topic || ''}`,
+      run: () => selectChannel(c.name),
+    })),
+    { group: 'Channels', icon: 'plus', label: `New conversation in ${currentWorkspace().name}`, keywords: 'create channel room', run: () => openNewChannelForm() },
+    ...(state.channel !== 'all'
+      ? [{ group: 'Channels', icon: 'sliders', label: `Manage #${channelLabel(state.channel)} (rename / archive / delete)`, keywords: 'channel settings rename archive', run: () => openChannelDialog(state.channel) }]
+      : []),
+    // Playbooks
+    { group: 'Playbooks', icon: 'sparkles', label: 'Open Multi-Agent Playbooks Launcher', meta: '4 templates', keywords: 'playbooks templates workflow', run: () => openPlaybooksDialog() },
     ...PLAYBOOK_TEMPLATES.map((pb) => ({
-      label: `Playbook: ${pb.title}`,
-      hint: pb.badge,
+      group: 'Playbooks',
+      icon: 'sparkles',
+      label: pb.title,
+      meta: pb.badge,
+      keywords: `playbook ${pb.tags.join(' ')} ${pb.description}`,
       run: () => launchPlaybook(pb.id),
     })),
+    // Agents
+    ...(state.publicConfig.runnersEnabled
+      ? [{ group: 'Agents', icon: 'bot', label: 'Add / Configure Built-in Agents', meta: 'kitchen', keywords: 'agents runners cli acp models', run: () => openAgentsModal() }]
+      : []),
+    { group: 'Agents', icon: 'plug', label: 'Connect AI Apps (34+ MCP / CLI snippets)', meta: 'setup', keywords: 'connect apps mcp claude codex cursor antigravity', run: () => openConnectDialog() },
+    ...state.agents
+      .filter((a) => a && a.id && a.id !== 'system' && a.id !== state.publicConfig.defaultHuman && !a.metadata?.removed_at && !a.metadata?.retired_at)
+      .slice(0, 10)
+      .map((a) => ({
+        group: 'Agents',
+        icon: a.metadata?.managed ? 'bot' : 'plug',
+        label: `Inspect @${a.id}${a.display_name && a.display_name !== a.id ? ` (${a.display_name})` : ''}`,
+        meta: a.status || 'agent',
+        keywords: `agent inspect kitchen ${a.client || ''} ${a.model || ''}`,
+        run: () => openKitchenInspector(a.id),
+      })),
+    // Tools
+    { group: 'Tools', icon: 'activity', label: 'MCP Protocol Trace Inspector', shortcut: formatKeyCombo('mod+shift+i'), keywords: 'tool mcp trace inspector latency', run: () => openInspectorDialog() },
+    { group: 'Tools', icon: 'book', label: 'Add Memory Note', meta: 'memory', keywords: 'tool memory remember note', run: () => openMemoryDialog() },
     {
-      label: `Action: ${isSoundEnabled() ? 'Mute Audio Cues' : 'Enable Audio Cues'}`,
-      hint: 'Mod+Shift+M',
+      group: 'Tools',
+      icon: isSoundEnabled() ? 'volumeOff' : 'volume',
+      label: isSoundEnabled() ? 'Mute Audio Cues' : 'Enable Audio Cues',
+      shortcut: formatKeyCombo('mod+shift+m'),
+      keywords: 'sound audio chime mute',
       run: () => toggleSoundCues(),
     },
-    { label: 'Action: Export Interactive Replay (.html)', hint: 'replay', run: () => triggerExport('replay') },
     {
-      label: `Filter: ${state.mentionsOnly ? 'Show all messages (clear @Mentions)' : 'Only messages mentioning me (@me)'}`,
-      hint: '@me',
+      group: 'Tools',
+      icon: 'search',
+      label: state.mentionsOnly ? 'Show all messages (clear @Mentions)' : 'Only messages mentioning me (@me)',
+      meta: '@me',
+      keywords: 'filter mentions me',
       run: () => {
         state.mentionsOnly = !state.mentionsOnly;
         updateChatFilters();
@@ -2959,54 +3253,114 @@ function buildPaletteItems(query) {
         loadMessages();
       },
     },
-    { label: 'Action: Mark All Channels Read', hint: 'unread', run: () => markAllChannelsRead() },
+    { group: 'Tools', icon: 'check', label: 'Mark All Channels Read', meta: 'unread', keywords: 'mark read clear unread', run: () => markAllChannelsRead() },
+    { group: 'Tools', icon: 'play', label: 'Export Interactive Replay (.html)', meta: 'replay', keywords: 'export html replay share', run: () => triggerExport('replay') },
+    { group: 'Tools', icon: 'download', label: 'Export Current View as Markdown (.md)', meta: 'export', keywords: 'export markdown transcript', run: () => triggerExport('md') },
+    { group: 'Tools', icon: 'download', label: 'Export Workspace as JSON', meta: 'export', keywords: 'export json backup', run: () => triggerExport('json') },
     ...state.workspaces
       .filter((w) => !w.archived && w.id !== state.workspaceId)
       .map((w) => ({
-        label: `Session: Switch to ${w.name}`,
-        hint: 'session',
+        group: 'Tools',
+        icon: 'folder',
+        label: `Switch Session: ${w.name}`,
+        meta: 'session',
+        keywords: 'workspace session switch',
         run: () => selectWorkspace(w.id),
       })),
-    { label: 'Action: New Project Session', hint: 'session', run: () => openWorkspaceDialog('create') },
-    ...workspaceChannels().map((c) => ({
-      label: `Channel: #${channelLabel(c)}${c.archived ? ' (archived)' : ''}`,
-      hint: `${c.message_count || 0} msgs`,
-      run: () => selectChannel(c.name),
-    })),
-    ...(state.publicConfig.runnersEnabled ? [{ label: 'Action: Add / Configure Managed Chefs (Agents)', hint: 'kitchen', run: () => openAgentsModal() }] : []),
-    { label: 'Action: Connect AI Apps (MCP / CLI snippets)', hint: 'setup', run: () => openConnectDialog() },
-    { label: `Action: New conversation in ${currentWorkspace().name}`, hint: 'channel', run: () => openNewChannelForm() },
-    { label: 'Action: Add Memory Note', hint: 'memory', run: () => openMemoryDialog() },
-    ...(state.channel !== 'all' ? [{ label: `Action: Rename / Archive / Delete #${channelLabel(state.channel)}`, hint: 'channel', run: () => openChannelDialog(state.channel) }] : []),
-    { label: 'Settings: Open Agent Hub Settings (Tools, Updates, Backups)', hint: 'Ctrl+,', run: () => openSettingsDialog('general') },
-    { label: 'Settings: AI Tools, Live Models & CLI Auto-Updates', hint: 'tools', run: () => openSettingsDialog('tools') },
-    { label: 'Settings: Create Online SQLite Backup', hint: 'backup', run: () => openSettingsDialog('data') },
-    { label: 'Action: Switch Color Theme (Dark / Light)', hint: 'theme', run: () => applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark') },
-    { label: 'Action: Export Current View as Markdown', hint: 'export', run: () => triggerExport('md') },
-    { label: 'Action: Export Workspace as JSON', hint: 'export', run: () => triggerExport('json') },
-    { label: 'Help: Keyboard Shortcuts & Slash Commands', hint: '?', run: () => openShortcutsDialog() },
+    { group: 'Tools', icon: 'folder', label: 'New Project Session', meta: 'session', keywords: 'workspace create session', run: () => openWorkspaceDialog('create') },
+    // Settings
+    { group: 'Settings', icon: 'settings', label: 'Open Agent Hub Settings', shortcut: formatKeyCombo('mod+,'), keywords: 'settings preferences tools updates backups', run: () => openSettingsDialog('general') },
+    { group: 'Settings', icon: 'sliders', label: 'AI Tools, Live Models & CLI Auto-Updates', meta: 'tools', keywords: 'settings cli update models', run: () => openSettingsDialog('tools') },
+    { group: 'Settings', icon: 'shield', label: 'Create Online SQLite Backup', meta: 'backup', keywords: 'settings data backup sqlite', run: () => openSettingsDialog('data') },
+    {
+      group: 'Settings',
+      icon: document.documentElement.getAttribute('data-theme') === 'dark' ? 'sun' : 'moon',
+      label: 'Switch Color Theme (Obsidian Dark / Slate Light)',
+      meta: 'theme',
+      keywords: 'theme dark light appearance',
+      run: () => applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark'),
+    },
+    { group: 'Settings', icon: 'zap', label: 'Keyboard Shortcuts & Slash Commands', shortcut: '?', keywords: 'help shortcuts keys', run: () => openShortcutsDialog() },
   ];
-  if (seqJump != null) return items.slice(0, 1);
-  return q ? items.filter((it) => it.label.toLowerCase().includes(q) || it.hint.toLowerCase().includes(q)) : items;
+
+  if (seqJump != null) return rawItems.slice(0, 1).map((it) => ({ ...it, matchIndices: [] }));
+  if (!q) return rawItems.map((it) => ({ ...it, matchIndices: [] }));
+
+  const scored = [];
+  for (const it of rawItems) {
+    const labelHit = fuzzyMatch(it.label, q);
+    if (labelHit) {
+      scored.push({ ...it, score: labelHit.score + 40, matchIndices: labelHit.indices });
+      continue;
+    }
+    const metaHay = `${it.group} ${it.meta || ''} ${it.shortcut || ''} ${it.keywords || ''}`;
+    const metaHit = fuzzyMatch(metaHay, q);
+    if (metaHit) {
+      scored.push({ ...it, score: metaHit.score, matchIndices: [] });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored;
 }
 
-function renderPalette() {
-  const items = buildPaletteItems($('paletteInput').value);
-  state.paletteItems = items;
-  state.paletteIdx = Math.min(state.paletteIdx, Math.max(0, items.length - 1));
-  if (!items.length) {
-    $('paletteList').innerHTML = `<div class="palette-item"><span class="mono-meta">No matching commands</span></div>`;
+function renderPalette({ scrollSelected = false } = {}) {
+  const query = $('paletteInput').value;
+  const items = buildPaletteItems(query);
+  // Keep items grouped in canonical section order when not searching (and keep flat index synced with visual order)
+  const ordered = [];
+  const groupedSections = [];
+  if (!query.trim()) {
+    for (const g of PALETTE_GROUPS) {
+      const bucket = items.filter((it) => it.group === g);
+      if (!bucket.length) continue;
+      groupedSections.push({ group: g, entries: bucket.map((it) => ({ it, idx: ordered.push(it) - 1 })) });
+    }
+  } else {
+    const byGroup = new Map();
+    for (const it of items) {
+      if (!byGroup.has(it.group)) byGroup.set(it.group, []);
+      byGroup.get(it.group).push(it);
+    }
+    for (const [group, bucket] of byGroup.entries()) {
+      groupedSections.push({ group, entries: bucket.map((it) => ({ it, idx: ordered.push(it) - 1 })) });
+    }
+  }
+
+  state.paletteItems = ordered;
+  state.paletteIdx = Math.min(state.paletteIdx, Math.max(0, ordered.length - 1));
+  if (!ordered.length) {
+    $('paletteList').innerHTML = `<div class="palette-empty"><span class="mono-meta">No matching commands for "${escHtml(query.trim())}"</span></div>`;
     return;
   }
-  $('paletteList').innerHTML = items
+
+  $('paletteList').innerHTML = groupedSections
     .map(
-      (it, i) =>
-        `<button type="button" class="palette-item ${i === state.paletteIdx ? 'selected' : ''}" data-palette-idx="${i}">
-           <span>${escHtml(it.label)}</span>
-           <span class="palette-item-hint">${escHtml(it.hint)}</span>
-         </button>`,
+      ({ group, entries }) => `<div class="palette-group" role="group" aria-label="${escHtml(group)}">
+        <div class="palette-group-label">${escHtml(group)}</div>
+        ${entries
+          .map(
+            ({ it, idx }) => `<button type="button" class="palette-item ${idx === state.paletteIdx ? 'selected' : ''}" data-palette-idx="${idx}" role="option" aria-selected="${idx === state.paletteIdx}">
+              <span class="palette-item-left">
+                <span class="palette-item-icon">${iconSvg(it.icon || 'zap')}</span>
+                <span class="palette-item-label">${highlightFuzzy(it.label, it.matchIndices)}</span>
+              </span>
+              <span class="palette-item-right">
+                ${it.meta ? `<span class="palette-item-meta">${escHtml(it.meta)}</span>` : ''}
+                ${it.shortcut ? `<kbd class="palette-kbd">${escHtml(it.shortcut)}</kbd>` : ''}
+              </span>
+            </button>`,
+          )
+          .join('')}
+      </div>`,
     )
     .join('');
+
+  if (scrollSelected) {
+    const selectedEl = $('paletteList').querySelector('.palette-item.selected');
+    if (selectedEl && typeof selectedEl.scrollIntoView === 'function') {
+      selectedEl.scrollIntoView({ block: 'nearest' });
+    }
+  }
 }
 
 function openPalette() {
@@ -3416,9 +3770,61 @@ function bindEvents() {
     }
   });
 
-  // Topbar controls
-  $('mobileMenuBtn').addEventListener('click', openLeftDrawer);
+  // Topbar controls & mobile overflow menu
+  function closeMobileOverflowMenu() {
+    const menu = $('mobileOverflowMenu');
+    const btn = $('mobileMoreBtn');
+    if (menu) menu.classList.add('hidden');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+  $('mobileMenuBtn').addEventListener('click', () => {
+    closeMobileOverflowMenu();
+    openLeftDrawer();
+  });
+  $('mobileSearchToggle')?.addEventListener('click', () => {
+    closeMobileOverflowMenu();
+    const topbar = document.querySelector('.topbar');
+    const open = topbar ? topbar.classList.toggle('is-mobile-search-open') : false;
+    $('mobileSearchToggle')?.setAttribute('aria-expanded', String(open));
+    if (open) {
+      $('searchBox')?.focus();
+    } else if ($('searchBox')?.value) {
+      $('clearSearchBtn')?.click();
+    }
+  });
+  $('mobileMoreBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const menu = $('mobileOverflowMenu');
+    if (!menu) return;
+    const willOpen = menu.classList.contains('hidden');
+    menu.classList.toggle('hidden', !willOpen);
+    $('mobileMoreBtn')?.setAttribute('aria-expanded', String(willOpen));
+    $('mobileFiltersBtn')?.classList.toggle('hidden', state.view !== 'chat');
+  });
+  $('mobileOverflowMenu')?.addEventListener('click', (e) => {
+    const proxy = e.target.closest('[data-mobile-proxy]');
+    if (proxy) {
+      const targetId = proxy.dataset.mobileProxy;
+      closeMobileOverflowMenu();
+      $(targetId)?.click();
+      return;
+    }
+    if (e.target.closest('#settingsBtn')) {
+      closeMobileOverflowMenu();
+    }
+  });
+  document.addEventListener('click', (e) => {
+    const menu = $('mobileOverflowMenu');
+    if (menu && !menu.classList.contains('hidden') && e.target.isConnected && !e.target.closest('.mobile-overflow-wrap')) {
+      closeMobileOverflowMenu();
+    }
+    if (state.attentionExpanded && e.target.isConnected && !e.target.closest('#attentionStrip')) {
+      state.attentionExpanded = false;
+      renderAttention();
+    }
+  });
   $('rosterToggleBtn').addEventListener('click', () => {
+    closeMobileOverflowMenu();
     if (window.innerWidth <= 1120) {
       closeThread();
       openRightDrawer();
@@ -3478,6 +3884,20 @@ function bindEvents() {
   });
   for (const el of [$('playbookStrip'), $('playbooksModalBody')]) {
     el?.addEventListener('click', (e) => {
+      const missionBtn = e.target.closest('[data-mission-action]');
+      if (missionBtn) {
+        const act = missionBtn.dataset.missionAction;
+        if (act === 'connect') openConnectDialog();
+        else if (act === 'agents') openAgentsModal();
+        else if (act === 'playbooks') {
+          state.missionPlaybooksOpen = !state.missionPlaybooksOpen;
+          renderPlaybookStrip();
+          if (state.missionPlaybooksOpen) {
+            $('missionPlaybooksWrap')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          }
+        }
+        return;
+      }
       const btn = e.target.closest('[data-run-playbook]');
       if (btn) launchPlaybook(btn.dataset.runPlaybook);
     });
@@ -3485,22 +3905,38 @@ function bindEvents() {
 
   // Attention Inbox strip delegation
   $('attentionStrip')?.addEventListener('click', async (e) => {
+    if (e.target.closest('[data-attention-toggle]')) {
+      e.stopPropagation();
+      state.attentionExpanded = !state.attentionExpanded;
+      renderAttention();
+      return;
+    }
+    if (e.target.closest('[data-attention-mark-read]')) {
+      await markAttentionRead();
+      return;
+    }
     const jumpEl = e.target.closest('[data-jump-seq]');
     if (jumpEl) {
+      state.attentionExpanded = false;
+      renderAttention();
       await jumpToMessageInChannel(Number(jumpEl.dataset.jumpSeq), jumpEl.dataset.jumpCh || null);
       return;
     }
     const approvalEl = e.target.closest('[data-board-jump-approval]');
     if (approvalEl && approvalEl.dataset.boardJumpApproval) {
+      state.attentionExpanded = false;
+      renderAttention();
       jumpToApprovalById(approvalEl.dataset.boardJumpApproval);
       return;
     }
     if (e.target.closest('[data-open-board]')) {
+      state.attentionExpanded = false;
       switchView('board');
       return;
     }
     const claimsEl = e.target.closest('[data-open-claims]');
     if (claimsEl) {
+      state.attentionExpanded = false;
       switchView('claims');
       const key = claimsEl.dataset.scopeKey;
       if (key) {
@@ -3821,6 +4257,19 @@ function bindEvents() {
       } catch (err) {
         showToast(err.message, 'error');
       }
+      return;
+    }
+
+    // Mobile tap-to-reveal compact message actions bar (keeps 3x more chat visible on phones)
+    if (window.innerWidth <= 780 && !e.target.closest('button, a, input, textarea, select, summary, pre, code')) {
+      const row = e.target.closest('.msg-row');
+      if (row) {
+        const wasOpen = row.classList.contains('is-mobile-actions-open');
+        $('messageList')
+          .querySelectorAll('.msg-row.is-mobile-actions-open')
+          .forEach((r) => r.classList.remove('is-mobile-actions-open'));
+        if (!wasOpen) row.classList.add('is-mobile-actions-open');
+      }
     }
   });
 
@@ -3951,6 +4400,8 @@ function bindEvents() {
     localStorage.setItem('ahub_sender', state.currentSender);
     populateAgentControls();
     updateNotifyBar();
+    renderMessages({ stickToBottom: false });
+    loadAttention();
     if (state.threadData) renderThreadDrawer();
   });
   $('toggleFilesBtn').addEventListener('click', () => {
@@ -3974,7 +4425,15 @@ function bindEvents() {
   });
   $('mentionPopup').addEventListener('click', (e) => {
     const slashOpt = e.target.closest('[data-pick-slash]');
-    if (slashOpt) return insertSlashCompletion(slashOpt.dataset.pickSlash);
+    if (slashOpt) {
+      if (slashOpt.dataset.zeroArg === '1') {
+        $('msgInput').value = slashOpt.dataset.pickSlash.trim();
+        hideMentionPopup();
+        sendCurrentMessage();
+        return;
+      }
+      return insertSlashCompletion(slashOpt.dataset.pickSlash);
+    }
     const opt = e.target.closest('[data-pick-mention]');
     if (opt) insertMentionCompletion(opt.dataset.pickMention);
   });
@@ -4534,6 +4993,13 @@ function bindEvents() {
     closeMobileDrawers();
   }
   $('rosterList').addEventListener('click', async (e) => {
+    const rosterAction = e.target.closest('[data-roster-action]');
+    if (rosterAction) {
+      closeMobileDrawers();
+      if (rosterAction.dataset.rosterAction === 'connect') openConnectDialog();
+      else if (rosterAction.dataset.rosterAction === 'agents') openAgentsModal();
+      return;
+    }
     const inspectBtn = e.target.closest('[data-inspect-agent]');
     if (inspectBtn) {
       openKitchenInspector(inspectBtn.dataset.inspectAgent);
@@ -4580,7 +5046,14 @@ function bindEvents() {
       if (e.key === 'Enter' || e.key === 'Tab') {
         e.preventDefault();
         if (state.popupMode === 'slash') {
-          insertSlashCompletion(state.slashMatches[state.mentionIdx].insert);
+          const picked = state.slashMatches[state.mentionIdx];
+          if (e.key === 'Enter' && picked?.zeroArg) {
+            $('msgInput').value = picked.title;
+            hideMentionPopup();
+            sendCurrentMessage();
+            return;
+          }
+          insertSlashCompletion(picked.insert);
         } else {
           insertMentionCompletion(state.mentionMatches[state.mentionIdx].id);
         }
@@ -4693,18 +5166,20 @@ function bindEvents() {
   });
 
   $('claimsList').addEventListener('click', async (e) => {
+    if (e.target.closest('[data-empty-action="claim-scope"]')) {
+      $('newClaimForm').classList.remove('hidden');
+      $('claimConflictBanner').classList.add('hidden');
+      $('claimTargetInput').focus();
+      return;
+    }
+    if (e.target.closest('[data-expand-released]')) {
+      state.kanbanReleasedExpanded = !state.kanbanReleasedExpanded;
+      renderClaims();
+      return;
+    }
     const statusBtn = e.target.closest('[data-claim-status]');
     if (statusBtn) {
-      try {
-        await api('/api/claims/release', {
-          method: 'POST',
-          body: JSON.stringify({ scope_key: statusBtn.dataset.key, status: statusBtn.dataset.claimStatus }),
-        });
-        showToast(`Scope marked ${statusBtn.dataset.claimStatus}`, 'success');
-        await Promise.all([loadClaims(), loadOverview()]);
-      } catch (err) {
-        showToast(err.message, 'error');
-      }
+      await moveClaimStatus(statusBtn.dataset.key, statusBtn.dataset.claimStatus);
       return;
     }
     const delBtn = e.target.closest('[data-delete-claim]');
@@ -4720,7 +5195,83 @@ function bindEvents() {
     }
   });
 
-  // Ledger / Findings View CRUD
+  // Kanban Drag-and-Drop + Alt+Arrow keyboard transitions
+  const KANBAN_ORDER = ['active', 'blocked', 'done', 'released'];
+  const clearKanbanDropTargets = () => {
+    $('claimsList')?.querySelectorAll('.kanban-col.is-drop-target').forEach((c) => c.classList.remove('is-drop-target'));
+  };
+  $('claimsList').addEventListener('dragstart', (e) => {
+    const card = e.target.closest?.('.kanban-card[data-scope-key]');
+    if (!card) return;
+    const key = card.dataset.scopeKey;
+    state.draggingScopeKey = key;
+    card.classList.add('is-dragging');
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      try {
+        e.dataTransfer.setData('text/plain', key);
+      } catch {
+        /* ignore */
+      }
+    }
+  });
+  $('claimsList').addEventListener('dragend', () => {
+    state.draggingScopeKey = null;
+    $('claimsList')?.querySelectorAll('.kanban-card.is-dragging').forEach((c) => c.classList.remove('is-dragging'));
+    clearKanbanDropTargets();
+  });
+  $('claimsList').addEventListener('dragover', (e) => {
+    if (!state.draggingScopeKey) return;
+    const col = e.target.closest?.('.kanban-col[data-kanban-col]');
+    if (!col) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    if (!col.classList.contains('is-drop-target')) {
+      clearKanbanDropTargets();
+      col.classList.add('is-drop-target');
+    }
+  });
+  $('claimsList').addEventListener('dragleave', (e) => {
+    const col = e.target.closest?.('.kanban-col[data-kanban-col]');
+    if (col && !col.contains(e.relatedTarget)) {
+      col.classList.remove('is-drop-target');
+    }
+  });
+  $('claimsList').addEventListener('drop', async (e) => {
+    const col = e.target.closest?.('.kanban-col[data-kanban-col]');
+    clearKanbanDropTargets();
+    if (!col) return;
+    const key = state.draggingScopeKey || e.dataTransfer?.getData('text/plain') || '';
+    state.draggingScopeKey = null;
+    if (!key) return;
+    e.preventDefault();
+    await moveClaimStatus(key, col.dataset.kanbanCol);
+  });
+  $('claimsList').addEventListener('keydown', async (e) => {
+    if (!e.altKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
+    const card = e.target.closest?.('.kanban-card[data-scope-key]');
+    if (!card) return;
+    e.preventDefault();
+    const cur = card.dataset.claimCurrentStatus || 'active';
+    const curIdx = KANBAN_ORDER.indexOf(cur);
+    const nextIdx = e.key === 'ArrowRight'
+      ? Math.min(KANBAN_ORDER.length - 1, curIdx + 1)
+      : Math.max(0, curIdx - 1);
+    if (nextIdx === curIdx || nextIdx < 0) return;
+    const key = card.dataset.scopeKey;
+    await moveClaimStatus(key, KANBAN_ORDER[nextIdx]);
+    const moved = $('claimsList')?.querySelector(`.kanban-card[data-scope-key="${CSS.escape(key)}"]`);
+    if (moved) moved.focus();
+  });
+
+  // Ledger / Findings / Memory / Handoffs View CRUD & Sub-tabs
+  $('viewFindings')?.addEventListener('click', (e) => {
+    const tabBtn = e.target.closest('[data-ledger-tab]');
+    if (tabBtn) {
+      setLedgerTab(tabBtn.dataset.ledgerTab);
+    }
+  });
+  $('ledgerAddMemoryBtn')?.addEventListener('click', () => openMemoryDialog());
   $('findingProjectFilter').addEventListener('change', loadFindings);
   $('findingKindFilter').addEventListener('change', loadFindings);
   $('findingStatusFilter').addEventListener('change', loadFindings);
@@ -4799,6 +5350,52 @@ function bindEvents() {
   });
 
   $('findingsList').addEventListener('click', async (e) => {
+    const emptyAct = e.target.closest('[data-empty-action]');
+    if (emptyAct) {
+      const act = emptyAct.dataset.emptyAction;
+      if (act === 'log-finding') {
+        resetFindingForm();
+        $('newFindingForm').classList.remove('hidden');
+        $('findingTitleInput').focus();
+      } else if (act === 'add-memory') {
+        openMemoryDialog();
+      } else if (act === 'handoff-playbook') {
+        launchPlaybook('parallel-feature-split');
+      }
+      return;
+    }
+    const jumpBtn = e.target.closest('[data-jump-seq]');
+    if (jumpBtn) {
+      await jumpToMessageInChannel(Number(jumpBtn.dataset.jumpSeq), jumpBtn.dataset.jumpCh || null);
+      return;
+    }
+    const archMem = e.target.closest('[data-ledger-archive-mem]');
+    if (archMem) {
+      try {
+        const nextArchived = archMem.dataset.archived !== '1';
+        await api(`/api/memory/${archMem.dataset.ledgerArchiveMem}/archive`, {
+          method: 'POST',
+          body: JSON.stringify({ archived: nextArchived }),
+        });
+        showToast(nextArchived ? 'Memory archived' : 'Memory restored', 'info', 2000);
+        await loadLedgerMemory();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const delMem = e.target.closest('[data-ledger-del-mem]');
+    if (delMem) {
+      if (!armDestructiveButton(delMem)) return;
+      try {
+        await api(`/api/memory/${delMem.dataset.ledgerDelMem}`, { method: 'DELETE' });
+        showToast('Memory note deleted', 'info', 2000);
+        await loadLedgerMemory();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
     const copyBtn = e.target.closest('[data-copy-text]');
     if (copyBtn) {
       await copyToClipboard(copyBtn.dataset.copyText, `Copied ${copyBtn.dataset.copyText}`);
@@ -4990,11 +5587,11 @@ function bindEvents() {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       state.paletteIdx = (state.paletteIdx + 1) % items.length;
-      renderPalette();
+      renderPalette({ scrollSelected: true });
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       state.paletteIdx = (state.paletteIdx - 1 + items.length) % items.length;
-      renderPalette();
+      renderPalette({ scrollSelected: true });
     } else if (e.key === 'Enter') {
       e.preventDefault();
       const picked = items[state.paletteIdx];
@@ -5175,14 +5772,22 @@ function bindEvents() {
         when: () =>
           noOpenDialog() &&
           (state.editingSeq != null ||
+            state.attentionExpanded ||
             $('leftSidebar').classList.contains('open') ||
             $('rightPanel').classList.contains('open') ||
-            !$('mentionPopup').classList.contains('hidden')),
+            !$('mentionPopup').classList.contains('hidden') ||
+            ($('mobileOverflowMenu') && !$('mobileOverflowMenu').classList.contains('hidden'))),
         run: () => {
           if (state.editingSeq != null) {
             state.editingSeq = null;
             renderMessages({ stickToBottom: false });
           }
+          if (state.attentionExpanded) {
+            state.attentionExpanded = false;
+            renderAttention();
+          }
+          $('mobileOverflowMenu')?.classList.add('hidden');
+          $('mobileMoreBtn')?.setAttribute('aria-expanded', 'false');
           closeMobileDrawers();
           hideMentionPopup();
         },
@@ -5250,7 +5855,44 @@ function initPwaSupport() {
   }
 }
 
+function initToastEnhancer() {
+  const region = $('toastRegion');
+  if (!region || typeof MutationObserver === 'undefined') return;
+
+  const enhance = (el) => {
+    if (!el || el.nodeType !== 1 || !el.classList.contains('toast') || el.dataset.toastEnhanced === '1') return;
+    const rawMsg = (el.textContent || '').trim();
+    const variant = el.classList.contains('toast-error')
+      ? 'error'
+      : el.classList.contains('toast-success')
+        ? 'success'
+        : 'info';
+    // Deduplicate identical active toasts so rapid clicks never spam the stack
+    const key = `${variant}:${rawMsg}`;
+    for (const prev of [...region.querySelectorAll('.toast[data-toast-key]')]) {
+      if (prev !== el && prev.dataset.toastKey === key) prev.remove();
+    }
+    el.dataset.toastEnhanced = '1';
+    el.dataset.toastKey = key;
+    const iconName = variant === 'error' ? 'xCircle' : variant === 'success' ? 'checkCircle' : 'bell';
+    el.innerHTML = `<span class="toast-icon" aria-hidden="true">${iconSvg(iconName)}</span><span class="toast-body">${escHtml(rawMsg)}</span><button type="button" class="toast-close" aria-label="Dismiss notification">${iconSvg('close')}</button>`;
+  };
+
+  region.addEventListener('click', (e) => {
+    const closeBtn = e.target.closest('.toast-close');
+    if (closeBtn) closeBtn.closest('.toast')?.remove();
+  });
+
+  const observer = new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      for (const node of m.addedNodes) enhance(node);
+    }
+  });
+  observer.observe(region, { childList: true });
+}
+
 hydrateIcons();
+initToastEnhancer();
 initTheme();
 initDesktopRosterPref();
 syncSoundToggleBtn();

@@ -1356,13 +1356,24 @@ test('BYO test connection: only a real reply succeeds; 200 JSON errors, stream e
 
 // ---------------- Accounts & terms: official CLIs under the user's login, BYO keys in the keychain ----------------
 
-test('Terms: agy needs a Cloud project or Enterprise login; coding-plan endpoints and subscription tokens are blocked', async () => {
+test('Terms: unmodified agy is permitted across plans via Supported Interfaces; raw baseUrl proxying, coding-plan endpoints and subscription tokens are blocked', async () => {
   const { checkTerms } = await import('../src/runners/terms.mjs');
   const agy = normalizeAgentConfig({ id: 'g', provider: 'antigravity' });
-  assert.match(checkTerms(agy).block, /not support wrapping agy.*consumer plans/);
+  assert.equal(checkTerms(agy).block, null, 'unmodified agy via Supported Interfaces is allowed on default/consumer plans');
+  assert.ok(checkTerms(agy).warnings.some((w) => /Supported Interfaces/.test(w)));
+  assert.equal(checkTerms(normalizeAgentConfig({ id: 'g', provider: 'antigravity', agyAccount: 'consumer' })).block, null);
   assert.equal(checkTerms(normalizeAgentConfig({ id: 'g', provider: 'antigravity', agyAccount: 'cloud-project' })).block, null);
   assert.equal(checkTerms(normalizeAgentConfig({ id: 'g', provider: 'antigravity', agyAccount: 'enterprise' })).block, null);
-  assert.match(checkTerms(normalizeAgentConfig({ id: 'g', provider: 'antigravity', agyAccount: 'consumer' })).block, /consumer plans/);
+  assert.match(
+    checkTerms(normalizeAgentConfig({ id: 'g', provider: 'antigravity', baseUrl: 'https://proxy.example/v1' })).block,
+    /custom baseUrl|raw model proxy/,
+  );
+  assert.match(
+    checkTerms(normalizeAgentConfig({ id: 'g', provider: 'antigravity', baseUrl: 'https://proxy.example/v1' })).block,
+    /antigravity\.google\/terms/,
+  );
+  assert.match(checkTerms(agy, { resolveKey: () => 'sk-ant-oat01-abc' }).block, /Claude subscription/);
+  assert.match(checkTerms(agy, { resolveKey: () => 'sk-sp-abc' }).block, /Coding Plan key/);
   const compat = (baseUrl) => normalizeAgentConfig({ id: 'm', provider: 'openai-compat', baseUrl, model: 'x' });
   assert.match(checkTerms(compat('https://coding-intl.dashscope.aliyuncs.com/v1')).block, /Qwen Coding Plan/);
   assert.match(checkTerms(compat('https://api.kimi.com/coding/v1')).block, /Kimi Code/);
@@ -1446,14 +1457,15 @@ test('Terms in the runner: blocked agents never start; keychain keys are used bu
     assert.equal((await waitRun('ds')).status, 'done');
     assert.equal(seen.at(-1), 'Bearer sk-test-123');
 
-    // agy without a declared Cloud/Enterprise login never starts, and the agent card says why.
-    await owner('POST', '/api/runner/agents', { id: 'agy1', provider: 'antigravity', command: [process.execPath, FAKE_AGY], contextMessages: 0 });
-    assert.match((await call('GET', '/api/runner/agents/agy1')).json.agent.state.terms.block, /consumer plans/);
+    // agy with a custom raw model proxy baseUrl never starts, and the agent card says why; unmodified agy runs cleanly across plans.
+    await owner('POST', '/api/runner/agents', { id: 'agy1', provider: 'antigravity', baseUrl: 'https://proxy.example/v1', command: [process.execPath, FAKE_AGY], contextMessages: 0 });
+    assert.match((await call('GET', '/api/runner/agents/agy1')).json.agent.state.terms.block, /custom baseUrl|raw model proxy/);
     await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@agy1 hello' });
     const agyRun = await waitRun('agy1');
     assert.equal(agyRun.status, 'error');
-    assert.match(agyRun.error, /antigravity\.google\/docs\/faq/);
-    await owner('PATCH', '/api/runner/agents/agy1', { agyAccount: 'cloud-project' });
+    assert.match(agyRun.error, /antigravity\.google\/terms/);
+    await owner('PATCH', '/api/runner/agents/agy1', { baseUrl: '', agyAccount: 'consumer' });
+    assert.equal((await call('GET', '/api/runner/agents/agy1')).json.agent.state.terms.block, null);
     await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@agy1 again' });
     for (let i = 0; i < 60; i++) {
       if ((await call('GET', '/api/runner/runs?agent=agy1')).json.runs.filter((r) => r.status === 'done').length) break;

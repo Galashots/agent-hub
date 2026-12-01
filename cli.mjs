@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Agent Hub CLI — zero-dependency command-line interface for managing the local hub,
- * auto-configuring 35 AI coding apps (global & Chinese ecosystem), installing git lease guards,
+ * auto-configuring 34 AI coding apps (global & Chinese ecosystem), installing git lease guards,
  * proxying stdio MCP, and messaging across peers.
  */
 import { execFileSync, spawn } from 'node:child_process';
@@ -591,7 +591,7 @@ export function renderContinueYaml({ nodePath, stdioArgs }) {
 }
 
 // ---------------------------------------------------------------------------
-// Auto-Setup Wizard for 35 AI Coding Apps (`agent-hub setup`)
+// Auto-Setup Wizard for 34 AI Coding Apps (`agent-hub setup`)
 // ---------------------------------------------------------------------------
 
 const CLIENT_GROUPS = [
@@ -620,7 +620,7 @@ const CLIENT_ALIASES = {
   'claude-desktop': 'claude-desktop',
   desktop: 'claude-desktop',
 
-  // Chinese Ecosystem (8)
+  // Chinese Ecosystem (7)
   qwen: 'qwen',
   'qwen-code': 'qwen',
   qwencode: 'qwen',
@@ -640,8 +640,6 @@ const CLIENT_ALIASES = {
   comate: 'comate',
   comatecli: 'comate',
   'baidu-comate': 'comate',
-  iflow: 'iflow',
-  'iflow-cli': 'iflow',
 
   // Global CLIs & IDEs (18)
   grok: 'grok',
@@ -702,7 +700,7 @@ export const SUPPORTED_SETUP_CLIENTS = [
   'vscode',
   'opencode',
   'claude-desktop',
-  // Chinese Ecosystem (8)
+  // Chinese Ecosystem (7)
   'qwen',
   'kimi',
   'trae',
@@ -710,7 +708,6 @@ export const SUPPORTED_SETUP_CLIENTS = [
   'qoder',
   'codebuddy',
   'comate',
-  'iflow',
   // Global CLIs & IDEs (18)
   'grok',
   'vibe',
@@ -782,6 +779,7 @@ function buildClientDefinitions({ homeDir, cwd, platform, appDataDir }) {
   const rooVscodeDir = path.join(vscodeUserDir, 'globalStorage', 'rooveterinaryinc.roo-cline');
   const rooVscodePath = path.join(rooVscodeDir, 'settings', 'mcp_settings.json');
   const zedConfigPath = path.join(xdgWin, platform === 'win32' ? 'Zed' : 'zed', 'settings.json');
+  const ampConfigPath = path.join(xdgWin, 'amp', 'settings.json');
   const gooseConfigPath =
     platform === 'win32'
       ? path.join(xdgWin, 'Block', 'goose', 'config', 'config.yaml')
@@ -858,7 +856,7 @@ function buildClientDefinitions({ homeDir, cwd, platform, appDataDir }) {
       defaultAgent: 'windsurf',
       cliBin: 'windsurf',
       userPaths: () => [{ path: path.join(homeDir, '.codeium', 'windsurf', 'mcp_config.json'), format: 'json-mcpServers' }],
-      projectPaths: () => [{ path: path.join(cwd, '.codeium', 'windsurf', 'mcp_config.json'), format: 'json-mcpServers' }],
+      projectPaths: () => [],
       detectPaths: () => [
         path.join(homeDir, '.codeium', 'windsurf', 'mcp_config.json'),
         path.join(homeDir, '.codeium', 'windsurf'),
@@ -898,7 +896,7 @@ function buildClientDefinitions({ homeDir, cwd, platform, appDataDir }) {
       detectPaths: () => [claudeDesktopPath, path.dirname(claudeDesktopPath)],
     },
 
-    // --- Chinese Ecosystem (8) ---
+    // --- Chinese Ecosystem (7) ---
     {
       id: 'qwen',
       group: 'chinese',
@@ -955,9 +953,13 @@ function buildClientDefinitions({ homeDir, cwd, platform, appDataDir }) {
       label: 'Tencent CodeBuddy',
       defaultAgent: 'codebuddy',
       cliBin: 'codebuddy',
-      userPaths: () => [{ path: path.join(homeDir, '.codebuddy', 'mcp.json'), format: 'json-mcpServers' }],
-      projectPaths: () => [{ path: path.join(cwd, '.codebuddy', 'mcp.json'), format: 'json-mcpServers' }],
-      detectPaths: () => [path.join(homeDir, '.codebuddy', 'mcp.json'), path.join(homeDir, '.codebuddy')],
+      userPaths: () => [{ path: path.join(homeDir, '.codebuddy', '.mcp.json'), format: 'json-mcpServers' }],
+      projectPaths: () => [{ path: path.join(cwd, '.mcp.json'), format: 'json-mcpServers' }],
+      detectPaths: () => [
+        path.join(homeDir, '.codebuddy', '.mcp.json'),
+        path.join(homeDir, '.codebuddy', 'mcp.json'),
+        path.join(homeDir, '.codebuddy'),
+      ],
     },
     {
       id: 'comate',
@@ -968,16 +970,6 @@ function buildClientDefinitions({ homeDir, cwd, platform, appDataDir }) {
       userPaths: () => [{ path: path.join(homeDir, '.comate', 'mcp.json'), format: 'json-mcpServers' }],
       projectPaths: () => [{ path: path.join(cwd, '.comate', 'mcp.json'), format: 'json-mcpServers' }],
       detectPaths: () => [path.join(homeDir, '.comate', 'mcp.json'), path.join(homeDir, '.comate')],
-    },
-    {
-      id: 'iflow',
-      group: 'chinese',
-      label: 'Alibaba iFlow CLI',
-      defaultAgent: 'iflow',
-      cliBin: 'iflow',
-      userPaths: () => [{ path: path.join(homeDir, '.iflow', 'settings.json'), format: 'json-mcpServers' }],
-      projectPaths: () => [{ path: path.join(cwd, '.iflow', 'settings.json'), format: 'json-mcpServers' }],
-      detectPaths: () => [path.join(homeDir, '.iflow', 'settings.json'), path.join(homeDir, '.iflow')],
     },
 
     // --- Global CLIs & IDEs (18) ---
@@ -1102,11 +1094,11 @@ function buildClientDefinitions({ homeDir, cwd, platform, appDataDir }) {
       label: 'Sourcegraph Amp',
       defaultAgent: 'amp',
       cliBin: 'amp',
-      userPaths: () => [{ path: path.join(homeDir, '.config', 'amp', 'settings.json'), format: 'json-amp' }],
+      userPaths: () => [{ path: ampConfigPath, format: 'json-amp' }],
       projectPaths: () => [{ path: path.join(cwd, '.amp', 'settings.json'), format: 'json-amp' }],
       detectPaths: () => [
-        path.join(homeDir, '.config', 'amp', 'settings.json'),
-        path.join(homeDir, '.config', 'amp'),
+        ampConfigPath,
+        path.dirname(ampConfigPath),
       ],
     },
     {
@@ -1145,8 +1137,8 @@ function buildClientDefinitions({ homeDir, cwd, platform, appDataDir }) {
       label: 'GitHub Copilot CLI',
       defaultAgent: 'copilot',
       cliBin: 'copilot',
-      userPaths: () => [{ path: path.join(homeDir, '.copilot', 'mcp-config.json'), format: 'json-mcpServers' }],
-      projectPaths: () => [{ path: path.join(cwd, '.github', 'mcp.json'), format: 'json-mcpServers' }],
+      userPaths: () => [{ path: path.join(homeDir, '.copilot', 'mcp-config.json'), format: 'json-copilot-cli' }],
+      projectPaths: () => [{ path: path.join(cwd, '.github', 'mcp.json'), format: 'json-copilot-cli' }],
       detectPaths: () => [
         path.join(homeDir, '.copilot', 'mcp-config.json'),
         path.join(homeDir, '.copilot'),
@@ -1342,6 +1334,8 @@ function computeClientMutation({ targetPath, format, nodePath, stdioArgs, uninst
     entry = { type: 'local', command: [nodePath, ...stdioArgs] };
   } else if (format === 'json-zed') {
     entry = { command: nodePath, args: stdioArgs, env: {} };
+  } else if (format === 'json-copilot-cli') {
+    entry = { type: 'local', command: nodePath, args: stdioArgs, tools: ['*'] };
   } else {
     entry = { command: nodePath, args: stdioArgs };
   }
@@ -1831,6 +1825,22 @@ function buildHttpSnippetForFormat(format, clientId, { httpUrl, tokenHint }) {
       2,
     );
   }
+  if (format === 'json-copilot-cli') {
+    return JSON.stringify(
+      {
+        mcpServers: {
+          'agent-hub': {
+            type: 'http',
+            url: httpUrl,
+            headers,
+            tools: ['*'],
+          },
+        },
+      },
+      null,
+      2,
+    );
+  }
   if (format === 'json-vscode-servers') {
     return JSON.stringify(
       {
@@ -1890,10 +1900,11 @@ function buildHttpSnippetForFormat(format, clientId, { httpUrl, tokenHint }) {
     );
   }
   if (format === 'toml-codex') {
+    const headerKey = clientId === 'grok' ? 'headers' : 'http_headers';
     return [
       '[mcp_servers.agent-hub]',
       `url = ${JSON.stringify(httpUrl)}`,
-      `http_headers = { Authorization = ${JSON.stringify(`Bearer ${tokenHint}`)} }`,
+      `${headerKey} = { Authorization = ${JSON.stringify(`Bearer ${tokenHint}`)} }`,
     ].join('\n');
   }
   if (format === 'toml-vibe') {
@@ -2012,6 +2023,22 @@ function buildStdioSnippetForFormat(format, { nodePath, stdioArgs }) {
       2,
     );
   }
+  if (format === 'json-copilot-cli') {
+    return JSON.stringify(
+      {
+        mcpServers: {
+          'agent-hub': {
+            type: 'local',
+            command: nodePath,
+            args: stdioArgs,
+            tools: ['*'],
+          },
+        },
+      },
+      null,
+      2,
+    );
+  }
   if (format === 'json-amp') {
     return JSON.stringify(
       {
@@ -2092,6 +2119,15 @@ function printMcpConfigs(config, options = 'claude') {
   const agentName = opts.agent || 'claude';
   const stdioArgs = ['--no-warnings', stdioPath, '--agent', agentName];
   const httpUrl = `${config.baseUrl}/mcp?agent=${encodeURIComponent(agentName)}`;
+  const allDefs = buildClientDefinitions({
+    homeDir: os.homedir(),
+    cwd: process.cwd(),
+    platform: process.platform,
+  });
+  const standardMcpCount = allDefs.filter((d) => {
+    const primary = d.userPaths()[0] || d.projectPaths()[0];
+    return primary?.format === 'json-mcpServers';
+  }).length;
 
   if (transport === 'http') {
     console.log(`=== Agent Hub v${VERSION} Streamable HTTP MCP Configs (${SUPPORTED_SETUP_CLIENTS.length} AI apps, agent: "${agentName}") ===`);
@@ -2099,35 +2135,41 @@ function printMcpConfigs(config, options = 'claude') {
     console.log(`# Protocol: MCP 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26`);
     console.log(`# Header:   Authorization: Bearer ${tokenHint}\n`);
 
-    console.log(`# 1. Standard Streamable HTTP (Claude Code, Antigravity, Gemini CLI, Cursor, Windsurf, Kimi, Trae/Trae CN, Qoder, CodeBuddy, Comate, iFlow, Cline, Roo Code, Kiro, Amazon Q, Droid, Augment, Copilot CLI, Junie, Warp, OpenHands):`);
+    console.log(`# 1. Standard Streamable HTTP (Claude Code, Antigravity, Gemini CLI, Cursor, Windsurf, Kimi, Trae/Trae CN, Qoder, CodeBuddy, Comate, Cline, Roo Code, Kiro, Amazon Q, Droid, Augment, Junie, Warp, OpenHands):`);
     console.log(buildHttpSnippetForFormat('json-mcpServers', 'claude', { httpUrl, tokenHint }));
 
     console.log(`\n# 2. Qwen Code (~/.qwen/settings.json or .qwen/settings.json) — NOTE: uses "httpUrl" (NOT "url", which is legacy SSE!):`);
     console.log(`#    CLI: qwen mcp add --transport http agent-hub "${httpUrl}"`);
     console.log(buildHttpSnippetForFormat('json-mcpServers', 'qwen', { httpUrl, tokenHint }));
 
-    console.log(`\n# 3. VS Code (User/mcp.json or .vscode/mcp.json):`);
+    console.log(`\n# 3. GitHub Copilot CLI (~/.copilot/mcp-config.json or .github/mcp.json):`);
+    console.log(buildHttpSnippetForFormat('json-copilot-cli', 'copilot-cli', { httpUrl, tokenHint }));
+
+    console.log(`\n# 4. VS Code (User/mcp.json or .vscode/mcp.json):`);
     console.log(buildHttpSnippetForFormat('json-vscode-servers', 'vscode', { httpUrl, tokenHint }));
 
-    console.log(`\n# 4. OpenCode (~/.config/opencode/opencode.json) & Kilo Code (~/.config/kilo/kilo.jsonc):`);
+    console.log(`\n# 5. OpenCode (~/.config/opencode/opencode.json) & Kilo Code (~/.config/kilo/kilo.jsonc):`);
     console.log(buildHttpSnippetForFormat('json-opencode', 'opencode', { httpUrl, tokenHint }));
 
-    console.log(`\n# 5. Zed Editor (~/.config/zed/settings.json | %APPDATA%\\Zed\\settings.json):`);
+    console.log(`\n# 6. Zed Editor (~/.config/zed/settings.json | %APPDATA%\\Zed\\settings.json):`);
     console.log(buildHttpSnippetForFormat('json-zed', 'zed', { httpUrl, tokenHint }));
 
-    console.log(`\n# 6. Sourcegraph Amp (~/.config/amp/settings.json):`);
+    console.log(`\n# 7. Sourcegraph Amp (~/.config/amp/settings.json | %APPDATA%\\amp\\settings.json):`);
     console.log(buildHttpSnippetForFormat('json-amp', 'amp', { httpUrl, tokenHint }));
 
-    console.log(`\n# 7. Codex (~/.codex/config.toml) & xAI Grok CLI (~/.grok/config.toml):`);
+    console.log(`\n# 8. Codex (~/.codex/config.toml):`);
     console.log(buildHttpSnippetForFormat('toml-codex', 'codex', { httpUrl, tokenHint }));
 
-    console.log(`\n# 8. Mistral Vibe (~/.vibe/config.toml):`);
+    console.log(`\n# 9. xAI Grok CLI (~/.grok/config.toml) — uses "headers" (not "http_headers"):`);
+    console.log(buildHttpSnippetForFormat('toml-codex', 'grok', { httpUrl, tokenHint }));
+
+    console.log(`\n# 10. Mistral Vibe (~/.vibe/config.toml):`);
     console.log(buildHttpSnippetForFormat('toml-vibe', 'vibe', { httpUrl, tokenHint }));
 
-    console.log(`\n# 9. Block Goose (~/.config/goose/config.yaml | %APPDATA%\\Block\\goose\\config\\config.yaml):`);
+    console.log(`\n# 11. Block Goose (~/.config/goose/config.yaml | %APPDATA%\\Block\\goose\\config\\config.yaml):`);
     console.log(buildHttpSnippetForFormat('yaml-goose', 'goose', { httpUrl, tokenHint }));
 
-    console.log(`\n# 10. Continue.dev (~/.continue/mcpServers/agent-hub.yaml or .continue/mcpServers/agent-hub.yaml):`);
+    console.log(`\n# 12. Continue.dev (~/.continue/mcpServers/agent-hub.yaml or .continue/mcpServers/agent-hub.yaml):`);
     console.log(buildHttpSnippetForFormat('yaml-continue', 'continue', { httpUrl, tokenHint }));
 
     console.log(`\n# A2A v1.0 Agent Card:`);
@@ -2139,42 +2181,44 @@ function printMcpConfigs(config, options = 'claude') {
   console.log(`Tip: Run \`agent-hub setup --list\` to inspect all ${SUPPORTED_SETUP_CLIENTS.length} apps, or \`agent-hub setup --dry-run\` to auto-configure safely.`);
   console.log(`Tip: Pass \`--client <id>\` for one app or \`--transport http\` for Streamable HTTP configs.\n`);
 
-  console.log(`# 1. Standard JSON "mcpServers" (26 apps):`);
+  console.log(`# 1. Standard JSON "mcpServers" (${standardMcpCount} apps):`);
   console.log(`#    Core:    Claude Code (~/.claude.json | .mcp.json), Antigravity (~/.gemini/config/mcp_config.json),`);
   console.log(`#             Gemini CLI (~/.gemini/settings.json), Cursor (~/.cursor/mcp.json), Windsurf (~/.codeium/windsurf/mcp_config.json),`);
   console.log(`#             Claude Desktop (claude_desktop_config.json)`);
   console.log(`#    Chinese: Qwen Code (~/.qwen/settings.json), Kimi Code (~/.kimi-code/mcp.json), Trae / Trae CN (User/mcp.json),`);
-  console.log(`#             Qoder (~/.qoder/settings.json), CodeBuddy (~/.codebuddy/mcp.json), Comate (~/.comate/mcp.json), iFlow (~/.iflow/settings.json)`);
+  console.log(`#             Qoder (~/.qoder/settings.json), CodeBuddy (~/.codebuddy/.mcp.json | .mcp.json), Comate (~/.comate/mcp.json)`);
   console.log(`#    Global:  LM Studio (~/.lmstudio/mcp.json), Cline (~/.cline/data/settings/cline_mcp_settings.json), Roo Code (.roo/mcp.json),`);
   console.log(`#             AWS Kiro (~/.kiro/settings/mcp.json), Amazon Q (~/.aws/amazonq/mcp.json), Factory Droid (~/.factory/mcp.json),`);
-  console.log(`#             Augment (~/.augment/settings.json), Copilot CLI (~/.copilot/mcp-config.json), Junie (~/.junie/mcp/mcp.json),`);
-  console.log(`#             Warp (~/.warp/.mcp.json), OpenHands (~/.openhands/mcp.json)`);
+  console.log(`#             Augment (~/.augment/settings.json), Junie (~/.junie/mcp/mcp.json), Warp (~/.warp/.mcp.json), OpenHands (~/.openhands/mcp.json)`);
   console.log(`#    Claude CLI: claude mcp add agent-hub -- "${nodePath}" --no-warnings "${stdioPath}" --agent ${agentName}`);
   console.log(`#    Gemini Ext: gemini extensions install https://github.com/ichikuruma22-star/agent-hub`);
   console.log(buildStdioSnippetForFormat('json-mcpServers', { nodePath, stdioArgs }));
 
-  console.log(`\n# 2. Codex (~/.codex/config.toml) & xAI Grok CLI (~/.grok/config.toml):`);
+  console.log(`\n# 2. GitHub Copilot CLI (~/.copilot/mcp-config.json or .github/mcp.json):`);
+  console.log(buildStdioSnippetForFormat('json-copilot-cli', { nodePath, stdioArgs }));
+
+  console.log(`\n# 3. Codex (~/.codex/config.toml) & xAI Grok CLI (~/.grok/config.toml):`);
   console.log(buildStdioSnippetForFormat('toml-codex', { nodePath, stdioArgs }));
 
-  console.log(`\n# 3. Mistral Vibe (~/.vibe/config.toml or .vibe/config.toml):`);
+  console.log(`\n# 4. Mistral Vibe (~/.vibe/config.toml or .vibe/config.toml):`);
   console.log(buildStdioSnippetForFormat('toml-vibe', { nodePath, stdioArgs }));
 
-  console.log(`\n# 4. VS Code (User/mcp.json or .vscode/mcp.json):`);
+  console.log(`\n# 5. VS Code (User/mcp.json or .vscode/mcp.json):`);
   console.log(buildStdioSnippetForFormat('json-vscode-servers', { nodePath, stdioArgs }));
 
-  console.log(`\n# 5. OpenCode (~/.config/opencode/opencode.json) & Kilo Code (~/.config/kilo/kilo.jsonc):`);
+  console.log(`\n# 6. OpenCode (~/.config/opencode/opencode.json) & Kilo Code (~/.config/kilo/kilo.jsonc):`);
   console.log(buildStdioSnippetForFormat('json-opencode', { nodePath, stdioArgs }));
 
-  console.log(`\n# 6. Zed Editor (~/.config/zed/settings.json | %APPDATA%\\Zed\\settings.json):`);
+  console.log(`\n# 7. Zed Editor (~/.config/zed/settings.json | %APPDATA%\\Zed\\settings.json):`);
   console.log(buildStdioSnippetForFormat('json-zed', { nodePath, stdioArgs }));
 
-  console.log(`\n# 7. Sourcegraph Amp (~/.config/amp/settings.json or .amp/settings.json):`);
+  console.log(`\n# 8. Sourcegraph Amp (~/.config/amp/settings.json | %APPDATA%\\amp\\settings.json or .amp/settings.json):`);
   console.log(buildStdioSnippetForFormat('json-amp', { nodePath, stdioArgs }));
 
-  console.log(`\n# 8. Block Goose (~/.config/goose/config.yaml | %APPDATA%\\Block\\goose\\config\\config.yaml):`);
+  console.log(`\n# 9. Block Goose (~/.config/goose/config.yaml | %APPDATA%\\Block\\goose\\config\\config.yaml):`);
   console.log(buildStdioSnippetForFormat('yaml-goose', { nodePath, stdioArgs }));
 
-  console.log(`\n# 9. Continue.dev (~/.continue/mcpServers/agent-hub.yaml or .continue/mcpServers/agent-hub.yaml):`);
+  console.log(`\n# 10. Continue.dev (~/.continue/mcpServers/agent-hub.yaml or .continue/mcpServers/agent-hub.yaml):`);
   console.log(buildStdioSnippetForFormat('yaml-continue', { nodePath, stdioArgs }));
 
   console.log(`\n# Streamable HTTP MCP (supports 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26):`);
@@ -2624,7 +2668,9 @@ export async function main(argv = process.argv.slice(2)) {
     if (!body) body = await readStdinIfPiped();
     if (!body) throw new Error('Message body is required (pass args or pipe stdin)');
     const to = flags.to ? String(flags.to).split(',').map((s) => s.trim()).filter(Boolean) : [];
-    const files = flags.file ? String(flags.file).split(',').map((s) => s.trim()).filter(Boolean) : [];
+    const files = [flags.file, flags.files]
+      .filter((v) => typeof v === 'string' && v.trim())
+      .flatMap((v) => v.split(',').map((s) => s.trim()).filter(Boolean));
     const payload = {
       channel,
       from: flags.from || process.env.AGENT_HUB_AGENT || rt.config.defaultHuman,
@@ -2656,7 +2702,9 @@ export async function main(argv = process.argv.slice(2)) {
     const to = flags.to
       ? String(flags.to).split(',').map((s) => s.trim()).filter(Boolean)
       : [rt.config.defaultHuman];
-    const files = flags.file ? String(flags.file).split(',').map((s) => s.trim()).filter(Boolean) : [];
+    const files = [flags.file, flags.files]
+      .filter((v) => typeof v === 'string' && v.trim())
+      .flatMap((v) => v.split(',').map((s) => s.trim()).filter(Boolean));
     const title = flags.subject || flags.title || 'Proposal for review';
 
     if (flags.wait) {
@@ -2986,7 +3034,9 @@ export async function main(argv = process.argv.slice(2)) {
       references: flags.references || flags['prior-art'] || '',
       notes: flags.notes || '',
       tags: flags.tags ? String(flags.tags).split(',').map((s) => s.trim()).filter(Boolean) : [],
-      files: flags.file ? String(flags.file).split(',').map((s) => s.trim()).filter(Boolean) : [],
+      files: [flags.file, flags.files]
+        .filter((v) => typeof v === 'string' && v.trim())
+        .flatMap((v) => v.split(',').map((s) => s.trim()).filter(Boolean)),
     });
     console.log(JSON.stringify(data, null, 2));
     return;
