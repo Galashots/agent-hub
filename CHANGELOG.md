@@ -4,6 +4,15 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-01
+
+### Added
+- **Live Sidebar Version Pill & About / System Diagnostics Modal (`src/server.mjs`, `src/public/`)**:
+  - Added authenticated **`GET /api/about`** returning live product metadata (`version`, Node runtime, OS/arch, `uptime_sec`, bind host/port, `data_dir`, `zero_telemetry`, `zero_dependencies`, `license`, protocol versions `MCP 2026-07-28` / `SEP-1865` / `A2A v1.0`, dynamically computed ecosystem counts for `24` MCP tools, `34` setup apps, `28` model presets, `10` ACP presets, `4` CLI presets, live SQLite room totals, and project links).
+  - Added **strictly opt-in `GET /api/about/check-update`** (zero background phone-home — fires only on explicit button click, with 5s timeout, `User-Agent: agent-hub/<VERSION>`, and pure `compareSemver()` helper) returning clean up-to-date, update-available, or offline status without crashing.
+  - Added live clickable **Version Pill (`#versionBadge`)** in the sidebar brand subtitle (populated dynamically from `/api/about` with `/health` fallback — zero hardcoded version in HTML) opening the **`#aboutDialog` ("About Agent Hub")** modal with 2-column system diagnostics, opt-in update check bar, sanitized **Copy diagnostics** Markdown button (excludes secrets, tokens, and local full paths), and links to GitHub, Releases, and Docs.
+  - Added natural entry points from the **Settings → About** card, **`Ctrl+K` Command Palette** (`About Agent Hub & Version`), and zero-arg **`/about` & `/version` slash commands** (executing on first `Enter`), plus subtle `v2.2.1` footer tags on desktop & mobile welcome shells.
+
 ## [2.2.0] - 2026-12-01
 
 ### Added

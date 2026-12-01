@@ -20,6 +20,8 @@ import {
   toggleDesktopNotifications,
 } from './notifications.js';
 import {
+  buildAboutDiagnosticsMarkdown,
+  formatUptime,
   renderConnectionsSettingsTab,
   renderDataSettingsTab,
   renderSafetySettingsTab,
@@ -160,6 +162,8 @@ const state = {
   reconnectTimer: null,
   reconnectDelay: 1200,
   searchDebounce: null,
+  aboutInfo: null,
+  checkingUpdates: false,
 };
 
 // ---------------- Theme Management ----------------
@@ -1095,6 +1099,160 @@ function openShortcutsDialog() {
   if (dlg && !dlg.open) dlg.showModal();
 }
 
+function applyVersionBadge(version) {
+  const clean = String(version || '').replace(/^v/i, '').trim();
+  if (!clean) return;
+  state.serverVersion = clean;
+  const label = `v${clean}`;
+  const badge = $('versionBadge');
+  if (badge) {
+    badge.textContent = label;
+    badge.setAttribute('title', `Agent Hub ${label} — About & System Info`);
+  }
+  const settingsVer = $('settingsAboutVersion');
+  if (settingsVer) settingsVer.textContent = label;
+}
+
+function renderAboutDialog(info) {
+  if (!info || typeof info !== 'object') return;
+  const ver = info.version ? `v${String(info.version).replace(/^v/i, '')}` : 'v…';
+  const proto = info.protocols || {};
+  const counts = info.counts || {};
+  const links = info.links || {};
+
+  if ($('aboutVersionPill')) $('aboutVersionPill').textContent = ver;
+  if ($('aboutLicenseBadge')) $('aboutLicenseBadge').textContent = info.license || 'MIT';
+  if ($('aboutZeroDepsBadge')) $('aboutZeroDepsBadge').classList.toggle('hidden', info.zero_dependencies === false);
+  if ($('aboutZeroTelemetryBadge')) $('aboutZeroTelemetryBadge').classList.toggle('hidden', info.zero_telemetry === false);
+
+  if ($('aboutValVersion')) $('aboutValVersion').textContent = ver;
+  if ($('aboutValProtocols')) {
+    $('aboutValProtocols').textContent = `MCP ${proto.mcp || '2026-07-28'} · ${proto.mcp_apps || 'SEP-1865'} · A2A v${proto.a2a || '1.0'}`;
+  }
+  if ($('aboutValRuntime')) {
+    const plat = info.platform && info.arch ? `${info.platform}/${info.arch}` : info.platform || '';
+    $('aboutValRuntime').textContent = [info.node ? `Node ${info.node}` : '', plat].filter(Boolean).join(' · ') || '—';
+  }
+  if ($('aboutValUptime')) $('aboutValUptime').textContent = formatUptime(info.uptime_sec);
+  if ($('aboutValUrl')) {
+    $('aboutValUrl').textContent = info.bind && info.port ? `http://${info.bind}:${info.port}` : state.publicConfig.baseUrl || window.location.origin;
+  }
+  if ($('aboutValDataDir')) $('aboutValDataDir').textContent = info.data_dir || '—';
+  if ($('aboutValEcosystem')) {
+    const el = $('aboutValEcosystem');
+    el.textContent = `${Number(counts.setup_clients || 0)} apps · ${Number(counts.model_presets || 0)} model presets · ${Number(counts.mcp_tools || 0)} MCP tools`;
+    el.setAttribute(
+      'title',
+      `${Number(counts.setup_clients || 0)} setup apps, ${Number(counts.model_presets || 0)} model presets, ${Number(counts.acp_presets || 0)} ACP presets, ${Number(counts.cli_presets || 0)} CLI presets, ${Number(counts.mcp_tools || 0)} MCP tools`,
+    );
+  }
+  if ($('aboutValTotals')) {
+    $('aboutValTotals').textContent = `${Number(counts.channels || 0)} channels · ${Number(counts.messages || 0)} messages · ${Number(counts.agents || 0)} agents · ${Number(counts.claims || 0)} scopes · ${Number(counts.findings || 0)} ledger items`;
+  }
+
+  const safeHref = (u, fallback) => (typeof u === 'string' && /^https:\/\//i.test(u) ? u : fallback);
+  if ($('aboutLinkRepo')) $('aboutLinkRepo').href = safeHref(links.repo, 'https://github.com/ichikuruma22-star/agent-hub');
+  if ($('aboutLinkReleases')) $('aboutLinkReleases').href = safeHref(links.releases, 'https://github.com/ichikuruma22-star/agent-hub/releases');
+  if ($('aboutLinkDocs')) $('aboutLinkDocs').href = safeHref(links.docs, 'https://ichikuruma22-star.github.io/agent-hub/');
+}
+
+async function loadAboutInfo({ allowHealthFallback = true } = {}) {
+  try {
+    const info = await api('/api/about');
+    if (info && typeof info === 'object') {
+      state.aboutInfo = info;
+      applyVersionBadge(info.version);
+      if ($('aboutDialog')?.open) renderAboutDialog(info);
+      return info;
+    }
+  } catch {
+    if (!allowHealthFallback) return null;
+    try {
+      const res = await fetch('/health', { credentials: 'same-origin' });
+      if (res.ok) {
+        const health = await res.json().catch(() => null);
+        if (health?.version) applyVersionBadge(health.version);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return null;
+}
+
+function openAboutDialog() {
+  const dlg = $('aboutDialog');
+  if (!dlg) return;
+  closeMobileDrawers();
+  if ($('settingsDialog')?.open) $('settingsDialog').close();
+  if (!state.checkingUpdates) {
+    const statusEl = $('aboutUpdateStatus');
+    if (statusEl) {
+      statusEl.className = 'about-update-status';
+      statusEl.textContent = 'Updates are checked only on click — zero background network calls.';
+    }
+    $('aboutUpdateLink')?.classList.add('hidden');
+  }
+  if (state.aboutInfo) renderAboutDialog(state.aboutInfo);
+  if (!dlg.open) dlg.showModal();
+  loadAboutInfo({ allowHealthFallback: true })
+    .then((fresh) => {
+      if (fresh && dlg.open) renderAboutDialog(fresh);
+    })
+    .catch(() => {});
+}
+
+async function checkForAboutUpdates() {
+  if (state.checkingUpdates) return;
+  const btn = $('checkUpdatesBtn');
+  const statusEl = $('aboutUpdateStatus');
+  const linkEl = $('aboutUpdateLink');
+  state.checkingUpdates = true;
+  if (btn) btn.disabled = true;
+  if (statusEl) {
+    statusEl.className = 'about-update-status';
+    statusEl.textContent = 'Checking GitHub Releases…';
+  }
+  linkEl?.classList.add('hidden');
+  try {
+    const res = await api('/api/about/check-update');
+    if (res?.ok) {
+      if (res.update_available && res.latest) {
+        if (statusEl) {
+          statusEl.className = 'about-update-status is-update';
+          statusEl.textContent = `Update available: v${res.latest}`;
+        }
+        if (linkEl) {
+          const href =
+            typeof res.release_url === 'string' && /^https:\/\/github\.com\//i.test(res.release_url)
+              ? res.release_url
+              : 'https://github.com/ichikuruma22-star/agent-hub/releases';
+          linkEl.href = href;
+          linkEl.textContent = `View v${res.latest} release`;
+          linkEl.classList.remove('hidden');
+        }
+      } else {
+        const cur = res.current || state.serverVersion || '';
+        if (statusEl) {
+          statusEl.className = 'about-update-status is-ok';
+          statusEl.textContent = cur ? `You're up to date (v${cur})` : "You're up to date";
+        }
+      }
+    } else if (statusEl) {
+      statusEl.className = 'about-update-status is-warn';
+      statusEl.textContent = res?.error || 'Could not reach GitHub Releases (offline).';
+    }
+  } catch (err) {
+    if (statusEl) {
+      statusEl.className = 'about-update-status is-warn';
+      statusEl.textContent = err?.message || 'Could not reach GitHub Releases (offline).';
+    }
+  } finally {
+    state.checkingUpdates = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
 function resetFindingForm() {
   $('newFindingForm').reset();
   if ($('findingEditIdInput')) $('findingEditIdInput').value = '';
@@ -1884,7 +2042,7 @@ async function loadPublicConfig() {
       state.workspaces = cfg.workspaces;
     }
     if (cfg.uiHash && !state.uiHash) state.uiHash = cfg.uiHash;
-    if (cfg.version && !state.serverVersion) state.serverVersion = cfg.version;
+    if (cfg.version) applyVersionBadge(cfg.version);
     renderWorkspaceBar();
     updateDocumentTitle();
     $('hubNameEl').textContent = cfg.hubName || 'Agent Hub';
@@ -2684,11 +2842,15 @@ async function executeSlashCommand(parsed) {
     return false;
   }
   if (parsed.command === 'help') {
-    showToast('Commands: /model, /effort, /speed, /context, /mode, /compare, /new, /stop, /inspect, /board, /claim, /memory, /keys', 'info', 6000);
+    showToast('Commands: /model, /effort, /speed, /context, /mode, /compare, /new, /stop, /inspect, /board, /claim, /memory, /keys, /about, /version', 'info', 6000);
     return true;
   }
   if (parsed.command === 'keys') {
     openShortcutsDialog();
+    return true;
+  }
+  if (parsed.command === 'about' || parsed.command === 'version') {
+    openAboutDialog();
     return true;
   }
   if (parsed.command === 'compare') {
@@ -3281,6 +3443,14 @@ function buildPaletteItems(query) {
       run: () => applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark'),
     },
     { group: 'Settings', icon: 'zap', label: 'Keyboard Shortcuts & Slash Commands', shortcut: '?', keywords: 'help shortcuts keys', run: () => openShortcutsDialog() },
+    {
+      group: 'Settings',
+      icon: 'info',
+      label: 'About Agent Hub & Version',
+      meta: state.serverVersion ? `v${state.serverVersion}` : 'about',
+      keywords: 'about version diagnostics system info updates license',
+      run: () => openAboutDialog(),
+    },
   ];
 
   if (seqJump != null) return rawItems.slice(0, 1).map((it) => ({ ...it, matchIndices: [] }));
@@ -3401,6 +3571,9 @@ function renderSettingsModal() {
     }
     if ($('setShowRoster')) {
       $('setShowRoster').checked = !$('appShell')?.classList.contains('roster-collapsed');
+    }
+    if ($('settingsAboutVersion') && state.serverVersion) {
+      $('settingsAboutVersion').textContent = `v${state.serverVersion}`;
     }
     return;
   }
@@ -3731,6 +3904,17 @@ function bindEvents() {
   $('closeShortcutsBtn')?.addEventListener('click', () => $('shortcutsDialog').close());
   $('shortcutsDialog')?.addEventListener('click', (e) => {
     if (e.target === $('shortcutsDialog')) $('shortcutsDialog').close();
+  });
+  $('versionBadge')?.addEventListener('click', () => openAboutDialog());
+  $('settingsAboutBtn')?.addEventListener('click', () => openAboutDialog());
+  $('closeAboutBtn')?.addEventListener('click', () => $('aboutDialog').close());
+  $('aboutDialog')?.addEventListener('click', (e) => {
+    if (e.target === $('aboutDialog')) $('aboutDialog').close();
+  });
+  $('checkUpdatesBtn')?.addEventListener('click', () => checkForAboutUpdates());
+  $('copyDiagBtn')?.addEventListener('click', async () => {
+    const info = state.aboutInfo || (await loadAboutInfo({ allowHealthFallback: false })) || { version: state.serverVersion };
+    await copyToClipboard(buildAboutDiagnosticsMarkdown(info), 'Sanitized diagnostics copied');
   });
 
   // New channel inline popover
@@ -5812,11 +5996,18 @@ async function bootstrap() {
     await loadOverview();
     await loadMessages();
     restoreChannelDraft(composerChannel());
+    loadAboutInfo();
     loadAttention();
     loadMcpTraces();
     connectSSE();
   } catch {
-    // Unauthorized dialog already shown by api()
+    // Unauthorized dialog already shown by api(); still populate version badge from /health
+    fetch('/health', { credentials: 'same-origin' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((h) => {
+        if (h?.version) applyVersionBadge(h.version);
+      })
+      .catch(() => {});
   }
 }
 

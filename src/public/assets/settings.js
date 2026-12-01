@@ -21,6 +21,59 @@ export function formatBytes(bytes) {
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+export function formatUptime(totalSec) {
+  const sec = Math.max(0, Math.floor(Number(totalSec) || 0));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (mins < 60) return remSec ? `${mins}m ${remSec}s` : `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  if (hours < 24) return remMin ? `${hours}h ${remMin}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  const remHr = hours % 24;
+  return remHr ? `${days}d ${remHr}h` : `${days}d`;
+}
+
+export function buildAboutDiagnosticsMarkdown(info = {}) {
+  const ver = info.version ? `v${String(info.version).replace(/^v/i, '')}` : 'unknown';
+  const proto = info.protocols || {};
+  const counts = info.counts || {};
+  const runtime = [
+    info.node ? `Node ${info.node}` : '',
+    info.platform && info.arch ? `${info.platform}/${info.arch}` : info.platform || '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const protocols = [
+    proto.mcp ? `MCP ${proto.mcp}` : '',
+    proto.mcp_apps ? proto.mcp_apps : '',
+    proto.a2a ? `A2A v${proto.a2a}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const ecosystem = `${Number(counts.setup_clients || 0)} apps · ${Number(counts.model_presets || 0)} model presets · ${Number(counts.acp_presets || 0)} ACP · ${Number(counts.cli_presets || 0)} CLI · ${Number(counts.mcp_tools || 0)} MCP tools`;
+  const totals = `${Number(counts.channels || 0)} channels · ${Number(counts.messages || 0)} messages · ${Number(counts.agents || 0)} agents · ${Number(counts.claims || 0)} scopes · ${Number(counts.findings || 0)} ledger · ${Number(counts.memories || 0)} memories`;
+  const flags = [
+    info.license || 'MIT',
+    info.zero_dependencies ? 'Zero Dependencies' : '',
+    info.zero_telemetry ? 'Zero Telemetry' : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  return [
+    '### Agent Hub Diagnostics',
+    `- **Version:** ${ver}`,
+    `- **Runtime:** ${runtime || 'unknown'}`,
+    `- **Protocols:** ${protocols || 'MCP 2026-07-28 · SEP-1865 · A2A v1.0'}`,
+    `- **Uptime:** ${formatUptime(info.uptime_sec)}`,
+    `- **Guarantees:** ${flags}`,
+    `- **Ecosystem:** ${ecosystem}`,
+    `- **Room Totals:** ${totals}`,
+  ].join('\n');
+}
+
 export function renderSettingsNav(activeTab = 'general') {
   return SETTINGS_TABS.map(
     (t) =>

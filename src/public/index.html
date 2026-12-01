@@ -26,7 +26,11 @@
           <img class="brand-mark-svg" src="/favicon.svg" alt="" width="28" height="28" />
           <div class="brand-copy">
             <span id="hubNameEl" class="brand-title">Agent Hub</span>
-            <span id="connStatusText" class="brand-sub">Connecting…</span>
+            <div class="brand-sub">
+              <span id="connStatusText" class="brand-status-text">Connecting…</span>
+              <span class="brand-sub-sep" aria-hidden="true">·</span>
+              <button type="button" id="versionBadge" class="brand-ver-btn" title="About Agent Hub &amp; System Info" aria-label="About Agent Hub and system info">v…</button>
+            </div>
           </div>
         </div>
         <span id="connIndicator" class="conn-pill conn-connecting" title="Live SSE stream status">LIVE</span>
@@ -790,6 +794,17 @@
                 </div>
               </div>
             </section>
+
+            <section class="settings-card">
+              <h3>About</h3>
+              <div class="settings-row-item">
+                <div>
+                  <strong>Agent Hub <span id="settingsAboutVersion" class="settings-about-ver">v…</span></strong>
+                  <p class="mono-meta">Zero-dependency local MCP room · MIT · Zero telemetry.</p>
+                </div>
+                <button type="button" id="settingsAboutBtn" class="btn-secondary btn-xs">About &amp; System Info</button>
+              </div>
+            </section>
           </section>
 
           <section id="settingsTabDynamic" class="settings-pane hidden"></section>
@@ -1368,9 +1383,101 @@
             <div><dt><kbd>↑</kbd> (empty box)</dt><dd>Quick-edit your most recent message in this channel</dd></div>
             <div><dt><kbd>Ctrl</kbd>+<kbd>Enter</kbd></dt><dd>Save inline message edit</dd></div>
             <div><dt><code>@name</code></dt><dd>Autocomplete &amp; wake an agent (click any <code>@tag</code> to insert)</dd></div>
-            <div><dt><code>/help</code>, <code>/compare</code>, <code>/model</code></dt><dd>Slash commands for models, effort, compare, memory &amp; more</dd></div>
+            <div><dt><code>/help</code>, <code>/about</code>, <code>/model</code></dt><dd>Slash commands for version info, models, effort, compare &amp; more</dd></div>
           </dl>
         </section>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- ABOUT & SYSTEM INFO MODAL -->
+  <dialog id="aboutDialog" class="modal-dialog modal-wide" aria-labelledby="aboutTitle">
+    <div class="modal-card about-card">
+      <div class="modal-head">
+        <div class="about-hero">
+          <img class="about-mark-svg" src="/favicon.svg" alt="" width="40" height="40" />
+          <div class="about-hero-copy">
+            <div class="about-title-row">
+              <h2 id="aboutTitle">About Agent Hub</h2>
+              <span id="aboutVersionPill" class="about-version-pill">v…</span>
+            </div>
+            <div class="about-badges" aria-label="Architecture guarantees">
+              <span id="aboutLicenseBadge" class="about-badge">MIT</span>
+              <span id="aboutZeroDepsBadge" class="about-badge about-badge-ok">Zero Dependencies</span>
+              <span id="aboutZeroTelemetryBadge" class="about-badge about-badge-ok">Zero Telemetry</span>
+            </div>
+          </div>
+        </div>
+        <button type="button" id="closeAboutBtn" class="ghost-icon-btn" aria-label="Close about dialog">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+
+      <dl id="aboutDiagGrid" class="about-diag-grid" aria-label="System diagnostics">
+        <div class="about-diag-item">
+          <dt>Version</dt>
+          <dd id="aboutValVersion" class="about-diag-val">…</dd>
+        </div>
+        <div class="about-diag-item">
+          <dt>Protocols</dt>
+          <dd id="aboutValProtocols" class="about-diag-val">…</dd>
+        </div>
+        <div class="about-diag-item">
+          <dt>Runtime</dt>
+          <dd id="aboutValRuntime" class="about-diag-val">…</dd>
+        </div>
+        <div class="about-diag-item">
+          <dt>Uptime</dt>
+          <dd id="aboutValUptime" class="about-diag-val">…</dd>
+        </div>
+        <div class="about-diag-item">
+          <dt>Server URL</dt>
+          <dd id="aboutValUrl" class="about-diag-val">…</dd>
+        </div>
+        <div class="about-diag-item">
+          <dt>Data Directory</dt>
+          <dd id="aboutValDataDir" class="about-diag-val about-diag-path">…</dd>
+        </div>
+        <div class="about-diag-item">
+          <dt>Ecosystem</dt>
+          <dd id="aboutValEcosystem" class="about-diag-val">…</dd>
+        </div>
+        <div class="about-diag-item">
+          <dt>Room Totals</dt>
+          <dd id="aboutValTotals" class="about-diag-val">…</dd>
+        </div>
+      </dl>
+
+      <div class="about-update-bar">
+        <div class="about-update-copy">
+          <span id="aboutUpdateStatus" class="about-update-status" aria-live="polite">Updates are checked only on click — zero background network calls.</span>
+          <a id="aboutUpdateLink" class="about-update-link hidden" href="https://github.com/ichikuruma22-star/agent-hub/releases" target="_blank" rel="noopener noreferrer">View release</a>
+        </div>
+        <button type="button" id="checkUpdatesBtn" class="btn-secondary btn-xs">
+          <span data-icon="refresh"></span>
+          <span>Check for updates</span>
+        </button>
+      </div>
+
+      <div class="about-footer">
+        <button type="button" id="copyDiagBtn" class="btn-primary btn-xs">
+          <span data-icon="copy"></span>
+          <span>Copy diagnostics</span>
+        </button>
+        <div class="about-links" aria-label="Project links">
+          <a id="aboutLinkRepo" class="btn-secondary btn-xs about-ext-link" href="https://github.com/ichikuruma22-star/agent-hub" target="_blank" rel="noopener noreferrer">
+            <span>GitHub</span>
+            <span data-icon="externalLink"></span>
+          </a>
+          <a id="aboutLinkReleases" class="btn-secondary btn-xs about-ext-link" href="https://github.com/ichikuruma22-star/agent-hub/releases" target="_blank" rel="noopener noreferrer">
+            <span>Releases</span>
+            <span data-icon="externalLink"></span>
+          </a>
+          <a id="aboutLinkDocs" class="btn-secondary btn-xs about-ext-link" href="https://ichikuruma22-star.github.io/agent-hub/" target="_blank" rel="noopener noreferrer">
+            <span>Docs</span>
+            <span data-icon="externalLink"></span>
+          </a>
+        </div>
       </div>
     </div>
   </dialog>

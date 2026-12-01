@@ -2968,8 +2968,10 @@ export class HubDB {
       channels: count('SELECT COUNT(*) AS c FROM channels WHERE archived = 0'),
       workspaces: count('SELECT COUNT(*) AS c FROM workspaces WHERE archived = 0'),
       agents: count('SELECT COUNT(*) AS c FROM agents'),
+      claims: count('SELECT COUNT(*) AS c FROM claims'),
       active_claims: count("SELECT COUNT(*) AS c FROM claims WHERE status = 'active'"),
       findings: count('SELECT COUNT(*) AS c FROM findings'),
+      memories: count("SELECT COUNT(*) AS c FROM agent_memory WHERE archived_at = ''"),
       fts: Boolean(this.ftsAvailable),
       db_bytes: sizeBytes,
     };

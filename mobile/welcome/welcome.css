@@ -99,6 +99,12 @@ button {
 
 .hint { margin: 18px 0 0; font-size: 0.78rem; line-height: 1.45; color: var(--muted); }
 .hint code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.75rem; }
+.welcome-version {
+  margin: 12px 0 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
 
 @media (prefers-reduced-motion: reduce) {
   .field input,

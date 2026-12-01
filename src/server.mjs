@@ -8,7 +8,9 @@ import { URL, fileURLToPath } from 'node:url';
 import { buildAgentCard, buildAgentsDirectory, handleA2aRpc } from './a2a.mjs';
 import { AgentBusBridge } from './bridge.mjs';
 import {
+  SUPPORTED_SETUP_CLIENTS,
   VERSION,
+  compareSemver,
   ensureDataDir,
   loadConfig,
   loadOrCreateToken,
@@ -21,12 +23,24 @@ import { HubDB, extractReplayCsp } from './db.mjs';
 import { MAX_SCREENSHOTS, MAX_SCREENSHOT_BYTES, MAX_GALLERY_BYTES } from './public/assets/chat-images.js';
 import { desktopInventoryFile, readDesktopClients } from './desktop-clients.mjs';
 import {
+  LATEST_MCP_VERSION,
+  MCP_TOOLS,
   SUPPORTED_MCP_VERSIONS,
   createMcpTraceBuffer,
   executeTool,
   handleMcpRpc,
 } from './mcp-core.mjs';
 import { RunnerManager } from './runners/manager.mjs';
+import { ACP_PRESETS, CLI_PRESETS, MODEL_PRESETS } from './runners/presets.mjs';
+
+export { compareSemver };
+
+const ABOUT_LINKS = Object.freeze({
+  repo: 'https://github.com/ichikuruma22-star/agent-hub',
+  releases: 'https://github.com/ichikuruma22-star/agent-hub/releases',
+  docs: 'https://ichikuruma22-star.github.io/agent-hub/',
+});
+const GITHUB_RELEASES_LATEST_API = 'https://api.github.com/repos/ichikuruma22-star/agent-hub/releases/latest';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MCP_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
@@ -353,6 +367,8 @@ export function createHubServer(options = {}) {
   const proposalWaiters = new Map(); // seq -> Set<waiter>
   const mcpSessions = new Map();
   let serverPort = port;
+  const startedAtMs = Date.now();
+  const startedAt = nowIso();
 
   function getActiveWaiters() {
     const set = new Set();
@@ -1464,6 +1480,101 @@ export function createHubServer(options = {}) {
         });
       }
 
+      // ---------------- About & Diagnostics (Opt-In Update Check) ----------------
+      if (req.method === 'GET' && pathname === '/api/about') {
+        const stats = db.getDbStats();
+        return sendJson(res, 200, {
+          name: 'Agent Hub',
+          version: VERSION,
+          node: process.version,
+          platform: process.platform,
+          arch: process.arch,
+          uptime_sec: Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
+          bind: config.bind || host,
+          port: serverPort,
+          data_dir: config.dataDir,
+          zero_telemetry: true,
+          zero_dependencies: true,
+          license: 'MIT',
+          protocols: {
+            mcp: LATEST_MCP_VERSION,
+            mcp_apps: 'SEP-1865',
+            a2a: '1.0',
+          },
+          counts: {
+            mcp_tools: MCP_TOOLS.length,
+            setup_clients: SUPPORTED_SETUP_CLIENTS.length,
+            model_presets: MODEL_PRESETS.length,
+            acp_presets: ACP_PRESETS.length,
+            cli_presets: CLI_PRESETS.length,
+            channels: stats.channels,
+            messages: stats.messages,
+            agents: stats.agents,
+            claims: stats.claims,
+            findings: stats.findings,
+            memories: stats.memories,
+          },
+          links: ABOUT_LINKS,
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/about/check-update') {
+        const fetchFn = options.fetchImpl || globalThis.fetch;
+        const apiUrl = options.updateCheckUrl || GITHUB_RELEASES_LATEST_API;
+        try {
+          const upstream = await fetchFn(apiUrl, {
+            method: 'GET',
+            headers: {
+              Accept: 'application/vnd.github+json',
+              'User-Agent': `agent-hub/${VERSION}`,
+            },
+            signal: AbortSignal.timeout(5000),
+          });
+          if (!upstream.ok) {
+            const reason =
+              upstream.status === 403 || upstream.status === 429
+                ? 'GitHub API rate limit reached — try again later.'
+                : `Release check returned HTTP ${upstream.status}.`;
+            return sendJson(res, 200, {
+              ok: false,
+              current: VERSION,
+              error: reason,
+            });
+          }
+          const data = await upstream.json();
+          const rawTag = String(data?.tag_name || '').trim();
+          const latest = rawTag.replace(/^v/i, '');
+          if (!latest || !/^\d+\.\d+\.\d+/.test(latest)) {
+            return sendJson(res, 200, {
+              ok: false,
+              current: VERSION,
+              error: 'Latest release tag could not be parsed.',
+            });
+          }
+          const rawUrl = String(data?.html_url || '').trim();
+          const releaseUrl = /^https:\/\/github\.com\/ichikuruma22-star\/agent-hub\//i.test(rawUrl)
+            ? rawUrl
+            : ABOUT_LINKS.releases;
+          return sendJson(res, 200, {
+            ok: true,
+            current: VERSION,
+            latest,
+            update_available: compareSemver(latest, VERSION) > 0,
+            release_url: releaseUrl,
+            published_at: typeof data?.published_at === 'string' ? data.published_at : null,
+          });
+        } catch (err) {
+          const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+          return sendJson(res, 200, {
+            ok: false,
+            current: VERSION,
+            error: isTimeout
+              ? 'Update check timed out (offline or blocked network).'
+              : 'Could not reach GitHub Releases (offline or network unavailable).',
+          });
+        }
+      }
+
       // ---------------- Attention Inbox, MCP Traces & Open-File ----------------
       if (req.method === 'GET' && pathname === '/api/attention') {
         const rawAgent = urlObj.searchParams.get('agent') || '';
@@ -2482,8 +2593,6 @@ export function createHubServer(options = {}) {
       return sendJson(res, status, { error: msg });
     }
   });
-
-  const startedAt = nowIso();
 
   return {
     server,

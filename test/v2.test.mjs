@@ -40,13 +40,15 @@ import { renderAttentionStrip, renderMcpInspector } from '../src/public/assets/i
 import { createKeyRegistry, formatKeyCombo, parseKeyCombo } from '../src/public/assets/keys.js';
 import { parseDiffLines } from '../src/public/assets/kitchen.js';
 import { isSoundEnabled, playCue, setSoundEnabled } from '../src/public/assets/sound.js';
+import { buildAboutDiagnosticsMarkdown, formatUptime } from '../src/public/assets/settings.js';
+import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
 import {
   PLAYBOOK_TEMPLATES,
   buildConnectSnippet,
   renderPlaybookCards,
   renderScopesKanban,
 } from '../src/public/assets/views.js';
-import { createHubServer } from '../src/server.mjs';
+import { compareSemver, createHubServer } from '../src/server.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -2158,7 +2160,7 @@ test('v2.2 Presets: 28 MODEL_PRESETS pass checkTerms() with valid groups, 10 ACP
 
 test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dockerfile & README.md Glama + zh-CN links', () => {
   const serverJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'server.json'), 'utf8'));
-  assert.equal(serverJson.version, '2.2.0');
+  assert.equal(serverJson.version, '2.2.1');
   assert.equal(serverJson.version, VERSION);
   assert.ok(
     typeof serverJson.description === 'string' && serverJson.description.length > 0 && serverJson.description.length <= 100,
@@ -2166,10 +2168,10 @@ test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dock
   );
   assert.equal(serverJson.repository?.id, '1472760710');
   assert.equal(serverJson.packages?.[0]?.registryType, 'oci');
-  assert.match(serverJson.packages?.[0]?.identifier || '', /:2\.2\.0$/);
+  assert.match(serverJson.packages?.[0]?.identifier || '', /:2\.2\.1$/);
 
   const geminiExt = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'gemini-extension.json'), 'utf8'));
-  assert.equal(geminiExt.version, '2.2.0');
+  assert.equal(geminiExt.version, '2.2.1');
   assert.equal(geminiExt.version, VERSION);
   assert.equal(geminiExt.mcpServers?.['agent-hub']?.cwd, '${extensionPath}');
 
@@ -2838,6 +2840,174 @@ test('v2.2.0 Verified Schemas & Fact Integrity: zero dead/retired IDs, exact set
   } finally {
     if (ctx) await ctx.cleanup();
     fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 18. v2.2.1 Live Version Badge, About & Diagnostics API, Opt-In Update Check,
+//     compareSemver(), and /about + /version Slash Commands
+// ---------------------------------------------------------------------------
+
+test('v2.2.1 compareSemver(): handles v-prefixes, multi-digit versions, prereleases, and build metadata', () => {
+  assert.equal(compareSemver('2.2.1', '2.2.1'), 0);
+  assert.equal(compareSemver('v2.2.1', '2.2.1'), 0);
+  assert.equal(compareSemver('2.2.1+build.42', '2.2.1'), 0);
+  assert.equal(compareSemver('2.2.1', '2.2.0'), 1);
+  assert.equal(compareSemver('2.2.0', '2.2.1'), -1);
+  assert.equal(compareSemver('2.3.0', '2.2.9'), 1);
+  assert.equal(compareSemver('2.10.0', '2.2.0'), 1);
+  assert.equal(compareSemver('3.0.0', '2.99.99'), 1);
+  assert.equal(compareSemver('2.2.1-rc.1', '2.2.1'), -1);
+  assert.equal(compareSemver('2.2.1', '2.2.1-rc.1'), 1);
+  assert.equal(compareSemver('2.2.1-beta.2', '2.2.1-beta.10'), -1);
+  assert.equal(compareSemver('2.2.1-alpha.1', '2.2.1-beta.1'), -1);
+});
+
+test('v2.2.1 About API, opt-in update check (mocked, zero network), UI modal markup, sanitized diagnostics & /about + /version slash commands', async () => {
+  let mockFetchMode = 'up-to-date';
+  let seenHeaders = null;
+  const mockFetch = async (_url, opts = {}) => {
+    seenHeaders = opts.headers || null;
+    if (mockFetchMode === 'offline') {
+      throw new Error('ECONNREFUSED');
+    }
+    if (mockFetchMode === 'ratelimit') {
+      return { ok: false, status: 403, json: async () => ({ message: 'rate limit' }) };
+    }
+    if (mockFetchMode === 'newer') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          tag_name: 'v2.9.0',
+          html_url: 'https://github.com/ichikuruma22-star/agent-hub/releases/tag/v2.9.0',
+          published_at: '2026-12-15T00:00:00Z',
+        }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        tag_name: `v${VERSION}`,
+        html_url: `https://github.com/ichikuruma22-star/agent-hub/releases/tag/v${VERSION}`,
+        published_at: '2026-12-01T12:00:00Z',
+      }),
+    };
+  };
+
+  const ctx = await startTestHub({ fetchImpl: mockFetch });
+  try {
+    // Unauthenticated /api/about must return 401
+    const unauth = await fetch(`${ctx.url}/api/about`);
+    assert.equal(unauth.status, 401);
+
+    // Authenticated GET /api/about returns complete live metadata & counts
+    const res = await fetch(`${ctx.url}/api/about`, { headers: ctx.bearer });
+    assert.equal(res.status, 200);
+    const about = await res.json();
+
+    assert.equal(about.name, 'Agent Hub');
+    assert.equal(about.version, VERSION);
+    assert.equal(about.node, process.version);
+    assert.equal(about.platform, process.platform);
+    assert.equal(about.arch, process.arch);
+    assert.equal(typeof about.uptime_sec, 'number');
+    assert.ok(about.uptime_sec >= 0);
+    assert.equal(about.bind, '127.0.0.1');
+    assert.ok(Number.isInteger(about.port) && about.port > 0);
+    assert.equal(about.data_dir, ctx.dataDir);
+    assert.equal(about.zero_telemetry, true);
+    assert.equal(about.zero_dependencies, true);
+    assert.equal(about.license, 'MIT');
+    assert.deepEqual(about.protocols, {
+      mcp: LATEST_MCP_VERSION,
+      mcp_apps: 'SEP-1865',
+      a2a: '1.0',
+    });
+    assert.equal(about.counts.mcp_tools, MCP_TOOLS.length);
+    assert.equal(about.counts.setup_clients, SUPPORTED_SETUP_CLIENTS.length);
+    assert.equal(about.counts.model_presets, MODEL_PRESETS.length);
+    assert.equal(about.counts.acp_presets, ACP_PRESETS.length);
+    assert.equal(about.counts.cli_presets, CLI_PRESETS.length);
+    assert.ok(about.counts.channels >= 1);
+    assert.ok(about.counts.messages >= 1);
+    assert.ok(about.counts.agents >= 1);
+    assert.equal(about.links.repo, 'https://github.com/ichikuruma22-star/agent-hub');
+    assert.equal(about.links.releases, 'https://github.com/ichikuruma22-star/agent-hub/releases');
+    assert.equal(about.links.docs, 'https://ichikuruma22-star.github.io/agent-hub/');
+
+    // Creating a claim, finding, and memory updates live /api/about counts
+    ctx.hub.db.claimTarget({ scope_key: 'about:test-scope', owner: 'claude', target: 'test scope' });
+    ctx.hub.db.logFinding({ dedupe_key: 'about:test-finding', title: 'Test finding', owner: 'claude' });
+    ctx.hub.db.saveMemory({ agent_id: 'claude', scope: 'shared', content: 'Remember to test /api/about counts.' });
+    const aboutAfter = await (await fetch(`${ctx.url}/api/about`, { headers: ctx.bearer })).json();
+    assert.equal(aboutAfter.counts.claims, about.counts.claims + 1);
+    assert.equal(aboutAfter.counts.findings, about.counts.findings + 1);
+    assert.equal(aboutAfter.counts.memories, about.counts.memories + 1);
+
+    // Strictly opt-in GET /api/about/check-update (never called until requested!)
+    assert.equal(seenHeaders, null, 'check-update must never run automatically in the background');
+
+    // Up-to-date
+    mockFetchMode = 'up-to-date';
+    const upToDate = await (await fetch(`${ctx.url}/api/about/check-update`, { headers: ctx.bearer })).json();
+    assert.equal(upToDate.ok, true);
+    assert.equal(upToDate.current, VERSION);
+    assert.equal(upToDate.latest, VERSION);
+    assert.equal(upToDate.update_available, false);
+    assert.equal(seenHeaders['User-Agent'], `agent-hub/${VERSION}`);
+
+    // Newer release available
+    mockFetchMode = 'newer';
+    const newer = await (await fetch(`${ctx.url}/api/about/check-update`, { headers: ctx.bearer })).json();
+    assert.equal(newer.ok, true);
+    assert.equal(newer.latest, '2.9.0');
+    assert.equal(newer.update_available, true);
+    assert.match(newer.release_url, /releases\/tag\/v2\.9\.0$/);
+
+    // Rate-limit handled gracefully without crashing
+    mockFetchMode = 'ratelimit';
+    const rateLim = await (await fetch(`${ctx.url}/api/about/check-update`, { headers: ctx.bearer })).json();
+    assert.equal(rateLim.ok, false);
+    assert.equal(rateLim.current, VERSION);
+    assert.match(rateLim.error, /rate limit/i);
+
+    // Offline handled gracefully without crashing
+    mockFetchMode = 'offline';
+    const offline = await (await fetch(`${ctx.url}/api/about/check-update`, { headers: ctx.bearer })).json();
+    assert.equal(offline.ok, false);
+    assert.equal(offline.current, VERSION);
+    assert.match(offline.error, /offline|reach/i);
+
+    // HTML contains #versionBadge (no hardcoded version) & #aboutDialog & Settings About entry point
+    const indexHtml = fs.readFileSync(path.join(ROOT_DIR, 'src/public/index.html'), 'utf8');
+    assert.match(indexHtml, /id="versionBadge"[^>]*>v…<\/button>/);
+    assert.match(indexHtml, /id="aboutDialog"/);
+    assert.match(indexHtml, /id="settingsAboutBtn"/);
+    assert.match(indexHtml, /id="copyDiagBtn"/);
+    assert.match(indexHtml, /id="checkUpdatesBtn"/);
+
+    // Slash commands /about and /version parse cleanly and have zeroArg autocomplete
+    assert.equal(parseSlashCommand('/about', {}).command, 'about');
+    assert.equal(parseSlashCommand('/version', {}).command, 'version');
+    const aboutMatches = matchSlashCommands('/ab');
+    assert.ok(aboutMatches.some((m) => m.title === '/about' && m.zeroArg === true));
+    const versionMatches = matchSlashCommands('/ver');
+    assert.ok(versionMatches.some((m) => m.title === '/version' && m.zeroArg === true));
+
+    // Sanitized diagnostics markdown NEVER leaks data_dir, local paths, or secrets
+    const diagMd = buildAboutDiagnosticsMarkdown(aboutAfter);
+    assert.ok(diagMd.includes(`v${VERSION}`));
+    assert.ok(diagMd.includes('MCP 2026-07-28'));
+    assert.ok(diagMd.includes('Zero Telemetry'));
+    assert.equal(diagMd.includes(ctx.dataDir), false, 'diagnostics markdown must never leak data_dir');
+    assert.equal(diagMd.includes(ctx.token), false, 'diagnostics markdown must never leak auth tokens');
+    assert.equal(formatUptime(42), '42s');
+    assert.equal(formatUptime(125), '2m 5s');
+    assert.equal(formatUptime(7320), '2h 2m');
+  } finally {
+    await ctx.cleanup();
   }
 });
 

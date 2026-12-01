@@ -8,7 +8,103 @@ import { getPreset } from './presets.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..');
 export const PUBLIC_DIR = path.join(__dirname, 'public');
-export const VERSION = '2.2.0';
+export const VERSION = '2.2.1';
+
+export const SUPPORTED_SETUP_CLIENTS = [
+  // Core (9)
+  'claude',
+  'codex',
+  'antigravity',
+  'gemini-cli',
+  'cursor',
+  'windsurf',
+  'vscode',
+  'opencode',
+  'claude-desktop',
+  // Chinese Ecosystem (7)
+  'qwen',
+  'kimi',
+  'trae',
+  'trae-cn',
+  'qoder',
+  'codebuddy',
+  'comate',
+  // Global CLIs & IDEs (18)
+  'grok',
+  'vibe',
+  'lmstudio',
+  'cline',
+  'roo-code',
+  'kilo-code',
+  'zed',
+  'kiro',
+  'amazonq',
+  'amp',
+  'goose',
+  'droid',
+  'auggie',
+  'copilot-cli',
+  'continue',
+  'junie',
+  'warp',
+  'openhands',
+];
+
+function parseSemverParts(input) {
+  const raw = String(input ?? '')
+    .trim()
+    .replace(/^v/i, '')
+    .split('+')[0];
+  if (!raw) return { core: [0, 0, 0], pre: [] };
+  const dashIdx = raw.indexOf('-');
+  const coreStr = dashIdx === -1 ? raw : raw.slice(0, dashIdx);
+  const preStr = dashIdx === -1 ? '' : raw.slice(dashIdx + 1);
+  const nums = coreStr.split('.').slice(0, 3).map((part) => {
+    const n = Number.parseInt(part, 10);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  });
+  while (nums.length < 3) nums.push(0);
+  const pre = preStr
+    ? preStr
+        .split('.')
+        .filter(Boolean)
+        .map((id) => (/^\d+$/.test(id) ? Number.parseInt(id, 10) : id))
+    : [];
+  return { core: nums, pre };
+}
+
+/**
+ * Pure SemVer 2.0.0 comparator: returns -1 if a < b, 0 if a === b, 1 if a > b.
+ * Accepts optional leading "v" prefix and prerelease/build tags.
+ */
+export function compareSemver(a, b) {
+  const pa = parseSemverParts(a);
+  const pb = parseSemverParts(b);
+  for (let i = 0; i < 3; i++) {
+    if (pa.core[i] !== pb.core[i]) return pa.core[i] > pb.core[i] ? 1 : -1;
+  }
+  const aHasPre = pa.pre.length > 0;
+  const bHasPre = pb.pre.length > 0;
+  if (!aHasPre && !bHasPre) return 0;
+  if (!aHasPre && bHasPre) return 1;
+  if (aHasPre && !bHasPre) return -1;
+
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= pa.pre.length) return -1;
+    if (i >= pb.pre.length) return 1;
+    const x = pa.pre[i];
+    const y = pb.pre[i];
+    if (x === y) continue;
+    const xNum = typeof x === 'number';
+    const yNum = typeof y === 'number';
+    if (xNum && yNum) return x > y ? 1 : -1;
+    if (xNum && !yNum) return -1;
+    if (!xNum && yNum) return 1;
+    return String(x) > String(y) ? 1 : -1;
+  }
+  return 0;
+}
 
 /**
  * Resolve default data directory when AGENT_HUB_DATA_DIR / options.dataDir is unset.

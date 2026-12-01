@@ -119,6 +119,12 @@ h1 {
   transition: background-color 140ms ease;
 }
 .startup-retry:hover { background: var(--accent-hover); }
+.startup-version {
+  margin: 18px 0 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
 [hidden] { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .startup-status::before {

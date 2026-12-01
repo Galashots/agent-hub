@@ -10,7 +10,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { VERSION, ensureDataDir, loadConfig, readExistingToken } from './src/config.mjs';
+import {
+  SUPPORTED_SETUP_CLIENTS,
+  VERSION,
+  ensureDataDir,
+  loadConfig,
+  readExistingToken,
+} from './src/config.mjs';
+export { SUPPORTED_SETUP_CLIENTS };
 import { resolveCommand } from './src/runners/env.mjs';
 import { PROVIDERS } from './src/runners/schema.mjs';
 import { checkDiskHealth, formatBytesGiB } from './src/runners/workspace.mjs';
@@ -689,45 +696,7 @@ const CLIENT_ALIASES = {
   'open-hands': 'openhands',
 };
 
-export const SUPPORTED_SETUP_CLIENTS = [
-  // Core (9)
-  'claude',
-  'codex',
-  'antigravity',
-  'gemini-cli',
-  'cursor',
-  'windsurf',
-  'vscode',
-  'opencode',
-  'claude-desktop',
-  // Chinese Ecosystem (7)
-  'qwen',
-  'kimi',
-  'trae',
-  'trae-cn',
-  'qoder',
-  'codebuddy',
-  'comate',
-  // Global CLIs & IDEs (18)
-  'grok',
-  'vibe',
-  'lmstudio',
-  'cline',
-  'roo-code',
-  'kilo-code',
-  'zed',
-  'kiro',
-  'amazonq',
-  'amp',
-  'goose',
-  'droid',
-  'auggie',
-  'copilot-cli',
-  'continue',
-  'junie',
-  'warp',
-  'openhands',
-];
+// SUPPORTED_SETUP_CLIENTS is imported & re-exported from ./src/config.mjs (34 clients).
 
 function backupFile(filePath) {
   if (!fs.existsSync(filePath)) return null;
