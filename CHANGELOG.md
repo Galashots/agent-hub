@@ -4,6 +4,22 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-01
+
+### Changed
+- **Bridge H Brand Identity and Asset Rollout (`src/public/favicon.svg`, `scripts/build-icons.mjs`, `desktop/`, `mobile/`, `src/db.mjs`, `docs/banner.svg`, `docs/social-preview.png`, `DESIGN.md`)**:
+  - Replaced the legacy 4-bar Saville icon with the 3-primitive **Bridge H** geometric mark (`#111214` carbon tile, `#2a2d36` hairline, `#f3f2ee` 45-degree chamfered pillars, `#d9532f` vermilion bridge) locked to an even-integer `32x32` grid for sharp `16px` favicon and tray rendering.
+  - Regenerated all raster and native platform binaries (`app-icon-192.png`, `app-icon-512.png`, 7-frame `launcher/agent-hub.ico`, `desktop/icons/*` including multi-size `ic07`/`ic08`/`ic09` `.icns`, `mobile/icons/*`, and welcome shell marks), added the Bridge H favicon and inline header mark to standalone HTML replays (`exportReplayHtml`), replaced `docs/banner.svg` with a compact `1200x220` flat header, rebuilt `docs/social-preview.png`, updated `DESIGN.md`, and synced `2.4.0` parity across all 6 manifests, `server.json`, and `gemini-extension.json`.
+- **App UI Anti-Slop Refinement (`src/public/index.html`, `src/public/assets/app.css`, `views.js`, `inspector.js`, `kitchen.js`, `board.js`, `app.js`)**:
+  - Flattened the Rooms stream by converting bordered `.msg-row` kind cards, nested `.proposal-card` containers, and boxed `.ack-receipt-bar` blocks into hairline-separated rows with inline action and receipt bars and clear 3-tier approval button hierarchy.
+  - Unified chrome to monochrome neutrals with a single vermilion brand accent and 3 normalized radius tokens (`4px`, `6px`, `10px`), removed decorative idle infinite pulse animations (`attention-ring`, `radar-pulse`) and 2px colored top column stripes, simplified the sidebar brand bar and topbar ghost buttons, replaced restaurant-metaphor UI copy (`Detected kitchens`, `Kitchen Floor`, `Add Chef`, `Kitchen Inspector`) with plain terminology (`Detected CLIs`, `Active Runners`, `Add Runner`, `Runner Inspector`), and flattened the Connect Apps modal.
+- **Editorial Showcase Landing Page Overhaul (`docs/index.html`, `docs/site.css`, `docs/replay-demo.js`)**:
+  - Rebuilt the GitHub Pages showcase into 5 concise bands in a dry technical register, removing stacked hero eyebrow pills, 62-pill ecosystem walls, equal 3x2 feature cards, and nested replay cards while fixing placeholder contrast and prose line length (`<=64ch`) to pass live `impeccable detect` and `copy-lint` checks with zero warnings.
+- **Engineer-to-Engineer Documentation Rewrite and Demo Seed (`README.md`, `README.zh-CN.md`, `docs/CLIENTS.md`, `scripts/demo.mjs`)**:
+  - Rewrote [`README.md`](./README.md) and [`README.zh-CN.md`](./README.zh-CN.md) to concise engineering specifications (4 badges max, zero emoji headings, zero hype copy, no marketing comparison table or screenshot HTML grid) while retaining the Glama MCP badge, Docker `agent-hub-data:/data` mounts, and the China vs. Global API endpoint and `sk-sp-*` key-isolation reference.
+  - Extracted complete verified manual JSON, TOML, YAML, and Streamable HTTP configurations for all 34 supported clients into [`docs/CLIENTS.md`](./docs/CLIENTS.md).
+  - Replaced marketing-flavored seed messages in `scripts/demo.mjs` with realistic engineering handoff and proposal examples.
+
 ## [2.3.0] - 2026-12-01
 
 ### Added

@@ -267,9 +267,14 @@ function setConnectionState(mode, label) {
   state.roomConnected = mode === 'live';
   renderRoomIndicators();
   const pill = $('connIndicator');
-  pill.className = `conn-pill conn-${mode}`;
-  pill.textContent = mode === 'live' ? 'LIVE' : mode === 'connecting' ? 'SYNC' : 'OFFLINE';
-  $('connStatusText').textContent = label;
+  if (pill) {
+    pill.className = `conn-indicator conn-${mode}`;
+    pill.title = mode === 'live' ? 'Live SSE stream connected' : label || mode;
+  }
+  const statusEl = $('connStatusText');
+  if (statusEl) {
+    statusEl.textContent = mode === 'live' ? '' : mode === 'connecting' ? 'Syncing' : 'Offline';
+  }
 }
 
 // ---------------- Dynamic Selects & Mention Chips ----------------
@@ -615,8 +620,8 @@ function updateHeader() {
   if (state.view === 'board') {
     $('topTitle').textContent = 'Command Board';
     $('topTopic').textContent = state.workspaceId !== 'default'
-      ? `Live kitchen floor, approvals, scopes & handoffs · ${ws.name}`
-      : 'Live kitchen floor, approvals, active scopes, and handoffs';
+      ? `Active runners, approvals, scopes & handoffs · ${ws.name}`
+      : 'Active runners, approvals, active scopes, and handoffs';
   } else if (state.view === 'radar') {
     $('topTitle').textContent = 'Swarm Radar';
     $('topTopic').textContent = state.workspaceId !== 'default'
@@ -2605,7 +2610,7 @@ function connectSSE() {
 
   es.addEventListener('ready', (ev) => {
     state.reconnectDelay = 1200;
-    setConnectionState('live', 'Local · Private');
+    setConnectionState('live', 'Connected');
     try {
       const d = JSON.parse(ev.data);
       if (d.latest_seq) {
@@ -3593,7 +3598,7 @@ function buildPaletteItems(query) {
       : []),
     // Navigation
     { group: 'Navigation', icon: 'chat', label: 'Rooms (All channels)', shortcut: formatKeyCombo('mod+1'), keywords: 'view rooms chat stream', run: () => selectChannel('all') },
-    { group: 'Navigation', icon: 'grid', label: 'Command Board (Kitchen Floor & Approvals)', shortcut: formatKeyCombo('mod+2'), keywords: 'view board approvals kitchen', run: () => switchView('board') },
+    { group: 'Navigation', icon: 'grid', label: 'Command Board (Active Runners & Approvals)', shortcut: formatKeyCombo('mod+2'), keywords: 'view board approvals runners kitchen', run: () => switchView('board') },
     { group: 'Navigation', icon: 'lock', label: 'Work Scopes & Claims', shortcut: formatKeyCombo('mod+3'), keywords: 'view scopes claims kanban leases', run: () => switchView('claims') },
     { group: 'Navigation', icon: 'book', label: 'Ledger (Findings, Memory & Handoffs)', shortcut: formatKeyCombo('mod+4'), keywords: 'view ledger findings memory handoffs', run: () => switchView('findings') },
     { group: 'Navigation', icon: 'radar', label: 'Swarm Radar (Live Agent Graph & Swimlane)', shortcut: formatKeyCombo('mod+5'), keywords: 'view radar graph topology', run: () => switchView('radar') },
@@ -3622,7 +3627,7 @@ function buildPaletteItems(query) {
     })),
     // Agents
     ...(state.publicConfig.runnersEnabled
-      ? [{ group: 'Agents', icon: 'bot', label: 'Add / Configure Built-in Agents', meta: 'kitchen', keywords: 'agents runners cli acp models', run: () => openAgentsModal() }]
+      ? [{ group: 'Agents', icon: 'bot', label: 'Add / Configure Built-in Agents', meta: 'runners', keywords: 'agents runners cli acp models', run: () => openAgentsModal() }]
       : []),
     { group: 'Agents', icon: 'plug', label: 'Connect AI Apps (34+ MCP / CLI snippets)', meta: 'setup', keywords: 'connect apps mcp claude codex cursor antigravity', run: () => openConnectDialog() },
     ...state.agents
@@ -5366,7 +5371,7 @@ function bindEvents() {
     if (pauseBtn) {
       try {
         await togglePauseRunners(true);
-        showToast('All managed chefs paused (queues preserved)', 'info');
+        showToast('All managed runners paused (queues preserved)', 'info');
         renderBoard();
       } catch (err) {
         showToast(err.message, 'error');
@@ -5377,7 +5382,7 @@ function bindEvents() {
     if (resumeBtn) {
       try {
         await togglePauseRunners(false);
-        showToast('Resumed managed chefs', 'success');
+        showToast('Resumed managed runners', 'success');
         renderBoard();
       } catch (err) {
         showToast(err.message, 'error');

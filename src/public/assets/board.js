@@ -207,7 +207,7 @@ export function renderUsagePanel(usage, { paused = false } = {}) {
   return `<section class="board-section board-usage" aria-label="Cost and usage dashboard">
     <div class="board-section-head">
       <h3>Cost &amp; Usage (${days}d)</h3>
-      <span class="mono-meta">${paused ? 'Chefs paused · ' : ''}Today ${escHtml(fmtUsdVal(t.today_usd))} (${t.today_runs} runs)</span>
+      <span class="mono-meta">${paused ? 'Runners paused · ' : ''}Today ${escHtml(fmtUsdVal(t.today_usd))} (${t.today_runs} runs)</span>
     </div>
     <div class="usage-kpis">
       <div class="usage-kpi"><span class="mono-meta">Today</span><strong>${escHtml(fmtUsdVal(t.today_usd))}</strong><span class="mono-meta">${t.today_runs} runs</span></div>
@@ -397,7 +397,7 @@ export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled 
           ? `<details class="board-disclosure board-offline-fold"><summary class="board-disclosure-head"><span class="board-disclosure-title">Offline (${offlineTeam.length})</span><span class="mono-meta">${offlineTeam.map((t) => `@${escHtml(t.agent.id)}`).join(', ')}</span></summary><div class="board-team-grid board-disclosure-body">${offlineTeam.map(renderTile).join('')}</div></details>`
           : ''
       }`
-    : `<div class="empty-state compact"><h3>No active chefs yet</h3><p>Add a managed agent or connect Claude Code, Codex, or Antigravity over MCP.</p></div>`;
+    : `<div class="empty-state compact"><h3>No active runners yet</h3><p>Add a managed agent or connect Claude Code, Codex, or Antigravity over MCP.</p></div>`;
 
   // Column 1: Needs Attention
   const needsItems = [
@@ -442,11 +442,12 @@ export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled 
   // Column 2: Active Work (Claims)
   const activeItems = model.activeWork.map((cl) => {
     const proj = cl.project || cl.contest || 'general';
+    const meta = [`@${cl.owner}`, proj, cl.expires_at ? (cl.expired ? 'expired' : `until ${formatTime(cl.expires_at)}`) : '']
+      .filter(Boolean)
+      .join(' · ');
     return `<article class="board-card ${agentHueClass(cl.owner)}">
       <div class="board-card-head">
-        <span class="tag-pill">@${escHtml(cl.owner)}</span>
-        <span class="tag-pill">${escHtml(proj)}</span>
-        ${cl.expires_at ? `<span class="mono-meta">${cl.expired ? 'expired' : `until ${formatTime(cl.expires_at)}`}</span>` : ''}
+        <span class="mono-meta">${escHtml(meta)}</span>
       </div>
       <div class="board-card-title">${escHtml(cl.target)}</div>
       ${cl.summary ? `<p class="board-card-sub">${escHtml(cl.summary.slice(0, 110))}</p>` : ''}
@@ -467,8 +468,7 @@ export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled 
     const cardBar = m.meta?.handoff ? renderHandoffCard(m.meta.handoff) : '';
     return `<article class="board-card board-card-handoff ${agentHueClass(m.sender)}">
       <div class="board-card-head">
-        <span class="mono-meta">${escHtml(route)}</span>
-        <span class="tag-pill">#${escHtml(m.channel)}</span>
+        <span class="mono-meta">${escHtml(route)} · #${escHtml(m.channel)}</span>
       </div>
       ${cardBar}
       <div class="board-card-title">${escHtml((m.subject || m.body || '').slice(0, 120))}</div>
@@ -513,13 +513,13 @@ export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled 
     ${renderDiskAlert(system)}
     <div class="board-toolbar">
       <div class="board-toolbar-copy">
-        ${paused ? '<span class="tag-pill sev-medium">Chefs paused</span> ' : ''}<span class="mono-meta">${model.team.length} agents · ${model.activeWork.length} active scopes · ${needsCount} needing attention</span>
+        ${paused ? '<span class="tag-pill sev-medium">Runners paused</span> ' : ''}<span class="mono-meta">${model.team.length} agents · ${model.activeWork.length} active scopes · ${needsCount} needing attention</span>
       </div>
       <div class="board-toolbar-actions">
         ${runnersEnabled ? (paused
           ? `<button type="button" class="btn-primary btn-xs" data-board-resume="1">${iconSvg('zap')} Resume all</button>`
-          : `<button type="button" class="btn-secondary btn-xs" data-board-pause="1" title="Pause all managed chefs (keeps queues intact)">${iconSvg('stop')} Pause all</button>`) : ''}
-        ${runnersEnabled ? `<button type="button" class="btn-secondary btn-xs" data-open-agents="1">${iconSvg('plus')} Add Chef</button>` : ''}
+          : `<button type="button" class="btn-secondary btn-xs" data-board-pause="1" title="Pause all managed runners (keeps queues intact)">${iconSvg('stop')} Pause all</button>`) : ''}
+        ${runnersEnabled ? `<button type="button" class="btn-secondary btn-xs" data-open-agents="1">${iconSvg('plus')} Add Runner</button>` : ''}
         <button type="button" class="btn-secondary btn-xs" data-board-action="claim">${iconSvg('lock')} Claim Scope</button>
         <button type="button" class="btn-secondary btn-xs" data-board-action="memory">Memory</button>
         <button type="button" class="btn-secondary btn-xs" data-board-action="refresh">${iconSvg('refresh')} Refresh</button>
@@ -528,7 +528,7 @@ export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled 
 
     <section class="board-section" aria-label="Team pulse">
       <div class="board-section-head">
-        <h3>Kitchen Floor</h3>
+        <h3>Active Runners</h3>
         <span class="mono-meta">Click Inspect on any agent to view its session &amp; turns</span>
       </div>
       ${teamTiles}

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Builds the Agent Hub app icon from the brand mark in src/public/favicon.svg (a dark rounded square with
-// four rounded bars), with no dependencies: rounded-rectangle shapes are rasterized with 4x4 supersampling,
-// encoded as PNG with node:zlib, and packed into a multi-size Windows .ico.
+// Builds the Agent Hub app icon from the Bridge H brand mark in src/public/favicon.svg
+// (#111214 tile, #2a2d36 hairline, #f3f2ee 45-degree chamfered agent pillars, #d9532f vermilion bridge),
+// with zero dependencies: vector geometry is rasterized with 4x4 supersampling, encoded as PNG with
+// node:zlib, and packed into a 7-frame multi-size Windows .ico.
 //   launcher/agent-hub.ico                (16–256 px, for Agent Hub.exe and its shortcuts)
 //   src/public/assets/app-icon-192.png    (page icon / web manifest)
 //   src/public/assets/app-icon-512.png
@@ -11,17 +12,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const __filename = fileURLToPath(import.meta.url);
+const ROOT = path.resolve(path.dirname(__filename), '..');
 
-// The favicon.svg geometry, in its 32x32 viewBox. Kept in sync by hand (it is five shapes).
+// Exact Bridge H geometry from src/public/favicon.svg on the 32x32 even-integer grid.
 const hex = (h) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+const TILE = { kind: 'rrect', x: 0, y: 0, w: 32, h: 32, r: 7, fill: hex('#111214') };
 const SHAPES = [
-  { x: 0, y: 0, w: 32, h: 32, r: 7, fill: hex('#0d0e11') },
-  { x: 1, y: 1, w: 30, h: 30, r: 6, stroke: hex('#2c303a'), sw: 1.5 },
-  { x: 6, y: 7, w: 4, h: 18, r: 1.5, fill: hex('#e06c4b') },
-  { x: 14, y: 7, w: 4, h: 12, r: 1.5, fill: hex('#f2f3f5') },
-  { x: 22, y: 13, w: 4, h: 12, r: 1.5, fill: hex('#4ba3ff') },
-  { x: 14, y: 21, w: 4, h: 4, r: 1.5, fill: hex('#2eb886') },
+  TILE,
+  { kind: 'rrect', x: 0.5, y: 0.5, w: 31, h: 31, r: 6.5, stroke: hex('#2a2d36'), sw: 1 },
+  { kind: 'chamferRect', x: 6, y: 6, w: 4, h: 20, cut: 'tl', bevel: 4, fill: hex('#f3f2ee') },
+  { kind: 'chamferRect', x: 22, y: 6, w: 4, h: 20, cut: 'br', bevel: 4, fill: hex('#f3f2ee') },
+  { kind: 'rrect', x: 12, y: 14, w: 8, h: 4, r: 0, fill: hex('#d9532f') },
 ];
 
 /** Signed distance from (px,py) to a rounded rectangle (negative inside). */
@@ -34,13 +36,19 @@ function sdRoundRect(px, py, s) {
 }
 
 function covers(px, py, s) {
+  if (s.kind === 'chamferRect') {
+    if (px < s.x || px > s.x + s.w || py < s.y || py > s.y + s.h) return false;
+    if (s.cut === 'tl') return (px - s.x) + (py - s.y) >= s.bevel;
+    if (s.cut === 'br') return (s.x + s.w - px) + (s.y + s.h - py) >= s.bevel;
+    return true;
+  }
   const d = sdRoundRect(px, py, s);
   return s.stroke ? Math.abs(d) <= s.sw / 2 : d <= 0;
 }
 
-function render(size) {
+export function renderIconRgba(size) {
   const px = Buffer.alloc(size * size * 4);
-  const ss = 4; // 4x4 samples per pixel
+  const ss = 4; // 4x4 supersampling per pixel
   const scale = 32 / size;
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
@@ -52,14 +60,16 @@ function render(size) {
         for (let sx = 0; sx < ss; sx++) {
           const u = (x + (sx + 0.5) / ss) * scale;
           const v = (y + (sy + 0.5) / ss) * scale;
-          let col = null;
-          for (const s of SHAPES) if (covers(u, v, s)) col = s.fill || s.stroke; // later shapes paint over
-          if (col && sdRoundRect(u, v, SHAPES[0]) <= 0) {
-            r += col[0];
-            g += col[1];
-            b += col[2];
-            a += 1;
+          if (sdRoundRect(u, v, TILE) > 0) continue;
+          let col = TILE.fill;
+          for (let k = 1; k < SHAPES.length; k++) {
+            const s = SHAPES[k];
+            if (covers(u, v, s)) col = s.fill || s.stroke;
           }
+          r += col[0];
+          g += col[1];
+          b += col[2];
+          a += 1;
         }
       }
       const i = (y * size + x) * 4;
@@ -93,7 +103,7 @@ function chunk(type, data) {
   crc.writeUInt32BE(crc32(td));
   return Buffer.concat([len, td, crc]);
 }
-function png(size, rgba) {
+export function encodePng(size, rgba) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(size, 0);
   ihdr.writeUInt32BE(size, 4);
@@ -107,6 +117,10 @@ function png(size, rgba) {
     chunk('IDAT', zlib.deflateSync(raw, { level: 9 })),
     chunk('IEND', Buffer.alloc(0)),
   ]);
+}
+
+export function renderIconPng(size) {
+  return encodePng(size, renderIconRgba(size));
 }
 
 /** Classic 32-bit BMP (DIB) icon image: BGRA bottom-up plus an AND mask; used for the small sizes. */
@@ -153,11 +167,16 @@ function ico(images) {
   return Buffer.concat([head, dir, ...images.map((im) => im.data)]);
 }
 
-const icoImages = [16, 24, 32, 48, 64, 128, 256].map((size) => {
-  const rgba = render(size);
-  return { size, data: size >= 256 ? png(size, rgba) : dib(size, rgba) };
-});
-fs.mkdirSync(path.join(ROOT, 'launcher'), { recursive: true });
-fs.writeFileSync(path.join(ROOT, 'launcher', 'agent-hub.ico'), ico(icoImages));
-for (const size of [192, 512]) fs.writeFileSync(path.join(ROOT, 'src', 'public', 'assets', `app-icon-${size}.png`), png(size, render(size)));
-console.log('wrote launcher/agent-hub.ico (16-256 px) and src/public/assets/app-icon-{192,512}.png');
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
+if (isMain) {
+  const icoImages = [16, 24, 32, 48, 64, 128, 256].map((size) => {
+    const rgba = renderIconRgba(size);
+    return { size, data: size >= 256 ? encodePng(size, rgba) : dib(size, rgba) };
+  });
+  fs.mkdirSync(path.join(ROOT, 'launcher'), { recursive: true });
+  fs.writeFileSync(path.join(ROOT, 'launcher', 'agent-hub.ico'), ico(icoImages));
+  for (const size of [192, 512]) {
+    fs.writeFileSync(path.join(ROOT, 'src', 'public', 'assets', `app-icon-${size}.png`), renderIconPng(size));
+  }
+  console.log('wrote launcher/agent-hub.ico (16-256 px) and src/public/assets/app-icon-{192,512}.png');
+}

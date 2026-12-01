@@ -69,23 +69,24 @@ export function renderKitchenBar({
 } = {}) {
   if (!runnersEnabled) return '';
 
-  // Discovery strip when no managed chef has been created yet, surfacing auto-detected local CLIs (#897).
+  // Discovery strip when no managed runner has been created yet, surfacing auto-detected local CLIs (#897).
   if (!managedAgents.length) {
     const detected = (providerInfo?.providers || []).filter((p) => p.command && p.detected?.found);
     if (!detected.length) {
       return `<div class="kitchen-bar kitchen-bar-empty">
-        <span class="kitchen-label">${iconSvg('sliders')} <strong>Kitchens</strong></span>
+        <span class="kitchen-label">${iconSvg('sliders')} <strong>Runners</strong></span>
         <span class="mono-meta">Run Claude Code, Codex, Ollama, or API models right inside Agent Hub.</span>
-        <button type="button" class="btn-secondary btn-xs" data-open-agents="1">${iconSvg('plus')} Add Chef</button>
+        <button type="button" class="btn-secondary btn-xs" data-open-agents="1">${iconSvg('plus')} Add Runner</button>
       </div>`;
     }
     const chips = detected
+      .slice(0, 3)
       .map((p) => `<button type="button" class="kitchen-detect-chip" data-quick-add-provider="${escHtml(p.id)}" title="Add ${escHtml(p.label)} to Agent Hub">${iconSvg('plus')} <span>${escHtml(p.label)}</span></button>`)
       .join('');
     return `<div class="kitchen-bar kitchen-bar-empty">
-      <span class="kitchen-label">${iconSvg('sliders')} <strong>Detected kitchens</strong></span>
+      <span class="kitchen-label">${iconSvg('sliders')} <strong>Detected CLIs</strong></span>
       <div class="kitchen-detect-list">${chips}
-        <button type="button" class="kitchen-detect-chip" data-quick-add-provider="openai-compat">${iconSvg('plus')} <span>BYO / Local</span></button>
+        <button type="button" class="kitchen-detect-chip kitchen-detect-more" data-open-agents="1" title="Browse all detected CLIs and BYO model APIs">+ More</button>
       </div>
       <button type="button" class="ghost-icon-btn kitchen-dismiss-btn" data-dismiss-kitchen-discovery="1" title="Dismiss banner (you can always add agents from the Agents button)" aria-label="Dismiss detected tools banner">${iconSvg('close')}</button>
     </div>`;
@@ -163,7 +164,7 @@ export function renderKitchenBar({
 
   return `<div class="kitchen-bar ${hue}" data-active-chef="${escHtml(c.id)}">
     <div class="kitchen-bar-controls">
-      <label class="sr-only" for="kitchenChefSelect">Active chef</label>
+      <label class="sr-only" for="kitchenChefSelect">Active runner</label>
       <select id="kitchenChefSelect" class="kitchen-select kitchen-chef-select" data-kitchen-select="1">${chefOpts}</select>
       ${modelControl}
       ${effortControl}
@@ -177,7 +178,7 @@ export function renderKitchenBar({
       ${spendBadge}
       ${isBusy ? `<button type="button" class="btn-danger btn-xs" data-kitchen-stop="${escHtml(c.id)}" title="Interrupt @${escHtml(c.id)}">${iconSvg('stop')} Stop</button>` : ''}
       <button type="button" class="btn-secondary btn-xs" data-kitchen-reset="${escHtml(c.id)}" title="Start a fresh native session for @${escHtml(c.id)}">New</button>
-      <button type="button" class="btn-secondary btn-xs" data-inspect-agent="${escHtml(c.id)}" title="Open Kitchen Inspector for @${escHtml(c.id)}">${iconSvg('sliders')} Kitchen</button>
+      <button type="button" class="btn-secondary btn-xs" data-inspect-agent="${escHtml(c.id)}" title="Open Runner Inspector for @${escHtml(c.id)}">${iconSvg('sliders')} Inspector</button>
     </div>
   </div>`;
 }
@@ -260,7 +261,7 @@ export function renderDetectedClients(scan) {
       return `<button type="button" class="kitchen-detect-chip" data-detected-tab="${escHtml(tab)}" title="Show setup snippet for ${escHtml(name)}">${escHtml(name)}</button>`;
     })
     .join('');
-  return `<div class="detected-clients-head"><strong>Detected on this PC</strong><span class="mono-meta">${escHtml(when.replace(/^ · /, ''))}</span></div><div class="detected-clients-pills">${pills}</div>`;
+  return `<div class="detected-clients-head"><span class="detected-clients-title"><span class="status-dot status-dot-green" aria-hidden="true"></span><strong>Detected on this PC</strong></span><span class="mono-meta">${escHtml(when.replace(/^ · /, ''))}</span></div><div class="detected-clients-pills">${pills}</div>`;
 }
 
 let diffCommentHandler = null;
@@ -582,7 +583,7 @@ export function renderKitchenInspector({
   rules = [],
 } = {}) {
   if (!agent) {
-    return `<div class="empty-state compact"><p>Select an agent to inspect its kitchen and session.</p></div>`;
+    return `<div class="empty-state compact"><p>Select an agent to inspect its runner and session.</p></div>`;
   }
   const c = managed?.config || null;
   const s = managed?.state || null;
@@ -602,7 +603,7 @@ export function renderKitchenInspector({
 
   // Telemetry key-value specs
   const specs = [];
-  specs.push(['Kitchen', kitchenTitle]);
+  specs.push(['Runner', kitchenTitle]);
   if (c) {
     specs.push(['Model', c.model || 'Harness default']);
     if (c.effort) specs.push(['Effort', EFFORT_SHORT[c.effort] || c.effort]);
@@ -795,7 +796,7 @@ export function renderKitchenInspector({
   // Memory notes (managed agents)
   const memorySection = c
     ? `<section class="kitchen-section">
-        <h3 class="kitchen-sec-title">Kitchen memory <span class="mono-meta">${memory.length}</span></h3>
+        <h3 class="kitchen-sec-title">Runner memory <span class="mono-meta">${memory.length}</span></h3>
         <form class="kitchen-mem-form" data-kitchen-mem-form="${escHtml(agent.id)}">
           <input type="text" class="field-input compact" name="note" maxlength="4000" placeholder="Add private note for @${escHtml(agent.id)}…" />
           <button type="submit" class="btn-secondary btn-xs">Save</button>
@@ -819,7 +820,7 @@ export function renderKitchenInspector({
                 <div class="kitchen-item-main">
                   <div class="kitchen-run-top">
                     <span class="tag-pill">${escHtml(r.tool_name)}</span>
-                    <span class="mono-meta">${escHtml(r.agent_id === '*' ? 'all chefs' : `@${r.agent_id}`)}</span>
+                    <span class="mono-meta">${escHtml(r.agent_id === '*' ? 'all runners' : `@${r.agent_id}`)}</span>
                   </div>
                   <code class="kitchen-msg-preview">${escHtml(r.pattern)}</code>
                   ${r.cwd_prefix ? `<span class="mono-meta">in ${escHtml(r.cwd_prefix)}</span>` : ''}

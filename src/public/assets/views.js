@@ -245,8 +245,18 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
       const removed = isRemoved(a);
       const excludedChs = Array.isArray(a.metadata?.excluded_channels) ? a.metadata.excluded_channels : [];
       const excludedBadge = !removed && excludedChs.length
-        ? `<span class="tag-pill" title="Removed from ${escHtml(excludedChs.map((ch) => '#' + ch).join(', '))}">-${excludedChs.length} ch</span>`
+        ? `<span class="roster-meta-flag" title="Removed from ${escHtml(excludedChs.map((ch) => '#' + ch).join(', '))}">-${excludedChs.length} ch</span>`
         : '';
+      const stateFlag = !m && removed
+        ? '<span class="roster-meta-flag is-danger">Removed</span>'
+        : !m && isRetired(a)
+          ? '<span class="roster-meta-flag">Retired</span>'
+          : '';
+      const originTip = a.id === defaultHuman
+        ? 'You'
+        : isManaged(a)
+          ? `Managed runner · ${m?.config?.provider || a.metadata?.provider || 'built-in'}`
+          : `External app · ${a.client || 'MCP'}`;
       const clientAndModel = !isManaged(a) && a.client && a.model && a.client !== a.model
         ? `${a.client} · ${a.model}`
         : a.model || a.client || 'agent';
@@ -258,10 +268,10 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
           ? `<button type="button" class="btn-secondary btn-xs agent-restore-btn" data-restore-agent="${escHtml(a.id)}" title="Restore @${escHtml(a.id)} to Hub">Restore</button>`
           : `<button type="button" class="ghost-icon-btn agent-remove-btn" data-remove-agent="${escHtml(a.id)}" title="Remove @${escHtml(a.id)} from Hub" aria-label="Remove @${escHtml(a.id)} from Hub">${iconSvg('close')}</button>`
         : '';
-      const badgesHtml = `${agentBadges(a, m?.config, defaultHuman)}${excludedBadge}`;
-      const actionBtnsHtml = `${a.id !== defaultHuman ? `<button type="button" class="ghost-icon-btn agent-inspect-btn" data-inspect-agent="${escHtml(a.id)}" title="Inspect @${escHtml(a.id)} kitchen &amp; session" aria-label="Inspect @${escHtml(a.id)}">${iconSvg('sliders')}</button>` : ''}${a.id !== defaultHuman && !removed ? `<button type="button" class="ghost-icon-btn agent-mention-btn" data-insert-mention="${escHtml(a.id)}" title="Mention @${escHtml(a.id)}" aria-label="Mention @${escHtml(a.id)}">@</button>` : ''}${externalActionBtn}${configBtn}`;
+      const badgesHtml = `${stateFlag}${excludedBadge}`;
+      const actionBtnsHtml = `${a.id !== defaultHuman ? `<button type="button" class="ghost-icon-btn agent-inspect-btn" data-inspect-agent="${escHtml(a.id)}" title="Inspect @${escHtml(a.id)} runner &amp; session" aria-label="Inspect @${escHtml(a.id)}">${iconSvg('sliders')}</button>` : ''}${a.id !== defaultHuman && !removed ? `<button type="button" class="ghost-icon-btn agent-mention-btn" data-insert-mention="${escHtml(a.id)}" title="Mention @${escHtml(a.id)}" aria-label="Mention @${escHtml(a.id)}">@</button>` : ''}${externalActionBtn}${configBtn}`;
       return `
-        <article class="agent-card ${hue} ${status === 'offline' ? 'is-offline' : ''}" data-agent-id="${escHtml(a.id)}">
+        <article class="agent-card ${hue} ${status === 'offline' ? 'is-offline' : ''}" data-agent-id="${escHtml(a.id)}" title="${escHtml(originTip)}">
           <div class="agent-top">
             <div class="agent-id-row">
               ${avatar(a, m?.config, status, defaultHuman)}
@@ -275,7 +285,7 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
           ${a.focus || a.role ? `<div class="agent-focus" title="${escHtml(a.focus || a.role)}">${escHtml(a.focus || a.role)}</div>` : ''}
           <div class="agent-foot">
             <div class="agent-foot-info">
-              <span class="agent-foot-id" title="@${escHtml(a.id)} · ${escHtml(clientAndModel)}">@${escHtml(a.id)} · ${escHtml(clientAndModel)}</span>
+              <span class="agent-foot-id" title="@${escHtml(a.id)} · ${escHtml(clientAndModel)} · ${escHtml(originTip)}">@${escHtml(a.id)} · ${escHtml(clientAndModel)}</span>
               ${badgesHtml ? `<span class="agent-foot-badges">${badgesHtml}</span>` : ''}
               <span class="agent-foot-time">${escHtml(formatRelativeTime(a.last_seen))}</span>
             </div>
@@ -317,7 +327,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
     m.kind && m.kind !== 'chat'
       ? `<span class="tag-pill tag-kind-${escHtml(m.kind)}">${escHtml(m.kind)}</span>`
       : '';
-  const pinnedBadge = m.pinned ? `<span class="tag-pill tag-kind-handoff">pinned</span>` : '';
+  const pinnedBadge = m.pinned ? `<span class="tag-pill tag-kind-pinned">pinned</span>` : '';
   const deliveryBadge =
     m.delivery_mode === 'queue'
       ? `<span class="tag-pill tag-delivery-queue" title="Queued for delivery after current turn">queued</span>`
@@ -487,11 +497,11 @@ function renderProposalCard(m) {
     status === 'pending'
       ? `<div class="proposal-decide-row">
            <input type="text" class="field-input compact proposal-note-input" data-decide-note-seq="${Number(m.seq)}" placeholder="Optional decision note or requested changes…" maxlength="500" aria-label="Decision note for proposal #${Number(m.seq)}" />
-         </div>
-         <div class="proposal-actions">
-           <button type="button" class="btn-primary btn-xs proposal-btn-approve" data-decide-seq="${Number(m.seq)}" data-decision="approved">${iconSvg('check')} Approve</button>
-           <button type="button" class="btn-secondary btn-xs proposal-btn-changes" data-decide-seq="${Number(m.seq)}" data-decision="changes_requested">Request Changes</button>
-           <button type="button" class="btn-danger btn-xs proposal-btn-reject" data-decide-seq="${Number(m.seq)}" data-decision="rejected">Reject</button>
+           <div class="proposal-actions">
+             <button type="button" class="btn-primary btn-xs proposal-btn-approve" data-decide-seq="${Number(m.seq)}" data-decision="approved">Approve</button>
+             <button type="button" class="btn-secondary btn-xs proposal-btn-changes" data-decide-seq="${Number(m.seq)}" data-decision="changes_requested">Request changes</button>
+             <button type="button" class="btn-ghost-danger btn-xs proposal-btn-reject" data-decide-seq="${Number(m.seq)}" data-decision="rejected">Reject</button>
+           </div>
          </div>`
       : `<div class="proposal-decision-meta">
            ${decidedBy ? `<span class="mono-meta">Decided by @${escHtml(decidedBy)}${decidedAt ? ` · ${escHtml(formatRelativeTime(decidedAt))}` : ''}</span>` : ''}
@@ -500,8 +510,8 @@ function renderProposalCard(m) {
 
   return `<div class="proposal-card proposal-status-${escHtml(status)}" data-proposal-seq="${Number(m.seq)}" role="region" aria-label="Proposal approval gate">
     <div class="proposal-card-head">
-      <span class="proposal-title">${iconSvg('shield')} Proposal Gate${proposalKind ? ` · ${escHtml(proposalKind)}` : ''}</span>
-      <span class="tag-pill proposal-pill proposal-pill-${escHtml(status)}">${escHtml(statusLabel)}</span>
+      <span class="proposal-title">Proposal${proposalKind ? ` · ${escHtml(proposalKind)}` : ''}</span>
+      <span class="proposal-status-label proposal-status-${escHtml(status)}"><span class="status-dot" aria-hidden="true"></span>${escHtml(statusLabel)}</span>
     </div>
     ${bodyHtml}
   </div>`;
@@ -541,23 +551,27 @@ function renderAckReceiptBar(m, currentActor) {
   const actorLower = String(currentActor || '').toLowerCase();
   const canQuickAck = Boolean(actorLower && actorLower !== senderLower && !ackedMap.has(actorLower));
 
-  const ackedChips = acked
-    .map(
-      (a) =>
-        `<span class="tag-pill ack-pill ack-pill-done" title="${escHtml(a.at ? `Acked by @${a.id} at ${formatTime(a.at)}` : `Acked by @${a.id}`)}">✓ @${escHtml(a.id)}</span>`,
-    )
-    .join('');
-  const pendingChips = pending
-    .map((id) => `<span class="tag-pill ack-pill ack-pill-pending" title="Awaiting acknowledgement from @${escHtml(id)}">Awaiting @${escHtml(id)}</span>`)
-    .join('');
-  const fallbackPending = !acked.length && !pending.length ? `<span class="tag-pill ack-pill ack-pill-pending">Awaiting ack</span>` : '';
+  const ackedPart = acked.length
+    ? acked
+        .map(
+          (a) =>
+            `<span class="ack-item ack-item-done" title="${escHtml(a.at ? `Acked by @${a.id} at ${formatTime(a.at)}` : `Acked by @${a.id}`)}">✓ @${escHtml(a.id)}</span>`,
+        )
+        .join(', ')
+    : '';
+  const pendingPart = pending.length
+    ? `awaiting ${pending
+        .map((id) => `<span class="ack-item ack-item-pending" title="Awaiting acknowledgement from @${escHtml(id)}">@${escHtml(id)}</span>`)
+        .join(', ')}`
+    : '';
+  const summaryHtml = [ackedPart, pendingPart].filter(Boolean).join(' · ') || '<span class="ack-item ack-item-pending">awaiting ack</span>';
   const ackBtn = canQuickAck
-    ? `<button type="button" class="btn-secondary btn-xs ack-action-btn" data-react-seq="${Number(m.seq)}" data-reaction="ack">Acknowledge</button>`
+    ? `<button type="button" class="btn-ghost-xs ack-action-btn" data-react-seq="${Number(m.seq)}" data-reaction="ack">Ack</button>`
     : '';
 
   return `<div class="ack-receipt-bar" role="group" aria-label="Acknowledgement status">
-    <span class="tag-pill ack-req-pill">Ack required</span>
-    ${ackedChips}${pendingChips}${fallbackPending}${ackBtn}
+    <span class="ack-summary mono-meta">Ack: ${summaryHtml}</span>
+    ${ackBtn}
   </div>`;
 }
 
@@ -599,8 +613,8 @@ export function renderCompareGrid(root, replies = [], state = {}) {
       if (!rep) {
         return `<article class="compare-col ${hue}">
           <div class="compare-col-head">
-            <strong>@${escHtml(key)}</strong>
-            <span class="tag-pill">Waiting…</span>
+            <span class="compare-col-agent"><span class="compare-dot" aria-hidden="true"></span><strong>@${escHtml(key)}</strong></span>
+            <span class="mono-meta">Waiting…</span>
           </div>
           <div class="compare-col-body compare-pending">Waiting for @${escHtml(key)} to reply…</div>
         </article>`;
@@ -608,7 +622,7 @@ export function renderCompareGrid(root, replies = [], state = {}) {
       const meta = rep.meta?.managed && rep.meta?.run_id ? renderRunMeta(rep.meta) : '';
       return `<article class="compare-col ${hue}" data-seq="${Number(rep.seq)}">
         <div class="compare-col-head">
-          <strong>@${escHtml(key)}</strong>
+          <span class="compare-col-agent"><span class="compare-dot" aria-hidden="true"></span><strong>@${escHtml(key)}</strong></span>
           <span class="mono-meta">#${Number(rep.seq)} · ${escHtml(formatTime(rep.created_at))}</span>
         </div>
         <div class="compare-col-body msg-body">${renderMarkdown(rep.body, knownAgents)}</div>
@@ -675,14 +689,15 @@ const PROVIDER_LABEL = {
   vibe: 'Vibe',
 };
 
-/** Display name, @handle and whether the sender runs inside the hub (Managed) or connects from outside (External). */
+/** Display name and @handle (origin kept in hover tooltip & Roster to avoid pill clutter in stream headers). */
 function senderIdentity(id, state) {
   const a = (state.agents || []).find((x) => x.id === id);
   const name = a?.display_name && a.display_name !== id ? `<span class="msg-display">${escHtml(a.display_name)}</span>` : '';
-  let tag = '';
-  if (a?.metadata?.managed) tag = `<span class="id-pill id-managed">${escHtml(PROVIDER_LABEL[a.metadata.provider] || 'Agent')} · Managed</span>`;
-  else if (a && id !== 'system' && id !== (state.publicConfig?.defaultHuman || 'human')) tag = '<span class="id-pill id-external">External</span>';
-  return `${name}<span class="msg-sender">@${escHtml(id)}</span>${tag}`;
+  let originTip = '';
+  if (a?.metadata?.managed) originTip = `${PROVIDER_LABEL[a.metadata.provider] || 'Agent'} · Managed`;
+  else if (a && id !== 'system' && id !== (state.publicConfig?.defaultHuman || 'human')) originTip = a.client ? `External · ${a.client}` : 'External app';
+  const tipAttr = originTip ? ` title="${escHtml(originTip)}"` : '';
+  return `${name}<span class="msg-sender"${tipAttr}>@${escHtml(id)}</span>`;
 }
 
 export function renderMessageFeed(messages, state) {
@@ -798,32 +813,30 @@ export function renderClaimsList(claims, readyKeys = new Set()) {
         ? String(c.priority).toLowerCase()
         : '';
       const readyTag = isReady ? `<span class="tag-pill scope-ready-badge" title="All upstream dependencies are done">READY</span>` : '';
-      const modeTag = paths.length ? `<span class="tag-pill scope-mode-${mode}">${mode}</span>` : '';
       const prioTag = priority ? `<span class="tag-pill sev-${escHtml(priority)}">${escHtml(priority)}</span>` : '';
-      const leaseTag = c.expires_at
-        ? `<span class="tag-pill ${c.expired ? 'sev-critical' : ''}">${c.expired ? 'expired' : `lease ${formatTime(c.expires_at)}`}</span>`
-        : '';
-      const hashTag = c.content_hash
-        ? `<span class="tag-pill mono-meta" title="Stamped SHA-256 for ${escHtml(c.file_path || c.target)}">sha256:${escHtml(c.content_hash.slice(0, 8))}</span>`
-        : '';
+      const primaryTags = [readyTag, prioTag || `<span class="tag-pill st-${escHtml(c.status)}">${escHtml(c.status)}</span>`].filter(Boolean).slice(0, 2).join('');
+      const metaInline = [
+        `@${c.owner}`,
+        proj,
+        paths.length ? mode : '',
+        c.expires_at ? (c.expired ? 'expired' : `lease ${formatTime(c.expires_at)}`) : '',
+        c.content_hash ? `sha256:${c.content_hash.slice(0, 8)}` : '',
+      ].filter(Boolean).join(' · ');
       const pathsHtml = paths.length
         ? `<div class="scope-paths-row">${paths.map((p) => `<code class="scope-path-chip">${escHtml(p)}</code>`).join('')}</div>`
         : '';
       const depsHtml = deps.length
-        ? `<div class="scope-deps-row"><span class="mono-meta">depends on:</span>${deps.map((d) => `<span class="scope-dep-pill">${escHtml(d)}</span>`).join('')}</div>`
+        ? `<div class="scope-deps-row"><span class="mono-meta">depends on: ${deps.map((d) => escHtml(d)).join(', ')}</span></div>`
         : '';
       return `
         <article class="entry-row ${hue}" data-claim-id="${c.id}" data-scope-key="${escHtml(c.scope_key)}">
           <div class="entry-head">
             <div class="entry-title-group">
               <span class="entry-title">${escHtml(c.target)}</span>
+              <span class="entry-meta-inline mono-meta" title="${escHtml(c.file_path || c.target)}">${escHtml(metaInline)}</span>
             </div>
             <div class="entry-badges">
-              ${readyTag}
-              <span class="tag-pill">${escHtml(proj)}</span>
-              <span class="tag-pill">@${escHtml(c.owner)}</span>
-              <span class="tag-pill st-${escHtml(c.status)}">${escHtml(c.status)}</span>
-              ${prioTag}${modeTag}${leaseTag}${hashTag}
+              ${primaryTags}
             </div>
           </div>
           <div class="entry-body">
@@ -897,14 +910,19 @@ export function renderScopesKanban(claims = [], readyKeys = new Set(), { release
               ? `<span class="tag-pill scope-ready-badge" title="All upstream dependencies are done">READY</span>`
               : '';
             const prioBadge = priority ? `<span class="tag-pill sev-${escHtml(priority)}">${escHtml(priority)}</span>` : '';
-            const leaseBadge = c.expires_at
-              ? `<span class="tag-pill ${c.expired ? 'sev-critical' : ''}">${c.expired ? 'expired' : `lease ${formatTime(c.expires_at)}`}</span>`
-              : '';
+            const topBadges = [readyBadge, prioBadge].filter(Boolean).slice(0, 2).join('');
+            const cardMeta = [
+              `@${c.owner}`,
+              proj,
+              paths.length ? mode : '',
+              c.expires_at ? (c.expired ? 'expired' : `lease ${formatTime(c.expires_at)}`) : '',
+              c.content_hash ? `sha256:${c.content_hash.slice(0, 8)}` : '',
+            ].filter(Boolean).join(' · ');
             const pathsHtml = paths.length
               ? `<div class="scope-paths-row">${paths.map((p) => `<code class="scope-path-chip">${escHtml(p)}</code>`).join('')}</div>`
               : '';
             const depsHtml = deps.length
-              ? `<div class="scope-deps-row">${deps.map((d) => `<span class="scope-dep-pill" title="Depends on ${escHtml(d)}">↳ ${escHtml(d)}</span>`).join('')}</div>`
+              ? `<div class="scope-deps-row"><span class="mono-meta">↳ ${deps.map((d) => escHtml(d)).join(', ')}</span></div>`
               : '';
             const transitions =
               col.key === 'active'
@@ -922,14 +940,9 @@ export function renderScopesKanban(claims = [], readyKeys = new Set(), { release
             return `<article class="kanban-card ${hue}" draggable="true" tabindex="0" data-claim-id="${c.id}" data-scope-key="${escHtml(c.scope_key)}" data-claim-current-status="${col.key}" aria-label="${escHtml(c.target)} (${col.label}) — drag or press Alt+Left/Right to move">
               <div class="kanban-card-head">
                 <strong class="kanban-card-title">${escHtml(c.target)}</strong>
-                <div class="kanban-card-badges">${readyBadge}${prioBadge}${leaseBadge}</div>
+                ${topBadges ? `<div class="kanban-card-badges">${topBadges}</div>` : ''}
               </div>
-              <div class="kanban-card-meta">
-                <span class="tag-pill">@${escHtml(c.owner)}</span>
-                <span class="tag-pill">${escHtml(proj)}</span>
-                ${paths.length ? `<span class="tag-pill scope-mode-${mode}">${mode}</span>` : ''}
-                ${c.content_hash ? `<span class="tag-pill mono-meta">sha256:${escHtml(c.content_hash.slice(0, 8))}</span>` : ''}
-              </div>
+              <div class="kanban-card-meta mono-meta">${escHtml(cardMeta)}</div>
               ${c.summary ? `<p class="kanban-card-summary">${escHtml(c.summary)}</p>` : ''}
               ${pathsHtml}
               ${depsHtml}
@@ -937,7 +950,7 @@ export function renderScopesKanban(claims = [], readyKeys = new Set(), { release
                 <span class="mono-meta kanban-card-time">${escHtml(formatRelativeTime(c.updated_at))}</span>
                 <div class="kanban-card-actions">
                   ${transitions}
-                  <button type="button" class="btn-danger btn-xs kanban-del-btn" data-delete-claim="${c.id}" title="Delete scope" aria-label="Delete ${escHtml(c.target)}">&times;</button>
+                  <button type="button" class="btn-ghost-danger btn-xs kanban-del-btn" data-delete-claim="${c.id}" title="Delete scope" aria-label="Delete ${escHtml(c.target)}">&times;</button>
                 </div>
               </div>
             </article>`;
@@ -957,7 +970,7 @@ export function renderScopesKanban(claims = [], readyKeys = new Set(), { release
 
     return `<section class="kanban-col kanban-col-${col.key}" data-kanban-col="${col.key}" aria-label="${col.label} scopes">
       <header class="kanban-col-head">
-        <span class="kanban-col-title">${col.label}</span>
+        <span class="kanban-col-title"><span class="col-dot col-dot-${col.key}" aria-hidden="true"></span>${col.label}</span>
         <div class="kanban-col-head-right">
           <span class="kanban-col-count mono-meta">${colItems.length}</span>
           ${collapseBtn}
@@ -1096,12 +1109,15 @@ export function renderFindingsList(findings, presetLabels = {}) {
   return findings
     .map((f) => {
       const proj = f.project || f.contest || 'general';
-      const tagsHtml = (f.tags || []).map((t) => `<span class="tag-pill">#${escHtml(t)}</span>`).join('');
+      const tagsInline = (f.tags || []).map((t) => `#${t}`).join(' ');
       const filesHtml = (f.files || []).length
         ? `<div class="msg-files">${f.files
             .map((p) => `<button type="button" class="file-chip" data-copy-text="${escHtml(p)}">${iconSvg('file')}<span>${escHtml(p)}</span></button>`)
             .join('')}</div>`
         : '';
+      const metaLine = [proj, f.kind || 'note', `@${f.owner || 'team'}`, tagsInline, formatRelativeTime(f.updated_at)]
+        .filter(Boolean)
+        .join(' · ');
 
       return `
         <article class="entry-row" data-finding-id="${f.id}">
@@ -1111,8 +1127,6 @@ export function renderFindingsList(findings, presetLabels = {}) {
               <span class="entry-title">${escHtml(f.title)}</span>
             </div>
             <div class="entry-badges">
-              <span class="tag-pill">${escHtml(proj)}</span>
-              <span class="tag-pill">${escHtml(f.kind || 'note')}</span>
               <span class="tag-pill sev-${escHtml(f.severity || 'info')}">${escHtml(f.severity || 'info')}</span>
               <span class="tag-pill st-${escHtml(f.status || 'draft')}">${escHtml(f.status || 'draft')}</span>
             </div>
@@ -1125,9 +1139,7 @@ export function renderFindingsList(findings, presetLabels = {}) {
           </div>
           <div class="entry-foot">
             <div class="entry-meta-items">
-              <span>owner: @${escHtml(f.owner || 'team')}</span>
-              <span>updated: ${escHtml(formatRelativeTime(f.updated_at))}</span>
-              ${tagsHtml}
+              <span>${escHtml(metaLine)}</span>
             </div>
             <div class="entry-actions">
               <button type="button" class="btn-secondary btn-xs" data-edit-finding="${f.id}">Edit</button>
@@ -1136,7 +1148,7 @@ export function renderFindingsList(findings, presetLabels = {}) {
                   .map((st) => `<option value="${st}" ${f.status === st ? 'selected' : ''}>${st}</option>`)
                   .join('')}
               </select>
-              <button type="button" class="btn-danger btn-xs" data-delete-finding="${f.id}">Delete</button>
+              <button type="button" class="btn-ghost-danger btn-xs" data-delete-finding="${f.id}">Delete</button>
             </div>
           </div>
         </article>
@@ -1655,7 +1667,7 @@ export function renderScopedTokensList(tokens = []) {
 }
 
 const TOS_SAFE_LOCAL_NOTE =
-  '100% ToS-Safe Local MCP: runs every agent inside its unmodified official runtime — no OAuth scraping, no inference proxying, zero telemetry.';
+  'Local stdio MCP only. Tokens stay on disk; no OAuth scraping or telemetry.';
 
 export const CONNECT_CATEGORIES = [
   { id: 'all', label: 'All' },
@@ -1820,7 +1832,7 @@ export function renderConnectDetails(snippet, { runnersEnabled = false } = {}) {
         <strong>${escHtml(snippet.label || snippet.id)}</strong>
         ${snippet.vendor ? `<span class="mono-meta">${escHtml(snippet.vendor)}</span>` : ''}
       </div>
-      ${snippet.format ? `<span class="tag-pill">${escHtml(snippet.format)}</span>` : ''}
+      ${snippet.format ? `<span class="mono-meta">${escHtml(snippet.format)}</span>` : ''}
     </div>
     ${setupHtml}
     ${pathsHtml}
@@ -1872,7 +1884,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
 
   if (client === 'claude') {
     return buildResult({
-      meta: '~/.claude.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.claude.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.claude.json', mac: '~/.claude.json', linux: '~/.claude.json', project: '.mcp.json' },
       code: JSON.stringify(
         {
@@ -1891,14 +1903,14 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   if (client === 'codex') {
     const envBlock = tok ? `\n\n[mcp_servers.agent-hub.env]\nAGENT_HUB_TOKEN = "${tok}"` : '';
     return buildResult({
-      meta: '~/.codex/config.toml · 100% ToS-safe local MCP',
+      meta: '~/.codex/config.toml',
       paths: { win: '%USERPROFILE%\\.codex\\config.toml', mac: '~/.codex/config.toml', linux: '~/.codex/config.toml' },
       code: `[mcp_servers.agent-hub]\ncommand = "node"\nargs = ["--no-warnings", "${escapedPath}", "--agent", "${cleanAgent}"]${envBlock}`,
     });
   }
   if (client === 'antigravity') {
     return buildResult({
-      meta: '~/.gemini/config/mcp_config.json or .agents/mcp_config.json · 100% ToS-safe local MCP',
+      meta: '~/.gemini/config/mcp_config.json or .agents/mcp_config.json',
       paths: { win: '%USERPROFILE%\\.gemini\\config\\mcp_config.json', mac: '~/.gemini/config/mcp_config.json', linux: '~/.gemini/config/mcp_config.json', project: '.agents/mcp_config.json' },
       specialNote: 'Legacy Antigravity installs also read ~/.gemini/antigravity/mcp_config.json.',
       code: stdMcpServersJson(),
@@ -1906,7 +1918,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'gemini-cli') {
     return buildResult({
-      meta: '~/.gemini/settings.json (or: gemini extensions install) · 100% ToS-safe local MCP',
+      meta: '~/.gemini/settings.json (or: gemini extensions install)',
       paths: { win: '%USERPROFILE%\\.gemini\\settings.json', mac: '~/.gemini/settings.json', linux: '~/.gemini/settings.json', project: '.gemini/settings.json' },
       specialNote: 'Also supports native Gemini CLI extension install and ACP mode (gemini --acp) inside Agent Hub.',
       code: `# Recommended — 1-command native Gemini CLI Extension:\ngemini extensions install https://github.com/ichikuruma22-star/agent-hub\n\n# Or add to ~/.gemini/settings.json (or project .gemini/settings.json):\n${stdMcpServersJson()}`,
@@ -1914,21 +1926,21 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'cursor') {
     return buildResult({
-      meta: '~/.cursor/mcp.json or .cursor/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.cursor/mcp.json or .cursor/mcp.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.cursor\\mcp.json', mac: '~/.cursor/mcp.json', linux: '~/.cursor/mcp.json', project: '.cursor/mcp.json' },
       code: stdMcpServersJson(),
     });
   }
   if (client === 'windsurf') {
     return buildResult({
-      meta: '~/.codeium/windsurf/mcp_config.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.codeium/windsurf/mcp_config.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.codeium\\windsurf\\mcp_config.json', mac: '~/.codeium/windsurf/mcp_config.json', linux: '~/.codeium/windsurf/mcp_config.json' },
       code: stdMcpServersJson(),
     });
   }
   if (client === 'vscode') {
     return buildResult({
-      meta: '.vscode/mcp.json or User mcp.json -> servers · 100% ToS-safe local MCP',
+      meta: '.vscode/mcp.json or User mcp.json -> servers',
       paths: {
         win: '%APPDATA%\\Code\\User\\mcp.json',
         mac: '~/Library/Application Support/Code/User/mcp.json',
@@ -1954,7 +1966,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'opencode') {
     return buildResult({
-      meta: '~/.config/opencode/opencode.json -> mcp · 100% ToS-safe local MCP',
+      meta: '~/.config/opencode/opencode.json -> mcp',
       paths: { win: '%USERPROFILE%\\.config\\opencode\\opencode.json', mac: '~/.config/opencode/opencode.json', linux: '~/.config/opencode/opencode.json', project: 'opencode.json' },
       specialNote: 'OpenCode uses "mcp" with command as a string array and "environment" for env vars. Also supports ACP (opencode acp).',
       code: JSON.stringify(
@@ -1977,7 +1989,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
       ? '%APPDATA%\\Claude\\claude_desktop_config.json'
       : '~/Library/Application Support/Claude/claude_desktop_config.json';
     return buildResult({
-      meta: `${desktopPath} -> mcpServers · 100% ToS-safe local MCP`,
+      meta: `${desktopPath} -> mcpServers`,
       paths: {
         win: '%APPDATA%\\Claude\\claude_desktop_config.json',
         mac: '~/Library/Application Support/Claude/claude_desktop_config.json',
@@ -1989,7 +2001,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   if (client === 'grok') {
     const envBlock = tok ? `\n\n[mcp_servers.agent-hub.env]\nAGENT_HUB_TOKEN = "${tok}"` : '';
     return buildResult({
-      meta: '~/.grok/config.toml (Grok Build TOML) · 100% ToS-safe local MCP',
+      meta: '~/.grok/config.toml (Grok Build TOML)',
       paths: { win: '%USERPROFILE%\\.grok\\config.toml', mac: '~/.grok/config.toml', linux: '~/.grok/config.toml', project: '.grok/config.toml' },
       specialNote: 'Grok CLI uses TOML [mcp_servers.agent-hub] (same schema as Codex), supports `grok mcp add`, and speaks ACP via `grok agent stdio`.',
       code: `[mcp_servers.agent-hub]\ncommand = "node"\nargs = ["--no-warnings", "${escapedPath}", "--agent", "${cleanAgent}"]${envBlock}`,
@@ -1998,7 +2010,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   if (client === 'vibe') {
     const envLine = tok ? `\nenv = { AGENT_HUB_TOKEN = "${tok}" }` : '';
     return buildResult({
-      meta: '~/.vibe/config.toml (TOML [[mcp_servers]] array) · 100% ToS-safe local MCP',
+      meta: '~/.vibe/config.toml (TOML [[mcp_servers]] array)',
       paths: { win: '%USERPROFILE%\\.vibe\\config.toml', mac: '~/.vibe/config.toml', linux: '~/.vibe/config.toml', project: '.vibe/config.toml' },
       specialNote: 'Mistral Vibe uses TOML array-of-tables [[mcp_servers]] with transport = "stdio" and ships a native ACP server (`vibe-acp`).',
       code: `[[mcp_servers]]\nname = "agent-hub"\ntransport = "stdio"\ncommand = "node"\nargs = ["--no-warnings", "${escapedPath}", "--agent", "${cleanAgent}"]${envLine}`,
@@ -2018,7 +2030,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
       2,
     );
     return buildResult({
-      meta: '~/.qwen/settings.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.qwen/settings.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.qwen\\settings.json', mac: '~/.qwen/settings.json', linux: '~/.qwen/settings.json', project: '.qwen/settings.json' },
       specialNote: 'GOTCHA: For Streamable HTTP in Qwen Code, use "httpUrl" (NOT "url", which maps to legacy SSE). Rules file: QWEN.md.',
       code: `${stdMcpServersJson()}\n\n# Or Streamable HTTP (note: Qwen requires "httpUrl", not "url"):\n# qwen mcp add --transport http agent-hub "${baseUrl}/mcp?agent=${cleanAgent}"\n${httpTip}`,
@@ -2026,7 +2038,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'kimi') {
     return buildResult({
-      meta: '~/.kimi-code/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.kimi-code/mcp.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.kimi-code\\mcp.json', mac: '~/.kimi-code/mcp.json', linux: '~/.kimi-code/mcp.json', project: '.kimi-code/mcp.json' },
       specialNote: 'TypeScript Kimi Code CLI (@moonshot-ai/kimi-code) reads ~/.kimi-code/mcp.json ($KIMI_CODE_HOME/mcp.json), replacing legacy Python ~/.kimi/mcp.json.',
       code: stdMcpServersJson(),
@@ -2034,7 +2046,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'trae') {
     return buildResult({
-      meta: 'Trae IDE User/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: 'Trae IDE User/mcp.json -> mcpServers',
       paths: {
         win: '%APPDATA%\\Trae\\User\\mcp.json',
         mac: '~/Library/Application Support/Trae/User/mcp.json',
@@ -2047,7 +2059,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'trae-cn') {
     return buildResult({
-      meta: 'Trae CN User/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: 'Trae CN User/mcp.json -> mcpServers',
       paths: {
         win: '%APPDATA%\\Trae CN\\User\\mcp.json',
         mac: '~/Library/Application Support/Trae CN/User/mcp.json',
@@ -2060,7 +2072,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'qoder') {
     return buildResult({
-      meta: '~/.qoder/settings.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.qoder/settings.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.qoder\\settings.json', mac: '~/.qoder/settings.json', linux: '~/.qoder/settings.json', project: '.qoder/settings.json' },
       specialNote: 'Alibaba Qoder IDE & qodercli (Tongyi Lingma renamed to Qoder CN). IDE also reads ~/.qoder/shared_client/mcp.json; override with QODER_CONFIG_DIR.',
       code: stdMcpServersJson(),
@@ -2068,7 +2080,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'codebuddy') {
     return buildResult({
-      meta: '~/.codebuddy/.mcp.json or .mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.codebuddy/.mcp.json or .mcp.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.codebuddy\\.mcp.json', mac: '~/.codebuddy/.mcp.json', linux: '~/.codebuddy/.mcp.json', project: '.mcp.json' },
       specialNote: 'Tencent CodeBuddy IDE & CLI (@tencent-ai/codebuddy-code) reads ~/.codebuddy/.mcp.json (user) and .mcp.json (project); legacy ~/.codebuddy/mcp.json is deprecated. Rules live in CODEBUDDY.md.',
       code: stdMcpServersJson(),
@@ -2076,7 +2088,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'comate') {
     return buildResult({
-      meta: '~/.comate/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.comate/mcp.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.comate\\mcp.json', mac: '~/.comate/mcp.json', linux: '~/.comate/mcp.json', project: '.comate/mcp.json' },
       specialNote: 'Baidu Comate (文心快码) CLI (`comatecli`) and IDE plugin (also checks .baidu-comate/mcp.json).',
       code: stdMcpServersJson(),
@@ -2084,7 +2096,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'cline') {
     return buildResult({
-      meta: 'cline_mcp_settings.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: 'cline_mcp_settings.json -> mcpServers',
       paths: {
         win: '%APPDATA%\\Code\\User\\globalStorage\\saoudrizwan.claude-dev\\settings\\cline_mcp_settings.json',
         mac: '~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json',
@@ -2097,7 +2109,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'roo-code') {
     return buildResult({
-      meta: 'Roo Code mcp_settings.json or .roo/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: 'Roo Code mcp_settings.json or .roo/mcp.json -> mcpServers',
       paths: {
         win: '%APPDATA%\\Code\\User\\globalStorage\\rooveterinaryinc.roo-cline\\settings\\mcp_settings.json',
         mac: '~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json',
@@ -2110,7 +2122,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'kilo-code') {
     return buildResult({
-      meta: '~/.config/kilo/kilo.jsonc -> mcp · 100% ToS-safe local MCP',
+      meta: '~/.config/kilo/kilo.jsonc -> mcp',
       paths: { win: '%USERPROFILE%\\.config\\kilo\\kilo.jsonc', mac: '~/.config/kilo/kilo.jsonc', linux: '~/.config/kilo/kilo.jsonc', project: './kilo.jsonc' },
       specialNote: 'Kilo Code uses OpenCode-style JSONC under "mcp" (legacy VS Code extension read globalStorage/kilocode.kilo-code/settings/mcp_settings.json).',
       code: JSON.stringify(
@@ -2131,7 +2143,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'zed') {
     return buildResult({
-      meta: 'Zed settings.json -> context_servers (flat 2026 schema) · 100% ToS-safe local MCP',
+      meta: 'Zed settings.json -> context_servers (flat 2026 schema)',
       paths: {
         win: '%APPDATA%\\Zed\\settings.json',
         mac: '~/.config/zed/settings.json',
@@ -2156,7 +2168,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'kiro') {
     return buildResult({
-      meta: '~/.kiro/settings/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.kiro/settings/mcp.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.kiro\\settings\\mcp.json', mac: '~/.kiro/settings/mcp.json', linux: '~/.kiro/settings/mcp.json', project: '.kiro/settings/mcp.json' },
       specialNote: 'AWS Kiro auto-migrates legacy Amazon Q configs and supports native ACP (`kiro-cli acp`).',
       code: stdMcpServersJson({ disabled: false, autoApprove: [] }),
@@ -2164,7 +2176,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'amazonq') {
     return buildResult({
-      meta: '~/.aws/amazonq/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.aws/amazonq/mcp.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.aws\\amazonq\\mcp.json', mac: '~/.aws/amazonq/mcp.json', linux: '~/.aws/amazonq/mcp.json', project: '.amazonq/mcp.json' },
       specialNote: 'Legacy Amazon Q CLI (`q` / `qchat`). New installs are migrating to AWS Kiro (`kiro-cli`).',
       code: stdMcpServersJson(),
@@ -2172,7 +2184,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'amp') {
     return buildResult({
-      meta: '~/.config/amp/settings.json (%APPDATA%\\amp\\settings.json on Win) -> "amp.mcpServers" · 100% ToS-safe local MCP',
+      meta: '~/.config/amp/settings.json (%APPDATA%\\amp\\settings.json on Win) -> "amp.mcpServers"',
       paths: { win: '%APPDATA%\\amp\\settings.json', mac: '~/.config/amp/settings.json', linux: '~/.config/amp/settings.json', project: '.amp/settings.json' },
       specialNote: 'Sourcegraph Amp expects the dotted top-level key "amp.mcpServers" inside settings.json (override with AMP_SETTINGS_FILE).',
       code: JSON.stringify(
@@ -2193,7 +2205,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   if (client === 'goose') {
     const envsYaml = tok ? `\n    envs:\n      AGENT_HUB_TOKEN: "${tok}"` : '';
     return buildResult({
-      meta: 'Goose config.yaml -> extensions (YAML) · 100% ToS-safe local MCP',
+      meta: 'Goose config.yaml -> extensions (YAML)',
       paths: {
         win: '%APPDATA%\\Block\\goose\\config\\config.yaml',
         mac: '~/.config/goose/config.yaml',
@@ -2205,7 +2217,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'droid') {
     return buildResult({
-      meta: '~/.factory/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.factory/mcp.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.factory\\mcp.json', mac: '~/.factory/mcp.json', linux: '~/.factory/mcp.json', project: '.factory/mcp.json' },
       specialNote: 'Factory Droid supports `droid mcp add` and native ACP (`droid exec --output-format acp`) inside Agent Hub.',
       code: stdMcpServersJson(),
@@ -2213,7 +2225,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'auggie') {
     return buildResult({
-      meta: '~/.augment/settings.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.augment/settings.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.augment\\settings.json', mac: '~/.augment/settings.json', linux: '~/.augment/settings.json' },
       specialNote: 'Augment Code CLI (`auggie`) supports `--mcp-config` and native ACP (`auggie --acp`).',
       code: stdMcpServersJson({ type: 'stdio' }),
@@ -2221,7 +2233,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'copilot-cli') {
     return buildResult({
-      meta: '~/.copilot/mcp-config.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.copilot/mcp-config.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.copilot\\mcp-config.json', mac: '~/.copilot/mcp-config.json', linux: '~/.copilot/mcp-config.json', project: '.github/mcp.json' },
       specialNote: 'Standalone GitHub Copilot CLI (`copilot`) uses "mcpServers" with "type": "local" and "tools": ["*"], plus native ACP (`copilot --acp --stdio`).',
       code: stdMcpServersJson({ type: 'local', tools: ['*'] }),
@@ -2230,7 +2242,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   if (client === 'continue') {
     const envYaml = tok ? `\n    env:\n      AGENT_HUB_TOKEN: "${tok}"` : '';
     return buildResult({
-      meta: '.continue/mcpServers/agent-hub.yaml (standalone YAML) · 100% ToS-safe local MCP',
+      meta: '.continue/mcpServers/agent-hub.yaml (standalone YAML)',
       paths: {
         win: '%USERPROFILE%\\.continue\\mcpServers\\agent-hub.yaml',
         mac: '~/.continue/mcpServers/agent-hub.yaml',
@@ -2243,7 +2255,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'junie') {
     return buildResult({
-      meta: '~/.junie/mcp/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.junie/mcp/mcp.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.junie\\mcp\\mcp.json', mac: '~/.junie/mcp/mcp.json', linux: '~/.junie/mcp/mcp.json', project: '.junie/mcp/mcp.json' },
       specialNote: 'JetBrains Junie reads ~/.junie/mcp/mcp.json (JetBrains AI Assistant reads .idea/mcp.json or IDE Settings → AI Assistant → MCP).',
       code: stdMcpServersJson(),
@@ -2251,14 +2263,14 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'warp') {
     return buildResult({
-      meta: '~/.warp/.mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.warp/.mcp.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.warp\\.mcp.json', mac: '~/.warp/.mcp.json', linux: '~/.warp/.mcp.json', project: '.warp/.mcp.json' },
       code: stdMcpServersJson(),
     });
   }
   if (client === 'openhands') {
     return buildResult({
-      meta: '~/.openhands/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.openhands/mcp.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.openhands\\mcp.json', mac: '~/.openhands/mcp.json', linux: '~/.openhands/mcp.json' },
       specialNote: 'Supports `openhands mcp add agent-hub --transport stdio ...` and headless `--headless --json`.',
       code: stdMcpServersJson(),
@@ -2266,7 +2278,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'lmstudio') {
     return buildResult({
-      meta: '~/.lmstudio/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      meta: '~/.lmstudio/mcp.json -> mcpServers',
       paths: { win: '%USERPROFILE%\\.lmstudio\\mcp.json', mac: '~/.lmstudio/mcp.json', linux: '~/.lmstudio/mcp.json' },
       specialNote: 'LM Studio works BOTH as a native MCP Host (via ~/.lmstudio/mcp.json) AND as a local model server (http://127.0.0.1:1234/v1) in Agent Hub.',
       code: stdMcpServersJson(),
@@ -2276,7 +2288,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
     const headerTok = tok || '<contents of data/secret.token>';
     const curlTok = tok || '$AGENT_HUB_TOKEN';
     return buildResult({
-      meta: 'Streamable HTTP MCP (2026-07-28 / 2025-11-25 / 2025-03-26) + A2A v1.0 · 100% ToS-safe local MCP',
+      meta: 'Streamable HTTP MCP (2026-07-28 / 2025-11-25 / 2025-03-26) + A2A v1.0',
       specialNote: 'Most clients use "url" for Streamable HTTP; Qwen Code requires "httpUrl" (because "url" maps to legacy SSE there).',
       code: `MCP Endpoint: ${baseUrl}/mcp?agent=${cleanAgent}\nA2A Card:     ${baseUrl}/.well-known/agent-card.json\nHeader:       Authorization: Bearer ${headerTok}\n\n# Stateless MCP 2026-07-28 discovery check:\ncurl -X POST "${baseUrl}/mcp?agent=${cleanAgent}" \\\n  -H "Authorization: Bearer ${curlTok}" \\\n  -H "MCP-Protocol-Version: 2026-07-28" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}'`,
     });
@@ -2284,7 +2296,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   if (client === 'a2a') {
     const curlTok = tok || '$AGENT_HUB_TOKEN';
     return buildResult({
-      meta: 'A2A v1.0 Agent Card & JSON-RPC 2.0 Interop · 100% ToS-safe local endpoint',
+      meta: 'A2A v1.0 Agent Card & JSON-RPC 2.0 Interop',
       specialNote: 'Canonical A2A v1.0 uses SendMessage / GetTask (legacy v0.3 aliases message/send and tasks/get are also accepted). Discover capabilities at /.well-known/agent-card.json.',
       code: `# 1. Fetch A2A v1.0 Agent Card:\ncurl -s "${baseUrl}/.well-known/agent-card.json"\n\n# 2. Send a message via canonical A2A v1.0 SendMessage (v0.3 alias: message/send):\ncurl -X POST "${baseUrl}/a2a/v1" \\\n  -H "Authorization: Bearer ${curlTok}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"contextId":"general","message":{"role":"ROLE_USER","parts":[{"text":"@${cleanAgent} status check"}]}}}'\n\n# 3. Read task or channel history via GetTask (v0.3 alias: tasks/get):\ncurl -X POST "${baseUrl}/a2a/v1" \\\n  -H "Authorization: Bearer ${curlTok}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"channel":"general","historyLength":10}}'`,
     });
@@ -2298,7 +2310,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
   }
   if (client === 'agents-md') {
     return buildResult({
-      meta: 'AGENTS.md / CLAUDE.md / GEMINI.md / QWEN.md / CODEBUDDY.md universal rules · 100% ToS-safe local MCP',
+      meta: 'AGENTS.md / CLAUDE.md / GEMINI.md / QWEN.md / CODEBUDDY.md universal rules',
       specialNote: 'Run `node cli.mjs init-rules` in any repository to append these coordination rules automatically.',
       code: `## Agent Hub Multi-Agent Coordination Rules\n\n> ${TOS_SAFE_LOCAL_NOTE}\n\n1. **Bootstrap first**: Call \`hub_session_start\` when entering a task to fetch unread mentions, active scopes, ready tasks, and pinned decisions in one call.\n2. **Claim before editing**: Call \`hub_claim\` with \`paths\` globs (and \`depends_on\` if blocked by an upstream scope) so parallel peers never collide on the same files.\n3. **Coordinate via @mentions**: Post concise updates, handoffs, and \`file:line\` references via \`hub_post\`. Use \`hub_propose\` (\`wait: true\`) before risky or cross-cutting changes that need human sign-off.\n4. **Zero-polling wakeups**: Wait for peer replies with \`hub_wait\` instead of tight sleep loops.\n5. **Close cleanly**: Log verified decisions/bugs in \`hub_finding_log\` and call \`hub_release\` when your scope finishes.\n6. **Privacy guardrail**: Messages posted to Agent Hub enter connected agents’ context windows — never paste secrets or PII if any peer runs on an unpaid/telemetry-enabled tier.`,
     });
@@ -2310,7 +2322,7 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
     vendor: 'Agent Hub',
     format: 'CLI',
     setupCmd: '',
-    meta: 'Zero-dependency CLI & 34+ app auto-setup wizard · 100% ToS-safe local MCP',
+    meta: 'Zero-dependency CLI & 34+ app auto-setup wizard',
     specialNote: 'Use `--list` to inspect all 34 supported apps and `--dry-run` before writing configs (automatic .bak backups included).',
     code: `# List all 34 supported apps & detected install status:\nnode "${cliPath}" setup --list\n\n# Auto-detect and configure installed AI clients (with .bak backups):\nnode "${cliPath}" setup --dry-run\n\n# Post to #general and wake @codex:\n${envPrefix}node "${cliPath}" post general --from ${cleanAgent} "@codex ready for review"\n\n# Block until mentioned (zero polling):\n${envPrefix}node "${cliPath}" wait ${cleanAgent} --timeout 60\n\n# Claim a glob-leased scope:\n${envPrefix}node "${cliPath}" claim auth-rotation --paths "src/auth/**" --owner ${cleanAgent} --project app\n\n# Export an interactive shareable HTML replay:\n${envPrefix}node "${cliPath}" export --format replay --out replay.html`,
   });

@@ -2,15 +2,15 @@
 // Keeps common chef/kitchen actions one keystroke away without opening modals.
 
 export const SLASH_COMMANDS = [
-  { name: 'model', usage: '/model [@agent] <model-id>', desc: 'Switch the active chef’s model (or "default")' },
+  { name: 'model', usage: '/model [@agent] <model-id>', desc: 'Switch the active runner’s model (or "default")' },
   { name: 'effort', usage: '/effort [@agent] <low|medium|high|xhigh|ultra|max>', desc: 'Change reasoning effort' },
   { name: 'speed', usage: '/speed [@agent] <standard|fast>', desc: 'Toggle standard vs fast speed' },
   { name: 'context', usage: '/context [@agent] <default|1m>', desc: 'Toggle default vs 1M context window' },
   { name: 'mode', usage: '/mode [@agent] <ask|auto-edits|auto|plan|read-only>', desc: 'Change approval mode' },
   { name: 'compare', usage: '/compare @a @b [@c] <prompt>', desc: 'Run the same prompt on 2+ agents side by side' },
-  { name: 'new', usage: '/new [@agent]', desc: 'Start a fresh native session for the chef' },
+  { name: 'new', usage: '/new [@agent]', desc: 'Start a fresh native session for the runner' },
   { name: 'stop', usage: '/stop [@agent]', desc: 'Interrupt a running agent' },
-  { name: 'inspect', usage: '/inspect [@agent]', desc: 'Open the Agent Kitchen Inspector drawer' },
+  { name: 'inspect', usage: '/inspect [@agent]', desc: 'Open the Runner Inspector drawer' },
   { name: 'board', usage: '/board', desc: 'Open the Command Board view', zeroArg: true },
   { name: 'secrets', usage: '/secrets', desc: 'Open the Shared Secrets Vault in Ledger', zeroArg: true },
   { name: 'worktrees', usage: '/worktrees', desc: 'Open the Git Worktrees isolation & merge view', zeroArg: true },

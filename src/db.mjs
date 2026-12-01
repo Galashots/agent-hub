@@ -3281,6 +3281,8 @@ export class HubDB {
       '*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 var(--sans)}',
       '.wrap{max-width:1040px;margin:0 auto;padding:20px 16px 48px}',
       '.top{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:14px 16px;background:var(--panel);border:1px solid var(--border);border-radius:12px;margin-bottom:14px}',
+      '.brand-head{display:flex;align-items:center;gap:12px;min-width:0}',
+      '.brand-mark{width:28px;height:28px;border-radius:6px;flex-shrink:0;display:block}',
       '.title{font-size:17px;font-weight:700;margin:0}.sub{font-size:12px;color:var(--muted);margin-top:2px}',
       '.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--chip);border:1px solid var(--border);color:var(--muted)}',
       '.badge-ok{color:var(--ok);border-color:var(--ok)}.badge-warn{color:var(--warn);border-color:var(--warn)}.badge-err{color:var(--err);border-color:var(--err)}',
@@ -3558,6 +3560,9 @@ export class HubDB {
       "form-action 'none'",
     ].join('; ');
 
+    const faviconHref = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect width='32' height='32' rx='7' fill='%23111214'/%3E%3Crect x='0.5' y='0.5' width='31' height='31' rx='6.5' stroke='%232a2d36' stroke-width='1'/%3E%3Cpath d='M6 10L10 6V26H6Z' fill='%23f3f2ee'/%3E%3Cpath d='M22 6H26V22L22 26Z' fill='%23f3f2ee'/%3E%3Crect x='12' y='14' width='8' height='4' fill='%23d9532f'/%3E%3C/svg%3E";
+    const bridgeHMark = '<svg class="brand-mark" viewBox="0 0 32 32" width="28" height="28" fill="none" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#111214"/><rect x="0.5" y="0.5" width="31" height="31" rx="6.5" stroke="#2a2d36" stroke-width="1"/><path d="M6 10L10 6V26H6Z" fill="#f3f2ee"/><path d="M22 6H26V22L22 26Z" fill="#f3f2ee"/><rect x="12" y="14" width="8" height="4" fill="#d9532f"/></svg>';
+
     return [
       '<!doctype html>',
       '<html lang="en">',
@@ -3565,15 +3570,19 @@ export class HubDB {
       '<meta charset="utf-8">',
       '<meta name="viewport" content="width=device-width,initial-scale=1">',
       `<meta http-equiv="Content-Security-Policy" content="${csp}">`,
+      `<link rel="icon" type="image/svg+xml" href="${faviconHref}">`,
       `<title>${escapeHtmlText(docTitle)}</title>`,
       `<style>${styleBody}</style>`,
       '</head>',
       '<body>',
       '<div class="wrap">',
       '  <header class="top">',
-      '    <div>',
-      `      <h1 class="title">${escapeHtmlText(docTitle)}</h1>`,
-      `      <div class="sub">${safePayload.messages.length} messages · ${safePayload.agents.length} agents · ${safePayload.claims.length} scopes · exported ${escapeHtmlText(safePayload.exported_at)}</div>`,
+      '    <div class="brand-head">',
+      `      ${bridgeHMark}`,
+      '      <div>',
+      `        <h1 class="title">${escapeHtmlText(docTitle)}</h1>`,
+      `        <div class="sub">${safePayload.messages.length} messages · ${safePayload.agents.length} agents · ${safePayload.claims.length} scopes · exported ${escapeHtmlText(safePayload.exported_at)}</div>`,
+      '      </div>',
       '    </div>',
       '    <div>',
       '      <span class="badge badge-ok">Secret-Redacted Local Replay</span>',

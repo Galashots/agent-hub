@@ -177,6 +177,7 @@ export function renderAttentionStrip(attention, { expanded = false } = {}) {
     const snip = shortSnippet(p.subject || p.body, 40);
     items.push(
       `<button type="button" class="attention-item attention-proposal" data-jump-seq="${Number(p.seq)}" data-jump-ch="${escHtml(p.channel || '')}" title="Review proposal #${Number(p.seq)} from @${escHtml(p.sender || 'agent')}">
+        <span class="att-dot" aria-hidden="true"></span>
         <span class="attention-kind">Proposal</span>
         <span class="attention-item-text">#${Number(p.seq)} @${escHtml(p.sender || 'agent')}${snip ? ` · ${escHtml(snip)}` : ''}</span>
       </button>`,
@@ -195,6 +196,7 @@ export function renderAttentionStrip(attention, { expanded = false } = {}) {
     const tool = ap.tool_name || 'action';
     items.push(
       `<button type="button" class="attention-item attention-approval" data-open-board="1" data-board-jump-approval="${escHtml(ap.id || '')}" title="Open Command Board to decide approval">
+        <span class="att-dot" aria-hidden="true"></span>
         <span class="attention-kind">Approval</span>
         <span class="attention-item-text">@${escHtml(who)} · ${escHtml(tool)}</span>
       </button>`,
@@ -212,6 +214,7 @@ export function renderAttentionStrip(attention, { expanded = false } = {}) {
     const snip = shortSnippet(m.subject || m.body, 36);
     items.push(
       `<button type="button" class="attention-item attention-mention" data-jump-seq="${Number(m.seq)}" data-jump-ch="${escHtml(m.channel || '')}" title="Jump to mention #${Number(m.seq)}">
+        <span class="att-dot" aria-hidden="true"></span>
         <span class="attention-kind">Mention</span>
         <span class="attention-item-text">@${escHtml(m.sender || 'agent')} #${Number(m.seq)}${snip ? ` · ${escHtml(snip)}` : ''}</span>
       </button>`,
@@ -224,6 +227,7 @@ export function renderAttentionStrip(attention, { expanded = false } = {}) {
     if (!a || a.seq == null) continue;
     items.push(
       `<button type="button" class="attention-item attention-ack" data-jump-seq="${Number(a.seq)}" data-jump-ch="${escHtml(a.channel || '')}" title="Acknowledge #${Number(a.seq)}">
+        <span class="att-dot" aria-hidden="true"></span>
         <span class="attention-kind">Ack</span>
         <span class="attention-item-text">#${Number(a.seq)} @${escHtml(a.sender || 'agent')}</span>
       </button>`,
@@ -236,6 +240,7 @@ export function renderAttentionStrip(attention, { expanded = false } = {}) {
     if (!c) continue;
     items.push(
       `<button type="button" class="attention-item attention-blocked" data-open-claims="1" data-scope-key="${escHtml(c.scope_key || '')}" title="Open Scopes view to unblock ${escHtml(c.target || c.scope_key || 'scope')}">
+        <span class="att-dot" aria-hidden="true"></span>
         <span class="attention-kind">Blocked</span>
         <span class="attention-item-text">${escHtml(shortSnippet(c.target || c.scope_key, 36))}${c.owner ? ` (@${escHtml(c.owner)})` : ''}</span>
       </button>`,

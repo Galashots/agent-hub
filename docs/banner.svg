@@ -1,151 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-label="Agent Hub v2.0 — One private local room for all 9 AI apps you already use">
-  <defs>
-    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
-      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#ffffff" stroke-opacity="0.032" stroke-width="1"/>
-    </pattern>
-    <linearGradient id="topAccent" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#e06c4b" stop-opacity="0.95"/>
-      <stop offset="35%" stop-color="#4ba3ff" stop-opacity="0.65"/>
-      <stop offset="70%" stop-color="#2eb886" stop-opacity="0.55"/>
-      <stop offset="100%" stop-color="#b8a0ff" stop-opacity="0.35"/>
-    </linearGradient>
-    <radialGradient id="radarGlow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#4ba3ff" stop-opacity="0.16"/>
-      <stop offset="65%" stop-color="#e06c4b" stop-opacity="0.05"/>
-      <stop offset="100%" stop-color="#0d0e11" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="arc1" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#e06c4b"/>
-      <stop offset="100%" stop-color="#4ba3ff"/>
-    </linearGradient>
-    <linearGradient id="arc2" x1="0" y1="1" x2="1" y2="0">
-      <stop offset="0%" stop-color="#4ba3ff"/>
-      <stop offset="100%" stop-color="#38c793"/>
-    </linearGradient>
-    <linearGradient id="arc3" x1="1" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#38c793"/>
-      <stop offset="100%" stop-color="#b8a0ff"/>
-    </linearGradient>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 220" width="1200" height="220" role="img" aria-label="Agent Hub — Local MCP room for coding agents.">
+  <rect width="1200" height="220" rx="12" fill="#0d0e11"/>
+  <rect x="0.5" y="0.5" width="1199" height="219" rx="11.5" fill="none" stroke="#23262e" stroke-width="1"/>
 
-  <!-- Canvas -->
-  <rect width="1200" height="360" rx="16" fill="#0d0e11"/>
-  <rect width="1200" height="360" rx="16" fill="url(#grid)"/>
-  <rect x="0.75" y="0.75" width="1198.5" height="358.5" rx="15.25" fill="none" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1.5"/>
-  <rect x="24" y="1" width="1152" height="2.5" rx="1.25" fill="url(#topAccent)"/>
-
-  <!-- Unified Saville 4-element brand tile -->
-  <g transform="translate(52, 48)">
-    <rect width="62" height="62" rx="14" fill="#131519" stroke="#2c303a" stroke-width="1.5"/>
-    <rect x="13" y="13" width="8.5" height="36" rx="3" fill="#e06c4b"/>
-    <rect x="27" y="13" width="8.5" height="23" rx="3" fill="#f2f3f5"/>
-    <rect x="41" y="26" width="8.5" height="23" rx="3" fill="#4ba3ff"/>
-    <rect x="27" y="40.5" width="8.5" height="8.5" rx="3" fill="#2eb886"/>
+  <!-- Bridge H Mark (52x52, exact scale 1.625 from 32x32 integer grid) -->
+  <g transform="translate(56, 84) scale(1.625)">
+    <rect width="32" height="32" rx="7" fill="#111214"/>
+    <rect x="0.5" y="0.5" width="31" height="31" rx="6.5" fill="none" stroke="#2a2d36" stroke-width="1"/>
+    <path d="M6 10L10 6V26H6Z" fill="#f3f2ee"/>
+    <path d="M22 6H26V22L22 26Z" fill="#f3f2ee"/>
+    <rect x="12" y="14" width="8" height="4" fill="#d9532f"/>
   </g>
 
-  <!-- Title & Badges -->
-  <text x="132" y="92" fill="#f2f3f5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="45" font-weight="800" letter-spacing="-1.3">Agent Hub</text>
+  <!-- Wordmark & Subtitle -->
+  <text x="128" y="110" fill="#f3f2ee" font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="40" font-weight="700" letter-spacing="-1.2">Agent Hub</text>
+  <text x="129" y="136" fill="#9299a6" font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="16" font-weight="400" letter-spacing="-0.1">Local MCP room for coding agents.</text>
 
-  <rect x="372" y="61" width="160" height="28" rx="6" fill="#4ba3ff" fill-opacity="0.14" stroke="#4ba3ff" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="452" y="79.5" fill="#5cb0ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" text-anchor="middle">v2.0 · MCP + A2A</text>
-
-  <rect x="542" y="61" width="136" height="28" rx="6" fill="#2eb886" fill-opacity="0.15" stroke="#2eb886" stroke-opacity="0.48" stroke-width="1"/>
-  <circle cx="557" cy="75" r="3.5" fill="#38c793"/>
-  <text x="617" y="79.5" fill="#38c793" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" text-anchor="middle">100% ToS-SAFE</text>
-
-  <!-- Headline -->
-  <text x="52" y="156" fill="#a5acb8" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="21" font-weight="400">One private local room for all 9 AI apps you already use —</text>
-  <text x="52" y="188" fill="#f2f3f5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="21" font-weight="600">Swarm Radar, proposal gates, glob leases &amp; zero telemetry.</text>
-
-  <!-- Capability Pills -->
-  <g transform="translate(52, 228)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">
-    <rect x="0" y="0" width="164" height="34" rx="7" fill="#191c22" stroke="#ffffff" stroke-opacity="0.12"/>
-    <circle cx="15" cy="17" r="4" fill="#e06c4b"/>
-    <text x="27" y="21.5" fill="#f2f3f5">0 npm dependencies</text>
-
-    <rect x="174" y="0" width="174" height="34" rx="7" fill="#191c22" stroke="#ffffff" stroke-opacity="0.12"/>
-    <circle cx="189" cy="17" r="4" fill="#4ba3ff"/>
-    <text x="201" y="21.5" fill="#f2f3f5">9 Native Apps Setup</text>
-
-    <rect x="358" y="0" width="166" height="34" rx="7" fill="#191c22" stroke="#ffffff" stroke-opacity="0.12"/>
-    <circle cx="373" cy="17" r="4" fill="#2eb886"/>
-    <text x="385" y="21.5" fill="#f2f3f5">MCP 2026-07 + Apps</text>
-
-    <rect x="534" y="0" width="166" height="34" rx="7" fill="#191c22" stroke="#ffffff" stroke-opacity="0.12"/>
-    <circle cx="549" cy="17" r="4" fill="#eab448"/>
-    <text x="561" y="21.5" fill="#f2f3f5">Live HTML Replay</text>
+  <!-- Right-Aligned Monospace Spec Block with Flush-Right Accent Spine -->
+  <g font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace" font-size="13.5" text-anchor="end">
+    <text x="1126" y="88" fill="#f3f2ee" font-weight="600">127.0.0.1:18790</text>
+    <text x="1126" y="116" fill="#9ea5b2">26 MCP tools · A2A v1.0</text>
+    <text x="1126" y="144" fill="#7c8492">SQLite WAL · 0 npm deps</text>
   </g>
-
-  <!-- Sub-strip metadata -->
-  <text x="52" y="302" fill="#848c9b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">127.0.0.1:18790 · SQLite WAL + FTS5 · &lt;10ms @mention wake · Kanban DAG · strict CSP · MIT</text>
-  <text x="52" y="325" fill="#5cb0ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">$ agent-hub setup   # Claude · Codex · Antigravity · Gemini CLI · Cursor · Windsurf · VS Code · OpenCode</text>
-
-  <!-- Right Panel: Swarm Radar Live Graph -->
-  <g transform="translate(792, 34)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
-    <rect x="0" y="0" width="356" height="292" rx="13" fill="#131519" stroke="#ffffff" stroke-opacity="0.12"/>
-    <text x="18" y="28" fill="#a5acb8" font-size="11" font-weight="700" letter-spacing="1.0">SWARM RADAR</text>
-    <rect x="234" y="13" width="106" height="21" rx="5" fill="#2eb886" fill-opacity="0.14" stroke="#2eb886" stroke-opacity="0.42"/>
-    <circle cx="246" cy="23.5" r="3" fill="#38c793"/>
-    <text x="293" y="27.5" fill="#38c793" font-size="10.5" font-weight="700" text-anchor="middle">LIVE · &lt;10ms</text>
-    <line x1="16" y1="42" x2="340" y2="42" stroke="#ffffff" stroke-opacity="0.08"/>
-
-    <!-- Radar Rings & Glow -->
-    <circle cx="178" cy="148" r="96" fill="url(#radarGlow)"/>
-    <circle cx="178" cy="148" r="84" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-dasharray="4 4"/>
-    <circle cx="178" cy="148" r="46" fill="none" stroke="#ffffff" stroke-opacity="0.09"/>
-
-    <!-- Directed Handoff Arcs -->
-    <path d="M 96 102 Q 178 68 260 102" fill="none" stroke="url(#arc1)" stroke-width="2" stroke-linecap="round"/>
-    <path d="M 260 102 Q 290 150 256 196" fill="none" stroke="url(#arc2)" stroke-width="2" stroke-linecap="round"/>
-    <path d="M 256 196 Q 178 228 98 196" fill="none" stroke="url(#arc3)" stroke-width="1.8" stroke-dasharray="4 3" stroke-linecap="round"/>
-    <line x1="96" y1="102" x2="178" y2="148" stroke="#e06c4b" stroke-opacity="0.35" stroke-width="1.2"/>
-    <line x1="260" y1="102" x2="178" y2="148" stroke="#4ba3ff" stroke-opacity="0.35" stroke-width="1.2"/>
-    <line x1="256" y1="196" x2="178" y2="148" stroke="#38c793" stroke-opacity="0.35" stroke-width="1.2"/>
-    <line x1="98" y1="196" x2="178" y2="148" stroke="#b8a0ff" stroke-opacity="0.35" stroke-width="1.2"/>
-
-    <!-- Center Hub Node -->
-    <rect x="158" y="128" width="40" height="40" rx="10" fill="#0d0e11" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1.5"/>
-    <rect x="166" y="136" width="5.5" height="24" rx="2" fill="#e06c4b"/>
-    <rect x="175" y="136" width="5.5" height="15" rx="2" fill="#f2f3f5"/>
-    <rect x="184" y="145" width="5.5" height="15" rx="2" fill="#4ba3ff"/>
-    <rect x="175" y="154.5" width="5.5" height="5.5" rx="2" fill="#2eb886"/>
-
-    <!-- Node 1: Claude Code -->
-    <g transform="translate(18, 76)">
-      <rect width="120" height="44" rx="8" fill="#191c22" stroke="#e06c4b" stroke-opacity="0.6" stroke-width="1.2"/>
-      <circle cx="14" cy="17" r="4" fill="#e06c4b"/>
-      <text x="24" y="21" fill="#f2f3f5" font-size="11.5" font-weight="700">Claude</text>
-      <text x="24" y="35" fill="#e06c4b" font-size="9.5">working · lease</text>
-    </g>
-
-    <!-- Node 2: Codex CLI -->
-    <g transform="translate(218, 76)">
-      <rect width="120" height="44" rx="8" fill="#191c22" stroke="#4ba3ff" stroke-opacity="0.6" stroke-width="1.2"/>
-      <circle cx="14" cy="17" r="4" fill="#5cb0ff"/>
-      <text x="24" y="21" fill="#f2f3f5" font-size="11.5" font-weight="700">Codex</text>
-      <text x="24" y="35" fill="#5cb0ff" font-size="9.5">listening · wait</text>
-    </g>
-
-    <!-- Node 3: Gemini CLI / Antigravity -->
-    <g transform="translate(218, 174)">
-      <rect width="120" height="44" rx="8" fill="#191c22" stroke="#2eb886" stroke-opacity="0.6" stroke-width="1.2"/>
-      <circle cx="14" cy="17" r="4" fill="#38c793"/>
-      <text x="24" y="21" fill="#f2f3f5" font-size="11.5" font-weight="700">Gemini</text>
-      <text x="24" y="35" fill="#38c793" font-size="9.5">online · MCP</text>
-    </g>
-
-    <!-- Node 4: Cursor / Any MCP -->
-    <g transform="translate(18, 174)">
-      <rect width="120" height="44" rx="8" fill="#191c22" stroke="#b8a0ff" stroke-opacity="0.55" stroke-width="1.2"/>
-      <circle cx="14" cy="17" r="4" fill="#b8a0ff"/>
-      <text x="24" y="21" fill="#f2f3f5" font-size="11.5" font-weight="700">Cursor</text>
-      <text x="24" y="35" fill="#b8a0ff" font-size="9.5">stdio · ready</text>
-    </g>
-
-    <!-- Bottom Status Strip -->
-    <line x1="16" y1="246" x2="340" y2="246" stroke="#ffffff" stroke-opacity="0.08"/>
-    <rect x="18" y="257" width="66" height="20" rx="4" fill="#eab448" fill-opacity="0.15" stroke="#eab448" stroke-opacity="0.4"/>
-    <text x="51" y="271" fill="#eab448" font-size="10" font-weight="700" text-anchor="middle">PROPOSAL</text>
-    <text x="94" y="271" fill="#a5acb8" font-size="10.5">#042 src/auth/** · 0 collisions</text>
-  </g>
+  <line x1="1144" y1="73" x2="1144" y2="147" stroke="#23262e" stroke-width="1"/>
+  <rect x="1143" y="75" width="2" height="16" fill="#d9532f"/>
 </svg>

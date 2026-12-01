@@ -23,17 +23,11 @@
     <aside id="leftSidebar" class="sidebar" aria-label="Workspace navigation">
       <div class="brand-bar">
         <div class="brand-mark">
-          <img class="brand-mark-svg" src="/favicon.svg" alt="" width="28" height="28" />
-          <div class="brand-copy">
-            <span id="hubNameEl" class="brand-title">Agent Hub</span>
-            <div class="brand-sub">
-              <span id="connStatusText" class="brand-status-text">Connecting…</span>
-              <span class="brand-sub-sep" aria-hidden="true">·</span>
-              <button type="button" id="versionBadge" class="brand-ver-btn" title="About Agent Hub &amp; System Info" aria-label="About Agent Hub and system info">v…</button>
-            </div>
-          </div>
+          <img class="brand-mark-svg" src="/favicon.svg" alt="" width="24" height="24" />
+          <span id="hubNameEl" class="brand-title">Agent Hub</span>
+          <span id="connIndicator" class="conn-indicator conn-connecting" title="Connecting…" aria-label="Live SSE stream status"><span class="conn-dot" aria-hidden="true"></span><span id="connStatusText" class="conn-label">Syncing</span></span>
         </div>
-        <span id="connIndicator" class="conn-pill conn-connecting" title="Live SSE stream status">LIVE</span>
+        <button type="button" id="versionBadge" class="brand-ver-btn" title="About Agent Hub &amp; System Info" aria-label="About Agent Hub and system info">v…</button>
       </div>
 
       <div id="workspaceBar" class="workspace-bar" aria-label="Project session switcher">
@@ -164,25 +158,25 @@
             <span id="approvalsPillText">0 approvals</span>
           </button>
 
-          <button type="button" id="chatFiltersToggle" class="btn-secondary btn-xs chat-only desktop-topbar-tool" aria-expanded="false" aria-controls="chatFilterBar">Filters</button>
+          <button type="button" id="chatFiltersToggle" class="topbar-ghost-btn chat-only desktop-topbar-tool" aria-expanded="false" aria-controls="chatFilterBar">Filters</button>
 
-          <button type="button" id="memoryBtn" class="btn-secondary btn-xs desktop-topbar-tool" title="Memory notes agents can recall">Memory</button>
+          <button type="button" id="memoryBtn" class="topbar-ghost-btn desktop-topbar-tool" title="Memory notes agents can recall">Memory</button>
 
-          <button type="button" id="inspectorToggleBtn" class="ghost-icon-btn desktop-topbar-tool" title="MCP Protocol Trace Inspector (Ctrl+Shift+I)" aria-label="Open MCP protocol inspector">
+          <button type="button" id="inspectorToggleBtn" class="ghost-icon-btn topbar-ghost-btn desktop-topbar-tool" title="MCP Protocol Trace Inspector (Ctrl+Shift+I)" aria-label="Open MCP protocol inspector">
             <span data-icon="activity"></span>
             <span id="inspectorCountPill" class="mini-count hidden">0</span>
           </button>
 
-          <button type="button" id="soundToggleBtn" class="ghost-icon-btn desktop-topbar-tool" aria-pressed="false" title="Toggle audio cues (Ctrl+Shift+M)" aria-label="Toggle audio cues">
+          <button type="button" id="soundToggleBtn" class="ghost-icon-btn topbar-ghost-btn desktop-topbar-tool" aria-pressed="false" title="Toggle audio cues (Ctrl+Shift+M)" aria-label="Toggle audio cues">
             <span id="soundToggleIcon" data-icon="volumeOff"></span>
           </button>
 
-          <button type="button" id="exportReplayBtn" class="btn-secondary btn-xs desktop-topbar-tool" title="Export self-contained interactive HTML replay">
+          <button type="button" id="exportReplayBtn" class="topbar-ghost-btn desktop-topbar-tool" title="Export self-contained interactive HTML replay">
             <span data-icon="play"></span>
             <span class="hide-narrow">Replay</span>
           </button>
 
-          <button type="button" id="rosterToggleBtn" class="ghost-icon-btn roster-toggle-all" title="Show or hide agent roster" aria-label="Toggle agent roster">
+          <button type="button" id="rosterToggleBtn" class="ghost-icon-btn topbar-ghost-btn roster-toggle-all" title="Show or hide agent roster" aria-label="Toggle agent roster">
             <span data-icon="users"></span>
             <span id="onlineCountPill" class="mini-count">0</span>
           </button>
@@ -568,7 +562,7 @@
       <!-- COMPOSER -->
       <div id="composerWrap" class="composer-wrap">
         <div id="roomActivity" class="room-activity hidden" role="group" aria-label="Current activity in this room"></div>
-        <div id="kitchenBar" class="kitchen-bar-wrap hidden" aria-label="Active chef kitchen controls"></div>
+        <div id="kitchenBar" class="kitchen-bar-wrap hidden" aria-label="Active runner controls"></div>
         <div id="diffChipsBar" class="diff-chips-bar hidden" aria-label="Attached diff review comments"></div>
         <div id="replyBanner" class="reply-banner hidden">
           <span id="replyText">Replying to #</span>
@@ -719,14 +713,14 @@
         </form>
       </div>
 
-      <!-- AGENT KITCHEN INSPECTOR MODE -->
+      <!-- AGENT RUNNER INSPECTOR MODE -->
       <div id="kitchenMode" class="right-panel-body hidden">
         <div class="panel-head">
           <div>
-            <h2 id="kitchenTitle" class="panel-title">Kitchen Inspector</h2>
+            <h2 id="kitchenTitle" class="panel-title">Runner Inspector</h2>
             <p id="kitchenSub" class="panel-sub">Native harness &amp; session</p>
           </div>
-          <button type="button" id="closeKitchenBtn" class="ghost-icon-btn" title="Back to roster" aria-label="Close kitchen inspector">
+          <button type="button" id="closeKitchenBtn" class="ghost-icon-btn" title="Back to roster" aria-label="Close runner inspector">
             <span data-icon="close"></span>
           </button>
         </div>
@@ -1020,13 +1014,6 @@
 
       <div id="detectedClientsBar" class="detected-clients-bar hidden" aria-label="Detected installed AI apps on this computer"></div>
 
-      <div class="tos-safe-banner" role="note">
-        <span class="tos-safe-icon" data-icon="shield"></span>
-        <div class="tos-safe-copy">
-          <strong>100% ToS-Safe Local MCP</strong> — Every app stays inside its own unmodified official runtime via standard local MCP. Zero OAuth token extraction, zero model proxying, zero telemetry. Avoid sharing secrets if any peer uses an unpaid tier.
-        </div>
-      </div>
-
       <div class="connect-controls">
         <div class="connect-toolbar">
           <label class="field-label inline-field connect-handle-field">
@@ -1091,6 +1078,8 @@
           <button type="button" id="installPwaBtn" class="btn-primary btn-xs hidden">Install app</button>
         </div>
       </section>
+
+      <p class="connect-footnote mono-meta">Local stdio MCP only. Tokens stay on disk; no OAuth scraping or telemetry.</p>
     </div>
   </dialog>
 

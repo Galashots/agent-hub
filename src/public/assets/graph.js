@@ -197,7 +197,7 @@ function renderNodePopoverInner(node) {
     </div>
     <div class="radar-popover-actions">
       <button type="button" class="btn-primary btn-xs" data-radar-action="mention" data-radar-target="${escHtml(node.id)}" data-insert-mention="${escHtml(node.id)}">@mention in chat</button>
-      <button type="button" class="btn-secondary btn-xs" data-radar-action="inspect" data-radar-target="${escHtml(node.id)}" data-inspect-agent="${escHtml(node.id)}">Inspect Kitchen</button>
+      <button type="button" class="btn-secondary btn-xs" data-radar-action="inspect" data-radar-target="${escHtml(node.id)}" data-inspect-agent="${escHtml(node.id)}">Inspect Runner</button>
       <button type="button" class="btn-secondary btn-xs" data-radar-action="clear-filter">Clear filter</button>
     </div>`;
 }

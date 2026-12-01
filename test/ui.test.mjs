@@ -315,7 +315,7 @@ test('inline Kitchen Bar targets mentioned chef, gates controls by native harnes
 
   // Empty state shows detected local CLIs
   const discovery = renderKitchenBar({ managedAgents: [], providerInfo, runnersEnabled: true });
-  assert.match(discovery, /Detected kitchens/);
+  assert.match(discovery, /Detected CLIs/);
   assert.match(discovery, /data-quick-add-provider="claude"/);
   assert.match(discovery, /data-quick-add-provider="codex"/);
 
@@ -394,7 +394,7 @@ test('Command Board prioritizes approvals, tracks unacked human mentions, and fi
   assert.equal(model.pinnedMessages.length, 1);
 
   const html = renderBoardView(model, { defaultHuman: 'human', runnersEnabled: true });
-  assert.match(html, /Kitchen Floor/);
+  assert.match(html, /Active Runners/);
   assert.match(html, /data-board-jump-approval="ap1"/);
   assert.match(html, /data-board-pause="1"/);
   assert.match(html, /Frontend Board/);
@@ -402,7 +402,7 @@ test('Command Board prioritizes approvals, tracks unacked human mentions, and fi
   assert.match(html, /Pinned ADR/);
 
   const pausedHtml = renderBoardView(model, { defaultHuman: 'human', runnersEnabled: true, paused: true });
-  assert.match(pausedHtml, /Chefs paused/);
+  assert.match(pausedHtml, /Runners paused/);
   assert.match(pausedHtml, /data-board-resume="1"/);
 });
 
@@ -607,7 +607,7 @@ test('Phase 3C: Kitchen Inspector lists saved hub approval rules with revoke con
   });
   assert.match(insp, /Saved approval rules/);
   assert.match(insp, /npm test &lt;safe&gt;\*/);
-  assert.match(insp, /all chefs/);
+  assert.match(insp, /all runners/);
   assert.match(insp, /data-delete-rule="rul_abc1"/);
   assert.match(insp, /data-delete-rule="rul_abc2"/);
   assert.doesNotMatch(insp, /style=/);
@@ -945,7 +945,7 @@ test('Phase 7 brand parity & stylesheet integrity: unified mark, Obsidian Dark t
 
   const html = fs.readFileSync(path.join(root, 'src/public/index.html'), 'utf8');
   assert.match(html, /meta name="theme-color" content="#0d0e11"/, 'theme-color matches Obsidian Dark canvas');
-  assert.match(html, /class="brand-mark-svg" src="\/favicon\.svg"/, 'sidebar uses unified Saville brand mark');
+  assert.match(html, /class="brand-mark-svg" src="\/favicon\.svg"/, 'sidebar uses unified Bridge H brand mark');
 
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'src/public/manifest.webmanifest'), 'utf8'));
   assert.equal(manifest.background_color, '#0d0e11');

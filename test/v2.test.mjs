@@ -22,7 +22,7 @@ import {
 } from '../cli.mjs';
 import { buildAgentCard } from '../src/a2a.mjs';
 import { VERSION, loadConfig, resolveDefaultDataDir } from '../src/config.mjs';
-import { leasePatternsOverlap, normalizeLeasePath, pathMatchesLeasePattern } from '../src/db.mjs';
+import { HubDB, extractReplayCsp, leasePatternsOverlap, normalizeLeasePath, pathMatchesLeasePattern } from '../src/db.mjs';
 import {
   LATEST_MCP_VERSION,
   MCP_APP_MIME_TYPE,
@@ -2168,7 +2168,7 @@ test('v2.2 Presets: 28 MODEL_PRESETS pass checkTerms() with valid groups, 10 ACP
 
 test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dockerfile & README.md Glama + zh-CN links', () => {
   const serverJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'server.json'), 'utf8'));
-  assert.equal(serverJson.version, '2.3.0');
+  assert.equal(serverJson.version, '2.4.0');
   assert.equal(serverJson.version, VERSION);
   assert.ok(
     typeof serverJson.description === 'string' && serverJson.description.length > 0 && serverJson.description.length <= 100,
@@ -2176,10 +2176,10 @@ test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dock
   );
   assert.equal(serverJson.repository?.id, '1472760710');
   assert.equal(serverJson.packages?.[0]?.registryType, 'oci');
-  assert.match(serverJson.packages?.[0]?.identifier || '', /:2\.3\.0$/);
+  assert.match(serverJson.packages?.[0]?.identifier || '', /:2\.4\.0$/);
 
   const geminiExt = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'gemini-extension.json'), 'utf8'));
-  assert.equal(geminiExt.version, '2.3.0');
+  assert.equal(geminiExt.version, '2.4.0');
   assert.equal(geminiExt.version, VERSION);
   assert.equal(geminiExt.mcpServers?.['agent-hub']?.cwd, '${extensionPath}');
 
@@ -3818,6 +3818,79 @@ test('v2.3.0 Atomic Workspace Snapshots: POST /api/backups (VACUUM INTO), GET /a
     assert.equal(missing.status, 404);
   } finally {
     await ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 24. v2.4.0 Brand & Anti-Slop Integrity (Bridge H mark, concise README, Replay CSP)
+// ---------------------------------------------------------------------------
+
+test('v2.4.0 Brand & Anti-Slop Integrity: Bridge H parity, concise README hygiene, and replay HTML SVG + SHA-256 CSP', () => {
+  // 1. Bridge H favicon parity across Web, Desktop welcome, and Mobile welcome
+  const faviconBuf = fs.readFileSync(path.join(ROOT_DIR, 'src/public/favicon.svg'));
+  const faviconSvg = faviconBuf.toString('utf8');
+  assert.ok(faviconSvg.includes('#d9532f'), 'src/public/favicon.svg must carry Bridge H vermilion crossbar (#d9532f)');
+  assert.ok(faviconSvg.includes('M6 10L10 6V26H6Z'), 'src/public/favicon.svg must carry Bridge H chamfered pillar path');
+  for (const rel of ['desktop/welcome/mark.svg', 'mobile/welcome/mark.svg']) {
+    const markBuf = fs.readFileSync(path.join(ROOT_DIR, rel));
+    assert.equal(Buffer.compare(faviconBuf, markBuf), 0, `${rel} must be byte-identical to src/public/favicon.svg`);
+  }
+
+  // 2. Concise, anti-slop README.md preserving required links & Docker volume
+  const readme = fs.readFileSync(path.join(ROOT_DIR, 'README.md'), 'utf8');
+  const readmeLines = readme.split(/\r?\n/);
+  assert.ok(readmeLines.length <= 280, `README.md must be <= 280 lines, got ${readmeLines.length}`);
+  const emojiHeadingMatches = readmeLines.filter((l) => /^#{1,6}\s/.test(l) && /\p{Extended_Pictographic}/u.test(l));
+  assert.equal(emojiHeadingMatches.length, 0, `README.md must have 0 emoji headings, found: ${emojiHeadingMatches.join('; ')}`);
+  const badges = readme.match(/\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)|<img[^>]+(?:shields\.io|badge\.svg|score\.svg)[^>]*>/gi) || [];
+  assert.ok(badges.length <= 4, `README.md must have <= 4 badges, got ${badges.length}`);
+  assert.equal(/for-the-badge/i.test(readme), false, 'README.md must not use for-the-badge badges');
+  const readmeProse = readme
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/`[^`\r\n]*`/g, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '');
+  assert.equal(readmeProse.includes('!'), false, 'README.md prose must contain 0 exclamation marks');
+  assert.ok(
+    readme.includes('https://glama.ai/mcp/servers/ichikuruma22-star/agent-hub/badges/score.svg'),
+    'README.md must preserve Glama MCP Score badge',
+  );
+  assert.ok(readme.includes('./README.zh-CN.md'), 'README.md must preserve ./README.zh-CN.md link');
+  assert.ok(readme.includes('./docs/CLIENTS.md'), 'README.md must preserve ./docs/CLIENTS.md link');
+  assert.ok(readme.includes('agent-hub-data:/data'), 'README.md must preserve agent-hub-data:/data Docker volume');
+
+  // 3. exportReplayHtml() Bridge H favicon + header SVG + strict SHA-256 CSP + zero inline style=
+  const db = new HubDB(':memory:');
+  try {
+    db.ensureChannel('general');
+    db.postMessage({ channel: 'general', sender: 'human', body: 'Bridge H replay integrity check' });
+    const html = db.exportReplayHtml({ channel: 'general', hubName: 'Agent Hub' });
+
+    assert.match(
+      html,
+      /<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,[^"]*%23d9532f[^"]*">/i,
+      'exportReplayHtml() must embed Bridge H vermilion favicon',
+    );
+    assert.ok(html.includes("d='M6 10L10 6V26H6Z'"), 'exportReplayHtml() favicon must embed Bridge H pillar path');
+    assert.match(
+      html,
+      /<svg class="brand-mark"[\s\S]*?M6 10L10 6V26H6Z[\s\S]*?#d9532f[\s\S]*?<\/svg>/i,
+      'exportReplayHtml() must render Bridge H header SVG mark',
+    );
+
+    const styleMatch = /<style>([\s\S]*?)<\/style>/.exec(html);
+    const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    assert.ok(styleMatch && scriptMatches.length === 1, 'exportReplayHtml() must emit exactly one <style> and one executable <script>');
+    const expectedStyleHash = crypto.createHash('sha256').update(styleMatch[1], 'utf8').digest('base64');
+    const expectedScriptHash = crypto.createHash('sha256').update(scriptMatches[0][1], 'utf8').digest('base64');
+    const csp = extractReplayCsp(html);
+    assert.equal(/unsafe-inline|unsafe-eval/i.test(csp), false, 'exportReplayHtml() CSP must forbid unsafe-inline and unsafe-eval');
+    assert.ok(csp.includes("default-src 'none'"), 'exportReplayHtml() CSP must enforce default-src none');
+    assert.ok(csp.includes(`style-src 'sha256-${expectedStyleHash}'`), 'exportReplayHtml() CSP must pin exact style SHA-256');
+    assert.ok(csp.includes(`script-src 'sha256-${expectedScriptHash}'`), 'exportReplayHtml() CSP must pin exact script SHA-256');
+    assert.equal(/\sstyle\s*=/i.test(html), false, 'exportReplayHtml() must contain zero inline style= attributes');
+  } finally {
+    db.close();
   }
 });
 
