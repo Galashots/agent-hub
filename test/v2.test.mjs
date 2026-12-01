@@ -15,6 +15,7 @@ import {
   SUPPORTED_SETUP_CLIENTS,
   initRulesFile,
   installGitGuard,
+  isClientConfigured,
   listSetupClients,
   removeTomlSection,
   setupClients,
@@ -22,6 +23,8 @@ import {
 } from '../cli.mjs';
 import { buildAgentCard } from '../src/a2a.mjs';
 import { VERSION, loadConfig, resolveDefaultDataDir } from '../src/config.mjs';
+import { PRESETS } from '../src/presets.mjs';
+import { EVERYDAY_CLIENT_ORDER } from '../src/setup-clients.mjs';
 import { HubDB, extractReplayCsp, leasePatternsOverlap, normalizeLeasePath, pathMatchesLeasePattern } from '../src/db.mjs';
 import {
   LATEST_MCP_VERSION,
@@ -2168,7 +2171,7 @@ test('v2.2 Presets: 28 MODEL_PRESETS pass checkTerms() with valid groups, 10 ACP
 
 test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dockerfile & README.md Glama + zh-CN links', () => {
   const serverJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'server.json'), 'utf8'));
-  assert.equal(serverJson.version, '2.4.0');
+  assert.equal(serverJson.version, '2.5.0');
   assert.equal(serverJson.version, VERSION);
   assert.ok(
     typeof serverJson.description === 'string' && serverJson.description.length > 0 && serverJson.description.length <= 100,
@@ -2176,10 +2179,10 @@ test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dock
   );
   assert.equal(serverJson.repository?.id, '1472760710');
   assert.equal(serverJson.packages?.[0]?.registryType, 'oci');
-  assert.match(serverJson.packages?.[0]?.identifier || '', /:2\.4\.0$/);
+  assert.match(serverJson.packages?.[0]?.identifier || '', /:2\.5\.0$/);
 
   const geminiExt = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'gemini-extension.json'), 'utf8'));
-  assert.equal(geminiExt.version, '2.4.0');
+  assert.equal(geminiExt.version, '2.5.0');
   assert.equal(geminiExt.version, VERSION);
   assert.equal(geminiExt.mcpServers?.['agent-hub']?.cwd, '${extensionPath}');
 
@@ -3893,6 +3896,401 @@ test('v2.4.0 Brand & Anti-Slop Integrity: Bridge H parity, concise README hygien
     db.close();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 25. v2.5.0 1-Click In-App Auto-Connect Backend + Warm Default Room
+// ---------------------------------------------------------------------------
+
+test('v2.5.0 1-Click Auto-Connect Backend: setup-clients enrichment, /api/setup/* connect/backup/idempotency/disconnect, loopback & auth guards, and warm presets', async () => {
+  // 25a. Warm default room copy (plain English, no low-level bridge jargon)
+  assert.equal(PRESETS.general.channels[0].topic, 'Chat with your connected AIs in one place');
+  const welcomeBody = PRESETS.general.welcomeMessage.body;
+  assert.match(welcomeBody, /Connect Apps/);
+  assert.match(welcomeBody, /@/);
+  assert.match(welcomeBody, /Simple/);
+  assert.match(welcomeBody, /Full/);
+  assert.equal(/hub\.config\.json|file-bus bridge/i.test(welcomeBody), false);
+
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-v25-setup-'));
+  const fakeHome = path.join(scratch, 'home');
+  const fakeAppData = path.join(fakeHome, 'AppData', 'Roaming');
+  const fakeWorkspace = path.join(scratch, 'workspace');
+  const desktopInvPath = path.join(scratch, 'detected-clients.json');
+
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(fakeAppData, { recursive: true });
+  fs.mkdirSync(fakeWorkspace, { recursive: true });
+
+  // Seed malformed JSON file to ensure isClientConfigured() handles corrupt files gracefully
+  const badJsonPath = path.join(scratch, 'malformed.json');
+  fs.writeFileSync(badJsonPath, '{ invalid json', 'utf8');
+  assert.equal(isClientConfigured(badJsonPath, 'json-mcpServers'), false);
+  assert.equal(isClientConfigured(path.join(scratch, 'missing.json'), 'json-mcpServers'), false);
+
+  // Verify isClientConfigured() across all non-standard config formats (TOML/YAML/JSONC)
+  const formatProbes = [
+    ['vibe.toml', 'toml-vibe', '[[mcp_servers]]\nname = "agent-hub"\ntransport = "stdio"\n'],
+    ['goose.yaml', 'yaml-goose', 'extensions:\n  agent-hub:\n    type: stdio\n'],
+    ['continue.yaml', 'yaml-continue', 'mcpServers:\n  - name: agent-hub\n'],
+    ['vscode.json', 'json-vscode-servers', '{"servers":{"agent-hub":{"type":"stdio"}}}'],
+    ['opencode.jsonc', 'json-opencode', '{\n // comment\n "mcp":{"agent-hub":{"type":"local",}},\n}'],
+    ['zed.json', 'json-zed', '{"context_servers":{"agent-hub":{"command":"node"}}}'],
+    ['amp.json', 'json-amp', '{"amp.mcpServers":{"agent-hub":{"command":"node"}}}'],
+  ];
+  for (const [fname, fmt, content] of formatProbes) {
+    const p = path.join(scratch, fname);
+    fs.writeFileSync(p, content, 'utf8');
+    assert.equal(isClientConfigured(p, fmt), true, `isClientConfigured should detect ${fmt}`);
+    fs.writeFileSync(p, fmt.startsWith('json') ? '{}' : '# empty\n', 'utf8');
+    assert.equal(isClientConfigured(p, fmt), false, `isClientConfigured should return false when unset for ${fmt}`);
+  }
+
+  // Seed a desktop inventory claiming Claude desktop and Cursor are installed (even without config files yet)
+  fs.writeFileSync(
+    desktopInvPath,
+    JSON.stringify({ checked_at_ms: Date.now(), clients: ['Claude desktop', 'Cursor'] }),
+    'utf8',
+  );
+
+  // Pre-seed Claude Desktop config with an existing sibling MCP server so backup + merge are verified
+  const claudeDesktopPath =
+    process.platform === 'win32'
+      ? path.join(fakeAppData, 'Claude', 'claude_desktop_config.json')
+      : process.platform === 'darwin'
+        ? path.join(fakeHome, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json')
+        : path.join(fakeHome, '.config', 'Claude', 'claude_desktop_config.json');
+  fs.mkdirSync(path.dirname(claudeDesktopPath), { recursive: true });
+  fs.writeFileSync(
+    claudeDesktopPath,
+    `${JSON.stringify({ mcpServers: { filesystem: { command: 'npx', args: ['-y', 'mcp-fs'] } } }, null, 2)}\n`,
+    'utf8',
+  );
+
+  // Pre-seed Codex config.toml with sibling server
+  const codexTomlPath = path.join(fakeHome, '.codex', 'config.toml');
+  fs.mkdirSync(path.dirname(codexTomlPath), { recursive: true });
+  fs.writeFileSync(
+    codexTomlPath,
+    'model = "gpt-5"\n\n[mcp_servers.sibling]\ncommand = "echo"\nargs = ["ok"]\n',
+    'utf8',
+  );
+
+  const ctx = await startTestHub({
+    setupHomeDir: fakeHome,
+    setupAppDataDir: fakeAppData,
+    setupEnv: { PATH: '', APPDATA: fakeAppData },
+    setupDetectCli: false,
+    desktopInventoryFile: desktopInvPath,
+  });
+
+  try {
+    // 25b. Mint scoped participant token to test 403 refusals
+    const minted = await (
+      await fetch(`${ctx.url}/api/tokens`, {
+        method: 'POST',
+        headers: ctx.owner,
+        body: JSON.stringify({ agent_id: 'claude', label: 'setup-deny-test' }),
+      })
+    ).json();
+    const scopedHeaders = { Authorization: `Bearer ${minted.token}`, 'Content-Type': 'application/json' };
+
+    // Register a workspace for project-scope verification
+    const wsRes = await fetch(`${ctx.url}/api/workspaces`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ name: 'SetupProj', cwd: fakeWorkspace }),
+    });
+    assert.equal(wsRes.status, 201);
+    const wsId = (await wsRes.json()).workspace.id;
+
+    // 25c. Auth & proxy guards on GET /api/setup/clients
+    assert.equal((await fetch(`${ctx.url}/api/setup/clients`)).status, 401);
+    assert.equal((await fetch(`${ctx.url}/api/setup/clients`, { headers: ctx.bearer })).status, 403);
+    assert.equal((await fetch(`${ctx.url}/api/setup/clients`, { headers: scopedHeaders })).status, 403);
+
+    // Forwarded proxy GET degrades gracefully to 200 with local_setup_available: false
+    const fwdGet = await fetch(`${ctx.url}/api/setup/clients`, {
+      headers: { ...ctx.owner, 'X-Forwarded-For': '100.64.0.12' },
+    });
+    assert.equal(fwdGet.status, 200);
+    const fwdJson = await fwdGet.json();
+    assert.deepEqual(fwdJson, {
+      ok: true,
+      local_setup_available: false,
+      total: 0,
+      detected: 0,
+      configured_count: 0,
+      clients: [],
+    });
+
+    const fwdHdrGet = await fetch(`${ctx.url}/api/setup/clients`, {
+      headers: { ...ctx.owner, Forwarded: 'for=100.64.0.12;proto=https' },
+    });
+    assert.equal(fwdHdrGet.status, 200);
+    assert.equal((await fwdHdrGet.json()).local_setup_available, false);
+
+    // 25d. Local owner GET /api/setup/clients merges desktop inventory + enrichment fields
+    const listRes = await fetch(`${ctx.url}/api/setup/clients`, { headers: ctx.owner });
+    assert.equal(listRes.status, 200);
+    const listJson = await listRes.json();
+    assert.equal(listJson.ok, true);
+    assert.equal(listJson.local_setup_available, true);
+    assert.equal(listJson.total, 34);
+    assert.equal(listJson.configured_count, 0);
+    assert.ok(listJson.detected >= 3, 'should detect Claude Desktop, Codex, and desktop-inventory Cursor');
+
+    const cdItem = listJson.clients.find((c) => c.id === 'claude-desktop');
+    const cursorItem = listJson.clients.find((c) => c.id === 'cursor');
+    const codexItem = listJson.clients.find((c) => c.id === 'codex');
+    assert.ok(cdItem && cursorItem && codexItem);
+    assert.equal(cdItem.detected, true);
+    assert.equal(cdItem.configured, false);
+    assert.deepEqual(cdItem.configuredPaths, []);
+    assert.equal(cdItem.everydayRank, 1);
+    assert.match(cdItem.restartHint, /Claude Desktop/);
+    assert.equal(cursorItem.detected, true, 'Cursor must be detected via Tauri desktop inventory merge');
+    assert.ok(cursorItem.detectedBy.includes('desktop-app'));
+    assert.equal(cursorItem.everydayRank, EVERYDAY_CLIENT_ORDER.indexOf('cursor') + 1);
+
+    // Verify top everyday apps are ranked 1..9
+    for (let i = 0; i < EVERYDAY_CLIENT_ORDER.length; i++) {
+      const item = listJson.clients.find((c) => c.id === EVERYDAY_CLIENT_ORDER[i]);
+      assert.equal(item.everydayRank, i + 1, `${EVERYDAY_CLIENT_ORDER[i]} should have everydayRank ${i + 1}`);
+    }
+
+    // 25e. Security refusals on POST /api/setup/preview & /api/setup/apply
+    for (const ep of ['/api/setup/preview', '/api/setup/apply']) {
+      // Non-owner master bearer token -> 403
+      assert.equal(
+        (await fetch(`${ctx.url}${ep}`, {
+          method: 'POST',
+          headers: ctx.bearer,
+          body: JSON.stringify({ client: 'claude-desktop' }),
+        })).status,
+        403,
+      );
+      // Scoped participant token -> 403
+      assert.equal(
+        (await fetch(`${ctx.url}${ep}`, {
+          method: 'POST',
+          headers: scopedHeaders,
+          body: JSON.stringify({ client: 'claude-desktop' }),
+        })).status,
+        403,
+      );
+      // X-Forwarded-For proxy header -> 403 with exact message
+      const xffRes = await fetch(`${ctx.url}${ep}`, {
+        method: 'POST',
+        headers: { ...ctx.owner, 'X-Forwarded-For': '100.64.0.9' },
+        body: JSON.stringify({ client: 'claude-desktop' }),
+      });
+      assert.equal(xffRes.status, 403);
+      assert.equal(
+        (await xffRes.json()).error,
+        'Automatic app setup is only available directly on the computer running Agent Hub',
+      );
+      // Forwarded proxy header -> 403
+      assert.equal(
+        (await fetch(`${ctx.url}${ep}`, {
+          method: 'POST',
+          headers: { ...ctx.owner, Forwarded: 'for=100.64.0.9' },
+          body: JSON.stringify({ client: 'claude-desktop' }),
+        })).status,
+        403,
+      );
+      // Invalid / unknown client IDs (including Object.prototype property names) -> 400
+      for (const badClient of ['not-a-real-app', 'toString', '__proto__', '../etc/passwd', '']) {
+        assert.equal(
+          (await fetch(`${ctx.url}${ep}`, {
+            method: 'POST',
+            headers: ctx.owner,
+            body: JSON.stringify({ client: badClient }),
+          })).status,
+          400,
+          `${ep} must return 400 for invalid client "${badClient}"`,
+        );
+      }
+      // Raw path / cwd injection -> 400
+      assert.equal(
+        (await fetch(`${ctx.url}${ep}`, {
+          method: 'POST',
+          headers: ctx.owner,
+          body: JSON.stringify({ client: 'cursor', cwd: scratch }),
+        })).status,
+        400,
+      );
+      assert.equal(
+        (await fetch(`${ctx.url}${ep}`, {
+          method: 'POST',
+          headers: ctx.owner,
+          body: JSON.stringify({ client: 'cursor', path: path.join(scratch, 'pwn.json') }),
+        })).status,
+        400,
+      );
+    }
+
+    // 25f. POST /api/setup/preview (dry-run; zero disk changes)
+    const beforeRaw = fs.readFileSync(claudeDesktopPath, 'utf8');
+    const prevRes = await fetch(`${ctx.url}/api/setup/preview`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ client: 'claude-desktop', agent: 'claude' }),
+    });
+    assert.equal(prevRes.status, 200);
+    const prevJson = await prevRes.json();
+    assert.equal(prevJson.ok, true);
+    assert.equal(prevJson.client, 'claude-desktop');
+    assert.equal(prevJson.label, 'Claude Desktop');
+    assert.equal(prevJson.agent, 'claude');
+    assert.equal(prevJson.action, 'connect');
+    assert.equal(prevJson.already_connected, false);
+    assert.match(prevJson.restart_hint, /Claude Desktop/);
+    assert.equal(prevJson.files.length, 1);
+    assert.equal(prevJson.files[0].path, claudeDesktopPath);
+    assert.equal(prevJson.files[0].exists, true);
+    assert.equal(prevJson.files[0].backup_guaranteed, true);
+    assert.equal(prevJson.files[0].status, 'would_update');
+    assert.ok(prevJson.files[0].preview.includes(process.execPath.replace(/\\/g, '\\\\')));
+    assert.ok(prevJson.files[0].preview.includes('mcp-stdio.mjs'));
+    assert.ok(prevJson.files[0].preview.includes('--url'));
+    assert.ok(prevJson.files[0].preview.includes('--data-dir'));
+    // Preview must not modify disk
+    assert.equal(fs.readFileSync(claudeDesktopPath, 'utf8'), beforeRaw);
+
+    // 25g. Subscribe owner SSE to verify setup_updated broadcast on apply
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${ctx.url}/events`, {
+      headers: { Cookie: ctx.owner.Cookie },
+      signal: AbortSignal.any([sseAbort.signal, AbortSignal.timeout(5000)]),
+    });
+    assert.equal(sseRes.status, 200);
+    const sseReader = sseRes.body.pipeThrough(new TextDecoderStream()).getReader();
+
+    // POST /api/setup/apply (connect single client with backup + atomic write)
+    const applyRes = await fetch(`${ctx.url}/api/setup/apply`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ client: 'claude-desktop', agent: 'claude' }),
+    });
+    assert.equal(applyRes.status, 200);
+    const applyJson = await applyRes.json();
+    assert.equal(applyJson.ok, true);
+    assert.equal(applyJson.action, 'connect');
+    assert.equal(applyJson.connected, true);
+    assert.match(applyJson.restart_hint, /Claude Desktop/);
+    assert.equal(applyJson.results.length, 1);
+    assert.equal(applyJson.results[0].status, 'updated');
+    assert.ok(applyJson.results[0].backup && fs.existsSync(applyJson.results[0].backup), 'must create .bak backup');
+    assert.match(path.basename(applyJson.results[0].backup), /^claude_desktop_config\.json\.bak-/);
+
+    // Verify no stray .tmp files left behind after atomic rename
+    const claudeDirFiles = fs.readdirSync(path.dirname(claudeDesktopPath));
+    assert.equal(
+      claudeDirFiles.some((f) => f.endsWith('.tmp')),
+      false,
+      'atomic write must not leave stray .tmp files',
+    );
+
+    // Verify merged JSON preserves sibling server and embeds absolute nodePath + stdioPath
+    const writtenCd = JSON.parse(fs.readFileSync(claudeDesktopPath, 'utf8'));
+    assert.ok(writtenCd.mcpServers.filesystem, 'sibling MCP server must be preserved');
+    assert.equal(writtenCd.mcpServers['agent-hub'].command, process.execPath);
+    assert.ok(writtenCd.mcpServers['agent-hub'].args.includes(STDIO_PATH));
+    assert.ok(writtenCd.mcpServers['agent-hub'].args.includes('--data-dir'));
+    assert.ok(writtenCd.mcpServers['agent-hub'].args.includes('--url'));
+
+    // Verify owner SSE received setup_updated event
+    let sseBuf = '';
+    while (!sseBuf.includes('event: setup_updated')) {
+      const { value, done } = await sseReader.read();
+      assert.equal(done, false);
+      sseBuf += value;
+    }
+    sseAbort.abort();
+    assert.match(sseBuf, /"claude-desktop"/);
+
+    // 25h. GET /api/setup/clients & preview reflect connected state; re-apply is idempotent
+    const listAfterConnect = await (await fetch(`${ctx.url}/api/setup/clients`, { headers: ctx.owner })).json();
+    assert.equal(listAfterConnect.configured_count, 1);
+    const cdAfter = listAfterConnect.clients.find((c) => c.id === 'claude-desktop');
+    assert.equal(cdAfter.configured, true);
+    assert.deepEqual(cdAfter.configuredPaths, [claudeDesktopPath]);
+
+    const prevAfter = await (
+      await fetch(`${ctx.url}/api/setup/preview`, {
+        method: 'POST',
+        headers: ctx.owner,
+        body: JSON.stringify({ client: 'claude-desktop', agent: 'claude' }),
+      })
+    ).json();
+    assert.equal(prevAfter.already_connected, true);
+    assert.equal(prevAfter.files[0].status, 'unchanged');
+
+    const reapplyRes = await (
+      await fetch(`${ctx.url}/api/setup/apply`, {
+        method: 'POST',
+        headers: ctx.owner,
+        body: JSON.stringify({ client: 'claude-desktop', agent: 'claude' }),
+      })
+    ).json();
+    assert.equal(reapplyRes.ok, true);
+    assert.equal(reapplyRes.connected, true);
+    assert.equal(reapplyRes.results[0].status, 'unchanged');
+    assert.equal(reapplyRes.results[0].backup, null);
+
+    // 25i. Multi-client "Connect All Detected" apply (codex TOML + cursor JSON) + project-scope workspace apply
+    const multiRes = await fetch(`${ctx.url}/api/setup/apply`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ clients: ['codex', 'cursor'] }),
+    });
+    assert.equal(multiRes.status, 200);
+    const multiJson = await multiRes.json();
+    assert.equal(multiJson.ok, true);
+    assert.equal(multiJson.connected, true);
+    assert.equal(multiJson.results.length, 2);
+    const codexApplied = multiJson.results.find((r) => r.client === 'codex');
+    const cursorApplied = multiJson.results.find((r) => r.client === 'cursor');
+    assert.equal(codexApplied.status, 'updated');
+    assert.ok(codexApplied.backup && fs.existsSync(codexApplied.backup));
+    assert.equal(cursorApplied.status, 'created');
+    assert.equal(isClientConfigured(codexTomlPath, 'toml-codex'), true);
+    assert.equal(isClientConfigured(cursorApplied.path, 'json-mcpServers'), true);
+
+    const projApply = await fetch(`${ctx.url}/api/setup/apply`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ client: 'cursor', scope: 'project', workspace_id: wsId }),
+    });
+    assert.equal(projApply.status, 200);
+    const projJson = await projApply.json();
+    assert.equal(projJson.results[0].path, path.join(fakeWorkspace, '.cursor', 'mcp.json'));
+    assert.equal(fs.existsSync(path.join(fakeWorkspace, '.cursor', 'mcp.json')), true);
+
+    // 25j. Disconnect removes agent-hub cleanly, creates backup, and preserves sibling server
+    const discRes = await fetch(`${ctx.url}/api/setup/apply`, {
+      method: 'POST',
+      headers: ctx.owner,
+      body: JSON.stringify({ client: 'claude-desktop', action: 'disconnect' }),
+    });
+    assert.equal(discRes.status, 200);
+    const discJson = await discRes.json();
+    assert.equal(discJson.ok, true);
+    assert.equal(discJson.action, 'disconnect');
+    assert.equal(discJson.connected, false);
+    assert.equal(discJson.results[0].status, 'removed');
+    assert.ok(discJson.results[0].backup && fs.existsSync(discJson.results[0].backup));
+
+    const cdAfterDisc = JSON.parse(fs.readFileSync(claudeDesktopPath, 'utf8'));
+    assert.equal(cdAfterDisc.mcpServers['agent-hub'], undefined);
+    assert.ok(cdAfterDisc.mcpServers.filesystem, 'sibling MCP server must survive disconnect');
+    assert.equal(isClientConfigured(claudeDesktopPath, 'json-mcpServers'), false);
+  } finally {
+    await ctx.cleanup();
+    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  }
+});
+
 
 
 

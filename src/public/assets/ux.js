@@ -5,9 +5,54 @@ export const DRAFTS_STORAGE_KEY = 'ahub_drafts_v1';
 export const LAST_READ_STORAGE_KEY = 'ahub_last_read_v1';
 export const MUTED_STORAGE_KEY = 'ahub_muted_v1';
 export const ACTIVE_WORKSPACE_STORAGE_KEY = 'ahub_workspace_v1';
+export const WORKSPACE_MODE_STORAGE_KEY = 'ahub_workspace_mode_v1';
 const MAX_SAVED_CHANNELS = 80;
 const MAX_DRAFT_LENGTH = 12000;
 const MAX_TRACKED_READ_CHANNELS = 160;
+
+/**
+ * Resolve Workspace Mode ('simple' | 'full') with smart defaults:
+ * - Explicit saved preference ('simple' or 'full') always wins.
+ * - Security preset or returning v2.x developer storage keys default to 'full'.
+ * - Fresh general installs default to 'simple'.
+ */
+export function loadWorkspaceMode(storage, { preset = 'general' } = {}) {
+  const hasGet = Boolean(storage && typeof storage.getItem === 'function');
+  if (hasGet) {
+    try {
+      const saved = String(storage.getItem(WORKSPACE_MODE_STORAGE_KEY) || '').trim().toLowerCase();
+      if (saved === 'simple' || saved === 'full') return saved;
+    } catch {
+      /* ignore storage errors */
+    }
+  }
+  if (String(preset || 'general').trim().toLowerCase() === 'security') return 'full';
+  if (hasGet) {
+    try {
+      const hasClaimsView = Boolean(storage.getItem('ahub_claims_view'));
+      const hasLastRead = Boolean(storage.getItem(LAST_READ_STORAGE_KEY));
+      if (hasClaimsView || hasLastRead) return 'full';
+    } catch {
+      /* ignore storage errors */
+    }
+  }
+  return 'simple';
+}
+
+/**
+ * Persist Workspace Mode ('simple' | 'full') safely to Web Storage.
+ */
+export function saveWorkspaceMode(storage, mode) {
+  const next = String(mode || '').trim().toLowerCase() === 'full' ? 'full' : 'simple';
+  if (storage && typeof storage.setItem === 'function') {
+    try {
+      storage.setItem(WORKSPACE_MODE_STORAGE_KEY, next);
+    } catch {
+      /* ignore storage errors */
+    }
+  }
+  return next;
+}
 
 /**
  * Scope a channel storage key by workspace/session id so two sessions that both

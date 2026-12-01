@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { URL, fileURLToPath } from 'node:url';
@@ -17,11 +18,20 @@ import {
   normalizeAgent,
   normalizeChannel,
   nowIso,
+  resolveDefaultDataDir,
   timingSafeTokenEqual,
 } from './config.mjs';
 import { HubDB, extractReplayCsp } from './db.mjs';
 import { MAX_SCREENSHOTS, MAX_SCREENSHOT_BYTES, MAX_GALLERY_BYTES } from './public/assets/chat-images.js';
 import { desktopInventoryFile, readDesktopClients } from './desktop-clients.mjs';
+import {
+  buildClientDefinitions,
+  getClientRestartHint,
+  isClientConfigured,
+  listSetupClients,
+  resolveSetupClientId,
+  setupClients,
+} from './setup-clients.mjs';
 import {
   LATEST_MCP_VERSION,
   MCP_TOOLS,
@@ -1081,6 +1091,24 @@ export function createHubServer(options = {}) {
     return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]' || hostname === '::1';
   }
 
+  function isLoopbackRemoteIp(remoteAddress) {
+    const ip = String(remoteAddress || '').trim().toLowerCase();
+    return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+  }
+
+  function isDirectLoopbackRequest(req) {
+    if (!isLoopbackRemoteIp(req.socket?.remoteAddress)) return false;
+    if (req.headers['x-forwarded-for'] !== undefined || req.headers.forwarded !== undefined) return false;
+    const h = (req.headers.host || '').trim();
+    if (!h) return false;
+    try {
+      const parsed = new URL(`http://${h}`);
+      return isLoopbackHost(parsed.hostname.toLowerCase());
+    } catch {
+      return false;
+    }
+  }
+
   function isValidHost(req) {
     const h = (req.headers.host || '').trim();
     if (!h) return req.httpVersionMajor < 1 || (req.httpVersionMajor === 1 && req.httpVersionMinor === 0);
@@ -1348,6 +1376,15 @@ export function createHubServer(options = {}) {
       const requireOwner = (what) => {
         if (boundAgent || (actor !== 'human' && !config.runners?.apiAdmin)) {
           throw new HttpError(403, what);
+        }
+      };
+      const requireLocalOwner = (reqObj, what) => {
+        requireOwner(what);
+        if (boundAgent || actor !== 'human') {
+          throw new HttpError(403, what);
+        }
+        if (!isDirectLoopbackRequest(reqObj)) {
+          throw new HttpError(403, 'Automatic app setup is only available directly on the computer running Agent Hub');
         }
       };
       const requireBoundMatch = (claimed, fieldName = 'agent') => {
@@ -2506,6 +2543,320 @@ export function createHubServer(options = {}) {
         if (!record) throw new HttpError(404, 'Scoped token not found');
         broadcastEvent('tokens_updated', { id: record.id, revoked: true }, null, true);
         return sendJson(res, 200, { ok: true, record });
+      }
+
+      // ---------------- 1-Click Local App Auto-Setup (/api/setup/*, loopback owner-only) ----------------
+      if (pathname.startsWith('/api/setup/')) {
+        const DESKTOP_CLIENT_INVENTORY_MAP = {
+          'claude code cli': 'claude',
+          'claude code': 'claude',
+          'claude desktop': 'claude-desktop',
+          'codex cli': 'codex',
+          'codex desktop': 'codex',
+          'gemini cli': 'gemini-cli',
+          cursor: 'cursor',
+          antigravity: 'antigravity',
+          windsurf: 'windsurf',
+          'vs code': 'vscode',
+          'visual studio code': 'vscode',
+          'lm studio': 'lmstudio',
+          zed: 'zed',
+          'zed editor': 'zed',
+          'trae ide': 'trae',
+          trae: 'trae',
+          'trae cn': 'trae-cn',
+          'warp terminal': 'warp',
+          warp: 'warp',
+        };
+
+        const buildLocalSetupOptions = ({ scope = 'user', cwd = config.rootDir } = {}) => {
+          const defaultDataDir = path.resolve(resolveDefaultDataDir(config.rootDir));
+          const currentDataDir = path.resolve(config.dataDir);
+          const isDefaultDataDir =
+            process.platform === 'win32'
+              ? currentDataDir.toLowerCase() === defaultDataDir.toLowerCase()
+              : currentDataDir === defaultDataDir;
+          const explicitDataDir = isDefaultDataDir ? '' : currentDataDir;
+          const isDefaultUrl = host === '127.0.0.1' && Number(serverPort) === 18790;
+          const explicitUrl = isDefaultUrl ? '' : `http://${host}:${serverPort}`;
+
+          const setupEnv = options.setupEnv || process.env;
+          const setupHomeDir = options.setupHomeDir || undefined;
+          const setupAppDataDir =
+            options.setupAppDataDir ||
+            (options.setupEnv && options.setupEnv.APPDATA) ||
+            (setupHomeDir ? path.join(setupHomeDir, 'AppData', 'Roaming') : undefined);
+          const detectCli =
+            options.setupDetectCli !== undefined
+              ? Boolean(options.setupDetectCli)
+              : options.setupEnv !== undefined
+                ? true
+                : !setupHomeDir;
+
+          return {
+            config,
+            scope,
+            cwd,
+            homeDir: setupHomeDir,
+            appDataDir: setupAppDataDir,
+            env: setupEnv,
+            detectCli,
+            nodePath: process.execPath,
+            stdioPath: path.join(config.rootDir, 'mcp-stdio.mjs'),
+            explicitDataDir,
+            explicitUrl,
+          };
+        };
+
+        const parseSetupPayload = (body, { allowMultiple = false } = {}) => {
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            throw new HttpError(400, 'Request body must be a JSON object');
+          }
+          if (body.path !== undefined || body.targetPath !== undefined || body.cwd !== undefined) {
+            throw new HttpError(400, 'Raw config paths and arbitrary cwd are not allowed; use workspace_id for project scope');
+          }
+          const action =
+            body.action === undefined || body.action === ''
+              ? 'connect'
+              : String(body.action).trim().toLowerCase();
+          if (action !== 'connect' && action !== 'disconnect') {
+            throw new HttpError(400, `Unsupported setup action '${action}' (expected 'connect' or 'disconnect')`);
+          }
+          const scope =
+            body.scope === undefined || body.scope === ''
+              ? 'user'
+              : String(body.scope).trim().toLowerCase();
+          if (scope !== 'user' && scope !== 'project') {
+            throw new HttpError(400, `Unsupported setup scope '${scope}' (expected 'user' or 'project')`);
+          }
+          let cwd = config.rootDir;
+          if (scope === 'project') {
+            const wsId = String(body.workspace_id || body.workspaceId || 'default').trim().toLowerCase();
+            const ws = db.getWorkspace(wsId);
+            if (!ws) throw new HttpError(404, `Workspace '${wsId}' not found`);
+            cwd = ws.cwd || config.rootDir;
+          }
+
+          let agent = '';
+          if (body.agent !== undefined && body.agent !== null && String(body.agent).trim() !== '') {
+            const rawAgent = String(body.agent).trim();
+            const normAgent = normalizeAgent(rawAgent, config.aliases);
+            if (!normAgent || normAgent.length > 40) {
+              throw new HttpError(400, `Invalid agent handle '${rawAgent}'`);
+            }
+            agent = normAgent;
+          }
+
+          const clientIds = [];
+          const addClient = (raw) => {
+            if (typeof raw !== 'string' || !raw.trim()) {
+              throw new HttpError(400, 'Client ID must be a non-empty string');
+            }
+            const resolved = resolveSetupClientId(raw);
+            if (!resolved) {
+              throw new HttpError(
+                400,
+                `Unknown client '${raw}'. Must be one of the ${SUPPORTED_SETUP_CLIENTS.length} supported apps.`,
+              );
+            }
+            if (!clientIds.includes(resolved)) clientIds.push(resolved);
+          };
+
+          if (allowMultiple && Array.isArray(body.clients)) {
+            if (body.clients.length === 0) {
+              throw new HttpError(400, 'clients array must not be empty');
+            }
+            if (body.clients.length > SUPPORTED_SETUP_CLIENTS.length) {
+              throw new HttpError(400, 'Too many clients specified');
+            }
+            for (const item of body.clients) addClient(item);
+          } else if (body.client !== undefined) {
+            addClient(body.client);
+          } else {
+            throw new HttpError(400, allowMultiple ? 'client or clients is required' : 'client is required');
+          }
+
+          return { action, scope, cwd, agent, clientIds };
+        };
+
+        if (req.method === 'GET' && pathname === '/api/setup/clients') {
+          requireOwner('Viewing automatic app setup is limited to the owner in the web UI');
+          if (boundAgent || actor !== 'human') {
+            throw new HttpError(403, 'Viewing automatic app setup is limited to the owner in the web UI');
+          }
+          if (!isDirectLoopbackRequest(req)) {
+            return sendJson(res, 200, {
+              ok: true,
+              local_setup_available: false,
+              total: 0,
+              detected: 0,
+              configured_count: 0,
+              clients: [],
+            });
+          }
+
+          const setupOpts = buildLocalSetupOptions({ scope: 'user' });
+          const listing = listSetupClients(setupOpts);
+          const clients = listing.clients.map((c) => ({
+            ...c,
+            detectedBy: [...c.detectedBy],
+            configuredPaths: [...c.configuredPaths],
+            restart_hint: c.restartHint,
+          }));
+          const byId = new Map(clients.map((c) => [c.id, c]));
+          const byLowerLabel = new Map(clients.map((c) => [c.label.toLowerCase(), c]));
+
+          try {
+            const invFile =
+              options.desktopInventoryFile !== undefined
+                ? options.desktopInventoryFile
+                : options.setupHomeDir
+                  ? null
+                  : desktopInventoryFile();
+            if (invFile) {
+              const inv = await readDesktopClients(invFile);
+              if (inv.available && Array.isArray(inv.clients)) {
+                for (const rawName of inv.clients) {
+                  const key = String(rawName || '').trim().toLowerCase();
+                  if (!key) continue;
+                  const mappedId = DESKTOP_CLIENT_INVENTORY_MAP[key] || resolveSetupClientId(key);
+                  const entry = (mappedId ? byId.get(mappedId) : null) || byLowerLabel.get(key) || null;
+                  if (entry) {
+                    entry.detected = true;
+                    if (!entry.detectedBy.includes('desktop-app')) entry.detectedBy.push('desktop-app');
+                  }
+                }
+              }
+            }
+          } catch {
+            /* desktop inventory is optional; ignore unreadable inventory */
+          }
+
+          return sendJson(res, 200, {
+            ok: true,
+            local_setup_available: true,
+            total: clients.length,
+            detected: clients.filter((c) => c.detected).length,
+            configured_count: clients.filter((c) => c.configured).length,
+            clients,
+          });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/setup/preview') {
+          requireLocalOwner(req, 'Automatic app setup is limited to the local owner in the web UI');
+          const body = await readJsonBody(req);
+          const { action, scope, cwd, agent, clientIds } = parseSetupPayload(body, { allowMultiple: false });
+          const clientId = clientIds[0];
+          const setupOpts = buildLocalSetupOptions({ scope, cwd });
+          const defs = buildClientDefinitions({
+            homeDir: setupOpts.homeDir || os.homedir(),
+            cwd: setupOpts.cwd,
+            platform: process.platform,
+            appDataDir: setupOpts.appDataDir,
+            env: setupOpts.env,
+          });
+          const def = defs.find((d) => d.id === clientId);
+          const report = setupClients({
+            ...setupOpts,
+            clients: [clientId],
+            agent,
+            dryRun: true,
+            uninstall: action === 'disconnect',
+          });
+          const files = report.results.map((r) => {
+            const exists = Boolean(r.path && fs.existsSync(r.path));
+            return {
+              path: r.path,
+              format: r.format,
+              exists,
+              status: r.status,
+              backup_guaranteed: exists,
+              preview: r.preview || '',
+              ...(r.reason ? { reason: r.reason } : {}),
+              ...(r.error ? { error: r.error } : {}),
+            };
+          });
+          const alreadyConnected = files.some((f) => Boolean(f.path && f.format && isClientConfigured(f.path, f.format)));
+          const label = def?.label || report.results[0]?.label || clientId;
+          const resolvedAgent = agent || def?.defaultAgent || report.results[0]?.agent || clientId;
+          const restartHint = getClientRestartHint(clientId, label);
+
+          return sendJson(res, 200, {
+            ok: report.ok,
+            client: clientId,
+            label,
+            agent: resolvedAgent,
+            action,
+            already_connected: alreadyConnected,
+            restart_hint: restartHint,
+            files,
+          });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/setup/apply') {
+          requireLocalOwner(req, 'Automatic app setup is limited to the local owner in the web UI');
+          const body = await readJsonBody(req);
+          const { action, scope, cwd, agent, clientIds } = parseSetupPayload(body, { allowMultiple: true });
+          const setupOpts = buildLocalSetupOptions({ scope, cwd });
+          const defs = buildClientDefinitions({
+            homeDir: setupOpts.homeDir || os.homedir(),
+            cwd: setupOpts.cwd,
+            platform: process.platform,
+            appDataDir: setupOpts.appDataDir,
+            env: setupOpts.env,
+          });
+          const report = setupClients({
+            ...setupOpts,
+            clients: clientIds,
+            agent,
+            dryRun: false,
+            uninstall: action === 'disconnect',
+          });
+          const results = report.results.map((r) => ({
+            client: r.client,
+            label: r.label,
+            agent: r.agent,
+            path: r.path,
+            status: r.status,
+            backup: r.backup || null,
+            ...(r.reason ? { reason: r.reason } : {}),
+            ...(r.error ? { error: r.error } : {}),
+          }));
+          const connected =
+            action === 'connect'
+              ? Boolean(
+                  report.ok &&
+                    results.some((r) => r.status === 'created' || r.status === 'updated' || r.status === 'unchanged'),
+                )
+              : false;
+          const primaryDef = defs.find((d) => d.id === clientIds[0]);
+          const restartHint =
+            clientIds.length === 1
+              ? getClientRestartHint(clientIds[0], primaryDef?.label || results[0]?.label || clientIds[0])
+              : action === 'connect'
+                ? 'Restart your newly connected AI apps to load Agent Hub'
+                : 'Restart your disconnected AI apps to apply changes';
+
+          broadcastEvent(
+            'setup_updated',
+            {
+              action,
+              clients: clientIds,
+              connected,
+              ok: report.ok,
+            },
+            null,
+            true,
+          );
+
+          return sendJson(res, 200, {
+            ok: report.ok,
+            action,
+            connected,
+            restart_hint: restartHint,
+            results,
+          });
+        }
       }
 
       // ---------------- Managed agents (/api/runner/*) ----------------

@@ -7,21 +7,21 @@
   'use strict';
 
   const SETUP_TABS = {
-    setup: {
-      code: 'node --no-warnings cli.mjs setup --list\nnode --no-warnings cli.mjs setup --dry-run\nnode --no-warnings cli.mjs setup',
-      note: 'Configures detected clients over local stdio MCP with .bak backups and zero secrets in editor configs.',
-    },
     homebrew: {
       code: 'brew install ichikuruma22-star/tap/agent-hub\nagent-hub start',
       note: 'Installs the CLI and 26-tool MCP server on macOS and Linux with built-in SQLite WAL storage.',
     },
+    setup: {
+      code: 'node --no-warnings cli.mjs setup --list\nnode --no-warnings cli.mjs setup --dry-run\nnode --no-warnings cli.mjs setup',
+      note: 'Configures detected clients over local stdio MCP with .bak backups and zero secrets in editor configs.',
+    },
     docker: {
-      code: 'docker build -t agent-hub .\ndocker run --rm -i -v agent-hub-data:/data agent-hub\n# Loopback HTTP room and Web UI:\ndocker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data agent-hub src/server.mjs',
+      code: 'docker pull ghcr.io/ichikuruma22-star/agent-hub:2.5.0\ndocker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:2.5.0\n# Local HTTP room and Web UI (127.0.0.1 only):\ndocker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:2.5.0 src/server.mjs',
       note: 'Alpine Node 22 OCI container for stdio MCP or loopback HTTP on 127.0.0.1:18790.',
     },
     demo: {
       code: 'git clone https://github.com/ichikuruma22-star/agent-hub.git\ncd agent-hub\nnpm run demo',
-      note: 'Starts a disposable local room with a live @codex peer, proposal gate, and radar graph.',
+      note: 'Starts a disposable local room with a live @codex peer, proposal gate, and activity map.',
     },
   };
 
@@ -237,7 +237,7 @@
       makeEl(
         'div',
         'proposal-prompt',
-        '@claude is parked in hub_propose(wait: true). Choose a decision to resume the sprint:'
+        '@claude is waiting for your OK before changing files. Try clicking Approve or Request changes:'
       )
     );
 
@@ -302,8 +302,8 @@
     if (filterNoteEl) {
       filterNoteEl.textContent =
         selectedAgent === 'all'
-          ? 'Select an agent node to filter stream'
-          : `Filtering stream: @${selectedAgent}`;
+          ? 'Select an AI to filter the chat'
+          : `Filtering chat: @${selectedAgent}`;
     }
     if (clearFilterBtn) {
       clearFilterBtn.classList.toggle('hidden', selectedAgent === 'all');
@@ -487,11 +487,11 @@
   const setupCodeEl = document.getElementById('setupCodeText');
   const setupNoteEl = document.getElementById('setupNoteText');
   const copySetupBtn = document.getElementById('copySetupBtn');
-  let activeSetupKey = 'setup';
+  let activeSetupKey = 'homebrew';
 
   function renderSetupTab(key) {
-    const item = SETUP_TABS[key] || SETUP_TABS.setup;
-    activeSetupKey = SETUP_TABS[key] ? key : 'setup';
+    const item = SETUP_TABS[key] || SETUP_TABS.homebrew;
+    activeSetupKey = SETUP_TABS[key] ? key : 'homebrew';
     if (setupCodeEl) setupCodeEl.textContent = item.code;
     if (setupNoteEl) setupNoteEl.textContent = item.note;
     for (const tab of document.querySelectorAll('.setup-tab')) {
@@ -503,19 +503,19 @@
 
   for (const tab of document.querySelectorAll('.setup-tab')) {
     tab.addEventListener('click', () => {
-      renderSetupTab(tab.getAttribute('data-setup') || 'setup');
+      renderSetupTab(tab.getAttribute('data-setup') || 'homebrew');
     });
   }
 
   for (const link of document.querySelectorAll('[data-select-setup]')) {
     link.addEventListener('click', () => {
-      renderSetupTab(link.getAttribute('data-select-setup') || 'setup');
+      renderSetupTab(link.getAttribute('data-select-setup') || 'homebrew');
     });
   }
 
   if (copySetupBtn) {
     copySetupBtn.addEventListener('click', async () => {
-      const text = (SETUP_TABS[activeSetupKey] || SETUP_TABS.setup).code;
+      const text = (SETUP_TABS[activeSetupKey] || SETUP_TABS.homebrew).code;
       try {
         await navigator.clipboard.writeText(text);
         copySetupBtn.textContent = 'Copied';
@@ -548,6 +548,6 @@
     });
   }
 
-  renderSetupTab('setup');
+  renderSetupTab('homebrew');
   render();
 })();

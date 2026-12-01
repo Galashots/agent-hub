@@ -98,6 +98,10 @@
   box-sizing: border-box;
 }
 
+p {
+  text-wrap: pretty;
+}
+
 html {
   scroll-behavior: smooth;
   background: var(--bg-canvas);
@@ -368,11 +372,11 @@ button, input {
 
 .hero h1 {
   margin: 0;
-  font-size: clamp(2.1rem, 4.4vw, 3.25rem);
+  font-size: clamp(2.05rem, 4.2vw, 3.15rem);
   font-weight: 800;
-  line-height: 1.06;
+  line-height: 1.07;
   letter-spacing: -0.03em;
-  max-width: 18ch;
+  max-width: 21ch;
   text-wrap: balance;
 }
 
@@ -390,6 +394,13 @@ button, input {
   gap: 10px;
   flex-wrap: wrap;
   margin-top: 4px;
+}
+
+.hero-platforms {
+  margin: 2px 0 0;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+  max-width: 60ch;
 }
 
 /* ==========================================================================
@@ -1097,8 +1108,41 @@ button, input {
 }
 
 /* ==========================================================================
-   Band 5: Platform Download Table
+   Band 3: Desktop App 3-Step Hairline Strip & Platform Download Table
    ========================================================================== */
+.steps-strip {
+  list-style: none;
+  margin: 0 0 32px;
+  padding: 0;
+  border-top: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0;
+}
+.steps-strip li {
+  padding: 18px 20px 18px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.steps-strip li + li {
+  padding-left: 20px;
+  border-left: 1px solid var(--border);
+}
+.step-title {
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+.step-desc {
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  max-width: 34ch;
+}
+
 .download-table-wrap {
   overflow-x: auto;
   border-top: 1px solid var(--border-strong);
@@ -1197,6 +1241,20 @@ button, input {
 }
 
 @media (max-width: 820px) {
+  .steps-strip {
+    grid-template-columns: 1fr;
+  }
+  .steps-strip li {
+    padding: 14px 0;
+  }
+  .steps-strip li + li {
+    padding-left: 0;
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
+  .step-desc {
+    max-width: 60ch;
+  }
   .showcase-row,
   .showcase-reverse {
     grid-template-columns: 1fr;

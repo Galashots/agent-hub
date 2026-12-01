@@ -264,6 +264,44 @@ export function renderDetectedClients(scan) {
   return `<div class="detected-clients-head"><span class="detected-clients-title"><span class="status-dot status-dot-green" aria-hidden="true"></span><strong>Detected on this PC</strong></span><span class="mono-meta">${escHtml(when.replace(/^ · /, ''))}</span></div><div class="detected-clients-pills">${pills}</div>`;
 }
 
+/**
+ * Render detected local AI apps from `GET /api/setup/clients` with live green `Connected` dots
+ * and a 1-click "Connect All Detected" button whenever 2+ detected apps are unconnected.
+ */
+export function renderSetupDetectedBar(setupData, { applyingAll = false } = {}) {
+  if (!setupData || !Array.isArray(setupData.clients)) return '';
+  const detected = setupData.clients.filter((c) => c && (c.detected || c.configured));
+  if (!detected.length) return '';
+  const unconnected = detected.filter((c) => c.detected && !c.configured);
+  const configuredCount = detected.filter((c) => c.configured).length;
+  const canBulk = Boolean(setupData.local_setup_available) && unconnected.length >= 2;
+  const summary = configuredCount
+    ? `${detected.length} found · ${configuredCount} connected`
+    : `${detected.length} found on this computer`;
+
+  const pills = detected
+    .map((c) => {
+      const id = String(c.id || '');
+      const label = String(c.label || id);
+      const isConn = Boolean(c.configured);
+      return `<button type="button" class="kitchen-detect-chip${isConn ? ' is-configured' : ''}" data-detected-tab="${escHtml(id)}" title="${escHtml(isConn ? `${label} · Connected` : `Select ${label} to connect`)}">${isConn ? '<span class="status-dot status-dot-green" aria-hidden="true"></span>' : ''}<span>${escHtml(label)}</span>${isConn ? '<span class="detect-connected-tag">Connected</span>' : ''}</button>`;
+    })
+    .join('');
+
+  const bulkBtn = canBulk
+    ? `<button type="button" class="btn-primary btn-xs" data-connect-all-detected="1"${applyingAll ? ' disabled' : ''}>${iconSvg('plug')}<span>${applyingAll ? 'Connecting…' : `Connect All Detected (${unconnected.length})`}</span></button>`
+    : '';
+
+  return `<div class="detected-clients-head">
+      <div class="detected-clients-meta">
+        <span class="detected-clients-title"><span class="status-dot status-dot-green" aria-hidden="true"></span><strong>Detected on this computer</strong></span>
+        <span class="mono-meta">${escHtml(summary)}</span>
+      </div>
+      ${bulkBtn}
+    </div>
+    <div class="detected-clients-pills">${pills}</div>`;
+}
+
 let diffCommentHandler = null;
 let diffEventsBound = false;
 

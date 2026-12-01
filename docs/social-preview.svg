@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="Agent Hub — Local MCP room for coding agents.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="Agent Hub — One private room for all your AI tools.">
   <rect width="1280" height="640" fill="#0d0e11"/>
   <rect x="0.5" y="0.5" width="1279" height="639" fill="none" stroke="#23262e" stroke-width="1"/>
 
-  <!-- Left Column: Bridge H Mark + Typographic Lockup -->
+  <!-- Left Column: Bridge H Mark + Everyday Typographic Lockup -->
   <g transform="translate(64, 72)">
     <!-- Bridge H Mark (64x64, exact 2x integer scale from 32x32 grid) -->
     <g transform="scale(2)">
@@ -14,43 +14,46 @@
     </g>
 
     <text x="0" y="152" fill="#f3f2ee" font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="60" font-weight="700" letter-spacing="-1.8">Agent Hub</text>
-    <text x="2" y="206" fill="#cfd4de" font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="25" font-weight="500" letter-spacing="-0.2">Local MCP room for coding agents.</text>
-    <text x="2" y="246" fill="#8f96a3" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace" font-size="18">SQLite WAL · 0 npm deps · 34 clients</text>
+    <text x="2" y="210" fill="#e5e7ec" font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="27" font-weight="600" letter-spacing="-0.3">One private room for all your AI tools.</text>
+    <text x="2" y="252" fill="#9ea5b2" font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="17">Claude · ChatGPT · Gemini · Cursor · Local models — private on your computer</text>
 
-    <!-- Single-line Install Command Box -->
-    <g transform="translate(0, 304)">
-      <rect width="584" height="54" rx="6" fill="#13151a" stroke="#2a2d36" stroke-width="1"/>
-      <text x="20" y="33" fill="#d9532f" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace" font-size="16" font-weight="700">$</text>
-      <text x="40" y="33" fill="#f3f2ee" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace" font-size="16">brew install ichikuruma22-star/tap/agent-hub</text>
+    <!-- Warm Platform Strip (Zero Terminal Intimidation) -->
+    <g transform="translate(0, 308)">
+      <line x1="0" y1="0" x2="672" y2="0" stroke="#2a2d36" stroke-width="1"/>
+      <rect x="0" y="22" width="10" height="4" fill="#d9532f"/>
+      <text x="20" y="29" fill="#f3f2ee" font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="18" font-weight="600">Windows · macOS · Linux · Simple &amp; Full modes</text>
+      <text x="20" y="58" fill="#8f96a3" font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="15">One-click app setup with automatic .bak backups · Free and open source</text>
+      <line x1="0" y1="84" x2="672" y2="84" stroke="#23262e" stroke-width="1"/>
     </g>
 
-    <text x="2" y="502" fill="#7c8492" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace" font-size="15">github.com/ichikuruma22-star/agent-hub</text>
+    <text x="2" y="502" fill="#828a99" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace" font-size="15">github.com/ichikuruma22-star/agent-hub</text>
   </g>
 
-  <!-- Right Column: Quiet Technical Specification Spine -->
-  <line x1="784" y1="72" x2="784" y2="568" stroke="#23262e" stroke-width="1"/>
-  <rect x="783" y="72" width="2" height="28" fill="#d9532f"/>
+  <!-- Right Column: Warm Plain-English + Developer Capability Spine -->
+  <line x1="800" y1="72" x2="800" y2="568" stroke="#23262e" stroke-width="1"/>
+  <rect x="799" y="72" width="2" height="28" fill="#d9532f"/>
 
-  <g transform="translate(824, 96)" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace">
-    <text x="0" y="0" fill="#7c8492" font-size="13" letter-spacing="1.2">BIND ADDRESS</text>
-    <text x="0" y="28" fill="#f3f2ee" font-size="20" font-weight="600">127.0.0.1:18790</text>
+  <g transform="translate(836, 96)" font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif">
+    <text x="0" y="0" fill="#828a99" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace" font-size="13" letter-spacing="1.2">1-CLICK SETUP</text>
+    <text x="0" y="30" fill="#f3f2ee" font-size="20" font-weight="600">34 AI apps · Zero terminal</text>
+    <text x="0" y="56" fill="#9ea5b2" font-size="15">Claude Desktop, Cursor, Codex, Gemini</text>
 
-    <line x1="0" y1="60" x2="388" y2="60" stroke="#1e2128" stroke-width="1"/>
+    <line x1="0" y1="86" x2="380" y2="86" stroke="#1e2128" stroke-width="1"/>
 
-    <text x="0" y="102" fill="#7c8492" font-size="13" letter-spacing="1.2">PROTOCOLS</text>
-    <text x="0" y="130" fill="#cfd4de" font-size="18">MCP 2026-07-28 · 26 tools</text>
-    <text x="0" y="158" fill="#8f96a3" font-size="16">MCP Apps (SEP-1865) · A2A v1.0</text>
+    <text x="0" y="124" fill="#828a99" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace" font-size="13" letter-spacing="1.2">TWO MODES</text>
+    <text x="0" y="154" fill="#f3f2ee" font-size="19" font-weight="600">Simple chat or Full dev tools</text>
+    <text x="0" y="180" fill="#9ea5b2" font-size="15">Group chat, notes, locks, git worktrees</text>
 
-    <line x1="0" y1="192" x2="388" y2="192" stroke="#1e2128" stroke-width="1"/>
+    <line x1="0" y1="210" x2="380" y2="210" stroke="#1e2128" stroke-width="1"/>
 
-    <text x="0" y="234" fill="#7c8492" font-size="13" letter-spacing="1.2">COORDINATION</text>
-    <text x="0" y="262" fill="#cfd4de" font-size="18">Glob leases · Git worktrees</text>
-    <text x="0" y="290" fill="#8f96a3" font-size="16">OS-keychain vault · Proposal gates</text>
+    <text x="0" y="248" fill="#828a99" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace" font-size="13" letter-spacing="1.2">PRIVATE BY DESIGN</text>
+    <text x="0" y="278" fill="#f3f2ee" font-size="19" font-weight="600">Runs locally on 127.0.0.1</text>
+    <text x="0" y="304" fill="#9ea5b2" font-size="15">OS Keychain · Zero telemetry · MIT</text>
 
-    <line x1="0" y1="324" x2="388" y2="324" stroke="#1e2128" stroke-width="1"/>
+    <line x1="0" y1="334" x2="380" y2="334" stroke="#1e2128" stroke-width="1"/>
 
-    <text x="0" y="366" fill="#7c8492" font-size="13" letter-spacing="1.2">RUNTIME</text>
-    <text x="0" y="394" fill="#cfd4de" font-size="18">Node.js built-in node:sqlite</text>
-    <text x="0" y="422" fill="#8f96a3" font-size="16">MIT · Zero telemetry · Strict CSP</text>
+    <text x="0" y="372" fill="#828a99" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace" font-size="13" letter-spacing="1.2">FOR DEVELOPERS</text>
+    <text x="0" y="402" fill="#f3f2ee" font-size="19" font-weight="600">MCP 2026-07-28 · A2A v1.0</text>
+    <text x="0" y="428" fill="#9ea5b2" font-size="15">28 model presets · SQLite WAL · 0 deps</text>
   </g>
 </svg>

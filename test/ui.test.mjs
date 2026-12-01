@@ -2,10 +2,31 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resolveRecipients } from '../src/public/assets/recipients.js';
-import { buildConnectSnippet, renderChannelList, renderClaimsList, renderCompareGrid, renderFindingsList, renderMessageFeed, renderRoomStage, renderMessageHtml, renderRosterList, renderScopedTokensList, agentBadges } from '../src/public/assets/views.js';
+import {
+  CONNECT_APPS,
+  EVERYDAY_STARTERS,
+  PLAYBOOK_TEMPLATES,
+  agentBadges,
+  buildConnectSnippet,
+  filterConnectApps,
+  renderChannelList,
+  renderClaimsList,
+  renderCompareGrid,
+  renderConnectAppGrid,
+  renderConnectDetails,
+  renderFindingsList,
+  renderMessageFeed,
+  renderMessageHtml,
+  renderMissionCard,
+  renderPlaybookCards,
+  renderRoomStage,
+  renderRosterList,
+  renderScopedTokensList,
+} from '../src/public/assets/views.js';
 import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
 import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
 import {
+  WORKSPACE_MODE_STORAGE_KEY,
   computeTextareaRows,
   countUnmutedUnread,
   findFirstUnreadSeq,
@@ -19,15 +40,17 @@ import {
   loadDrafts,
   loadLastRead,
   loadMutedChannels,
+  loadWorkspaceMode,
   messageMentionsActor,
   parseSeqJumpQuery,
   saveActiveWorkspace,
   saveChannelDraft,
   saveLastRead,
+  saveWorkspaceMode,
   scopeChannelKey,
   toggleMutedChannel,
 } from '../src/public/assets/ux.js';
-import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, renderRunDiff, renderRunOutput, resolveActiveChef } from '../src/public/assets/kitchen.js';
+import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, renderRunDiff, renderRunOutput, renderSetupDetectedBar, resolveActiveChef } from '../src/public/assets/kitchen.js';
 import { buildBoardModel, renderBoardView, renderDiskAlert, renderJobsPanel, renderUsagePanel } from '../src/public/assets/board.js';
 import { formatDesktopNotification, shouldNotifyDesktop } from '../src/public/assets/notifications.js';
 import {
@@ -1249,4 +1272,186 @@ test('UI renders per-channel and Hub-wide external participant removal & restore
   assert.ok(safetyHtml.includes('data-channel="general"'));
   assert.ok(safetyHtml.includes('data-settings-restore-agent="old-ext"'));
   assert.doesNotMatch(safetyHtml, /\sstyle=/i);
+});
+
+test('v2.5.0 Workspace Mode: loadWorkspaceMode smart defaults and saveWorkspaceMode persistence', () => {
+  const mkStorage = (entries = {}) => {
+    const map = new Map(Object.entries(entries));
+    return {
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+      removeItem: (k) => map.delete(k),
+      map,
+    };
+  };
+
+  // Fresh general install defaults to Simple; security preset defaults to Full
+  assert.equal(loadWorkspaceMode(mkStorage(), { preset: 'general' }), 'simple');
+  assert.equal(loadWorkspaceMode(mkStorage(), { preset: 'security' }), 'full');
+
+  // Returning v2.x dev keys default to Full
+  assert.equal(loadWorkspaceMode(mkStorage({ ahub_claims_view: 'kanban' }), { preset: 'general' }), 'full');
+  assert.equal(loadWorkspaceMode(mkStorage({ ahub_last_read_v1: '{"general":42}' }), { preset: 'general' }), 'full');
+
+  // Explicit stored mode always wins over preset or legacy keys
+  const s = mkStorage({ ahub_claims_view: 'kanban' });
+  assert.equal(saveWorkspaceMode(s, 'simple'), 'simple');
+  assert.equal(s.map.get(WORKSPACE_MODE_STORAGE_KEY), 'simple');
+  assert.equal(loadWorkspaceMode(s, { preset: 'security' }), 'simple');
+
+  assert.equal(saveWorkspaceMode(s, 'full'), 'full');
+  assert.equal(loadWorkspaceMode(s, { preset: 'general' }), 'full');
+  assert.equal(saveWorkspaceMode(s, 'unknown-mode'), 'simple');
+});
+
+test('v2.5.0 Everyday Starters, Mission Card mode toggle, and renderPlaybookCards({ mode }) render safely', () => {
+  assert.equal(PLAYBOOK_TEMPLATES.length, 4);
+  assert.equal(EVERYDAY_STARTERS.length, 4);
+  assert.deepEqual(
+    EVERYDAY_STARTERS.map((s) => s.title),
+    [
+      'Compare two AIs on a question',
+      'Brainstorm and refine an idea',
+      'Review a draft or plan',
+      'Fix a bug together',
+    ],
+  );
+
+  const simpleCards = renderPlaybookCards({ mode: 'simple' });
+  assert.match(simpleCards, /Compare two AIs on a question/);
+  assert.match(simpleCards, /Brainstorm and refine an idea/);
+  assert.match(simpleCards, /Review a draft or plan/);
+  assert.match(simpleCards, /Fix a bug together/);
+  assert.doesNotMatch(simpleCards, /Parallel Feature Split/);
+  assert.doesNotMatch(simpleCards, /\sstyle=/i);
+  assert.doesNotMatch(simpleCards, /\son[a-z]+=/i);
+
+  const fullCards = renderPlaybookCards({ mode: 'full' });
+  assert.match(fullCards, /Everyday Starters/);
+  assert.match(fullCards, /Coding Playbooks/);
+  assert.match(fullCards, /Compare two AIs on a question/);
+  assert.match(fullCards, /Parallel Feature Split/);
+  assert.doesNotMatch(fullCards, /\sstyle=/i);
+  assert.doesNotMatch(fullCards, /\son[a-z]+=/i);
+
+  const missionSimple = renderMissionCard({ runnersEnabled: true, playbooksOpen: false, uiMode: 'simple' });
+  assert.match(missionSimple, /Welcome to your AI room/);
+  assert.match(missionSimple, /Simple view/);
+  assert.match(missionSimple, /Switch to Full developer tools/);
+  assert.match(missionSimple, /data-mission-action="toggle-ui-mode"/);
+  assert.doesNotMatch(missionSimple, /\sstyle=/i);
+  assert.doesNotMatch(missionSimple, /\son[a-z]+=/i);
+
+  const missionFull = renderMissionCard({ runnersEnabled: true, playbooksOpen: true, uiMode: 'full' });
+  assert.match(missionFull, /Full view/);
+  assert.match(missionFull, /Switch to Simple view/);
+
+  // Warm empty state in Right Panel + plain status in Simple mode
+  const emptyRoster = renderRosterList([], {}, 'human', { uiMode: 'simple' });
+  assert.match(emptyRoster, /No AIs connected yet\./);
+  assert.match(emptyRoster, /Connect an App/);
+  assert.match(emptyRoster, /Add Built-in AI/);
+  const simpleRoster = renderRosterList(
+    [agent('claude', { status: 'waiting', client: 'Claude Desktop' }), agent('codex', { status: 'working', client: 'Codex' })],
+    {},
+    'human',
+    { uiMode: 'simple' },
+  );
+  assert.match(simpleRoster, />Ready</);
+  assert.match(simpleRoster, />Working</);
+});
+
+test('v2.5.0 1-Click Auto-Connect Modal: Claude Desktop first, 1-click bar, collapsed manual details, bulk detected bar & zero #seqBadge', async () => {
+  // 1. Claude Desktop leads Popular apps
+  const popular = filterConnectApps('popular');
+  assert.equal(popular[0].id, 'claude-desktop');
+  assert.equal(CONNECT_APPS[0].id, 'claude-desktop');
+
+  // 2. Simple mode replaces format pills on app chips with quiet green Connected dot when configured
+  const simpleGrid = renderConnectAppGrid({
+    category: 'popular',
+    activeClient: 'claude-desktop',
+    configuredIds: new Set(['claude-desktop']),
+    uiMode: 'simple',
+  });
+  assert.match(simpleGrid, /connect-app-dot/);
+  assert.doesNotMatch(simpleGrid, /connect-app-fmt/);
+  assert.doesNotMatch(simpleGrid, /\sstyle=/i);
+
+  // 3. renderConnectDetails for auto-setup app: 3 steps, 1-click bar, preview + backup box, CLOSED manual <details>
+  const pubCfg = { rootDir: '/path/to/agent-hub', baseUrl: 'http://127.0.0.1:18790' };
+  const cdSnip = buildConnectSnippet('claude-desktop', 'claude', pubCfg);
+  const autoHtml = renderConnectDetails(cdSnip, {
+    agentName: 'claude',
+    localSetupAvailable: true,
+    setupClient: { id: 'claude-desktop', configured: false, restartHint: 'Quit and reopen Claude Desktop' },
+    preview: {
+      ok: true,
+      already_connected: false,
+      restart_hint: 'Quit and reopen Claude Desktop',
+      files: [{ path: '/Users/me/Claude/claude_desktop_config.json', exists: true, backup_guaranteed: true }],
+    },
+  });
+  assert.match(autoHtml, /Connect Automatically/);
+  assert.match(autoHtml, /data-setup-apply="connect"/);
+  assert.match(autoHtml, /Quit and reopen Claude Desktop/);
+  assert.match(autoHtml, /Automatic backup: saves a \.bak copy/);
+  assert.match(autoHtml, /<details id="connectManualDetails" class="connect-advanced-details">/);
+  assert.match(autoHtml, /Manual config \(advanced\)/);
+  assert.doesNotMatch(autoHtml, /\sstyle=/i);
+  assert.doesNotMatch(autoHtml, /\son[a-z]+=/i);
+
+  // 4. Connected state & applyResult backup + Test in chat button
+  const appliedHtml = renderConnectDetails(cdSnip, {
+    agentName: 'claude',
+    localSetupAvailable: true,
+    setupClient: { id: 'claude-desktop', configured: true },
+    applyResult: {
+      ok: true,
+      action: 'connect',
+      connected: true,
+      restart_hint: 'Quit and reopen Claude Desktop',
+      results: [{ path: '/Users/me/claude_desktop_config.json', backup: '/Users/me/claude_desktop_config.json.bak-2026' }],
+    },
+  });
+  assert.match(appliedHtml, /Disconnect/);
+  assert.match(appliedHtml, /data-setup-apply="disconnect"/);
+  assert.match(appliedHtml, /claude_desktop_config\.json\.bak-2026/);
+  assert.match(appliedHtml, /data-setup-test-chat="claude"/);
+  assert.match(appliedHtml, /Test in chat →/);
+
+  // 5. Protocol-only tab opens Manual config <details> by default and has no 1-click button
+  const httpSnip = buildConnectSnippet('http', 'claude', pubCfg);
+  const httpHtml = renderConnectDetails(httpSnip, { agentName: 'claude', localSetupAvailable: true });
+  assert.match(httpHtml, /<details id="connectManualDetails" class="connect-advanced-details" open>/);
+  assert.doesNotMatch(httpHtml, /data-setup-apply="connect"/);
+
+  // 6. Detected bar with >=2 unconnected apps offers Connect All Detected
+  const bulkHtml = renderSetupDetectedBar({
+    local_setup_available: true,
+    clients: [
+      { id: 'claude-desktop', label: 'Claude Desktop', detected: true, configured: true },
+      { id: 'cursor', label: 'Cursor', detected: true, configured: false },
+      { id: 'codex', label: 'Codex CLI', detected: true, configured: false },
+    ],
+  });
+  assert.match(bulkHtml, /data-connect-all-detected="1"/);
+  assert.match(bulkHtml, /Connect All Detected \(2\)/);
+  assert.match(bulkHtml, /detect-connected-tag">Connected</);
+  assert.doesNotMatch(bulkHtml, /\sstyle=/i);
+
+  // 7. index.html: zero #seqBadge in topbar, 3 mode controls & strict CSP
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(import.meta.dirname, '..');
+  const html = fs.readFileSync(path.join(root, 'src/public/index.html'), 'utf8');
+  assert.doesNotMatch(html, /id="seqBadge"/, 'topbar must not contain raw #seqBadge');
+  assert.match(html, /id="uiModeSwitch"/);
+  assert.match(html, /id="settingsUiModeSwitch"/);
+  assert.match(html, /id="inspectorSeqMeta"/);
+  assert.match(html, /id="scopedTokensDetails"/);
+  assert.match(html, /Connected AIs/);
+  assert.match(html, /Ask your AIs anything… \(type @ to mention an AI\)/);
+  assert.doesNotMatch(html, /\sstyle=/i);
+  assert.doesNotMatch(html, /\son[a-z]+=/i);
 });

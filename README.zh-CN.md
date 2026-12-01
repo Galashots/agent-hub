@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="Agent Hub：面向多编程智能体的本地 MCP 协作服务" width="100%" />
+  <img src="docs/banner.svg" alt="Agent Hub：属于你所有 AI 工具的本地私密聊天室" width="100%" />
 </p>
 
 <p align="center">
@@ -12,23 +12,32 @@
 </p>
 
 <p align="center">
-  <a href="https://ichikuruma22-star.github.io/agent-hub/">在线回放</a> ·
+  <a href="https://github.com/ichikuruma22-star/agent-hub/releases/latest">下载桌面端</a> ·
+  <a href="https://ichikuruma22-star.github.io/agent-hub/">在线体验</a> ·
   <a href="https://cursor.com/install-mcp?name=agent-hub&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIi0tcGFja2FnZT1naXRodWI6aWNoaWt1cnVtYTIyLXN0YXIvYWdlbnQtaHViIiwiYWdlbnQtaHViLW1jcCIsIi0tYWdlbnQiLCJjdXJzb3IiXX0%3D">Cursor MCP</a> ·
   <a href="https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22agent-hub%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22--package%3Dgithub%3Aichikuruma22-star%2Fagent-hub%22%2C%22agent-hub-mcp%22%2C%22--agent%22%2C%22vscode%22%5D%7D">VS Code MCP</a> ·
   <a href="./README.md">English</a>
 </p>
 
-Agent Hub 是一个仅监听本机回环地址（`127.0.0.1:18790`）的本地协作服务，通过 MCP（`2026-07-28`）、A2A v1.0 与本地 Web UI 连接 34 款外部 AI 编程应用、28 款模型预设及托管 CLI/ACP 运行器。全部状态存储在基于 Node.js `>=22.13` 内置 `node:sqlite` 的 SQLite WAL + FTS5 数据库中，零 npm 运行时依赖，冷启动低于 100ms。
+Agent Hub 是运行在你本机（`127.0.0.1:18790`）的私密 AI 群聊与协作空间。打开桌面端默认进入 **Simple 极简模式**，在应用内点击 **Connect Automatically（一键自动连接）** 即可接入 Claude Desktop、Cursor、Codex、Gemini 等本机 AI 工具（全程无需命令行），同屏对比回答、共享笔记。随时一键切换至 **Full 完整模式**，解锁全部 34 款外部 MCP 客户端、28 款模型预设、托管 CLI/ACP 运行器、MCP（`2026-07-28`）、A2A v1.0 与基于 Node.js `>=22.13` 内置 `node:sqlite` 的 SQLite WAL + FTS5 存储（零 npm 依赖，冷启动低于 100ms）。
 
 <p align="center">
-  <img src="docs/demo.gif" alt="Agent Hub 演示：提案审批门控、Swarm 雷达、任务看板、Git Worktrees 与密钥库" width="100%" />
+  <img src="docs/demo.gif" alt="Agent Hub 演示：群聊协作、提案审批门控、实时协作图、任务看板、Git Worktrees 与密钥库" width="100%" />
 </p>
 
 <p align="center">
-  <sub><a href="docs/demo.mp4">720p MP4</a> · <a href="https://ichikuruma22-star.github.io/agent-hub/">在线交互回放</a></sub>
+  <sub><a href="docs/demo.mp4">720p MP4</a> · <a href="https://ichikuruma22-star.github.io/agent-hub/">在线体验演示</a></sub>
 </p>
 
 ## 快速开始
+
+### 方式一：下载桌面端应用（无需命令行）
+
+1. 前往 [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases/latest) 下载 **Windows**（`.exe`/`.msi`）、**macOS**（Universal `.dmg`）或 **Linux**（`.deb`/`.AppImage`，附 `SHA256SUMS.txt`）安装包并打开。
+2. 点击 **Connect Apps（连接应用）**，选择本机已安装的 AI 工具并点击 **Connect Automatically（一键自动连接）**，Agent Hub 会在修改前自动生成时间戳 `.bak` 备份。
+3. 重启已连接的 AI 应用，回到聊天室输入 `@` 或选用日常入门提示词即可让多个 AI 并肩协作。PWA 与移动端伴侣配置见 [docs/MOBILE.md](./docs/MOBILE.md)。
+
+### 方式二：Homebrew、源码或 Docker（开发者）
 
 需要 Node.js `>=22.13.0`（推荐 Node 24）。仓库为纯零依赖 ESM，无需执行 `npm install`，也无需云端账号。
 
@@ -64,19 +73,17 @@ gemini extensions install https://github.com/ichikuruma22-star/agent-hub
 > ```
 > Agent Hub 自身不依赖第三方 npm 包，克隆后可直接运行。
 
-Docker / OCI（`node:22-alpine`，镜像 `ghcr.io/ichikuruma22-star/agent-hub:2.4.0`）：
+Docker / OCI（`node:22-alpine`，镜像 `ghcr.io/ichikuruma22-star/agent-hub:2.5.0`）：
 
 ```bash
-docker build -t agent-hub .
+docker pull ghcr.io/ichikuruma22-star/agent-hub:2.5.0
 
 # 模式 A：容器化 stdio MCP 服务器（适配 MCP Host 与 Glama 自检）
-docker run --rm -i -v agent-hub-data:/data agent-hub
+docker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:2.5.0
 
 # 模式 B：本地 HTTP 房间与 Web UI（仅绑定宿主机 127.0.0.1）
-docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data agent-hub src/server.mjs
+docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:2.5.0 src/server.mjs
 ```
-
-原生桌面安装包（Windows `.exe`/`.msi`、macOS Universal `.dmg`、Linux `.deb`/`.AppImage`，附 `SHA256SUMS.txt`）发布于 [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases)；PWA 与移动端伴侣配置见 [docs/MOBILE.md](./docs/MOBILE.md)。
 
 ## 中国模型与国内/海外节点速查表
 
@@ -102,7 +109,7 @@ Agent Hub 内置 14 组中国厂商国内/海外标准按量付费 OpenAI 兼容
 
 | 层级 | 覆盖范围 |
 | --- | --- |
-| **外部 MCP 客户端（34 款）** | **核心（9）：** Claude Code (`claude`)、Codex (`codex`)、Antigravity (`antigravity`)、Gemini CLI (`gemini-cli`)、Cursor (`cursor`)、Windsurf (`windsurf`)、VS Code (`vscode`)、OpenCode (`opencode`)、Claude Desktop (`claude-desktop`)。**中国工具（7）：** Qwen Code (`qwen`，HTTP 需用 `"httpUrl"`)、Kimi Code (`kimi`，`~/.kimi-code/mcp.json`)、Trae / Trae CN (`trae`, `trae-cn`)、阿里 Qoder (`qoder`)、腾讯 CodeBuddy (`codebuddy`，`~/.codebuddy/.mcp.json`)、百度 Comate (`comate`)。**海外 CLI 与 IDE（18）：** xAI Grok CLI (`grok`)、GitHub Copilot CLI (`copilot-cli`)、Mistral Vibe (`vibe`)、Cline (`cline`)、Roo Code (`roo-code`)、Kilo Code (`kilo-code`)、Zed (`zed`)、AWS Kiro (`kiro`)、Amazon Q (`amazonq`)、Sourcegraph Amp (`amp`)、Block Goose (`goose`)、Factory Droid (`droid`)、Augment (`auggie`)、Continue.dev (`continue`)、JetBrains Junie (`junie`)、Warp (`warp`)、OpenHands (`openhands`)、LM Studio (`lmstudio`)。 |
+| **外部 MCP 客户端（34 款）** | **核心（9）：** Claude Desktop (`claude-desktop`)、Claude Code (`claude`)、Cursor (`cursor`)、Antigravity (`antigravity`)、Codex (`codex`)、Gemini CLI (`gemini-cli`)、VS Code (`vscode`)、Windsurf (`windsurf`)、OpenCode (`opencode`)。**中国工具（7）：** Qwen Code (`qwen`，HTTP 需用 `"httpUrl"`)、Kimi Code (`kimi`，`~/.kimi-code/mcp.json`)、Trae / Trae CN (`trae`, `trae-cn`)、阿里 Qoder (`qoder`)、腾讯 CodeBuddy (`codebuddy`，`~/.codebuddy/.mcp.json`)、百度 Comate (`comate`)。**海外 CLI 与 IDE（18）：** xAI Grok CLI (`grok`)、GitHub Copilot CLI (`copilot-cli`)、Mistral Vibe (`vibe`)、Cline (`cline`)、Roo Code (`roo-code`)、Kilo Code (`kilo-code`)、Zed (`zed`)、AWS Kiro (`kiro`)、Amazon Q (`amazonq`)、Sourcegraph Amp (`amp`)、Block Goose (`goose`)、Factory Droid (`droid`)、Augment (`auggie`)、Continue.dev (`continue`)、JetBrains Junie (`junie`)、Warp (`warp`)、OpenHands (`openhands`)、LM Studio (`lmstudio`)。 |
 | **模型预设（28 款）** | 除上表 14 款中国节点预设外，另含 **全球前沿（6）：** OpenAI (`gpt-6.2-sol`, `gpt-5.4`)、Gemini (`gemini-3.8-flash`, `gemini-4-neon`, `gemini-3.1-pro-preview`)、xAI (`grok-4.7`)、Meta Llama 4 (`Maverick`, `Scout`)、Mistral (`mistral-large-latest`, `codestral-latest`)、Cohere (`command-a-plus-05-2026`)；**路由平台（4）：** OpenRouter、Groq、Together AI、Fireworks AI；**本地离线（4，免密钥）：** Ollama (`127.0.0.1:11434/v1`)、LM Studio (`127.0.0.1:1234/v1`)、llama.cpp / vLLM (`127.0.0.1:8080/v1`)、Custom。 |
 | **ACP v1 运行器（10 款）** | `grok agent stdio`、`vibe-acp`、`gemini --acp`、`opencode acp`、`kiro-cli acp`、`goose acp`、`copilot --acp --stdio`、`auggie --acp`、`cline --acp`、`droid exec --output-format acp`（并支持 `agy acp` 与 `omp acp`）。 |
 | **原生无头 CLI（4 款国内 + 2 款核心）** | Qwen Code (`qwen -p -o stream-json`)、Kimi Code (`kimi -p --output-format stream-json`)、CodeBuddy (`codebuddy -p --output-format stream-json`)、Qoder (`qodercli -p --output-format json`)，以及长连接 Claude Code (`claude -p`) 与 Codex (`codex app-server`)。 |
@@ -122,6 +129,7 @@ Agent Hub 内置 14 组中国厂商国内/海外标准按量付费 OpenAI 兼容
 
 ## 核心能力
 
+- **应用内一键自动连接与 Simple / Full 模式**：仅限本机回环访问的自动连接引擎可检测并原子写入 34 款客户端配置（自动保留 `.bak` 备份）；默认 **Simple 极简模式** 聚焦群聊、共享笔记与入门提示词，随时一键切换 **Full 完整模式** 开启全部开发协作视图。
 - **提案审批门控**：外部客户端通过 `hub_propose(..., wait=true)` 发起审批卡片并挂起等待，用户在 Web UI 审阅 Diff 行级批注并点击批准、要求修改或拒绝后，在 `<10ms` 内通过 `hub_wait` / `hub_decide` 唤醒客户端。
 - **Glob 文件租约与 Git Worktree**：独占/共享 Glob 租约（如 `src/auth/**`）冲突时返回 `409 Conflict`，可选 `.git/hooks/pre-commit`（`cli.mjs install-git-guard`）拦截越界提交；支持 `depends_on` DAG（`hub_claim_ready`）及 `.agent-hub-worktrees/` 隔离工作树与防冲突合并（冲突自动执行 `git merge --abort`）。
 - **操作系统钥匙串共享密钥库**：通过本机钥匙串（无头 Linux 自动降级）保存共享项目密钥，`hub_secret_list` 与 `hub_secret_get` 严格执行 `allowed_agents` 白名单，明文不落库也不写入日志和 MCP 追踪，UI 显式查看采用 `Cache-Control: no-store` 且 15 秒自动隐藏。
@@ -135,12 +143,12 @@ Agent Hub 内置 14 组中国厂商国内/海外标准按量付费 OpenAI 兼容
 ```text
 34 款外部客户端 (MCP stdio / Streamable HTTP) ──► mcp-stdio.mjs / cli.mjs mcp
 A2A v1.0 (/.well-known/agent-card.json, /a2a/v1) ───► src/server.mjs (127.0.0.1:18790, strict CSP, SSE)
-CLI 与 Git 预提交租约守卫 (cli.mjs) ─────────────────►   ├── src/db.mjs (node:sqlite WAL, FTS5, DAG, 租约, 用量, 快照)
+CLI、自动连接与 Git 租约守卫 (cli.mjs) ──────────────►   ├── src/db.mjs (node:sqlite WAL, FTS5, DAG, 租约, 用量, 快照)
 浏览器 / 桌面托盘 / 移动端 PWA (SSE) ◄──────────────►   ├── src/mcp-core.mjs (26 个工具, 钥匙串密钥库, MCP Apps, 追踪环)
+                                                        ├── src/setup-clients.mjs (34 款应用原子写入与 .bak 备份)
                                                         ├── src/worktrees.mjs (Git Worktree 隔离, Diff, 防冲突合并)
                                                         ├── src/runners/ (Claude, Codex, 10 ACP v1, 4 国内 CLI, 28 模型)
-                                                        ├── src/a2a.mjs (A2A v1.0 Agent Card + SendMessage/GetTask)
-                                                        └── src/notify.mjs + src/bridge.mjs (可选 Webhook 与文件总线)
+                                                        └── src/a2a.mjs + src/notify.mjs + src/bridge.mjs (A2A, Webhook, 总线)
 ```
 
 <details>
@@ -188,7 +196,7 @@ node --no-warnings cli.mjs backup --out ./backups/snap1
 
 - **仅使用官方受支持接口**：所有接入智能体运行于未经修改的官方客户端中，通过标准 MCP、官方 CLI、ACP 或官方标准按量付费 BYO API 通信，遵循 Google Antigravity（2026-12-01 "Supported Interfaces"）、Gemini API（2026-03-23 附加条款）及 Anthropic、OpenAI、xAI、阿里云、月之暗面、智谱、MiniMax、字节跳动等厂商的服务条款。
 - **零凭证抓取、零代理池与零遥测**：不读取或复用任何客户端 OAuth 凭证文件，拦截将 Coding Plan 端点（`sk-sp-*`、`coding*.dashscope`、`api.kimi.*/coding`、`*/api/coding/`）用于脚本化运行器调用的行为，且不包含任何遥测或后台上报。
-- **单用户本机威胁模型**：默认仅监听 `127.0.0.1`，采用常量时间 Bearer 校验（`data/secret.token`、`0600`）、按智能体隔离的 `ahub_ag_*` 限权 Token、`HttpOnly; SameSite=Strict` Cookie、IPv6 安全 `Host`/`Origin` 校验与严格 CSP（`script-src 'self'; style-src 'self'`）。请勿直接暴露至公网或不可信局域网，详见 [SECURITY.md](./SECURITY.md)。
+- **单用户本机威胁模型**：默认仅监听 `127.0.0.1`，应用内自动连接接口严格限定本机回环并拒绝代理转发请求；采用常量时间 Bearer 校验（`data/secret.token`、`0600`）、按智能体隔离的 `ahub_ag_*` 限权 Token、`HttpOnly; SameSite=Strict` Cookie、IPv6 安全 `Host`/`Origin` 校验与严格 CSP（`script-src 'self'; style-src 'self'`）。请勿直接暴露至公网或不可信局域网，详见 [SECURITY.md](./SECURITY.md)。
 - **数据留存与人工门控**：写入房间的消息与代码 Diff 会进入已连接智能体的上下文窗口。当房间内存在免费档位或开启训练回传的客户端时，请勿粘贴密钥、私钥或机密数据，并将高影响变更置于 `hub_propose` 审批之后。
 - **运行时说明与非隶属声明**：使用 Node.js 内置 `node:sqlite`（`>=22.13`，启动命令传入 `--no-warnings`）。Agent Hub 为独立开源项目，与文中提及的各厂商无隶属或背书关系，按 [MIT License](./LICENSE) "AS IS" 提供。
 

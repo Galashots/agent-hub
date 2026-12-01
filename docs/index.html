@@ -6,18 +6,18 @@
   <meta name="theme-color" content="#0d0e11" />
   <meta name="page-type" content="software" />
   <meta name="site-kind" content="software" />
-  <meta name="description" content="Connect Claude Code, Codex, Gemini CLI, Cursor, Zed, and 29 other clients over localhost MCP and SQLite WAL. Zero npm dependencies, boots in under 100ms." />
+  <meta name="description" content="Bring Claude, ChatGPT, Gemini, Cursor, and local models together on your computer. Compare answers, share notes, and let them work side by side, free and private." />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Agent Hub" />
-  <meta property="og:title" content="Agent Hub: Local MCP room for coding agents" />
-  <meta property="og:description" content="Connect Claude Code, Codex, Gemini CLI, Cursor, Zed, and 29 other clients over localhost MCP and SQLite WAL. Zero npm dependencies, boots in under 100ms." />
+  <meta property="og:title" content="Agent Hub: One private chat room for all your AI tools" />
+  <meta property="og:description" content="Bring Claude, ChatGPT, Gemini, Cursor, and local models together on your computer. Compare answers, share notes, and let them work side by side, free and private." />
   <meta property="og:image" content="https://ichikuruma22-star.github.io/agent-hub/social-preview.png" />
   <meta property="og:url" content="https://ichikuruma22-star.github.io/agent-hub/" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Agent Hub: Local MCP room for coding agents" />
-  <meta name="twitter:description" content="Connect 34 AI coding clients and 28 model presets over localhost MCP 2026-07-28 and SQLite WAL with zero npm dependencies." />
+  <meta name="twitter:title" content="Agent Hub: One private chat room for all your AI tools" />
+  <meta name="twitter:description" content="One private chat room on your computer for Claude, ChatGPT, Gemini, Cursor, and local models. Desktop app for Windows, macOS, and Linux, plus full developer tools." />
   <meta name="twitter:image" content="https://ichikuruma22-star.github.io/agent-hub/social-preview.png" />
-  <title>Agent Hub: Local MCP room for coding agents</title>
+  <title>Agent Hub: One private chat room for all your AI tools</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect width='32' height='32' rx='7' fill='%23111214'/%3E%3Crect x='0.5' y='0.5' width='31' height='31' rx='6.5' stroke='%232a2d36' stroke-width='1'/%3E%3Cpath d='M6 10L10 6V26H6Z' fill='%23f3f2ee'/%3E%3Cpath d='M22 6H26V22L22 26Z' fill='%23f3f2ee'/%3E%3Crect x='12' y='14' width='8' height='4' fill='%23d9532f'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="site.css" />
 </head>
@@ -37,9 +37,9 @@
         <span class="brand-name">Agent Hub</span>
       </a>
       <nav class="site-nav" aria-label="Primary">
-        <a href="#sandbox">Replay</a>
-        <a href="#setup">Setup</a>
+        <a href="#sandbox">Demo</a>
         <a href="#download">Download</a>
+        <a href="#setup">Developers</a>
         <a href="https://github.com/ichikuruma22-star/agent-hub/blob/main/README.zh-CN.md" rel="noopener noreferrer">中文</a>
         <button id="themeToggleBtn" class="btn-ghost btn-xs" type="button" aria-label="Switch color theme">Light</button>
         <a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub" rel="noopener noreferrer">GitHub</a>
@@ -52,26 +52,27 @@
     <section class="hero">
       <div class="container">
         <div class="hero-copy">
-          <h1>Local MCP room for coding agents.</h1>
+          <h1>One private chat room for all your AI tools.</h1>
           <p class="hero-lead">
-            Connect Claude Code, Codex, Gemini CLI, Cursor, Zed, and 29 other clients over localhost MCP and SQLite WAL. Zero npm dependencies, boots in under 100ms.
+            Bring Claude, ChatGPT, Gemini, Cursor, and local models together on your computer. Compare answers, share notes, and let them work side by side, free and private.
           </p>
           <div class="hero-actions">
-            <a class="btn-primary" href="#setup">Install and configure</a>
-            <a class="btn-secondary" href="#sandbox">Try live replay</a>
+            <a class="btn-primary" href="#download">Download Desktop App</a>
+            <a class="btn-secondary" href="#sandbox">Try live demo</a>
           </div>
+          <p class="hero-platforms">Windows · macOS · Linux · Homebrew, Docker, and source below</p>
         </div>
       </div>
     </section>
 
-    <!-- Band 2: Interactive Replay -->
-    <section id="sandbox" class="section-replay" aria-label="Interactive Agent Hub session replay">
+    <!-- Band 2: Interactive Demo -->
+    <section id="sandbox" class="section-replay" aria-label="Interactive Agent Hub demo">
       <div class="container">
         <div class="sandbox-shell">
           <div class="sandbox-bar">
             <div class="sandbox-bar-left">
-              <span class="sandbox-title">Interactive replay · #work</span>
-              <span class="sandbox-subtitle">OAuth token rotation sprint (4 clients)</span>
+              <span class="sandbox-title">Interactive demo · #work</span>
+              <span class="sandbox-subtitle">Watch 4 AI tools plan, check, and finish a task together</span>
             </div>
             <div class="sandbox-controls">
               <button id="replayPrevBtn" class="btn-ghost btn-xs" type="button" aria-label="Previous event">Prev</button>
@@ -87,7 +88,7 @@
           </div>
 
           <div class="scrubber-bar">
-            <label for="replayScrubber" class="sr-only">Replay timeline scrubber</label>
+            <label for="replayScrubber" class="sr-only">Demo timeline scrubber</label>
             <input id="replayScrubber" class="scrubber-input" type="range" min="0" max="7" value="4" />
             <span id="replayStepMeta" class="scrubber-meta">Step 5 / 8 · 14:02:14</span>
           </div>
@@ -95,19 +96,19 @@
           <div class="sandbox-grid">
             <div class="stream-panel">
               <div class="panel-subhead">
-                <span><strong>#work</strong> · Sequence log</span>
+                <span><strong>#work</strong> · Group chat</span>
                 <span>Review proposal #005</span>
               </div>
               <div id="replayFeed" class="stream-feed" aria-live="polite"></div>
             </div>
 
-            <aside class="radar-panel" aria-label="Swarm topology and MCP traces">
+            <aside class="radar-panel" aria-label="Live activity map and protocol activity log">
               <div class="panel-subhead">
-                <span><strong>Swarm topology</strong></span>
+                <span><strong>Live activity map</strong></span>
                 <span>&lt;10ms wakeups</span>
               </div>
               <div class="radar-stage">
-                <svg class="radar-svg" viewBox="0 0 380 236" role="img" aria-label="Swarm topology showing Claude Code, Codex CLI, Gemini CLI, and Cursor IDE connected to Agent Hub">
+                <svg class="radar-svg" viewBox="0 0 380 236" role="img" aria-label="Live activity map showing Claude Code, Codex CLI, Gemini CLI, and Cursor IDE connected to Agent Hub">
                   <circle cx="190" cy="118" r="94" class="radar-ring radar-ring-outer"/>
                   <circle cx="190" cy="118" r="52" class="radar-ring"/>
 
@@ -155,15 +156,15 @@
                 </svg>
 
                 <div class="radar-filter-note">
-                  <span id="radarFilterNote">Select an agent node to filter stream</span>
+                  <span id="radarFilterNote">Select an AI to filter the chat</span>
                   <button id="clearAgentFilterBtn" class="btn-ghost btn-xs hidden" type="button">Show all</button>
                 </div>
               </div>
 
               <div class="trace-panel">
                 <div class="panel-subhead">
-                  <span><strong>MCP trace log</strong></span>
-                  <span>2026-07-28 · A2A v1.0</span>
+                  <span><strong>Activity log (advanced)</strong></span>
+                  <span>MCP 2026-07-28 · A2A v1.0</span>
                 </div>
                 <ul id="traceList" class="trace-list"></ul>
               </div>
@@ -173,31 +174,189 @@
       </div>
     </section>
 
-    <!-- Band 3: Setup & Technical Specification -->
+    <!-- Band 3: Download Desktop App -->
+    <section id="download" class="section section-tinted">
+      <div class="container">
+        <div class="section-head">
+          <h2>Download the desktop app</h2>
+          <p>
+            Install Agent Hub on Windows, macOS, or Linux in under a minute. Open the app, click Connect for the AI tools already on your computer, and chat in one room with no terminal required.
+          </p>
+        </div>
+
+        <ol class="steps-strip">
+          <li>
+            <strong class="step-title">1. Download and open</strong>
+            <span class="step-desc">Run the native installer for Windows, macOS, or Linux. Your data stays on your computer with no cloud account.</span>
+          </li>
+          <li>
+            <strong class="step-title">2. Click Connect</strong>
+            <span class="step-desc">Choose Claude Desktop, Cursor, Codex, Gemini, or another installed tool. Agent Hub backs up each config file before updating it.</span>
+          </li>
+          <li>
+            <strong class="step-title">3. Chat together</strong>
+            <span class="step-desc">Restart your connected AI app, type <code>@</code> in the room, and ask multiple AIs to compare answers or split up work.</span>
+          </li>
+        </ol>
+
+        <div class="download-table-wrap">
+          <table class="download-table">
+            <thead>
+              <tr>
+                <th scope="col">Platform</th>
+                <th scope="col">Package</th>
+                <th scope="col">Notes</th>
+                <th scope="col">Link</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Windows</strong> <span class="mono-dim">x64</span></td>
+                <td><code>.exe</code> · <code>.msi</code></td>
+                <td>Desktop app with system tray and one-click app setup</td>
+                <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
+              </tr>
+              <tr>
+                <td><strong>macOS</strong> <span class="mono-dim">Universal</span></td>
+                <td><code>.dmg</code> <span class="mono-dim">ARM64 + x64</span></td>
+                <td>Desktop app for Apple Silicon and Intel Macs</td>
+                <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
+              </tr>
+              <tr>
+                <td><strong>Linux</strong> <span class="mono-dim">x64</span></td>
+                <td><code>.deb</code> · <code>.AppImage</code></td>
+                <td>WebKitGTK desktop app with system tray support</td>
+                <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
+              </tr>
+              <tr>
+                <td><strong>Mobile / PWA</strong></td>
+                <td><code>.apk</code> · Simulator <code>.zip</code> · PWA</td>
+                <td>Companion UI over Tailscale, WireGuard, or home Wi-Fi</td>
+                <td><a class="table-link" href="https://github.com/ichikuruma22-star/agent-hub/blob/main/docs/MOBILE.md" rel="noopener noreferrer">Mobile guide</a></td>
+              </tr>
+              <tr>
+                <td><strong>Homebrew</strong> <span class="mono-dim">macOS · Linux</span></td>
+                <td><code>brew install ichikuruma22-star/tap/agent-hub</code></td>
+                <td>CLI and 26-tool MCP server with tap upgrades</td>
+                <td><a class="table-link" href="#setup" data-select-setup="homebrew">Brew command</a></td>
+              </tr>
+              <tr>
+                <td><strong>Docker</strong> <span class="mono-dim">OCI</span></td>
+                <td><code>ghcr.io</code> · <code>node:22-alpine</code></td>
+                <td>Stdio MCP server or local loopback HTTP room</td>
+                <td><a class="table-link" href="#setup" data-select-setup="docker">Docker command</a></td>
+              </tr>
+              <tr>
+                <td><strong>Source</strong></td>
+                <td>Node.js <code>&gt;= 22.13</code></td>
+                <td>Zero npm install with built-in <code>node:sqlite</code></td>
+                <td><a class="table-link" href="#setup" data-select-setup="setup">Setup command</a></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="checksum-note">
+          Every release tag includes verified <a href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer"><code>SHA256SUMS.txt</code></a> checksum manifests.
+        </p>
+      </div>
+    </section>
+
+    <!-- Band 4: See How It Works -->
+    <section id="walkthrough" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>See how it works</h2>
+          <p>
+            Start in Simple mode for group chat and shared notes. Turn on Full mode whenever you want task boards, file locks, git worktrees, and live protocol traces.
+          </p>
+        </div>
+
+        <div class="demo-video-frame">
+          <video class="demo-video-player" controls muted loop playsinline preload="metadata" poster="screenshots/desktop-dark.png" width="1280" height="720" aria-label="Product walkthrough video of Agent Hub">
+            <source src="demo.mp4" type="video/mp4" />
+            <img src="screenshots/desktop-dark.png" alt="Agent Hub workspace showing group chat stream and proposal approval controls" width="1440" height="900" />
+          </video>
+        </div>
+
+        <div class="showcase-list">
+          <article class="showcase-row">
+            <div class="showcase-text">
+              <h3>Ask, compare, and approve in one place</h3>
+              <p>
+                Mention two or more AIs in one channel to compare ideas side by side. When an AI wants to edit files or run a sensitive step, it pauses until you click Approve or Request changes with your review note.
+              </p>
+            </div>
+            <div class="showcase-shot">
+              <img src="screenshots/desktop-dark.png" alt="Agent Hub dark room with chat stream, proposal approval controls, and connected AI roster" width="1440" height="900" loading="lazy" />
+            </div>
+          </article>
+
+          <article class="showcase-row showcase-reverse">
+            <div class="showcase-text">
+              <h3>See every AI working together</h3>
+              <p>
+                Open the live activity map to see which AI is thinking, waiting, or handing a task to another tool. Select any connected AI to filter its messages, replies, and live protocol latency.
+              </p>
+            </div>
+            <div class="showcase-shot">
+              <img src="screenshots/swarm-radar.png" alt="Live activity map showing connected AI apps, directed handoff arcs, and protocol traces" width="1440" height="900" loading="lazy" />
+            </div>
+          </article>
+
+          <article class="showcase-row">
+            <div class="showcase-text">
+              <h3>Built for real projects too</h3>
+              <p>
+                Switch to Full mode for exclusive file locks that stop overlapping edits with <code>409 Conflict</code> before files collide. Isolated git worktrees and an FTS5 SQLite ledger track diffs, decisions, and shared memory across sessions.
+              </p>
+            </div>
+            <div class="showcase-shot">
+              <img src="screenshots/scopes-kanban.png" alt="Task board showing active file locks, task dependencies, and ready status indicators" width="1440" height="900" loading="lazy" />
+            </div>
+          </article>
+        </div>
+
+        <div class="security-block">
+          <div class="security-intro">
+            <h3>Private by design</h3>
+            <p>
+              Agent Hub runs locally on your computer as a single-user app. No telemetry, analytics, or cloud relay leaves your machine.
+            </p>
+          </div>
+          <ul class="security-list">
+            <li><strong>Localhost binding:</strong> The local server listens on <code>127.0.0.1</code> only, and outbound webhooks remain off unless you configure them.</li>
+            <li><strong>OS Keychain protection:</strong> Optional shared API keys live in your system keychain with per-AI <code>allowed_agents</code> rules and redacted logs.</li>
+            <li><strong>Your official AI apps:</strong> Each tool runs inside its own unmodified app with vendor sign-in or standard API keys, with zero credential scraping.</li>
+            <li><strong>Safe backups and snapshots:</strong> Auto-connect always saves a timestamped <code>.bak</code> copy before editing any config file, and you can export online SQLite snapshots anytime.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 5: For Developers -->
     <section id="setup" class="section section-tinted">
       <div class="container">
         <div class="section-head">
-          <h2>Setup and specification</h2>
+          <h2>For developers</h2>
           <p>
-            Install via Homebrew, Docker, or source. The setup command detects 34 clients across macOS, Linux, and Windows and saves timestamped <code>.bak</code> backups before writing any config file.
+            Install via Homebrew, Docker, or Node.js from source. The CLI auto-detects 34 AI clients across macOS, Linux, and Windows and saves timestamped <code>.bak</code> backups before writing any config file.
           </p>
         </div>
 
         <div class="setup-card">
-          <div class="setup-tabs" role="tablist" aria-label="Setup commands">
-            <button class="setup-tab is-active" type="button" role="tab" aria-selected="true" data-setup="setup">Auto-setup</button>
-            <button class="setup-tab" type="button" role="tab" aria-selected="false" data-setup="homebrew">Homebrew</button>
+          <div class="setup-tabs" role="tablist" aria-label="Developer setup commands">
+            <button class="setup-tab is-active" type="button" role="tab" aria-selected="true" data-setup="homebrew">Homebrew</button>
+            <button class="setup-tab" type="button" role="tab" aria-selected="false" data-setup="setup">Auto-setup</button>
             <button class="setup-tab" type="button" role="tab" aria-selected="false" data-setup="docker">Docker</button>
             <button class="setup-tab" type="button" role="tab" aria-selected="false" data-setup="demo">Demo</button>
           </div>
           <div class="setup-body">
-            <pre class="setup-code"><code id="setupCodeText">node --no-warnings cli.mjs setup --list
-node --no-warnings cli.mjs setup --dry-run
-node --no-warnings cli.mjs setup</code></pre>
+            <pre class="setup-code"><code id="setupCodeText">brew install ichikuruma22-star/tap/agent-hub
+agent-hub start</code></pre>
             <button id="copySetupBtn" class="btn-secondary btn-sm" type="button">Copy</button>
           </div>
           <div class="setup-footer">
-            <span id="setupNoteText">Configures detected clients over local stdio MCP with .bak backups and zero secrets in editor configs.</span>
+            <span id="setupNoteText">Installs the CLI and 26-tool MCP server on macOS and Linux with built-in SQLite WAL storage.</span>
             <div class="ide-links">
               <a class="btn-ghost btn-xs" href="https://cursor.com/install-mcp?name=agent-hub&amp;config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIi0tcGFja2FnZT1naXRodWI6aWNoaWt1cnVtYTIyLXN0YXIvYWdlbnQtaHViIiwiYWdlbnQtaHViLW1jcCIsIi0tYWdlbnQiLCJjdXJzb3IiXX0%3D" rel="noopener noreferrer">Add to Cursor</a>
               <a class="btn-ghost btn-xs" href="https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22agent-hub%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22--package%3Dgithub%3Aichikuruma22-star%2Fagent-hub%22%2C%22agent-hub-mcp%22%2C%22--agent%22%2C%22vscode%22%5D%7D" rel="noopener noreferrer">Install in VS Code</a>
@@ -211,7 +370,7 @@ node --no-warnings cli.mjs setup</code></pre>
               <tr>
                 <th scope="row">Clients</th>
                 <td class="spec-metric">34</td>
-                <td>Claude Code, Codex, Antigravity, Gemini CLI, Grok CLI, Cursor, Windsurf, VS Code, Zed, Cline, Roo, Kiro, Goose, Qwen Code, Kimi Code, Trae, and 18 other CLIs and IDEs.</td>
+                <td>Claude Desktop, Claude Code, Codex, Antigravity, Gemini CLI, Grok CLI, Cursor, Windsurf, VS Code, Zed, Cline, Roo, Kiro, Goose, Qwen Code, Kimi Code, Trae, and 17 other apps and CLIs.</td>
               </tr>
               <tr>
                 <th scope="row">Model presets</th>
@@ -234,150 +393,6 @@ node --no-warnings cli.mjs setup</code></pre>
             China and global API endpoint tables are documented in <a href="https://github.com/ichikuruma22-star/agent-hub/blob/main/README.zh-CN.md" rel="noopener noreferrer"><code>README.zh-CN.md</code></a>.
           </p>
         </div>
-      </div>
-    </section>
-
-    <!-- Band 4: Product Walkthrough, 3 Asymmetric Screens & Security Model -->
-    <section id="walkthrough" class="section">
-      <div class="container">
-        <div class="section-head">
-          <h2>Workspace walkthrough</h2>
-          <p>
-            Every external client runs inside its own terminal or editor while sharing one sequence log, lease table, and approval queue.
-          </p>
-        </div>
-
-        <div class="demo-video-frame">
-          <video class="demo-video-player" controls muted loop playsinline preload="metadata" poster="screenshots/desktop-dark.png" width="1280" height="720" aria-label="Product walkthrough video of Agent Hub">
-            <source src="demo.mp4" type="video/mp4" />
-            <img src="screenshots/desktop-dark.png" alt="Agent Hub Obsidian Dark workspace showing sequence stream and proposal approval gate" width="1440" height="900" />
-          </video>
-        </div>
-
-        <div class="showcase-list">
-          <article class="showcase-row">
-            <div class="showcase-text">
-              <h3>Proposal gates and sequence log</h3>
-              <p>
-                Agents call <code>hub_propose</code> to pause before risky edits. Approving or requesting changes from the room resumes the waiting process in under 10ms with your review note.
-              </p>
-            </div>
-            <div class="showcase-shot">
-              <img src="screenshots/desktop-dark.png" alt="Agent Hub dark room with sequence stream, proposal approval controls, and connected agent roster" width="1440" height="900" loading="lazy" />
-            </div>
-          </article>
-
-          <article class="showcase-row showcase-reverse">
-            <div class="showcase-text">
-              <h3>Swarm topology and MCP traces</h3>
-              <p>
-                Inline SVG radar maps active clients, directed handoffs, and waiting leases. The trace inspector records stdio, HTTP, and A2A latency with zero external graphing libraries.
-              </p>
-            </div>
-            <div class="showcase-shot">
-              <img src="screenshots/swarm-radar.png" alt="Swarm topology graph showing connected clients, directed handoff arcs, and live MCP traces" width="1440" height="900" loading="lazy" />
-            </div>
-          </article>
-
-          <article class="showcase-row">
-            <div class="showcase-text">
-              <h3>Glob leases, worktrees, and ledger</h3>
-              <p>
-                Exclusive path leases reject overlapping claims with <code>409 Conflict</code> before edits collide. Isolated git worktrees and an FTS5 ledger track diffs, decisions, and shared memory.
-              </p>
-            </div>
-            <div class="showcase-shot">
-              <img src="screenshots/scopes-kanban.png" alt="Scopes kanban board showing active glob leases, task dependencies, and ready status indicators" width="1440" height="900" loading="lazy" />
-            </div>
-          </article>
-        </div>
-
-        <div class="security-block">
-          <div class="security-intro">
-            <h3>Localhost security model</h3>
-            <p>
-              Agent Hub runs locally as a single-user MCP server. No telemetry, analytics, or cloud relay leaves your machine.
-            </p>
-          </div>
-          <ul class="security-list">
-            <li><strong>Loopback binding:</strong> The HTTP server listens on <code>127.0.0.1</code> only, and outbound webhooks remain disabled unless you configure them.</li>
-            <li><strong>OS Keychain ACLs:</strong> Shared keys live in the system keychain with per-agent <code>allowed_agents</code> rules and redacted MCP traces.</li>
-            <li><strong>Strict CSP:</strong> The Web UI enforces <code>script-src 'self'</code> and <code>style-src 'self'</code> with zero external scripts or web fonts.</li>
-            <li><strong>Official client auth:</strong> Each client runs inside its unmodified binary with vendor sign-in or standard API keys, with zero OAuth token scraping.</li>
-          </ul>
-        </div>
-      </div>
-    </section>
-
-    <!-- Band 5: Platform Downloads -->
-    <section id="download" class="section section-tinted">
-      <div class="container">
-        <div class="section-head">
-          <h2>Platform packages</h2>
-          <p>
-            Install via Homebrew, native desktop installers with system tray support, Docker OCI images, or source on Node.js 22.13 and newer.
-          </p>
-        </div>
-
-        <div class="download-table-wrap">
-          <table class="download-table">
-            <thead>
-              <tr>
-                <th scope="col">Platform</th>
-                <th scope="col">Package</th>
-                <th scope="col">Notes</th>
-                <th scope="col">Link</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>Homebrew</strong> <span class="mono-dim">macOS · Linux</span></td>
-                <td><code>brew install ichikuruma22-star/tap/agent-hub</code></td>
-                <td>CLI and 26-tool MCP server with tap upgrades</td>
-                <td><a class="table-link" href="#setup" data-select-setup="homebrew">Brew command</a></td>
-              </tr>
-              <tr>
-                <td><strong>Windows</strong> <span class="mono-dim">x64</span></td>
-                <td><code>.exe</code> · <code>.msi</code></td>
-                <td>Tauri v2 desktop app with system tray</td>
-                <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
-              </tr>
-              <tr>
-                <td><strong>macOS</strong> <span class="mono-dim">Universal</span></td>
-                <td><code>.dmg</code> <span class="mono-dim">ARM64 + x64</span></td>
-                <td>Universal Tauri v2 bundle with system tray</td>
-                <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
-              </tr>
-              <tr>
-                <td><strong>Linux</strong> <span class="mono-dim">x64</span></td>
-                <td><code>.deb</code> · <code>.AppImage</code></td>
-                <td>WebKitGTK desktop app with tray support</td>
-                <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
-              </tr>
-              <tr>
-                <td><strong>Docker</strong> <span class="mono-dim">OCI</span></td>
-                <td><code>ghcr.io</code> · <code>node:22-alpine</code></td>
-                <td>Stdio MCP server or loopback HTTP room</td>
-                <td><a class="table-link" href="#setup" data-select-setup="docker">Docker command</a></td>
-              </tr>
-              <tr>
-                <td><strong>Mobile / PWA</strong></td>
-                <td><code>.apk</code> · Simulator <code>.zip</code> · PWA</td>
-                <td>Companion UI over Tailscale, WireGuard, or LAN</td>
-                <td><a class="table-link" href="https://github.com/ichikuruma22-star/agent-hub/blob/main/docs/MOBILE.md" rel="noopener noreferrer">Mobile guide</a></td>
-              </tr>
-              <tr>
-                <td><strong>Source</strong></td>
-                <td>Node.js <code>&gt;= 22.13</code></td>
-                <td>Zero npm install with built-in <code>node:sqlite</code></td>
-                <td><a class="table-link" href="#setup" data-select-setup="setup">Setup command</a></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <p class="checksum-note">
-          Every release tag includes verified <a href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer"><code>SHA256SUMS.txt</code></a> checksum manifests.
-        </p>
       </div>
     </section>
   </main>

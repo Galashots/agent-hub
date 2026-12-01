@@ -136,6 +136,18 @@ function presence(agent, managed) {
 const statusText = (status) =>
   status === 'awaiting_approval' ? 'needs approval' : status === 'budget_paused' ? 'Budget paused' : status;
 
+function rosterStatusLabel(status, uiMode = 'full') {
+  if (status === 'awaiting_approval') return uiMode === 'simple' ? 'Needs OK' : 'Needs approval';
+  if (status === 'budget_paused') return uiMode === 'simple' ? 'Paused' : 'Budget paused';
+  if (status === 'working' || status === 'running') return 'Working';
+  if (status === 'offline') return 'Offline';
+  if (uiMode === 'simple') return 'Ready';
+  if (status === 'online') return 'Ready';
+  if (status === 'listening' || status === 'waiting') return 'Listening';
+  if (status === 'idle') return 'Idle';
+  return statusText(status);
+}
+
 export function agentBadges(agent, config, human) {
   if (agent.id === human || agent.id === 'system') return '';
   if (!config && agent.metadata?.removed_at) return '<span class="tag-pill sev-high">Removed</span>';
@@ -213,12 +225,12 @@ export function renderRoomStage(state, managed, runs) {
   return `<div class="participant-list">${chips}</div><span class="room-counts">${counts}</span>`;
 }
 
-export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
+export function renderRosterList(agents, managed = {}, defaultHuman = 'human', { uiMode = 'full' } = {}) {
   const emptyCtaHtml = `<div class="roster-empty-cta">
-    <p class="roster-empty-copy">No external or built-in agents active yet.</p>
+    <p class="roster-empty-copy">No AIs connected yet.</p>
     <div class="roster-empty-actions">
-      <button type="button" class="btn-primary btn-xs" data-roster-action="connect">${iconSvg('plug')}<span>Connect App</span></button>
-      <button type="button" class="btn-secondary btn-xs" data-roster-action="agents">${iconSvg('plus')}<span>Add Agent</span></button>
+      <button type="button" class="btn-primary btn-xs" data-roster-action="connect">${iconSvg('plug')}<span>Connect an App</span></button>
+      <button type="button" class="btn-secondary btn-xs" data-roster-action="agents">${iconSvg('plus')}<span>Add Built-in AI</span></button>
     </div>
   </div>`;
   if (!agents.length) {
@@ -239,7 +251,7 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human') {
   const card = (a) => {
       const m = managed[a.id];
       const status = presence(a, m);
-      const statusLabel = statusText(status);
+      const statusLabel = rosterStatusLabel(status, uiMode);
       const hue = agentHueClass(a.id);
       const removableExternal = !isManaged(a) && a.id !== defaultHuman && a.id !== 'system';
       const removed = isRemoved(a);
@@ -446,7 +458,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
             ? ''
             : `<div class="msg-head">
                  ${senderIdentity(m.sender, state)}
-                 <span class="mobile-seq-meta">#${m.seq} · ${escHtml(formatTime(m.created_at))}</span>
+                 <span class="mobile-seq-meta"><span class="mobile-seq-num">#${m.seq} · </span>${escHtml(formatTime(m.created_at))}</span>
                  ${direction}${chBadge}${kindBadge}${severityBadge}${pinnedBadge}${deliveryBadge}${compareBadge}
                  ${editedDetail(m)}
                </div>`
@@ -1029,12 +1041,54 @@ export const PLAYBOOK_TEMPLATES = [
   },
 ];
 
-/**
- * Render 4 1-click multi-agent playbook launcher cards.
- */
-export function renderPlaybookCards() {
-  const cards = PLAYBOOK_TEMPLATES.map(
-    (pb) => `<article class="playbook-card" data-playbook-id="${escHtml(pb.id)}">
+export const EVERYDAY_STARTERS = [
+  {
+    id: 'compare-two-ais',
+    title: 'Compare two AIs on a question',
+    badge: '2 AIs',
+    description: 'Ask two AIs the same question side by side so you can compare their answers and pick the best take.',
+    tags: ['compare', 'second-opinion'],
+    kind: 'chat',
+    subject: '',
+    prompt: '/compare @claude @codex Give your independent answer, trade-offs, and best recommendation for: ',
+  },
+  {
+    id: 'brainstorm-idea',
+    title: 'Brainstorm and refine an idea',
+    badge: 'Creative',
+    description: 'Have one AI propose fresh options while another spots gaps and shapes the strongest parts into one clear plan.',
+    tags: ['brainstorm', 'ideas'],
+    kind: 'chat',
+    subject: '',
+    prompt:
+      '@claude @gemini Help me brainstorm and refine an idea:\n- @claude: propose 3 distinct angles or approaches.\n- @gemini: pick the strongest parts, spot gaps, and combine them into one clear plan.\n\nTopic: ',
+  },
+  {
+    id: 'review-draft-or-plan',
+    title: 'Review a draft or plan',
+    badge: 'Feedback',
+    description: 'Get two sets of eyes on an email, document, or project plan before you share or act on it.',
+    tags: ['writing', 'feedback'],
+    kind: 'chat',
+    subject: '',
+    prompt:
+      '@claude @codex Please review this draft or plan:\n- Point out anything unclear, risky, or missing.\n- Suggest concrete edits to make it stronger and easier to act on.\n\nDraft:\n',
+  },
+  {
+    id: 'fix-bug-together',
+    title: 'Fix a bug together',
+    badge: 'Coding',
+    description: 'Have one AI find the cause and suggest a clean fix while a second AI double-checks edge cases and tests.',
+    tags: ['coding', 'debug'],
+    kind: 'chat',
+    subject: '',
+    prompt:
+      '@claude @codex Help me track down and fix a bug:\n- @claude: identify the likely cause and propose the smallest clean fix.\n- @codex: double-check edge cases and suggest a quick test to verify it.\n\nIssue: ',
+  },
+];
+
+function renderStarterCard(pb) {
+  return `<article class="playbook-card" data-playbook-id="${escHtml(pb.id)}">
       <div class="playbook-card-head">
         <strong class="playbook-title">${escHtml(pb.title)}</strong>
         <span class="tag-pill">${escHtml(pb.badge)}</span>
@@ -1042,69 +1096,110 @@ export function renderPlaybookCards() {
       <p class="playbook-desc">${escHtml(pb.description)}</p>
       <div class="playbook-card-foot">
         <div class="playbook-tags">${pb.tags.map((t) => `<span class="tag-pill">#${escHtml(t)}</span>`).join('')}</div>
-        <button type="button" class="btn-secondary btn-xs playbook-launch-btn" data-run-playbook="${escHtml(pb.id)}">Launch</button>
+        <button type="button" class="btn-secondary btn-xs playbook-launch-btn" data-run-playbook="${escHtml(pb.id)}">Use prompt</button>
       </div>
-    </article>`,
-  ).join('');
-  return `<div class="playbook-grid" role="region" aria-label="Multi-agent playbooks">${cards}</div>`;
+    </article>`;
+}
+
+/**
+ * Render 1-click starter prompt & multi-agent playbook launcher cards.
+ * Simple mode shows Everyday Starters; Full mode shows Everyday Starters + Coding Playbooks.
+ */
+export function renderPlaybookCards({ mode = 'full' } = {}) {
+  if (mode === 'simple') {
+    const cards = EVERYDAY_STARTERS.map(renderStarterCard).join('');
+    return `<div class="playbook-grid" role="region" aria-label="Everyday starter prompts">${cards}</div>`;
+  }
+  const everydayCards = EVERYDAY_STARTERS.map(renderStarterCard).join('');
+  const codingCards = PLAYBOOK_TEMPLATES.map(renderStarterCard).join('');
+  return `<div class="playbook-sections">
+    <div class="playbook-section">
+      <h4 class="playbook-section-title">Everyday Starters</h4>
+      <div class="playbook-grid" role="region" aria-label="Everyday starter prompts">${everydayCards}</div>
+    </div>
+    <div class="playbook-section">
+      <h4 class="playbook-section-title">Coding Playbooks</h4>
+      <div class="playbook-grid" role="region" aria-label="Multi-agent coding playbooks">${codingCards}</div>
+    </div>
+  </div>`;
 }
 
 /**
  * Render the First-Run Mission Card for rooms with zero non-system messages.
  */
-export function renderMissionCard({ runnersEnabled = true, playbooksOpen = false } = {}) {
+export function renderMissionCard({ runnersEnabled = true, playbooksOpen = false, uiMode = 'simple' } = {}) {
+  const isSimple = uiMode !== 'full';
   return `<section class="mission-card" aria-label="Quick start">
     <div class="mission-card-head">
-      <h2 class="mission-title">Start coordinating in this room</h2>
-      <p class="mission-sub">Connect your local AI coding apps, spawn built-in models, or launch a structured playbook.</p>
+      <h2 class="mission-title">Welcome to your AI room</h2>
+      <p class="mission-sub">${
+        isSimple
+          ? 'Connect an AI app you already use, add a built-in AI, or start with a ready-made prompt.'
+          : 'Connect your local AI apps, add built-in models, or launch a starter prompt or coding playbook.'
+      }</p>
     </div>
     <div class="mission-action-list">
       <button type="button" class="mission-action-row" data-mission-action="connect">
         <span class="mission-action-icon">${iconSvg('plug')}</span>
         <span class="mission-action-copy">
-          <strong>Connect External AI Apps</strong>
-          <span>Link Claude Code, Codex, Antigravity, Cursor, or 34+ local MCP tools</span>
+          <strong>Connect an AI app</strong>
+          <span>Link Claude Desktop, Claude Code, Cursor, Gemini, or 34+ local AI apps in one click</span>
         </span>
-        <span class="mission-action-cue mono-meta">Setup →</span>
+        <span class="mission-action-cue mono-meta">Connect →</span>
       </button>
       ${
         runnersEnabled
           ? `<button type="button" class="mission-action-row" data-mission-action="agents">
               <span class="mission-action-icon">${iconSvg('bot')}</span>
               <span class="mission-action-copy">
-                <strong>Spawn Built-in Agent</strong>
-                <span>Run CLI, ACP, or 28+ frontier &amp; local models inside Agent Hub</span>
+                <strong>Add a built-in AI</strong>
+                <span>Run Claude, Codex, Ollama, or 28+ cloud &amp; local models right inside this room</span>
               </span>
-              <span class="mission-action-cue mono-meta">Agents →</span>
+              <span class="mission-action-cue mono-meta">Add AI →</span>
             </button>`
           : ''
       }
       <button type="button" class="mission-action-row${playbooksOpen ? ' is-active' : ''}" data-mission-action="playbooks" aria-expanded="${playbooksOpen ? 'true' : 'false'}">
         <span class="mission-action-icon">${iconSvg('sparkles')}</span>
         <span class="mission-action-copy">
-          <strong>Run a Playbook</strong>
-          <span>Load a 1-click parallel feature split, code review, compare, or audit prompt</span>
+          <strong>Try a starter prompt</strong>
+          <span>Compare two AIs, brainstorm an idea, review a draft, or fix a bug together</span>
         </span>
-        <span class="mission-action-cue mono-meta">${playbooksOpen ? 'Showing ↓' : 'Templates →'}</span>
+        <span class="mission-action-cue mono-meta">${playbooksOpen ? 'Showing ↓' : 'Prompts →'}</span>
       </button>
+    </div>
+    <div class="mission-mode-foot">
+      <span class="mono-meta">${isSimple ? 'Simple view' : 'Full view'}</span>
+      <span class="mono-meta" aria-hidden="true">·</span>
+      <button type="button" class="mission-mode-link" data-mission-action="toggle-ui-mode">${
+        isSimple ? 'Switch to Full developer tools' : 'Switch to Simple view'
+      }</button>
     </div>
   </section>`;
 }
 
-export function renderFindingsList(findings, presetLabels = {}) {
+export function renderFindingsList(findings, presetLabels = {}, { uiMode = 'full' } = {}) {
+  const isSimple = uiMode === 'simple';
   if (!findings.length) {
     return `
       <div class="empty-state">
-        <h3>No matching ledger entries</h3>
-        <p>Log shared architecture decisions, bug discoveries, research notes, or findings so every connected agent can search them with FTS5.</p>
+        <h3>${isSimple ? 'No saved notes yet' : 'No matching ledger entries'}</h3>
+        <p>${
+          isSimple
+            ? 'Save notes, ideas, or decisions here so all of your connected AIs can reference them anytime.'
+            : 'Log shared architecture decisions, bug discoveries, research notes, or findings so every connected agent can search them with FTS5.'
+        }</p>
         <div class="empty-state-actions">
-          <button type="button" class="btn-primary btn-xs" data-empty-action="log-finding">${iconSvg('plus')}<span>Log First Entry</span></button>
+          <button type="button" class="btn-primary btn-xs" data-empty-action="log-finding">${iconSvg('plus')}<span>${isSimple ? 'Add First Note' : 'Log First Entry'}</span></button>
         </div>
       </div>
     `;
   }
   const summaryLabel = presetLabels.projectField === 'Engagement' ? 'Root cause' : 'Summary';
   const refsLabel = presetLabels.projectField === 'Engagement' ? 'Prior art' : 'References';
+  const baseStatuses = isSimple
+    ? ['open', 'draft', 'valid', 'resolved', 'held', 'closed']
+    : ['open', 'draft', 'valid', 'submitted', 'resolved', 'held', 'known_issue', 'duplicate', 'closed'];
 
   return findings
     .map((f) => {
@@ -1118,16 +1213,17 @@ export function renderFindingsList(findings, presetLabels = {}) {
       const metaLine = [proj, f.kind || 'note', `@${f.owner || 'team'}`, tagsInline, formatRelativeTime(f.updated_at)]
         .filter(Boolean)
         .join(' · ');
+      const statusOpts = f.status && !baseStatuses.includes(f.status) ? [...baseStatuses, f.status] : baseStatuses;
 
       return `
         <article class="entry-row" data-finding-id="${f.id}">
           <div class="entry-head">
             <div class="entry-title-group">
-              ${f.ext_id ? `<span class="entry-ext-id">${escHtml(f.ext_id)}</span>` : ''}
+              ${f.ext_id ? `<span class="entry-ext-id" data-dev-only="1">${escHtml(f.ext_id)}</span>` : ''}
               <span class="entry-title">${escHtml(f.title)}</span>
             </div>
             <div class="entry-badges">
-              <span class="tag-pill sev-${escHtml(f.severity || 'info')}">${escHtml(f.severity || 'info')}</span>
+              <span class="tag-pill sev-${escHtml(f.severity || 'info')}" data-dev-only="1">${escHtml(f.severity || 'info')}</span>
               <span class="tag-pill st-${escHtml(f.status || 'draft')}">${escHtml(f.status || 'draft')}</span>
             </div>
           </div>
@@ -1144,8 +1240,8 @@ export function renderFindingsList(findings, presetLabels = {}) {
             <div class="entry-actions">
               <button type="button" class="btn-secondary btn-xs" data-edit-finding="${f.id}">Edit</button>
               <select class="field-select compact" data-finding-status-select="${f.id}" aria-label="Change entry status">
-                ${['open', 'draft', 'valid', 'submitted', 'resolved', 'held', 'known_issue', 'duplicate', 'closed']
-                  .map((st) => `<option value="${st}" ${f.status === st ? 'selected' : ''}>${st}</option>`)
+                ${statusOpts
+                  .map((st) => `<option value="${escHtml(st)}" ${f.status === st ? 'selected' : ''}>${escHtml(st)}</option>`)
                   .join('')}
               </select>
               <button type="button" class="btn-ghost-danger btn-xs" data-delete-finding="${f.id}">Delete</button>
@@ -1667,7 +1763,7 @@ export function renderScopedTokensList(tokens = []) {
 }
 
 const TOS_SAFE_LOCAL_NOTE =
-  'Local stdio MCP only. Tokens stay on disk; no OAuth scraping or telemetry.';
+  'Runs privately on your computer. Your accounts stay in their own apps. Nothing is sent to us.';
 
 export const CONNECT_CATEGORIES = [
   { id: 'all', label: 'All' },
@@ -1679,16 +1775,17 @@ export const CONNECT_CATEGORIES = [
 ];
 
 export const CONNECT_APPS = [
-  // Core Popular & Global CLIs/IDEs
+  // Core Popular & Everyday AI Apps (Claude Desktop first)
+  { id: 'claude-desktop', label: 'Claude Desktop', shortLabel: 'Claude Desktop', vendor: 'Anthropic', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'anthropic claude desktop app chat' },
   { id: 'claude', label: 'Claude Code', shortLabel: 'Claude Code', vendor: 'Anthropic', categories: ['popular', 'cli'], format: 'JSON', cliClient: true, keywords: 'anthropic claude code cli stdio mcp' },
-  { id: 'codex', label: 'Codex CLI', shortLabel: 'Codex', vendor: 'OpenAI', categories: ['popular', 'cli'], format: 'TOML', cliClient: true, keywords: 'openai codex gpt cli toml' },
-  { id: 'antigravity', label: 'Antigravity', shortLabel: 'Antigravity', vendor: 'Google', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'google agy gemini antigravity ide' },
-  { id: 'gemini-cli', label: 'Gemini CLI', shortLabel: 'Gemini CLI', vendor: 'Google', categories: ['popular', 'cli'], format: 'JSON', cliClient: true, keywords: 'google gemini cli extension acp' },
   { id: 'cursor', label: 'Cursor', shortLabel: 'Cursor', vendor: 'Cursor', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'cursor ide editor vscode fork' },
-  { id: 'windsurf', label: 'Windsurf', shortLabel: 'Windsurf', vendor: 'Codeium', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'codeium windsurf cascade ide' },
+  { id: 'antigravity', label: 'Antigravity', shortLabel: 'Antigravity', vendor: 'Google', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'google agy gemini antigravity ide' },
+  { id: 'codex', label: 'Codex CLI', shortLabel: 'Codex', vendor: 'OpenAI', categories: ['popular', 'cli'], format: 'TOML', cliClient: true, keywords: 'openai codex gpt cli toml' },
+  { id: 'gemini-cli', label: 'Gemini CLI', shortLabel: 'Gemini CLI', vendor: 'Google', categories: ['popular', 'cli'], format: 'JSON', cliClient: true, keywords: 'google gemini cli extension acp' },
   { id: 'vscode', label: 'VS Code / Copilot', shortLabel: 'VS Code', vendor: 'Microsoft', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'microsoft vs code github copilot servers' },
+  { id: 'windsurf', label: 'Windsurf', shortLabel: 'Windsurf', vendor: 'Codeium', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'codeium windsurf cascade ide' },
+  { id: 'lmstudio', label: 'LM Studio', shortLabel: 'LM Studio', vendor: 'LM Studio', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'lm studio local llama deepseek qwen gguf mlx' },
   { id: 'opencode', label: 'OpenCode', shortLabel: 'OpenCode', vendor: 'OpenCode', categories: ['popular', 'cli'], format: 'JSON', cliClient: true, keywords: 'opencode cli acp tui' },
-  { id: 'claude-desktop', label: 'Claude Desktop', shortLabel: 'Claude Desktop', vendor: 'Anthropic', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'anthropic claude desktop app' },
   { id: 'grok', label: 'xAI Grok CLI', shortLabel: 'Grok CLI', vendor: 'xAI', categories: ['popular', 'cli'], format: 'TOML', cliClient: true, keywords: 'xai grok build cli toml acp grok-4.7' },
   // Chinese AI Coding Ecosystem
   { id: 'qwen', label: 'Qwen Code', shortLabel: 'Qwen Code', vendor: 'Alibaba', categories: ['popular', 'china', 'cli'], format: 'JSON', cliClient: true, keywords: 'alibaba qwen qwen3 coder dashscope china cli httpUrl' },
@@ -1701,7 +1798,6 @@ export const CONNECT_APPS = [
   // Global IDEs, Extensions & Terminal CLIs
   { id: 'cline', label: 'Cline', shortLabel: 'Cline', vendor: 'Cline', categories: ['popular', 'ide', 'cli'], format: 'JSON', cliClient: true, keywords: 'cline vscode extension cli acp claude-dev' },
   { id: 'zed', label: 'Zed Editor', shortLabel: 'Zed', vendor: 'Zed', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'zed editor context_servers rust acp' },
-  { id: 'lmstudio', label: 'LM Studio', shortLabel: 'LM Studio', vendor: 'LM Studio', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'lm studio local llama deepseek qwen gguf mlx' },
   { id: 'roo-code', label: 'Roo Code', shortLabel: 'Roo Code', vendor: 'Roo', categories: ['ide'], format: 'JSON', cliClient: true, keywords: 'roo code cline vscode extension' },
   { id: 'kilo-code', label: 'Kilo Code', shortLabel: 'Kilo Code', vendor: 'Kilo', categories: ['ide', 'cli'], format: 'JSONC', cliClient: true, keywords: 'kilo code jsonc vscode cli acp' },
   { id: 'vibe', label: 'Mistral Vibe', shortLabel: 'Mistral Vibe', vendor: 'Mistral AI', categories: ['cli'], format: 'TOML', cliClient: true, keywords: 'mistral vibe devstral codestral toml acp' },
@@ -1723,6 +1819,41 @@ export const CONNECT_APPS = [
   { id: 'a2a', label: 'A2A v1.0', shortLabel: 'A2A v1.0', vendor: 'Protocol', categories: ['protocol'], format: 'HTTP', cliClient: false, keywords: 'a2a agent2agent agent-card well-known json-rpc' },
   { id: 'model-apis', label: 'Model APIs (28+)', shortLabel: 'Model APIs', vendor: 'OpenAI-Compat', categories: ['protocol'], format: 'API', cliClient: false, keywords: 'models api grok llama deepseek qwen kimi glm zhipu minimax doubao mistral cohere openrouter groq together fireworks ollama lmstudio vllm llamacpp stepfun siliconflow' },
 ];
+
+const DEFAULT_HANDLE_BY_CLIENT = {
+  'claude-desktop': 'claude',
+  claude: 'claude',
+  'gemini-cli': 'gemini',
+  'copilot-cli': 'copilot',
+  'roo-code': 'roo',
+  'kilo-code': 'kilo',
+  'trae-cn': 'trae',
+  http: 'agent',
+  cli: 'claude',
+  'agents-md': 'claude',
+  a2a: 'agent',
+  'model-apis': 'claude',
+};
+
+const CONNECT_RESTART_HINTS = {
+  'claude-desktop': 'Quit and reopen Claude Desktop',
+  claude: 'Open a new Claude Code session',
+  cursor: 'Reload Cursor',
+  antigravity: 'Reload Antigravity',
+  codex: 'Open a new Codex session',
+  'gemini-cli': 'Open a new Gemini CLI session',
+  vscode: 'Reload VS Code',
+  windsurf: 'Reload Windsurf',
+  lmstudio: 'Restart LM Studio',
+  zed: 'Restart Zed',
+  trae: 'Reload Trae IDE',
+  'trae-cn': 'Reload Trae CN',
+};
+
+export function defaultConnectHandle(clientId = 'claude-desktop') {
+  const id = String(clientId || 'claude').trim().toLowerCase();
+  return DEFAULT_HANDLE_BY_CLIENT[id] || id.replace(/[^a-z0-9_-]/g, '') || 'claude';
+}
 
 export function filterConnectApps(category = 'popular', query = '') {
   const q = String(query || '').trim().toLowerCase();
@@ -1749,9 +1880,18 @@ export function renderConnectCategories(activeCategory = 'popular', query = '') 
   }).join('');
 }
 
-export function renderConnectAppGrid({ category = 'popular', query = '', activeClient = 'claude' } = {}) {
+export function renderConnectAppGrid({
+  category = 'popular',
+  query = '',
+  activeClient = 'claude-desktop',
+  configuredIds = new Set(),
+  uiMode = 'full',
+} = {}) {
   const matches = filterConnectApps(category, query);
   const q = String(query || '').trim();
+  const configuredSet = configuredIds instanceof Set ? configuredIds : new Set(Array.isArray(configuredIds) ? configuredIds : []);
+  const isSimple = uiMode === 'simple';
+
   if (!matches.length) {
     return `<div class="connect-empty-state">
       <span>No apps or models match <code>${escHtml(q)}</code>.</span>
@@ -1760,9 +1900,16 @@ export function renderConnectAppGrid({ category = 'popular', query = '', activeC
   }
   const chips = matches.map((app) => {
     const selected = app.id === activeClient;
-    return `<button type="button" class="connect-app-chip${selected ? ' active' : ''}" data-client="${escHtml(app.id)}" role="tab" aria-selected="${selected}" title="${escHtml(`${app.label} (${app.vendor}) · ${app.format}`)}">
+    const isConfigured = configuredSet.has(app.id);
+    const dotHtml = isConfigured
+      ? '<span class="connect-app-dot" title="Connected" aria-label="Connected"></span>'
+      : '';
+    const fmtHtml = isSimple ? '' : `<span class="connect-app-fmt">${escHtml(app.format)}</span>`;
+    const metaRight = dotHtml || fmtHtml ? `<span class="connect-app-right">${dotHtml}${fmtHtml}</span>` : '';
+    const tip = `${app.label} (${app.vendor})${isConfigured ? ' · Connected' : ''}${isSimple ? '' : ` · ${app.format}`}`;
+    return `<button type="button" class="connect-app-chip${selected ? ' active' : ''}${isConfigured ? ' is-configured' : ''}" data-client="${escHtml(app.id)}" role="tab" aria-selected="${selected}" title="${escHtml(tip)}">
       <span class="connect-app-name">${escHtml(app.shortLabel)}</span>
-      <span class="connect-app-fmt">${escHtml(app.format)}</span>
+      ${metaRight}
     </button>`;
   });
   if (!q && category === 'popular') {
@@ -1771,7 +1918,7 @@ export function renderConnectAppGrid({ category = 'popular', query = '', activeC
       chips.push(
         `<button type="button" class="connect-app-chip connect-app-more" data-connect-cat="all" title="Browse all ${CONNECT_APPS.length} supported apps and protocols">
           <span class="connect-app-name">+${rest} more</span>
-          <span class="connect-app-fmt">All</span>
+          ${isSimple ? '' : '<span class="connect-app-fmt">All</span>'}
         </button>`,
       );
     }
@@ -1779,8 +1926,43 @@ export function renderConnectAppGrid({ category = 'popular', query = '', activeC
   return chips.join('');
 }
 
-export function renderConnectDetails(snippet, { runnersEnabled = false } = {}) {
+export function renderConnectDetails(
+  snippet,
+  {
+    runnersEnabled = false,
+    agentName = '',
+    localSetupAvailable = true,
+    setupClient = null,
+    preview = null,
+    previewLoading = false,
+    applying = false,
+    applyResult = null,
+    manualOpen = null,
+  } = {},
+) {
   if (!snippet) return '';
+  const appMeta = CONNECT_APPS.find((a) => a.id === snippet.id) || null;
+  const isAutoApp = Boolean(appMeta?.cliClient);
+  const cleanAgent =
+    String(agentName || defaultConnectHandle(snippet.id) || 'claude')
+      .trim()
+      .toLowerCase()
+      .replace(/^@/, '')
+      .replace(/[^a-z0-9_-]/g, '') || 'claude';
+  const isConfigured = Boolean(
+    applyResult?.ok
+      ? applyResult.action !== 'disconnect' && applyResult.connected !== false
+      : setupClient?.configured || preview?.already_connected,
+  );
+  const restartHint =
+    applyResult?.restart_hint ||
+    preview?.restart_hint ||
+    setupClient?.restartHint ||
+    setupClient?.restart_hint ||
+    CONNECT_RESTART_HINTS[snippet.id] ||
+    `Restart ${snippet.label || snippet.id}`;
+  const shouldOpenManual = manualOpen !== null ? Boolean(manualOpen) : !isAutoApp || !localSetupAvailable;
+
   const pathItems = [];
   const p = snippet.paths || null;
   if (p) {
@@ -1808,7 +1990,7 @@ export function renderConnectDetails(snippet, { runnersEnabled = false } = {}) {
 
   const setupHtml = snippet.setupCmd
     ? `<div class="connect-setup-bar">
-        <span class="connect-setup-label">1-click setup</span>
+        <span class="connect-setup-label">CLI command</span>
         <code class="connect-setup-cmd">${escHtml(snippet.setupCmd)}</code>
         <button type="button" class="btn-secondary btn-xs" data-copy-text="${escHtml(snippet.setupCmd)}" title="Copy CLI auto-setup command">${iconSvg('copy')}<span>Copy cmd</span></button>
       </div>`
@@ -1826,18 +2008,121 @@ export function renderConnectDetails(snippet, { runnersEnabled = false } = {}) {
         </div>`
       : '';
 
+  let autoSectionHtml = '';
+  if (isAutoApp) {
+    const stepsHtml = `<ol class="connect-steps" aria-label="Quick setup steps">
+      <li><span class="connect-step-num" aria-hidden="true">1</span><span>Click <strong>Connect Automatically</strong></span></li>
+      <li><span class="connect-step-num" aria-hidden="true">2</span><span>${escHtml(restartHint)}</span></li>
+      <li><span class="connect-step-num" aria-hidden="true">3</span><span>Say <code data-step-handle="1">@${escHtml(cleanAgent)}</code> in chat</span></li>
+    </ol>`;
+
+    let actionBarHtml = '';
+    if (!localSetupAvailable) {
+      actionBarHtml = `<div class="connect-action-bar is-remote">
+        <button type="button" class="btn-primary btn-sm" disabled>${iconSvg('plug')}<span>Connect Automatically</span></button>
+        <span class="connect-action-note">Automatic setup is available only on the computer running Agent Hub. Use Manual config below.</span>
+      </div>`;
+    } else if (isConfigured) {
+      actionBarHtml = `<div class="connect-action-bar is-connected">
+        <span class="connect-status-inline"><span class="status-dot status-dot-green" aria-hidden="true"></span><strong>Connected</strong></span>
+        <div class="connect-action-btns">
+          <button type="button" class="btn-primary btn-xs" data-setup-test-chat="${escHtml(cleanAgent)}">Test in chat →</button>
+          <button type="button" class="btn-secondary btn-xs" data-setup-apply="connect"${applying ? ' disabled' : ''}>${applying ? 'Updating…' : 'Update'}</button>
+          <button type="button" class="btn-ghost-danger btn-xs" data-setup-apply="disconnect"${applying ? ' disabled' : ''}>Disconnect</button>
+        </div>
+      </div>`;
+    } else {
+      actionBarHtml = `<div class="connect-action-bar">
+        <button type="button" class="btn-primary btn-sm" data-setup-apply="connect"${applying ? ' disabled' : ''}>${iconSvg('plug')}<span>${applying ? 'Connecting…' : 'Connect Automatically'}</span></button>
+        <span class="connect-action-note">Updates this app’s settings safely and saves a <code>.bak</code> backup first.</span>
+      </div>`;
+    }
+
+    let previewOrResultHtml = '';
+    if (applyResult) {
+      if (applyResult.ok) {
+        const resItems = Array.isArray(applyResult.results) ? applyResult.results : [];
+        const targetPaths = resItems.map((r) => r.path).filter(Boolean);
+        const backups = resItems.map((r) => r.backup).filter(Boolean);
+        const headline =
+          applyResult.action === 'disconnect'
+            ? `Disconnected ${snippet.label || snippet.id}.`
+            : `Connected ${snippet.label || snippet.id}. ${restartHint} to activate.`;
+        previewOrResultHtml = `<div class="connect-preview-box is-success" role="status" aria-live="polite">
+          <div class="connect-preview-head">
+            <strong>${escHtml(headline)}</strong>
+            ${applyResult.action !== 'disconnect' ? `<button type="button" class="btn-primary btn-xs" data-setup-test-chat="${escHtml(cleanAgent)}">Test in chat →</button>` : ''}
+          </div>
+          ${targetPaths.length ? `<div class="connect-preview-line"><span class="connect-preview-key">Config file</span><code>${escHtml(targetPaths[0])}</code></div>` : ''}
+          ${backups.length ? `<div class="connect-preview-line"><span class="connect-preview-key">Backup saved</span><code>${escHtml(backups[0])}</code></div>` : ''}
+        </div>`;
+      } else {
+        previewOrResultHtml = `<div class="connect-preview-box is-error" role="alert">${escHtml(applyResult.error || 'Automatic setup could not update the config file. Use Manual config below.')}</div>`;
+      }
+    } else if (localSetupAvailable) {
+      if (previewLoading) {
+        previewOrResultHtml = `<div class="connect-preview-box mono-meta">Checking local config path…</div>`;
+      } else if (Array.isArray(preview?.files) && preview.files.length) {
+        const firstFile = preview.files[0];
+        const hasBackup = preview.files.some((f) => f && (f.backup_guaranteed || f.exists));
+        const backupNote = hasBackup
+          ? 'Automatic backup: saves a .bak copy before making any change.'
+          : 'Creates a new config file safely without overwriting existing settings.';
+        previewOrResultHtml = `<div class="connect-preview-box">
+          <div class="connect-preview-line"><span class="connect-preview-key">Config file</span><code>${escHtml(firstFile.path || '')}</code></div>
+          <div class="connect-preview-note mono-meta">${escHtml(backupNote)}</div>
+        </div>`;
+      } else if (Array.isArray(setupClient?.paths) && setupClient.paths.length) {
+        previewOrResultHtml = `<div class="connect-preview-box">
+          <div class="connect-preview-line"><span class="connect-preview-key">Config file</span><code>${escHtml(setupClient.paths[0])}</code></div>
+          <div class="connect-preview-note mono-meta">Automatic backup: saves a .bak copy before making any change.</div>
+        </div>`;
+      }
+    }
+
+    autoSectionHtml = `${stepsHtml}${actionBarHtml}${previewOrResultHtml}`;
+  }
+
+  const manualDetailsHtml = `<details id="connectManualDetails" class="connect-advanced-details"${shouldOpenManual ? ' open' : ''}>
+    <summary>Manual config (advanced)</summary>
+    <div class="connect-advanced-body">
+      <label class="field-label inline-field connect-handle-field">
+        <span>Agent Handle</span>
+        <input id="connectAgentName" class="field-input compact" type="text" value="${escHtml(cleanAgent)}" placeholder="claude, cursor, codex, gemini…" />
+      </label>
+      ${setupHtml}
+      ${pathsHtml}
+      ${noteHtml}
+      <div class="code-panel">
+        <div class="code-panel-head">
+          <span id="connectSnippetMeta" class="mono-meta">${escHtml(snippet.meta || '')}</span>
+          <button type="button" id="copyConnectBtn" class="btn-secondary btn-xs" data-copy-snippet="1">
+            ${iconSvg('copy')}
+            <span>Copy</span>
+          </button>
+        </div>
+        <pre id="connectSnippetCode" class="snippet-pre">${escHtml(snippet.code || '')}</pre>
+      </div>
+    </div>
+  </details>`;
+
   return `<div class="connect-detail-card">
     <div class="connect-detail-head">
       <div class="connect-detail-titles">
         <strong>${escHtml(snippet.label || snippet.id)}</strong>
         ${snippet.vendor ? `<span class="mono-meta">${escHtml(snippet.vendor)}</span>` : ''}
       </div>
-      ${snippet.format ? `<span class="mono-meta">${escHtml(snippet.format)}</span>` : ''}
+      ${
+        isConfigured
+          ? '<span class="connect-connected-pill"><span class="status-dot status-dot-green" aria-hidden="true"></span>Connected</span>'
+          : snippet.format
+            ? `<span class="mono-meta connect-detail-fmt">${escHtml(snippet.format)}</span>`
+            : ''
+      }
     </div>
-    ${setupHtml}
-    ${pathsHtml}
-    ${noteHtml}
+    ${autoSectionHtml}
     ${byoCtaHtml}
+    ${manualDetailsHtml}
   </div>`;
 }
 

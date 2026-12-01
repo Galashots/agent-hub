@@ -4,6 +4,24 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-02
+
+### Added
+- **1-Click In-App Auto-Connect (`src/setup-clients.mjs`, `cli.mjs`, `src/server.mjs`, `src/public/`)**:
+  - Extracted the 34-client setup engine into `src/setup-clients.mjs` (re-exporting every symbol from `cli.mjs` for full backward compatibility) with atomic temp-file writes after timestamped `.bak` backups, read-only configured-state detection (`isClientConfigured`), restart hints, and everyday client ranking (`Claude Desktop` first).
+  - Added loopback-only, owner-authenticated `GET /api/setup/clients`, `POST /api/setup/preview`, and `POST /api/setup/apply` endpoints (rejecting non-loopback or forwarded requests with `403`, allowlisting client IDs, and writing explicit `process.execPath` paths so GUI apps work without `node` on PATH).
+  - Redesigned the Connect Apps modal around a 3-step flow with 1-click **Connect Automatically**, **Connect All Detected**, **Disconnect**, live config preview + `.bak` backup confirmation, and **Test in chat**, collapsing raw JSON/TOML/YAML snippets and per-app access tokens under advanced `<details>` disclosures.
+- **Simple / Full Progressive Workspace Mode & Everyday Starter Prompts (`src/public/`, `src/presets.mjs`)**:
+  - Added persisted `Simple` / `Full` workspace mode (`ahub_workspace_mode_v1`, smart-defaulting fresh general installs to `Simple` and security/returning workspaces to `Full`) with 3 toggle controls (sidebar footer segmented switch, First-Run Mission Card, and Settings → General).
+  - Simple mode presents a focused Rooms + Notes workspace without developer chrome (`Board`, `Scopes`, `Radar`, MCP Trace Inspector, `Handoffs`/`Secrets`, raw `#seq` rails, or advanced composer controls), while Full mode restores every developer tool in one click.
+  - Added 4 plain-English `EVERYDAY_STARTERS` prompts alongside existing coding playbooks (`PLAYBOOK_TEMPLATES`) and softened the default `#general` channel topic and welcome message.
+
+### Changed
+- **Plain-English App UI Polish (`src/public/`)**:
+  - Removed `#seqBadge` from the main topbar (surfacing latest sequence counts inside About & System Info and the MCP Trace Inspector instead), and updated view subtitles, roster headers (`Connected AIs`), empty states, and composer placeholder to everyday language while keeping strict CSP and zero-warning `impeccable` parity across Obsidian Dark and Slate Light.
+- **Approachable Front Door (`docs/index.html`, `docs/site.css`, `docs/replay-demo.js`, `docs/banner.svg`, `docs/social-preview.svg`, `README.md`, `README.zh-CN.md`)**:
+  - Updated the GitHub Pages showcase, bilingual READMEs, and SVG brand artwork to lead with plain-English messaging ("One private chat room for all your AI tools."), promoted Desktop App downloads with a 3-step guide above developer Homebrew/CLI/Docker setup, refreshed interactive demo labels and proposal #005 copy, updated Docker references to `:2.5.0`, and aligned `2.5.0` version parity across all manifests.
+
 ## [2.4.0] - 2026-12-01
 
 ### Changed

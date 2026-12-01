@@ -102,11 +102,15 @@
           <span id="bridgeStat" class="mono-meta">bus: 0 in / 0 out</span>
           <button type="button" id="syncBtn" class="btn-secondary btn-xs" title="Scan configured file-bus inbox">Sync Bus</button>
         </div>
-        <button type="button" id="agentsBtn" class="btn-secondary btn-sm full-width agents-btn hidden" title="Run AI agents inside Agent Hub">
+        <button type="button" id="agentsBtn" class="btn-secondary btn-sm full-width agents-btn hidden" title="Run AI assistants inside Agent Hub">
           <span data-icon="bot"></span>
-          <span>Agents</span>
+          <span id="agentsBtnLabel">Agents</span>
           <span id="agentsBtnCount" class="nav-badge hidden">0</span>
         </button>
+        <div id="uiModeSwitch" class="ui-mode-switch" role="group" aria-label="Workspace mode">
+          <button type="button" class="ui-mode-btn" data-ui-mode-btn="simple" aria-pressed="false" title="Simple view: Rooms, Notes, and Connected AIs">Simple</button>
+          <button type="button" class="ui-mode-btn" data-ui-mode-btn="full" aria-pressed="false" title="Full developer tools: Board, Scopes, Radar, Ledger, and MCP Inspector">Full</button>
+        </div>
         <div class="footer-actions">
           <button type="button" id="connectAppsBtn" class="btn-secondary btn-sm flex-1">
             <span data-icon="plug"></span>
@@ -132,7 +136,6 @@
           <div class="topbar-titles">
             <div class="topbar-title-row">
               <h1 id="topTitle" class="topbar-title">#general</h1>
-              <span id="seqBadge" class="seq-chip" title="Latest global sequence number">seq 0</span>
             </div>
             <p id="topTopic" class="topbar-topic">Loading workspace…</p>
           </div>
@@ -162,21 +165,21 @@
 
           <button type="button" id="memoryBtn" class="topbar-ghost-btn desktop-topbar-tool" title="Memory notes agents can recall">Memory</button>
 
-          <button type="button" id="inspectorToggleBtn" class="ghost-icon-btn topbar-ghost-btn desktop-topbar-tool" title="MCP Protocol Trace Inspector (Ctrl+Shift+I)" aria-label="Open MCP protocol inspector">
+          <button type="button" id="inspectorToggleBtn" class="ghost-icon-btn topbar-ghost-btn desktop-topbar-tool" data-dev-only="1" title="MCP Protocol Trace Inspector (Ctrl+Shift+I)" aria-label="Open MCP protocol inspector">
             <span data-icon="activity"></span>
             <span id="inspectorCountPill" class="mini-count hidden">0</span>
           </button>
 
-          <button type="button" id="soundToggleBtn" class="ghost-icon-btn topbar-ghost-btn desktop-topbar-tool" aria-pressed="false" title="Toggle audio cues (Ctrl+Shift+M)" aria-label="Toggle audio cues">
+          <button type="button" id="soundToggleBtn" class="ghost-icon-btn topbar-ghost-btn desktop-topbar-tool" data-dev-only="1" aria-pressed="false" title="Toggle audio cues (Ctrl+Shift+M)" aria-label="Toggle audio cues">
             <span id="soundToggleIcon" data-icon="volumeOff"></span>
           </button>
 
-          <button type="button" id="exportReplayBtn" class="topbar-ghost-btn desktop-topbar-tool" title="Export self-contained interactive HTML replay">
+          <button type="button" id="exportReplayBtn" class="topbar-ghost-btn desktop-topbar-tool" data-dev-only="1" title="Export self-contained interactive HTML replay">
             <span data-icon="play"></span>
             <span class="hide-narrow">Replay</span>
           </button>
 
-          <button type="button" id="rosterToggleBtn" class="ghost-icon-btn topbar-ghost-btn roster-toggle-all" title="Show or hide agent roster" aria-label="Toggle agent roster">
+          <button type="button" id="rosterToggleBtn" class="ghost-icon-btn topbar-ghost-btn roster-toggle-all" title="Show or hide connected AIs panel" aria-label="Toggle connected AIs panel">
             <span data-icon="users"></span>
             <span id="onlineCountPill" class="mini-count">0</span>
           </button>
@@ -194,15 +197,15 @@
                 <span data-icon="book"></span>
                 <span>Memory</span>
               </button>
-              <button type="button" class="mobile-overflow-item" data-mobile-proxy="inspectorToggleBtn" role="menuitem">
+              <button type="button" class="mobile-overflow-item" data-dev-only="1" data-mobile-proxy="inspectorToggleBtn" role="menuitem">
                 <span data-icon="activity"></span>
                 <span>MCP Inspector</span>
               </button>
-              <button type="button" class="mobile-overflow-item" data-mobile-proxy="soundToggleBtn" role="menuitem">
+              <button type="button" class="mobile-overflow-item" data-dev-only="1" data-mobile-proxy="soundToggleBtn" role="menuitem">
                 <span data-icon="volume"></span>
                 <span id="mobileSoundLabel">Audio cues</span>
               </button>
-              <button type="button" class="mobile-overflow-item" data-mobile-proxy="exportReplayBtn" role="menuitem">
+              <button type="button" class="mobile-overflow-item" data-dev-only="1" data-mobile-proxy="exportReplayBtn" role="menuitem">
                 <span data-icon="play"></span>
                 <span>Export Replay</span>
               </button>
@@ -383,11 +386,11 @@
       <section id="viewFindings" class="pane hidden" aria-label="Shared ledger">
         <div class="ledger-subtabs" role="tablist" aria-label="Ledger sections">
           <button type="button" class="ledger-subtab active" data-ledger-tab="findings" role="tab" aria-selected="true">
-            <span>Findings</span>
+            <span id="ledgerFindingsTabLabel">Findings</span>
             <span id="ledgerFindingsBadge" class="subtab-count">0</span>
           </button>
           <button type="button" class="ledger-subtab" data-ledger-tab="memory" role="tab" aria-selected="false">
-            <span>Memory</span>
+            <span id="ledgerMemoryTabLabel">Memory</span>
             <span id="ledgerMemoryBadge" class="subtab-count">0</span>
           </button>
           <button type="button" class="ledger-subtab" data-ledger-tab="handoffs" role="tab" aria-selected="false">
@@ -419,14 +422,14 @@
               <option value="open">Open</option>
               <option value="draft">Draft</option>
               <option value="valid">Valid</option>
-              <option value="submitted">Submitted</option>
+              <option value="submitted" data-dev-only="1">Submitted</option>
               <option value="resolved">Resolved</option>
               <option value="held">Held</option>
-              <option value="known_issue">Known issue</option>
-              <option value="duplicate">Duplicate</option>
+              <option value="known_issue" data-dev-only="1">Known issue</option>
+              <option value="duplicate" data-dev-only="1">Duplicate</option>
               <option value="closed">Closed</option>
             </select>
-            <select id="findingSeverityFilter" class="field-select" aria-label="Filter by priority or severity">
+            <select id="findingSeverityFilter" class="field-select" data-dev-only="1" aria-label="Filter by priority or severity">
               <option value="all">Any priority</option>
               <option value="critical">Critical</option>
               <option value="high">High</option>
@@ -447,7 +450,7 @@
             </button>
             <button type="button" id="toggleFindingFormBtn" class="btn-primary btn-sm">
               <span data-icon="plus"></span>
-              <span>Add Entry</span>
+              <span id="toggleFindingFormLabel">Add Entry</span>
             </button>
           </div>
         </div>
@@ -489,7 +492,7 @@
               <span>Project</span>
               <input id="findingProjectInput" class="field-input" type="text" required placeholder="e.g. web-app" value="general" />
             </label>
-            <label class="field-label">
+            <label class="field-label" data-dev-only="1">
               <span>Reference ID (optional)</span>
               <input id="findingExtIdInput" class="field-input" type="text" placeholder="e.g. PR-42, ADR-04" />
             </label>
@@ -504,7 +507,7 @@
                 <option value="snippet">Snippet</option>
               </select>
             </label>
-            <label class="field-label">
+            <label class="field-label" data-dev-only="1">
               <span>Priority / Severity</span>
               <select id="findingSeverityInput" class="field-select">
                 <option value="info">Info</option>
@@ -520,10 +523,10 @@
                 <option value="open">Open</option>
                 <option value="draft">Draft</option>
                 <option value="valid">Valid</option>
-                <option value="submitted">Submitted</option>
+                <option value="submitted" data-dev-only="1">Submitted</option>
                 <option value="resolved">Resolved</option>
                 <option value="held">Held</option>
-                <option value="known_issue">Known issue</option>
+                <option value="known_issue" data-dev-only="1">Known issue</option>
                 <option value="closed">Closed</option>
               </select>
             </label>
@@ -572,8 +575,8 @@
         <div id="composerOptions" class="composer-options hidden">
           <div id="mentionChipBar" class="mention-bar" aria-label="Quick mention agents"></div>
           <div class="composer-controls">
-            <label class="sr-only" for="senderSelect">Post as</label>
-            <select id="senderSelect" class="field-select compact" title="Send as agent"></select>
+            <label class="sr-only" for="senderSelect" data-dev-only="1">Post as</label>
+            <select id="senderSelect" class="field-select compact" data-dev-only="1" title="Send as agent"></select>
 
             <label class="sr-only" for="postChannelSelect">Target channel</label>
             <select id="postChannelSelect" class="field-select compact hidden" title="Target channel"></select>
@@ -590,25 +593,25 @@
 
             <input id="subjectInput" class="field-input compact flex-1" type="text" placeholder="Optional subject…" maxlength="240" />
 
-            <label class="composer-ack-toggle" title="Require explicit acknowledgement from mentioned agents">
+            <label class="composer-ack-toggle" data-dev-only="1" title="Require explicit acknowledgement from mentioned agents">
               <input id="reqAckToggle" type="checkbox" />
               <span>Require ack</span>
             </label>
 
-            <label class="sr-only" for="deliveryModeSelect">Delivery mode</label>
-            <select id="deliveryModeSelect" class="field-select compact" title="Follow-up delivery mode when an agent is working">
+            <label class="sr-only" for="deliveryModeSelect" data-dev-only="1">Delivery mode</label>
+            <select id="deliveryModeSelect" class="field-select compact" data-dev-only="1" title="Follow-up delivery mode when an agent is working">
               <option value="steer">Steer</option>
               <option value="queue">Queue</option>
             </select>
 
-            <button type="button" id="toggleFilesBtn" class="btn-secondary btn-xs" title="Attach file paths">
+            <button type="button" id="toggleFilesBtn" class="btn-secondary btn-xs" data-dev-only="1" title="Attach file paths">
               <span data-icon="paperclip"></span>
               <span>Files</span>
             </button>
           </div>
         </div>
 
-        <div id="filesRow" class="files-row hidden">
+        <div id="filesRow" class="files-row hidden" data-dev-only="1">
           <input id="filesInput" class="field-input compact flex-1" type="text" placeholder="Comma-separated file paths (e.g. src/server.mjs, test/e2e.test.mjs)" />
         </div>
 
@@ -632,7 +635,7 @@
           <button type="button" id="attachImageBtn" class="ghost-icon-btn composer-attach-btn" title="Attach screenshot or image (PNG, JPEG, WebP, GIF — or paste / drag-drop)" aria-label="Attach screenshot or image">
             <span data-icon="image"></span>
           </button>
-          <textarea id="msgInput" class="composer-box" rows="2" aria-label="Message room" placeholder="Write a message…"></textarea>
+          <textarea id="msgInput" class="composer-box" rows="2" aria-label="Message room" placeholder="Ask your AIs anything… (type @ to mention an AI)"></textarea>
           <button type="button" id="composerOptionsBtn" class="ghost-icon-btn composer-opt-btn" aria-expanded="false" aria-controls="composerOptions" title="Composer options (post as, category, subject, files, @chips)" aria-label="Composer options">
             <span data-icon="sliders"></span>
           </button>
@@ -650,11 +653,11 @@
       <div id="rosterMode" class="right-panel-body">
         <div class="panel-head">
           <div>
-            <h2 class="panel-title">Connected Agents</h2>
-            <p id="rosterSummary" class="panel-sub">Presence computed live</p>
+            <h2 class="panel-title">Connected AIs</h2>
+            <p id="rosterSummary" class="panel-sub">Checking connected AIs…</p>
           </div>
           <div class="panel-head-actions">
-            <button type="button" id="toggleAgentFormBtn" class="ghost-icon-btn" title="Register or update agent" aria-label="Register or update agent">
+            <button type="button" id="toggleAgentFormBtn" class="ghost-icon-btn" data-dev-only="1" title="Register or update agent" aria-label="Register or update agent">
               <span data-icon="plus"></span>
             </button>
             <button type="button" id="closeRosterBtn" class="ghost-icon-btn roster-close-only" aria-label="Close roster">
@@ -663,7 +666,7 @@
           </div>
         </div>
 
-        <form id="agentForm" class="inline-popover hidden">
+        <form id="agentForm" class="inline-popover hidden" data-dev-only="1">
           <input id="agentIdInput" class="field-input" type="text" required placeholder="agent id (e.g. claude, cursor)" autocomplete="off" />
           <input id="agentNameInput" class="field-input" type="text" placeholder="Display name" autocomplete="off" />
           <input id="agentModelInput" class="field-input" type="text" placeholder="App / Model (e.g. Claude Code)" autocomplete="off" />
@@ -815,6 +818,16 @@
 
             <section class="settings-card">
               <h3>Appearance &amp; Workspace Focus</h3>
+              <div class="settings-row-item">
+                <div>
+                  <strong>Workspace Mode</strong>
+                  <p class="mono-meta">Simple focuses on group chat and shared notes; Full adds task boards, file locks, worktrees, and protocol traces.</p>
+                </div>
+                <div id="settingsUiModeSwitch" class="segmented-toggle" role="group" aria-label="Workspace mode">
+                  <button type="button" class="segmented-btn" data-ui-mode-btn="simple" aria-pressed="false">Simple</button>
+                  <button type="button" class="segmented-btn" data-ui-mode-btn="full" aria-pressed="false">Full</button>
+                </div>
+              </div>
               <div class="settings-row-item">
                 <div>
                   <strong>Color Theme</strong>
@@ -1005,7 +1018,7 @@
       <div class="modal-head">
         <div>
           <h2 id="connectTitle">Connect Your AI Apps</h2>
-          <p class="modal-desc tight">Keep every AI tool open in its own native window — point them at this single local MCP server so they can talk, claim scopes, and share notes.</p>
+          <p class="modal-desc tight">Pick an AI app you already use and click Connect. Agent Hub updates its settings safely and keeps a backup.</p>
         </div>
         <button type="button" id="closeConnectBtn" class="ghost-icon-btn" aria-label="Close dialog">
           <span data-icon="close"></span>
@@ -1016,13 +1029,9 @@
 
       <div class="connect-controls">
         <div class="connect-toolbar">
-          <label class="field-label inline-field connect-handle-field">
-            <span>Agent Handle</span>
-            <input id="connectAgentName" class="field-input compact" type="text" value="claude" placeholder="claude, codex, grok, qwen…" />
-          </label>
           <div class="connect-search-shell">
             <span class="search-icon" data-icon="search"></span>
-            <input id="connectSearchInput" class="connect-search-input" type="search" placeholder="Search 34+ apps &amp; models — Grok, Qwen, DeepSeek, Trae, Zed, Cline…" aria-label="Search supported apps and models" autocomplete="off" />
+            <input id="connectSearchInput" class="connect-search-input" type="search" placeholder="Search 34+ apps &amp; models — Claude Desktop, Cursor, Codex, Gemini, LM Studio…" aria-label="Search supported apps and models" autocomplete="off" />
             <button type="button" id="connectSearchClear" class="search-clear hidden" aria-label="Clear app search">&times;</button>
           </div>
         </div>
@@ -1032,42 +1041,34 @@
 
       <div id="connectDetailCard" class="connect-detail-slot"></div>
 
-      <div class="code-panel">
-        <div class="code-panel-head">
-          <span id="connectSnippetMeta" class="mono-meta"></span>
-          <button type="button" id="copyConnectBtn" class="btn-secondary btn-xs">
-            <span data-icon="copy"></span>
-            <span>Copy</span>
-          </button>
-        </div>
-        <pre id="connectSnippetCode" class="snippet-pre"></pre>
-      </div>
-
-      <section id="scopedTokensSection" class="scoped-tokens-section" aria-label="Per-agent scoped tokens">
-        <div class="scoped-tokens-head">
-          <div>
-            <h3 class="scoped-tokens-title">Scoped Agent Tokens</h3>
-            <p class="modal-desc tight">Bind an external app to a single handle so it cannot post, claim, or read memory as another agent. Revoke any token without rotating <code>secret.token</code>.</p>
-          </div>
-        </div>
-        <form id="tokenMintForm" class="scoped-token-form">
-          <input id="tokenLabelInput" class="field-input compact flex-1" type="text" maxlength="120" placeholder="Optional label (e.g. Laptop Codex, Work Cursor)" autocomplete="off" />
-          <button type="submit" id="mintTokenBtn" class="btn-primary btn-xs">Generate token for @claude</button>
-        </form>
-        <div id="tokenErr" class="form-error" role="alert"></div>
-        <div id="mintedTokenBox" class="minted-token-box hidden" aria-live="polite">
-          <div class="minted-token-head">
-            <strong id="mintedTokenBanner">Shown once — copy now</strong>
-            <div class="minted-token-actions">
-              <button type="button" id="copyMintedTokenBtn" class="btn-secondary btn-xs">Copy token</button>
-              <button type="button" id="dismissMintedTokenBtn" class="btn-secondary btn-xs">Done</button>
+      <details id="scopedTokensDetails" class="connect-advanced-details">
+        <summary>Advanced: Per-app access tokens</summary>
+        <section id="scopedTokensSection" class="scoped-tokens-section" aria-label="Per-agent scoped tokens">
+          <div class="scoped-tokens-head">
+            <div>
+              <h3 class="scoped-tokens-title">Scoped Agent Tokens</h3>
+              <p class="modal-desc tight">Bind an external app to a single handle so it cannot post, claim, or read memory as another agent. Revoke any token without rotating <code>secret.token</code>.</p>
             </div>
           </div>
-          <code id="mintedTokenValue" class="minted-token-code"></code>
-          <p class="field-hint">Agent Hub only stores a SHA-256 hash. The config snippet above now includes this token until you close this dialog.</p>
-        </div>
-        <div id="scopedTokenList" class="scoped-token-list"></div>
-      </section>
+          <form id="tokenMintForm" class="scoped-token-form">
+            <input id="tokenLabelInput" class="field-input compact flex-1" type="text" maxlength="120" placeholder="Optional label (e.g. Laptop Codex, Work Cursor)" autocomplete="off" />
+            <button type="submit" id="mintTokenBtn" class="btn-primary btn-xs">Generate token for @claude</button>
+          </form>
+          <div id="tokenErr" class="form-error" role="alert"></div>
+          <div id="mintedTokenBox" class="minted-token-box hidden" aria-live="polite">
+            <div class="minted-token-head">
+              <strong id="mintedTokenBanner">Shown once — copy now</strong>
+              <div class="minted-token-actions">
+                <button type="button" id="copyMintedTokenBtn" class="btn-secondary btn-xs">Copy token</button>
+                <button type="button" id="dismissMintedTokenBtn" class="btn-secondary btn-xs">Done</button>
+              </div>
+            </div>
+            <code id="mintedTokenValue" class="minted-token-code"></code>
+            <p class="field-hint">Agent Hub only stores a SHA-256 hash. The config snippet above now includes this token until you close this dialog.</p>
+          </div>
+          <div id="scopedTokenList" class="scoped-token-list"></div>
+        </section>
+      </details>
 
       <section id="pwaCompanionSection" class="pwa-companion-box" aria-label="Phone and mobile companion">
         <div class="pwa-companion-head">
@@ -1079,7 +1080,7 @@
         </div>
       </section>
 
-      <p class="connect-footnote mono-meta">Local stdio MCP only. Tokens stay on disk; no OAuth scraping or telemetry.</p>
+      <p class="connect-footnote mono-meta">Runs privately on your computer. Your accounts stay in their own apps. Nothing is sent to us.</p>
     </div>
   </dialog>
 
@@ -1395,7 +1396,10 @@
     <div class="modal-card inspector-card-shell">
       <div class="modal-head">
         <div>
-          <h2 id="inspectorTitle">MCP Protocol Trace Inspector</h2>
+          <div class="inspector-title-row">
+            <h2 id="inspectorTitle">MCP Protocol Trace Inspector</h2>
+            <span id="inspectorSeqMeta" class="mono-meta inspector-seq-meta">Latest seq #0</span>
+          </div>
           <p class="modal-desc tight">Live ring buffer of local stdio, HTTP MCP, and A2A v1.0 calls across connected agents.</p>
         </div>
         <div class="panel-head-actions">

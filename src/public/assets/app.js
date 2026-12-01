@@ -10,6 +10,7 @@ import {
   renderDetectedClients,
   renderKitchenBar,
   renderKitchenInspector,
+  renderSetupDetectedBar,
   resolveActiveChef,
   setDiffCommentHandler,
 } from './kitchen.js';
@@ -32,8 +33,11 @@ import {
 import { matchSlashCommands, parseSlashCommand } from './slash.js';
 import { isSoundEnabled, playCue, setSoundEnabled } from './sound.js';
 import {
+  CONNECT_APPS,
+  EVERYDAY_STARTERS,
   PLAYBOOK_TEMPLATES,
   buildConnectSnippet,
+  defaultConnectHandle,
   filterConnectApps,
   formatCompactSpend,
   formatRelativeTime,
@@ -73,6 +77,7 @@ import {
 } from './runners.js';
 import { describeParticipant, renderNotifyBar, resolveRecipients } from './recipients.js';
 import {
+  WORKSPACE_MODE_STORAGE_KEY,
   computeTextareaRows,
   findFirstUnreadSeq,
   findLastEditableSeq,
@@ -84,11 +89,13 @@ import {
   loadDrafts,
   loadLastRead,
   loadMutedChannels,
+  loadWorkspaceMode,
   messageMentionsActor,
   parseSeqJumpQuery,
   saveActiveWorkspace,
   saveChannelDraft,
   saveLastRead,
+  saveWorkspaceMode,
   toggleMutedChannel,
 } from './ux.js';
 
@@ -171,9 +178,20 @@ const state = {
   threadSeq: null,
   threadData: null,
   currentSender: localStorage.getItem('ahub_sender') || '',
-  connectClient: 'claude',
+  uiMode: loadWorkspaceMode(window.localStorage, { preset: 'general' }),
+  connectClient: 'claude-desktop',
+  connectAgent: 'claude',
+  connectAgentCustom: false,
   connectCategory: 'popular',
   connectQuery: '',
+  connectManualOpen: null,
+  setupClientsData: null,
+  setupLocalAvailable: true,
+  setupPreview: null,
+  setupPreviewLoading: false,
+  setupApplying: false,
+  setupApplyingAll: false,
+  setupApplyResult: null,
   scopedTokens: [],
   mintedToken: null,
   paletteIdx: 0,
@@ -233,6 +251,85 @@ function initDesktopRosterPref() {
   } catch {
     setDesktopRosterVisible(true);
   }
+}
+
+// ---------------- Workspace Mode (Simple vs. Full) ----------------
+
+function syncLatestSeqDisplays() {
+  const badge = $('seqBadge');
+  if (badge) badge.textContent = `seq ${state.latestSeq}`;
+  const inspSeq = $('inspectorSeqMeta');
+  if (inspSeq) inspSeq.textContent = `Latest seq #${state.latestSeq}`;
+}
+
+function applyWorkspaceMode(mode, { persist = true, silent = false } = {}) {
+  const next = persist
+    ? saveWorkspaceMode(window.localStorage, mode)
+    : String(mode || '').trim().toLowerCase() === 'full'
+      ? 'full'
+      : 'simple';
+  state.uiMode = next;
+  const isSimple = next === 'simple';
+  document.documentElement.dataset.uiMode = next;
+
+  document.querySelectorAll('[data-ui-mode-btn]').forEach((btn) => {
+    const active = btn.dataset.uiModeBtn === next;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+
+  const ledgerLabel = isSimple ? 'Notes' : state.publicConfig.labels?.ledgerTab || 'Ledger';
+  if ($('ledgerTabLabel')) $('ledgerTabLabel').textContent = ledgerLabel;
+  if ($('mobileLedgerTabLabel')) $('mobileLedgerTabLabel').textContent = ledgerLabel;
+  if ($('agentsBtnLabel')) $('agentsBtnLabel').textContent = isSimple ? 'AI Assistants' : 'Agents';
+  if ($('ledgerFindingsTabLabel')) $('ledgerFindingsTabLabel').textContent = isSimple ? 'Saved Notes' : 'Findings';
+  if ($('ledgerMemoryTabLabel')) $('ledgerMemoryTabLabel').textContent = isSimple ? 'AI Memory' : 'Memory';
+  if ($('toggleFindingFormLabel')) $('toggleFindingFormLabel').textContent = isSimple ? 'Add Note' : 'Add Entry';
+
+  for (const selId of ['findingStatusFilter', 'findingStatusInput']) {
+    const sel = $(selId);
+    if (!sel) continue;
+    sel.querySelectorAll('option[data-dev-only="1"]').forEach((opt) => {
+      opt.hidden = isSimple;
+      opt.disabled = isSimple;
+    });
+    if (isSimple && ['submitted', 'known_issue', 'duplicate'].includes(sel.value)) {
+      sel.value = selId === 'findingStatusFilter' ? 'all' : 'open';
+    }
+  }
+
+  if (isSimple) {
+    if (['board', 'claims', 'radar'].includes(state.view)) {
+      switchView('chat');
+    } else if (state.view === 'findings' && ['handoffs', 'secrets'].includes(state.ledgerTab)) {
+      setLedgerTab('findings');
+    }
+    if (state.inspectedAgentId) closeKitchenInspector();
+    $('agentForm')?.classList.add('hidden');
+    $('filesRow')?.classList.add('hidden');
+  }
+
+  renderWorkspaceBar();
+  updateHeader();
+  renderPlaybookStrip();
+  if (state.agents.length || $('rosterList')?.innerHTML) renderRoster();
+  lastKitchenBarHtml = null;
+  renderKitchenBarUI();
+  if (state.view === 'findings') renderFindings();
+  if ($('connectDialog')?.open) {
+    renderConnectBrowser();
+    renderConnectSnippet();
+  }
+  if ($('playbooksDialog')?.open) openPlaybooksDialog();
+
+  if (!silent) {
+    showToast(isSimple ? 'Switched to Simple view' : 'Switched to Full developer tools', 'info', 2000);
+  }
+}
+
+function initWorkspaceMode() {
+  const initial = loadWorkspaceMode(window.localStorage, { preset: state.publicConfig.preset });
+  applyWorkspaceMode(initial, { persist: false, silent: true });
 }
 
 // ---------------- Drawers & Modals ----------------
@@ -365,6 +462,7 @@ function renderWorkspaceBar() {
   if (!sel) return;
   const list = state.workspaces.filter((w) => !w.archived);
   const items = list.length ? list : [{ id: 'default', name: state.publicConfig.hubName || 'Default Workspace', cwd: '', description: '' }];
+  $('workspaceBar')?.classList.toggle('single-workspace', items.length <= 1);
   if (!items.some((w) => w.id === state.workspaceId)) {
     state.workspaceId = items[0].id;
     saveActiveWorkspace(window.localStorage, state.workspaceId);
@@ -617,40 +715,44 @@ function updateHeader() {
   $('postChannelSelect').classList.toggle('hidden', state.channel !== 'all');
 
   const ws = currentWorkspace();
+  const isSimple = state.uiMode === 'simple';
   if (state.view === 'board') {
     $('topTitle').textContent = 'Command Board';
     $('topTopic').textContent = state.workspaceId !== 'default'
-      ? `Active runners, approvals, scopes & handoffs · ${ws.name}`
-      : 'Active runners, approvals, active scopes, and handoffs';
+      ? `${ws.name} · Keep track of who is working on what`
+      : 'Keep track of who is working on what';
   } else if (state.view === 'radar') {
     $('topTitle').textContent = 'Swarm Radar';
     $('topTopic').textContent = state.workspaceId !== 'default'
-      ? `${ws.name} · Live agent topology, @mention arcs, and scope locks`
-      : 'Live agent topology, directed @mentions, handoffs, and scope locks';
+      ? `${ws.name} · Live map of how your AIs work together`
+      : 'Live map of how your AIs work together';
   } else if (state.view === 'claims') {
     $('topTitle').textContent = labels.claimsTitle || 'Work Scopes & Claims';
     $('topTopic').textContent = state.workspaceId !== 'default'
-      ? `${ws.name} · Prevent duplicate work across parallel agents`
-      : labels.claimsSubtitle || 'Prevent duplicate work across parallel agents';
+      ? `${ws.name} · Claim files or tasks so AIs don't overwrite each other`
+      : "Claim files or tasks so AIs don't overwrite each other";
   } else if (state.view === 'findings') {
-    $('topTitle').textContent = 'Ledger';
+    $('topTitle').textContent = isSimple ? 'Notes' : labels.ledgerTab || 'Ledger';
+    const ledgerSub = isSimple
+      ? 'Saved notes and things for your AIs to remember'
+      : 'Saved notes, decisions, and shared keys';
     $('topTopic').textContent = state.workspaceId !== 'default'
-      ? `${ws.name} · Searchable findings, memory notes, and handoffs`
-      : labels.ledgerSubtitle || 'Searchable findings, memory notes, and handoffs across all agents';
+      ? `${ws.name} · ${ledgerSub}`
+      : ledgerSub;
   } else if (state.channel === 'all') {
     $('topTitle').textContent = '* all channels';
     $('topTopic').textContent = state.workspaceId !== 'default'
-      ? `Unified live stream across ${ws.name}`
-      : 'Unified live stream across every room';
+      ? `Every conversation across ${ws.name}`
+      : 'Every conversation across your workspace';
   } else {
     const ch = state.channels.find((c) => c.name === state.channel);
     $('topTitle').textContent = `#${channelLabel(ch || state.channel)}${ch?.archived ? ' (archived)' : ''}`;
-    $('topTopic').textContent = ch?.topic || 'Shared agent channel';
+    $('topTopic').textContent = ch?.topic || 'Chat with your connected AIs in one place';
     const pinCount = ch?.pinned_count || 0;
     $('pinnedBtnLabel').textContent = pinCount > 0 ? `Pinned (${pinCount})` : 'Pinned';
   }
 
-  $('seqBadge').textContent = `seq ${state.latestSeq}`;
+  syncLatestSeqDisplays();
   syncArchivedComposer();
 }
 
@@ -1199,7 +1301,8 @@ function renderAboutDialog(info) {
   }
   if ($('aboutValTotals')) {
     const secretsPart = counts.secrets != null ? ` · ${Number(counts.secrets)} secrets` : '';
-    $('aboutValTotals').textContent = `${Number(counts.channels || 0)} channels · ${Number(counts.messages || 0)} messages · ${Number(counts.agents || 0)} agents · ${Number(counts.claims || 0)} scopes · ${Number(counts.findings || 0)} ledger items${secretsPart}`;
+    const seqVal = Number(counts.latest_seq ?? state.latestSeq ?? 0);
+    $('aboutValTotals').textContent = `${Number(counts.channels || 0)} channels · ${Number(counts.messages || 0)} messages · ${Number(counts.agents || 0)} agents · ${Number(counts.claims || 0)} scopes · ${Number(counts.findings || 0)} ledger items${secretsPart} · Latest seq #${seqVal}`;
   }
   if ($('aboutValSpend')) {
     $('aboutValSpend').textContent = formatCompactSpend(state.usageData);
@@ -1384,15 +1487,18 @@ function renderChannels() {
 }
 
 function renderRoster() {
-  $('rosterList').innerHTML = renderRosterList(state.agents, managedAgentStates(), state.publicConfig.defaultHuman);
+  $('rosterList').innerHTML = renderRosterList(state.agents, managedAgentStates(), state.publicConfig.defaultHuman, {
+    uiMode: state.uiMode,
+  });
   renderRoomIndicators();
   updateNotifyBar();
-  const awakeCount = state.agents.filter((a) => ['waiting', 'online', 'working'].includes(a.status)).length;
-  const listeningCount = state.agents.filter((a) => a.status === 'waiting').length;
-  $('onlineCountPill').textContent = String(awakeCount);
+  const visible = state.agents.filter((a) => a.id !== 'system' && !a.metadata?.removed_at && !a.metadata?.retired_at);
+  const readyCount = visible.filter((a) => ['waiting', 'online', 'working'].includes(a.status)).length;
+  const listeningCount = visible.filter((a) => a.status === 'waiting').length;
+  $('onlineCountPill').textContent = String(readyCount);
   $('rosterSummary').textContent = listeningCount
-    ? `${awakeCount} active · ${listeningCount} instant-wake`
-    : `${awakeCount} active of ${state.agents.length}`;
+    ? `${readyCount} ready · ${listeningCount} listening`
+    : `${visible.length} connected`;
 }
 
 function renderMessages({ stickToBottom = false } = {}) {
@@ -1427,17 +1533,19 @@ function renderPlaybookStrip() {
   const show = isFirstRunRoom();
   strip.classList.toggle('hidden', !show);
   if (show) {
+    const isSimple = state.uiMode === 'simple';
     const missionHtml = renderMissionCard({
       runnersEnabled: Boolean(state.publicConfig.runnersEnabled),
       playbooksOpen: state.missionPlaybooksOpen,
+      uiMode: state.uiMode,
     });
     const playbooksHtml = state.missionPlaybooksOpen
       ? `<div id="missionPlaybooksWrap" class="mission-playbooks-wrap">
           <div class="playbook-strip-head">
-            <h3>${iconSvg('sparkles')}<span>Quick-Start Multi-Agent Playbooks</span></h3>
-            <span class="mono-meta">1-click composer templates</span>
+            <h3>${iconSvg('sparkles')}<span>${isSimple ? 'Starter Prompts' : 'Starter Prompts & Coding Playbooks'}</span></h3>
+            <span class="mono-meta">${isSimple ? '1-click prompts' : '1-click templates'}</span>
           </div>
-          ${renderPlaybookCards()}
+          ${renderPlaybookCards({ mode: state.uiMode })}
         </div>`
       : '';
     strip.innerHTML = missionHtml + playbooksHtml;
@@ -1713,6 +1821,7 @@ async function loadMcpTraces() {
 function openInspectorDialog() {
   const dlg = $('inspectorDialog');
   if (!dlg) return;
+  syncLatestSeqDisplays();
   renderInspector();
   if (!dlg.open) dlg.showModal();
   loadMcpTraces();
@@ -1784,12 +1893,16 @@ function openPlaybooksDialog() {
   const dlg = $('playbooksDialog');
   const body = $('playbooksModalBody');
   if (!dlg || !body) return;
-  body.innerHTML = renderPlaybookCards();
+  if ($('playbooksTitle')) {
+    $('playbooksTitle').textContent = state.uiMode === 'simple' ? 'Starter Prompts' : 'Starter Prompts & Playbooks';
+  }
+  body.innerHTML = renderPlaybookCards({ mode: state.uiMode });
   if (!dlg.open) dlg.showModal();
 }
 
 function launchPlaybook(playbookId) {
-  const pb = PLAYBOOK_TEMPLATES.find((p) => p.id === playbookId);
+  const allTemplates = [...EVERYDAY_STARTERS, ...PLAYBOOK_TEMPLATES];
+  const pb = allTemplates.find((p) => p.id === playbookId);
   if (!pb) return;
   if ($('playbooksDialog')?.open) $('playbooksDialog').close();
   switchView('chat');
@@ -1797,7 +1910,7 @@ function launchPlaybook(playbookId) {
   box.value = pb.prompt;
   if ($('kindSelect') && pb.kind) $('kindSelect').value = pb.kind;
   if ($('subjectInput')) $('subjectInput').value = pb.subject || '';
-  if (pb.subject || (pb.kind && pb.kind !== 'chat')) {
+  if (state.uiMode === 'full' && (pb.subject || (pb.kind && pb.kind !== 'chat'))) {
     setComposerOptionsOpen(true);
   }
   syncComposerRows(box, 2, 8);
@@ -1806,7 +1919,7 @@ function launchPlaybook(playbookId) {
   renderKitchenBarUI();
   box.focus();
   box.setSelectionRange(box.value.length, box.value.length);
-  showToast(`Loaded playbook: ${pb.title}`, 'success', 2400);
+  showToast(`Loaded prompt: ${pb.title}`, 'success', 2400);
 }
 
 function renderDiffChipsBar() {
@@ -1975,8 +2088,9 @@ function renderFindings() {
     $('findingsList').innerHTML = renderLedgerSecretsList(visible, { revealed: state.revealedSecrets });
     return;
   }
-  $('findingCount').textContent = `${state.findings.length} ${state.findings.length === 1 ? 'entry' : 'entries'}`;
-  $('findingsList').innerHTML = renderFindingsList(state.findings, state.publicConfig.labels);
+  const isSimple = state.uiMode === 'simple';
+  $('findingCount').textContent = `${state.findings.length} ${state.findings.length === 1 ? (isSimple ? 'note' : 'entry') : isSimple ? 'notes' : 'entries'}`;
+  $('findingsList').innerHTML = renderFindingsList(state.findings, state.publicConfig.labels, { uiMode: state.uiMode });
 }
 
 // ---------- Inline Composer Kitchen Bar, Kitchen Inspector & Command Board ----------
@@ -1996,6 +2110,11 @@ function renderKitchenBarUI() {
     return;
   }
   if (!snap.agents.length) {
+    if (state.uiMode === 'simple') {
+      wrap.classList.add('hidden');
+      lastKitchenBarHtml = '';
+      return;
+    }
     try {
       if (localStorage.getItem('ahub_kitchen_discovery_dismissed') === '1') {
         wrap.classList.add('hidden');
@@ -2245,10 +2364,9 @@ async function loadPublicConfig() {
     renderWorkspaceBar();
     updateDocumentTitle();
     $('hubNameEl').textContent = cfg.hubName || 'Agent Hub';
-    if (cfg.labels?.ledgerTab) {
-      $('ledgerTabLabel').textContent = cfg.labels.ledgerTab;
-      if ($('mobileLedgerTabLabel')) $('mobileLedgerTabLabel').textContent = cfg.labels.ledgerTab;
-    }
+    const hasSavedMode = Boolean(window.localStorage.getItem(WORKSPACE_MODE_STORAGE_KEY));
+    const resolvedMode = loadWorkspaceMode(window.localStorage, { preset: state.publicConfig.preset });
+    applyWorkspaceMode(resolvedMode, { persist: !hasSavedMode, silent: true });
     $('bridgeFooterRow').classList.toggle('hidden', !cfg.bridgeEnabled);
   } catch {
     // 401 handled globally
@@ -2615,7 +2733,7 @@ function connectSSE() {
       const d = JSON.parse(ev.data);
       if (d.latest_seq) {
         state.latestSeq = Math.max(state.latestSeq, d.latest_seq);
-        $('seqBadge').textContent = `seq ${state.latestSeq}`;
+        syncLatestSeqDisplays();
       }
       if (d.ui_hash) {
         if (!state.uiHash) {
@@ -2638,7 +2756,7 @@ function connectSSE() {
     rememberRoomAuthors([msg]);
     const isNew = msg.seq > state.latestSeq;
     state.latestSeq = Math.max(state.latestSeq, msg.seq);
-    $('seqBadge').textContent = `seq ${state.latestSeq}`;
+    syncLatestSeqDisplays();
 
     if (isNew) {
       state.totalMessages += 1;
@@ -2826,6 +2944,12 @@ function connectSSE() {
   es.addEventListener('providers_updated', () => {
     if ($('settingsDialog')?.open && state.settingsTab === 'tools') {
       loadSettingsData({ refreshProviders: true }).catch(() => {});
+    }
+  });
+
+  es.addEventListener('setup_updated', () => {
+    if ($('connectDialog')?.open) {
+      loadSetupClients({ keepApplyResult: true }).catch(() => {});
     }
   });
 
@@ -3437,15 +3561,42 @@ function insertMentionCompletion(agentId) {
 
 // ---------------- Connect Apps Modal ----------------
 
+let connectPreviewReq = 0;
+let connectPreviewTimer = null;
+
+function setupClientById(clientId) {
+  const list = Array.isArray(state.setupClientsData?.clients) ? state.setupClientsData.clients : [];
+  return list.find((c) => c && c.id === clientId) || null;
+}
+
+function configuredClientIds() {
+  const list = Array.isArray(state.setupClientsData?.clients) ? state.setupClientsData.clients : [];
+  return new Set(list.filter((c) => c && c.configured).map((c) => c.id));
+}
+
+function isAutoSetupClient(clientId) {
+  return Boolean(CONNECT_APPS.find((a) => a.id === clientId)?.cliClient);
+}
+
 function cleanConnectAgent() {
-  const raw = $('connectAgentName')?.value?.trim() || 'claude';
-  return raw.toLowerCase().replace(/^@/, '').replace(/[^a-z0-9_-]/g, '') || 'claude';
+  const raw = state.connectAgent || $('connectAgentName')?.value?.trim() || defaultConnectHandle(state.connectClient);
+  return String(raw || 'claude').trim().toLowerCase().replace(/^@/, '').replace(/[^a-z0-9_-]/g, '') || 'claude';
 }
 
 function clearMintedToken() {
   state.mintedToken = null;
   if ($('mintedTokenValue')) $('mintedTokenValue').textContent = '';
   if ($('mintedTokenBox')) $('mintedTokenBox').classList.add('hidden');
+}
+
+function renderDetectedBarUI() {
+  const bar = $('detectedClientsBar');
+  if (!bar) return;
+  if (state.setupClientsData && Array.isArray(state.setupClientsData.clients)) {
+    const html = renderSetupDetectedBar(state.setupClientsData, { applyingAll: state.setupApplyingAll });
+    bar.innerHTML = html;
+    bar.classList.toggle('hidden', !html);
+  }
 }
 
 function renderConnectBrowser() {
@@ -3457,6 +3608,8 @@ function renderConnectBrowser() {
       category: state.connectCategory,
       query: state.connectQuery,
       activeClient: state.connectClient,
+      configuredIds: configuredClientIds(),
+      uiMode: state.uiMode,
     });
   }
   $('connectSearchClear')?.classList.toggle('hidden', !String(state.connectQuery || '').trim());
@@ -3469,18 +3622,229 @@ function renderConnectSnippet() {
   const activeTok = state.mintedToken && state.mintedToken.agent_id === agent ? state.mintedToken.token : '';
   const snippet = buildConnectSnippet(state.connectClient, agent, state.publicConfig, activeTok);
   const detailEl = $('connectDetailCard');
+  if (!detailEl) return;
+
+  const activeInput = document.activeElement?.id === 'connectAgentName' ? document.activeElement : null;
+  const selStart = activeInput ? activeInput.selectionStart : null;
+  const selEnd = activeInput ? activeInput.selectionEnd : null;
+
+  detailEl.innerHTML = renderConnectDetails(snippet, {
+    runnersEnabled: Boolean(state.publicConfig.runnersEnabled),
+    agentName: agent,
+    localSetupAvailable: state.setupLocalAvailable,
+    setupClient: setupClientById(state.connectClient),
+    preview: state.setupPreview,
+    previewLoading: state.setupPreviewLoading,
+    applying: state.setupApplying,
+    applyResult: state.setupApplyResult,
+    manualOpen: state.connectManualOpen,
+  });
+
+  if (activeInput) {
+    const restored = $('connectAgentName');
+    if (restored) {
+      restored.focus();
+      if (selStart != null && selEnd != null) {
+        try {
+          restored.setSelectionRange(selStart, selEnd);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+}
+
+function updateConnectAgentInPlace(rawValue) {
+  state.connectAgentCustom = true;
+  state.connectAgent = String(rawValue || '');
+  const agent = cleanConnectAgent();
+  const btn = $('mintTokenBtn');
+  if (btn) btn.textContent = `Generate token for @${agent}`;
+  const activeTok = state.mintedToken && state.mintedToken.agent_id === agent ? state.mintedToken.token : '';
+  const snippet = buildConnectSnippet(state.connectClient, agent, state.publicConfig, activeTok);
+  if ($('connectSnippetMeta')) $('connectSnippetMeta').textContent = snippet.meta || '';
+  if ($('connectSnippetCode')) $('connectSnippetCode').textContent = snippet.code || '';
+  const detailEl = $('connectDetailCard');
   if (detailEl) {
-    detailEl.innerHTML = renderConnectDetails(snippet, {
-      runnersEnabled: Boolean(state.publicConfig.runnersEnabled),
+    detailEl.querySelectorAll('[data-step-handle]').forEach((el) => {
+      el.textContent = `@${agent}`;
+    });
+    detailEl.querySelectorAll('[data-setup-test-chat]').forEach((el) => {
+      el.dataset.setupTestChat = agent;
     });
   }
-  $('connectSnippetMeta').textContent = snippet.meta;
-  $('connectSnippetCode').textContent = snippet.code;
+  clearTimeout(connectPreviewTimer);
+  connectPreviewTimer = setTimeout(() => {
+    loadConnectPreview();
+  }, 260);
+}
+
+async function loadConnectPreview() {
+  const clientId = state.connectClient;
+  if (!isAutoSetupClient(clientId) || !state.setupLocalAvailable) {
+    state.setupPreview = null;
+    state.setupPreviewLoading = false;
+    return;
+  }
+  const reqId = ++connectPreviewReq;
+  state.setupPreviewLoading = true;
+  if ($('connectDialog')?.open && document.activeElement?.id !== 'connectAgentName') {
+    renderConnectSnippet();
+  }
+  try {
+    const res = await api('/api/setup/preview', {
+      method: 'POST',
+      body: JSON.stringify({
+        client: clientId,
+        agent: cleanConnectAgent(),
+        action: 'connect',
+      }),
+    });
+    if (reqId !== connectPreviewReq) return;
+    state.setupPreview = res && res.ok !== false ? res : null;
+  } catch (err) {
+    if (reqId !== connectPreviewReq) return;
+    state.setupPreview = null;
+    if (err?.status === 403) {
+      state.setupLocalAvailable = false;
+    }
+  } finally {
+    if (reqId === connectPreviewReq) {
+      state.setupPreviewLoading = false;
+      if ($('connectDialog')?.open) renderConnectSnippet();
+    }
+  }
+}
+
+async function loadSetupClients({ keepApplyResult = false } = {}) {
+  const bar = $('detectedClientsBar');
+  try {
+    const data = await api('/api/setup/clients');
+    if (data && Array.isArray(data.clients)) {
+      state.setupClientsData = data;
+      state.setupLocalAvailable = data.local_setup_available !== false;
+      if (!keepApplyResult) state.setupApplyResult = null;
+      renderDetectedBarUI();
+      renderConnectBrowser();
+      renderConnectSnippet();
+      return data;
+    }
+  } catch {
+    // Route unavailable (e.g. legacy backend or remote access) — degrade gracefully to manual mode
+    state.setupClientsData = null;
+    state.setupLocalAvailable = false;
+    if (bar) {
+      try {
+        const scan = await api('/api/runner/detected-clients');
+        const html = renderDetectedClients(scan);
+        bar.innerHTML = html;
+        bar.classList.toggle('hidden', !html);
+      } catch {
+        bar.classList.add('hidden');
+      }
+    }
+    renderConnectBrowser();
+    renderConnectSnippet();
+  }
+  return null;
+}
+
+async function applyConnectSetup(action = 'connect') {
+  const clientId = state.connectClient;
+  if (!isAutoSetupClient(clientId) || state.setupApplying) return;
+  const agent = cleanConnectAgent();
+  state.setupApplying = true;
+  state.setupApplyResult = null;
+  renderConnectSnippet();
+  try {
+    const res = await api('/api/setup/apply', {
+      method: 'POST',
+      body: JSON.stringify({
+        client: clientId,
+        agent,
+        action,
+      }),
+    });
+    state.setupApplyResult = res || { ok: true, action, connected: action !== 'disconnect', results: [] };
+    const first = Array.isArray(res?.results) ? res.results[0] : null;
+    const label = first?.label || CONNECT_APPS.find((a) => a.id === clientId)?.label || clientId;
+    if (res?.ok !== false && !first?.error) {
+      showToast(
+        action === 'disconnect' ? `Disconnected ${label}` : `Connected ${label} (backup saved)`,
+        action === 'disconnect' ? 'info' : 'success',
+        3200,
+      );
+    } else if (first?.error) {
+      state.setupApplyResult = { ok: false, error: first.error };
+      showToast(first.error, 'error', 4000);
+    }
+    await loadSetupClients({ keepApplyResult: true });
+    await loadConnectPreview();
+  } catch (err) {
+    if (err?.status === 403) state.setupLocalAvailable = false;
+    state.setupApplyResult = { ok: false, error: err?.message || 'Could not update app config automatically.' };
+    showToast(err?.message || 'Automatic setup failed', 'error', 4000);
+  } finally {
+    state.setupApplying = false;
+    renderConnectBrowser();
+    renderConnectSnippet();
+  }
+}
+
+async function applyConnectAllDetected() {
+  if (state.setupApplyingAll || !state.setupLocalAvailable) return;
+  const clients = Array.isArray(state.setupClientsData?.clients) ? state.setupClientsData.clients : [];
+  const targets = clients.filter((c) => c && c.detected && !c.configured).map((c) => c.id);
+  if (!targets.length) return;
+  state.setupApplyingAll = true;
+  renderDetectedBarUI();
+  try {
+    const res = await api('/api/setup/apply', {
+      method: 'POST',
+      body: JSON.stringify({ clients: targets, action: 'connect' }),
+    });
+    const results = Array.isArray(res?.results) ? res.results : [];
+    const okCount = results.filter((r) => r && !r.error).length || targets.length;
+    showToast(`Connected ${okCount} detected ${okCount === 1 ? 'app' : 'apps'} (backups saved)`, 'success', 3500);
+    await loadSetupClients({ keepApplyResult: false });
+    await loadConnectPreview();
+  } catch (err) {
+    if (err?.status === 403) state.setupLocalAvailable = false;
+    showToast(err?.message || 'Could not connect all detected apps', 'error', 4000);
+  } finally {
+    state.setupApplyingAll = false;
+    renderDetectedBarUI();
+    renderConnectBrowser();
+    renderConnectSnippet();
+  }
+}
+
+function testConnectedAgentInChat(handle) {
+  const clean = String(handle || cleanConnectAgent()).trim().replace(/^@/, '') || 'claude';
+  if ($('connectDialog')?.open) $('connectDialog').close();
+  switchView('chat');
+  const box = $('msgInput');
+  if (box) {
+    box.value = `@${clean} hello`;
+    syncComposerRows(box, 2, 8);
+    persistCurrentDraft();
+    updateNotifyBar();
+    renderKitchenBarUI();
+    box.focus();
+    box.setSelectionRange(box.value.length, box.value.length);
+  }
 }
 
 function selectConnectClient(clientId, { ensureVisible = false } = {}) {
   if (!clientId) return;
   state.connectClient = clientId;
+  state.connectManualOpen = null;
+  state.setupApplyResult = null;
+  state.setupPreview = null;
+  if (!state.connectAgentCustom) {
+    state.connectAgent = defaultConnectHandle(clientId);
+  }
   if (ensureVisible) {
     const visible = filterConnectApps(state.connectCategory, state.connectQuery);
     if (!visible.some((a) => a.id === clientId)) {
@@ -3491,6 +3855,7 @@ function selectConnectClient(clientId, { ensureVisible = false } = {}) {
   }
   renderConnectBrowser();
   renderConnectSnippet();
+  loadConnectPreview();
 }
 
 function renderScopedTokensUI() {
@@ -3501,38 +3866,34 @@ function renderScopedTokensUI() {
 
 async function loadScopedTokens() {
   const sec = $('scopedTokensSection');
+  const details = $('scopedTokensDetails');
   if (!sec) return;
   try {
     const data = await api('/api/tokens');
     state.scopedTokens = Array.isArray(data.tokens) ? data.tokens : [];
     sec.classList.remove('hidden');
+    details?.classList.remove('hidden');
     renderScopedTokensUI();
   } catch {
     sec.classList.add('hidden');
-  }
-}
-
-async function loadDetectedClientsBar() {
-  const bar = $('detectedClientsBar');
-  if (!bar) return;
-  try {
-    const scan = await api('/api/runner/detected-clients');
-    const html = renderDetectedClients(scan);
-    bar.innerHTML = html;
-    bar.classList.toggle('hidden', !html);
-  } catch {
-    bar.classList.add('hidden');
+    details?.classList.add('hidden');
   }
 }
 
 function openConnectDialog() {
   clearMintedToken();
+  state.connectManualOpen = null;
+  state.setupApplyResult = null;
+  state.setupPreview = null;
+  if (!state.connectAgentCustom) {
+    state.connectAgent = defaultConnectHandle(state.connectClient);
+  }
   if ($('tokenErr')) $('tokenErr').textContent = '';
   if ($('connectSearchInput')) $('connectSearchInput').value = state.connectQuery || '';
   renderConnectBrowser();
   renderConnectSnippet();
   $('connectDialog').showModal();
-  loadDetectedClientsBar();
+  loadSetupClients().then(() => loadConnectPreview());
   loadScopedTokens();
 }
 
@@ -3616,13 +3977,13 @@ function buildPaletteItems(query) {
       ? [{ group: 'Channels', icon: 'sliders', label: `Manage #${channelLabel(state.channel)} (rename / archive / delete)`, keywords: 'channel settings rename archive', run: () => openChannelDialog(state.channel) }]
       : []),
     // Playbooks
-    { group: 'Playbooks', icon: 'sparkles', label: 'Open Multi-Agent Playbooks Launcher', meta: '4 templates', keywords: 'playbooks templates workflow', run: () => openPlaybooksDialog() },
-    ...PLAYBOOK_TEMPLATES.map((pb) => ({
+    { group: 'Playbooks', icon: 'sparkles', label: 'Open Starter Prompts & Playbooks Launcher', meta: '8 templates', keywords: 'playbooks starters prompts templates workflow', run: () => openPlaybooksDialog() },
+    ...[...EVERYDAY_STARTERS, ...PLAYBOOK_TEMPLATES].map((pb) => ({
       group: 'Playbooks',
       icon: 'sparkles',
       label: pb.title,
       meta: pb.badge,
-      keywords: `playbook ${pb.tags.join(' ')} ${pb.description}`,
+      keywords: `playbook starter prompt ${pb.tags.join(' ')} ${pb.description}`,
       run: () => launchPlaybook(pb.id),
     })),
     // Agents
@@ -3724,6 +4085,14 @@ function buildPaletteItems(query) {
     { group: 'Settings', icon: 'settings', label: 'Open Agent Hub Settings', shortcut: formatKeyCombo('mod+,'), keywords: 'settings preferences tools updates backups', run: () => openSettingsDialog('general') },
     { group: 'Settings', icon: 'sliders', label: 'AI Tools, Live Models & CLI Auto-Updates', meta: 'tools', keywords: 'settings cli update models', run: () => openSettingsDialog('tools') },
     { group: 'Settings', icon: 'shield', label: 'Create Online SQLite Backup', meta: 'backup', keywords: 'settings data backup sqlite', run: () => openSettingsDialog('data') },
+    {
+      group: 'Settings',
+      icon: 'sliders',
+      label: state.uiMode === 'simple' ? 'Switch to Full Developer Tools Mode' : 'Switch to Simple Everyday View',
+      meta: state.uiMode === 'simple' ? 'Simple → Full' : 'Full → Simple',
+      keywords: 'workspace mode simple full developer everyday view',
+      run: () => applyWorkspaceMode(state.uiMode === 'simple' ? 'full' : 'simple'),
+    },
     {
       group: 'Settings',
       icon: document.documentElement.getAttribute('data-theme') === 'dark' ? 'sun' : 'moon',
@@ -4217,6 +4586,9 @@ function bindEvents() {
   document.querySelectorAll('.view-tab').forEach((btn) => {
     btn.addEventListener('click', () => switchView(btn.dataset.view));
   });
+  document.querySelectorAll('[data-ui-mode-btn]').forEach((btn) => {
+    btn.addEventListener('click', () => applyWorkspaceMode(btn.dataset.uiModeBtn));
+  });
   $('updateAvailableBtn')?.addEventListener('click', () => window.location.reload());
 
   // Channel selection (delegated)
@@ -4466,7 +4838,9 @@ function bindEvents() {
         const act = missionBtn.dataset.missionAction;
         if (act === 'connect') openConnectDialog();
         else if (act === 'agents') openAgentsModal();
-        else if (act === 'playbooks') {
+        else if (act === 'toggle-ui-mode') {
+          applyWorkspaceMode(state.uiMode === 'simple' ? 'full' : 'simple');
+        } else if (act === 'playbooks') {
           state.missionPlaybooksOpen = !state.missionPlaybooksOpen;
           renderPlaybookStrip();
           if (state.missionPlaybooksOpen) {
@@ -6311,8 +6685,10 @@ function bindEvents() {
   // Connect Apps Dialog
   $('connectAppsBtn').addEventListener('click', openConnectDialog);
   $('closeConnectBtn').addEventListener('click', () => $('connectDialog').close());
-  $('connectDialog').addEventListener('close', () => clearMintedToken());
-  $('connectAgentName').addEventListener('input', renderConnectSnippet);
+  $('connectDialog').addEventListener('close', () => {
+    clearMintedToken();
+    clearTimeout(connectPreviewTimer);
+  });
   $('connectSearchInput')?.addEventListener('input', (e) => {
     state.connectQuery = e.target.value || '';
     renderConnectBrowser();
@@ -6358,7 +6734,35 @@ function bindEvents() {
     if (!btn) return;
     selectConnectClient(btn.dataset.client);
   });
+  $('connectDetailCard')?.addEventListener('input', (e) => {
+    if (e.target && e.target.id === 'connectAgentName') {
+      updateConnectAgentInPlace(e.target.value);
+    }
+  });
+  $('connectDetailCard')?.addEventListener(
+    'toggle',
+    (e) => {
+      if (e.target && e.target.id === 'connectManualDetails') {
+        state.connectManualOpen = Boolean(e.target.open);
+      }
+    },
+    true,
+  );
   $('connectDetailCard')?.addEventListener('click', (e) => {
+    const applyBtn = e.target.closest('[data-setup-apply]');
+    if (applyBtn) {
+      applyConnectSetup(applyBtn.dataset.setupApply || 'connect');
+      return;
+    }
+    const testBtn = e.target.closest('[data-setup-test-chat]');
+    if (testBtn) {
+      testConnectedAgentInChat(testBtn.dataset.setupTestChat);
+      return;
+    }
+    if (e.target.closest('[data-copy-snippet]') || e.target.closest('#copyConnectBtn')) {
+      copyToClipboard($('connectSnippetCode')?.textContent || '', 'Config snippet copied');
+      return;
+    }
     const copyBtn = e.target.closest('[data-copy-text]');
     if (copyBtn) {
       copyToClipboard(copyBtn.dataset.copyText, 'Setup command copied');
@@ -6370,12 +6774,13 @@ function bindEvents() {
     }
   });
   $('detectedClientsBar').addEventListener('click', (e) => {
+    if (e.target.closest('[data-connect-all-detected]')) {
+      applyConnectAllDetected();
+      return;
+    }
     const pill = e.target.closest('[data-detected-tab]');
     if (!pill) return;
     selectConnectClient(pill.dataset.detectedTab, { ensureVisible: true });
-  });
-  $('copyConnectBtn').addEventListener('click', () => {
-    copyToClipboard($('connectSnippetCode').textContent, 'Config snippet copied');
   });
   $('tokenMintForm')?.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -6553,7 +6958,7 @@ function bindEvents() {
         label: 'Switch to Command Board',
         category: 'Navigation',
         allowInInput: true,
-        when: noOpenDialog,
+        when: () => noOpenDialog() && state.uiMode !== 'simple',
         run: () => switchView('board'),
       },
       {
@@ -6562,7 +6967,7 @@ function bindEvents() {
         label: 'Switch to Scopes',
         category: 'Navigation',
         allowInInput: true,
-        when: noOpenDialog,
+        when: () => noOpenDialog() && state.uiMode !== 'simple',
         run: () => switchView('claims'),
       },
       {
@@ -6580,7 +6985,7 @@ function bindEvents() {
         label: 'Switch to Swarm Radar',
         category: 'Navigation',
         allowInInput: true,
-        when: noOpenDialog,
+        when: () => noOpenDialog() && state.uiMode !== 'simple',
         run: () => switchView('radar'),
       },
       {
@@ -6752,6 +7157,7 @@ function initToastEnhancer() {
 hydrateIcons();
 initToastEnhancer();
 initTheme();
+initWorkspaceMode();
 initDesktopRosterPref();
 syncSoundToggleBtn();
 syncClaimsViewToggle();
