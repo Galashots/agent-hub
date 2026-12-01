@@ -489,7 +489,7 @@ test('structured hub_handoff cards render [SEVERITY · payout], safe source link
       created_at: '2026-11-28T04:10:00Z',
       meta: { handoff, managed: true, run_id: 'run_500', provider: 'codex', model: 'gpt-daybreak', taint_guarded: true, diff_files: 2, diff_added: 14, diff_deleted: 3 },
     },
-    { agents: [agent('neon'), agent('claude')], channel: 'sherlock', publicConfig: { defaultHuman: 'kurt' }, messages: [] },
+    { agents: [agent('neon'), agent('claude')], channel: 'sherlock', publicConfig: { defaultHuman: 'owner' }, messages: [] },
   );
   assert.match(msgHtml, /\[HIGH · \$5k–\$25k\]/);
   assert.match(msgHtml, /sev-high/);
@@ -513,7 +513,7 @@ test('structured hub_handoff cards render [SEVERITY · payout], safe source link
       created_at: '2026-11-28T04:11:00Z',
       meta: { handoff: { kind: 'verdict', severity: 'critical', source_url: 'javascript:alert(1)' } },
     },
-    { agents: [agent('neon')], channel: 'general', publicConfig: { defaultHuman: 'kurt' }, messages: [] },
+    { agents: [agent('neon')], channel: 'general', publicConfig: { defaultHuman: 'owner' }, messages: [] },
   );
   assert.doesNotMatch(unsafeHtml, /javascript:/);
 });
@@ -626,7 +626,7 @@ test('Phase 3D: /compare slash command, side-by-side Compare Deck, ultra effort,
   const root = {
     seq: 800,
     channel: 'general',
-    sender: 'kurt',
+    sender: 'owner',
     kind: 'chat',
     body: '@claude-1 @codex-1\n\nCheck rounding',
     meta: { compare: { id: 'cmp_1', agents: ['claude-1', 'codex-1'], prompt: 'Check rounding' } },
@@ -635,7 +635,7 @@ test('Phase 3D: /compare slash command, side-by-side Compare Deck, ultra effort,
     files: [],
     created_at: '2026-11-28T05:25:00Z',
   };
-  const state = { agents: [agent('kurt'), agent('claude-1'), agent('codex-1')], channel: 'general', publicConfig: { defaultHuman: 'kurt' }, messages: [] };
+  const state = { agents: [agent('owner'), agent('claude-1'), agent('codex-1')], channel: 'general', publicConfig: { defaultHuman: 'owner' }, messages: [] };
   const rootHtml = renderMessageHtml(root, state);
   assert.match(rootHtml, /Compare · 2 agents/);
   assert.match(rootHtml, /Compare replies \(1\/2\)/);
@@ -694,7 +694,7 @@ test('Phase 4B: Connect Apps scoped token list escapes safely and buildConnectSn
     files: [],
     created_at: '2026-11-28T05:55:00Z',
   };
-  const fbHtml = renderMessageHtml(fbMsg, { agents: [agent('byo-1')], channel: 'general', publicConfig: { defaultHuman: 'kurt' }, messages: [] });
+  const fbHtml = renderMessageHtml(fbMsg, { agents: [agent('byo-1')], channel: 'general', publicConfig: { defaultHuman: 'owner' }, messages: [] });
   assert.match(fbHtml, /backup-m · fallback from primary-m/);
 });
 
@@ -772,19 +772,19 @@ test('Phase 6B: Human daily-driver UX helpers (window title, drafts, auto-rows, 
   assert.equal(computeTextareaRows('a\n'.repeat(20), { minRows: 2, maxRows: 8 }), 8);
 
   const msgs = [
-    { seq: 10, sender: 'kurt', body: 'first' },
+    { seq: 10, sender: 'owner', body: 'first' },
     { seq: 11, sender: 'claude', body: 'reply' },
-    { seq: 12, sender: 'kurt', body: 'deleted one', deleted_at: '2026-11-28T00:00:00Z' },
-    { seq: 13, sender: 'kurt', body: 'latest' },
+    { seq: 12, sender: 'owner', body: 'deleted one', deleted_at: '2026-11-28T00:00:00Z' },
+    { seq: 13, sender: 'owner', body: 'latest' },
   ];
-  assert.equal(findLastEditableSeq(msgs, 'kurt'), 13);
-  assert.equal(findLastEditableSeq(msgs.slice(0, 3), 'kurt'), 10);
+  assert.equal(findLastEditableSeq(msgs, 'owner'), 13);
+  assert.equal(findLastEditableSeq(msgs.slice(0, 3), 'owner'), 10);
   assert.equal(findLastEditableSeq(msgs, 'nobody'), null);
 
-  assert.equal(messageMentionsActor({ mentions: ['kurt'], to: [], meta: {} }, 'kurt'), true);
-  assert.equal(messageMentionsActor({ mentions: [], to: ['kurt'], meta: {} }, 'kurt'), true);
-  assert.equal(messageMentionsActor({ mentions: [], to: [], meta: { mention_all: true } }, 'kurt'), true);
-  assert.equal(messageMentionsActor({ mentions: ['claude'], to: [], meta: {} }, 'kurt'), false);
+  assert.equal(messageMentionsActor({ mentions: ['owner'], to: [], meta: {} }, 'owner'), true);
+  assert.equal(messageMentionsActor({ mentions: [], to: ['owner'], meta: {} }, 'owner'), true);
+  assert.equal(messageMentionsActor({ mentions: [], to: [], meta: { mention_all: true } }, 'owner'), true);
+  assert.equal(messageMentionsActor({ mentions: ['claude'], to: [], meta: {} }, 'owner'), false);
 
   assert.equal(parseSeqJumpQuery('#1342'), 1342);
   assert.equal(parseSeqJumpQuery('# 42'), 42);
@@ -808,15 +808,15 @@ test('Phase 6B: Views render draft dot, copy msg, interactive thread actions, re
     pinnedOnly: false,
     mentionsOnly: true,
     search: '',
-    currentSender: 'kurt',
-    publicConfig: { defaultHuman: 'kurt' },
+    currentSender: 'owner',
+    publicConfig: { defaultHuman: 'owner' },
     channels: [
       { name: 'general', message_count: 10, archived: false },
       { name: 'morpho', message_count: 4, archived: false },
     ],
     unreadByChannel: { morpho: 2 },
     drafts: { morpho: 'unfinished thought' },
-    agents: [agent('kurt'), agent('claude')],
+    agents: [agent('owner'), agent('claude')],
     threadData: { root: { seq: 50, channel: 'general' }, replies: [] },
   };
 
@@ -824,7 +824,7 @@ test('Phase 6B: Views render draft dot, copy msg, interactive thread actions, re
   assert.match(chHtml, /channel-draft-dot/, 'channels with unsent drafts show draft dot');
 
   const emptyMentions = renderMessageFeed([], state);
-  assert.match(emptyMentions, /mentioning <strong>@kurt<\/strong>/);
+  assert.match(emptyMentions, /mentioning <strong>@owner<\/strong>/);
   assert.match(emptyMentions, /data-reset-filters="1"/);
 
   const msg = {
@@ -833,7 +833,7 @@ test('Phase 6B: Views render draft dot, copy msg, interactive thread actions, re
     sender: 'claude',
     kind: 'chat',
     body: 'See **details**',
-    reactions: { ack: ['kurt'] },
+    reactions: { ack: ['owner'] },
     files: [],
     meta: {},
     created_at: '2026-11-28T08:00:00Z',
@@ -884,13 +884,13 @@ test('Phase 6C: Unread "New messages" divider and per-channel Mute work cleanly 
 
   const feedMsgs = [
     { seq: 100, channel: 'general', sender: 'claude', kind: 'chat', body: 'old', created_at: '2026-11-28T08:00:00Z' },
-    { seq: 101, channel: 'general', sender: 'kurt', kind: 'chat', body: 'mine', created_at: '2026-11-28T08:01:00Z' },
+    { seq: 101, channel: 'general', sender: 'owner', kind: 'chat', body: 'mine', created_at: '2026-11-28T08:01:00Z' },
     { seq: 102, channel: 'general', sender: 'codex', kind: 'chat', body: 'first unread from peer', created_at: '2026-11-28T08:02:00Z' },
     { seq: 103, channel: 'general', sender: 'astra', kind: 'chat', body: 'second unread', created_at: '2026-11-28T08:03:00Z' },
   ];
-  assert.equal(findFirstUnreadSeq(feedMsgs, 100, 'kurt'), 102, 'skips own messages after cursor');
-  assert.equal(findFirstUnreadSeq(feedMsgs, 103, 'kurt'), null);
-  assert.equal(findFirstUnreadSeq(feedMsgs, 0, 'kurt'), null, 'no divider on first-ever visit');
+  assert.equal(findFirstUnreadSeq(feedMsgs, 100, 'owner'), 102, 'skips own messages after cursor');
+  assert.equal(findFirstUnreadSeq(feedMsgs, 103, 'owner'), null);
+  assert.equal(findFirstUnreadSeq(feedMsgs, 0, 'owner'), null, 'no divider on first-ever visit');
 
   assert.equal(loadMutedChannels(storage).size, 0);
   let muted = toggleMutedChannel(storage, 'morpho');
@@ -913,8 +913,8 @@ test('Phase 6C: Unread "New messages" divider and per-channel Mute work cleanly 
     pinnedOnly: false,
     mentionsOnly: false,
     search: '',
-    currentSender: 'kurt',
-    publicConfig: { defaultHuman: 'kurt' },
+    currentSender: 'owner',
+    publicConfig: { defaultHuman: 'owner' },
     channels: [
       { name: 'general', message_count: 10, archived: false },
       { name: 'morpho', message_count: 50, archived: false },
@@ -922,7 +922,7 @@ test('Phase 6C: Unread "New messages" divider and per-channel Mute work cleanly 
     unreadByChannel: { general: 0, morpho: 7 },
     mutedChannels: new Set(['morpho']),
     unreadDividerSeq: 102,
-    agents: [agent('kurt'), agent('claude'), agent('codex'), agent('astra')],
+    agents: [agent('owner'), agent('claude'), agent('codex'), agent('astra')],
   };
 
   const chHtml = renderChannelList(state);
@@ -1011,8 +1011,8 @@ test('Phase 8 multi-session workspaces: dual #general drafts/cursors/mutes stay 
     unreadByChannel: { morpho: 9, svarog__mobile: 2 },
     drafts: svarogDrafts,
     mutedChannels: new Set(),
-    agents: [agent('kurt'), agent('claude-svarog')],
-    publicConfig: { defaultHuman: 'kurt' },
+    agents: [agent('owner'), agent('claude-svarog')],
+    publicConfig: { defaultHuman: 'owner' },
   };
   const chHtml = renderChannelList(svarogState);
   assert.match(chHtml, /data-ch="svarog__general"[^]*?<span class="channel-label">general<\/span>/);
@@ -1035,7 +1035,7 @@ test('Phase 8 multi-session workspaces: dual #general drafts/cursors/mutes stay 
     {
       seq: 91,
       channel: 'svarog__general',
-      sender: 'kurt',
+      sender: 'owner',
       kind: 'chat',
       body: 'Screenshot attached',
       meta: { screenshot: true, screenshot_count: 2 },
@@ -1161,7 +1161,7 @@ test('Phase 9 Settings modal, Calm UI declutter & live model picker render safel
   assert.match(dataHtml, /deadbeef01234567/);
 
   // Calm roster collapses "You and retired agents" into a closed <details>
-  const rosterHtml = renderRosterList([agent('kurt'), agent('codex', { client: 'codex' })], {}, 'kurt');
+  const rosterHtml = renderRosterList([agent('owner'), agent('codex', { client: 'codex' })], {}, 'owner');
   assert.match(rosterHtml, /<details class="roster-collapsed"><summary class="roster-group">You and retired agents/);
 
   const fs = await import('node:fs');
@@ -1194,13 +1194,13 @@ test('UI renders per-channel and Hub-wide external participant removal & restore
   });
 
   // Active external agent has remove button in roster, and inspector shows BOTH Remove from #general and Remove from Hub
-  const rosterActive = renderRosterList([agent('kurt'), activeExt], {}, 'kurt');
+  const rosterActive = renderRosterList([agent('owner'), activeExt], {}, 'owner');
   assert.ok(rosterActive.includes('data-remove-agent="v2astra"'));
   assert.doesNotMatch(rosterActive, /\sstyle=/i);
 
   const inspectorActive = renderKitchenInspector({
     agent: activeExt,
-    defaultHuman: 'kurt',
+    defaultHuman: 'owner',
     currentChannel: 'general',
   });
   assert.ok(inspectorActive.includes('data-remove-agent-channel="v2astra"'));
@@ -1211,15 +1211,15 @@ test('UI renders per-channel and Hub-wide external participant removal & restore
   assert.doesNotMatch(inspectorActive, /\sstyle=/i);
 
   // Channel-excluded agent shows -1 ch badge in roster, hidden from #general room stage, Restore in #general in inspector & Safety tab
-  const rosterChBlocked = renderRosterList([agent('kurt'), chBlockedExt], {}, 'kurt');
+  const rosterChBlocked = renderRosterList([agent('owner'), chBlockedExt], {}, 'owner');
   assert.ok(rosterChBlocked.includes('-1 ch'));
 
   const stageGen = renderRoomStage(
     {
       channel: 'general',
-      agents: [agent('kurt'), chBlockedExt],
+      agents: [agent('owner'), chBlockedExt],
       recentAuthors: new Map([['general', new Map([['v2astra', Date.now()]])]]),
-      publicConfig: { defaultHuman: 'kurt' },
+      publicConfig: { defaultHuman: 'owner' },
     },
     {},
     [],
@@ -1228,20 +1228,20 @@ test('UI renders per-channel and Hub-wide external participant removal & restore
 
   const inspectorChBlocked = renderKitchenInspector({
     agent: chBlockedExt,
-    defaultHuman: 'kurt',
+    defaultHuman: 'owner',
     currentChannel: 'general',
   });
   assert.ok(inspectorChBlocked.includes('data-restore-agent-channel="v2astra"'));
   assert.ok(inspectorChBlocked.includes('Restore in #general'));
 
   // Hub-removed agent moves into collapsed retired section with Removed badge + Restore button
-  const rosterRemoved = renderRosterList([agent('kurt'), removedExt], {}, 'kurt');
+  const rosterRemoved = renderRosterList([agent('owner'), removedExt], {}, 'owner');
   assert.ok(rosterRemoved.includes('Removed'));
   assert.ok(rosterRemoved.includes('data-restore-agent="v2astra"'));
   assert.equal(rosterRemoved.includes('Connected apps'), false);
 
   const safetyHtml = renderSafetySettingsTab({
-    allAgents: [agent('kurt'), chBlockedExt, agent('old-ext', { metadata: { removed_at: '2026-11-28T15:00:00Z' } })],
+    allAgents: [agent('owner'), chBlockedExt, agent('old-ext', { metadata: { removed_at: '2026-11-28T15:00:00Z' } })],
     runnersEnabled: false,
   });
   assert.ok(safetyHtml.includes('Removed &amp; Channel-Restricted External Agents (2)'));

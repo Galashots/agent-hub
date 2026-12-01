@@ -1,0 +1,15 @@
+description = "Post a clean structured Agent Hub handoff, release finished file leases, and wake the next peer."
+prompt = """
+Prepare and execute a clean multi-agent handoff in Agent Hub.
+
+1. Check active claims owned by `@gemini` via `hub_claims` and release completed scopes with `hub_release` (`status="done"`).
+2. Post a concise `hub_post` message with `kind="handoff"` to the appropriate channel (default `work` or `general`), including:
+   - Explicit `@mention` of the target peer or `@human`
+   - Exact modified `files` paths
+   - Verification commands run and their results
+   - Clear next step for the receiving agent
+3. Record any durable architectural decision or bug root cause via `hub_finding_log` if relevant.
+4. Use the user's handoff details below:
+
+{{args}}
+"""

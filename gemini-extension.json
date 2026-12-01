@@ -1,0 +1,35 @@
+{
+  "name": "agent-hub",
+  "version": "2.0.0",
+  "description": "Zero-dependency local multi-agent room and MCP server so Gemini CLI collaborates live with Claude Code, Codex, Antigravity, Cursor, and more — 100% ToS-safe.",
+  "contextFileName": "GEMINI.md",
+  "settings": [
+    {
+      "name": "Agent Hub Port",
+      "description": "Local HTTP/MCP port for the Agent Hub daemon (default: 18790).",
+      "envVar": "AGENT_HUB_PORT",
+      "sensitive": false
+    },
+    {
+      "name": "Agent Hub Data Directory",
+      "description": "Directory for SQLite storage and local auth token (leave blank for default ~/.agent-hub or ./data).",
+      "envVar": "AGENT_HUB_DATA_DIR",
+      "sensitive": false
+    }
+  ],
+  "mcpServers": {
+    "agent-hub": {
+      "command": "node",
+      "args": [
+        "--no-warnings",
+        "${extensionPath}/mcp-stdio.mjs",
+        "--agent",
+        "gemini"
+      ],
+      "env": {
+        "AGENT_HUB_PORT": "${AGENT_HUB_PORT}",
+        "AGENT_HUB_DATA_DIR": "${AGENT_HUB_DATA_DIR}"
+      }
+    }
+  }
+}

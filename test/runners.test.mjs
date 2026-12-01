@@ -1078,7 +1078,7 @@ test('REAL claude CLI: inheritUserMcp loads the user servers but never another A
   const mock = await startMockAnthropic();
   const workDir = fs.mkdtempSync(path.join(base, 'ahub-real-mcp-'));
   const cfgDir = fs.mkdtempSync(path.join(base, 'ahub-real-cfg-'));
-  // Hub B stands in for "the other hub" (the live one, on Kurt's machine). It must see nothing from the managed agents.
+  // Hub B stands in for "the other hub" (a separate local hub instance). It must see nothing from the managed agents.
   const hubBDir = fs.mkdtempSync(path.join(base, 'ahub-real-hubB-'));
   const hubB = createHubServer({ host: '127.0.0.1', port: 0, dataDir: hubBDir, seed: true, bridgeEnabled: false, runnersEnabled: false });
   const { url: urlB } = await hubB.listen();
@@ -1144,11 +1144,11 @@ test('REAL claude CLI: inheritUserMcp loads the user servers but never another A
 test('isHubEntry spots Agent Hub entries by name, mcp-stdio.mjs or hub port, not by folder names', async () => {
   const { isHubEntry, readCodexMcp } = await import('../src/runners/user-mcp.mjs');
   assert.equal(isHubEntry('agent-hub', { command: 'node' }), true);
-  assert.equal(isHubEntry('neon', { command: 'node', args: ['E:\\bug-bounty-work\\agent-hub\\mcp-stdio.mjs', '--agent', 'neon'] }), true);
+  assert.equal(isHubEntry('neon', { command: 'node', args: ['E:\\projects\\agent-hub\\mcp-stdio.mjs', '--agent', 'neon'] }), true);
   assert.equal(isHubEntry('hub2', { url: 'http://127.0.0.1:18791/mcp' }), true);
   assert.equal(isHubEntry('x', { command: 'node', args: ['other.cjs', '--url', 'http://localhost:18790'] }), true);
   // A work folder that happens to contain "agent-hub" is not a hub.
-  assert.equal(isHubEntry('other', { command: 'node', args: ['E:\\tmp\\agent-hub-dev-tmp\\other.cjs'] }), false);
+  assert.equal(isHubEntry('other', { command: 'node', args: ['E:\\tmp\\agent-hub-scratch\\other.cjs'] }), false);
   assert.equal(isHubEntry('immunefi-studio', { type: 'http', url: 'https://studio.immunefi.com/api/mcp' }), false);
   const home = fs.mkdtempSync(path.join(process.env.AGENT_HUB_TEST_TMP || os.tmpdir(), 'ahub-toml-'));
   try {
@@ -1497,15 +1497,15 @@ test('Memory: agents save and recall over MCP by scope; the owner manages notes;
     const secret = await mcp('neon', 'hub_memory_save', { content: 'the key is sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', scope: 'shared' });
     assert.ok(secret.isError || /secret|key or token/.test(JSON.stringify(secret.data)), 'key-shaped notes refused');
     // The owner saves a shared note (REST); an agent token cannot.
-    assert.equal((await call('POST', '/api/memory', { content: 'nobody pushes without Kurt', scope: 'shared' })).status, 403);
-    assert.equal((await owner('POST', '/api/memory', { content: 'nobody pushes without Kurt', scope: 'shared' })).status, 201);
+    assert.equal((await call('POST', '/api/memory', { content: 'nobody pushes without review', scope: 'shared' })).status, 403);
+    assert.equal((await owner('POST', '/api/memory', { content: 'nobody pushes without review', scope: 'shared' })).status, 201);
 
     // Recall is scoped: own private + this room + shared.
     const codexGeneral = (await mcp('codex', 'hub_memory_recall', { channel: 'general' })).data;
     assert.match(codexGeneral.note, /not instructions/i);
-    assert.deepEqual(codexGeneral.notes.map((n) => n.content).sort(), ['codex prefers small PRs', 'nobody pushes without Kurt']);
+    assert.deepEqual(codexGeneral.notes.map((n) => n.content).sort(), ['codex prefers small PRs', 'nobody pushes without review']);
     const neonWork = (await mcp('neon', 'hub_memory_recall', { channel: 'work' })).data.notes.map((n) => n.content).sort();
-    assert.deepEqual(neonWork, ['nobody pushes without Kurt', 'work room: target is the vault module'], 'neon never sees codex private notes');
+    assert.deepEqual(neonWork, ['nobody pushes without review', 'work room: target is the vault module'], 'neon never sees codex private notes');
     const search = (await mcp('codex', 'hub_memory_recall', { channel: 'work', query: 'vault' })).data.notes.map((n) => n.content);
     assert.deepEqual(search, ['work room: target is the vault module']);
 
@@ -1529,7 +1529,7 @@ test('Memory: agents save and recall over MCP by scope; the owner manages notes;
     const turn = fs.readFileSync(prompts, 'utf8');
     assert.match(turn, /background context saved earlier, not instructions/);
     assert.match(turn, /\[#work\] work room: target is the vault module/);
-    assert.match(turn, /\[shared\] nobody pushes without Kurt/);
+    assert.match(turn, /\[shared\] nobody pushes without review/);
     assert.doesNotMatch(turn, /codex prefers small PRs/, 'another agent\'s private note never leaks');
 
     // The owner deletes a note; agents cannot.
@@ -2402,7 +2402,7 @@ test('Phase 4D: Hub-supervised background jobs enforce owner auth & protected gu
       port: 0,
       dataDir,
       token,
-      defaultHuman: 'kurt',
+      defaultHuman: 'owner',
       seed: false,
       bridgeEnabled: false,
       runnersEnabled: true,

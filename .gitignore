@@ -19,6 +19,8 @@ Thumbs.db
 .vscode/
 .idea/
 .impeccable/
+.serena/
+RESUME-NOTE.md
 node_modules/
 coverage/
 *.log

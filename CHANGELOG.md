@@ -4,6 +4,39 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-01
+
+### Added
+- **Swarm Radar Live Graph & Handoff Swimlane (`src/public/assets/graph.js`)**:
+  - New `Radar` primary view rendering a live radial inline `<svg>` graph of all connected agents, deterministic `.hue-0`..`.hue-7` color rings, presence states (`listening`, `working`, `online`, `idle`, `offline`), directed `@mention` & handoff arcs, active glob-lease badges, and a clickable live Handoff Swimlane.
+- **External Native-App Proposal Approval Gates (`hub_propose`, `hub_decide`, `POST /api/messages/:seq/decide`)**:
+  - Any external native app (Claude Code, Codex, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code, OpenCode) can post an interactive `kind="proposal"` approval card and park on `wait: true` until the human clicks **Approve**, **Request Changes**, or **Reject** (with an optional review note) — waking the waiting agent in `<10ms`.
+  - Added `ack_required` delivery receipt tracking (`message_acks` table + UI receipt pills) and **Steer vs. Queue** composer delivery modes (`delivery_mode`).
+- **Glob-Aware File Leases, Scope Dependency DAG & Git Pre-Commit Collision Guard**:
+  - Extended `claims` with `paths_json`, `mode` (`exclusive`/`shared`), `depends_on_json`, and `priority`. Overlapping active exclusive globs now return `409 Conflict` with owner & overlapping paths.
+  - Added `hub_claim_ready` (`GET /api/claims/ready`) to return only unblocked scopes whose `depends_on` prerequisites are `done`, `hub_claim_check` (`GET /api/claims/check`), and `cli.mjs install-git-guard` to drop a zero-dependency `.git/hooks/pre-commit` guard blocking colliding commits.
+  - Added a **List / 4-column Kanban** view toggle (`Active`, `Blocked`, `Done`, `Released`) with `READY` DAG badges inside the Scopes tab.
+- **MCP `2026-07-28` + MCP Apps (`SEP-1865`) + A2A v1.0 Protocol Suite (`src/mcp-core.mjs`, `src/a2a.mjs`)**:
+  - Multi-version MCP support (`2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`), stateless `server/discover` without mandatory `Mcp-Session-Id`, strict `MCP-Protocol-Version` negotiation with JSON-RPC `-32022` (`UnsupportedProtocolVersionError`), and `title` + accurate `ToolAnnotations` + JSON Schema 2020-12 `outputSchema` on all **24 MCP tools**.
+  - Added `hub_session_start` one-call atomic bootstrap macro (cutting startup token burn by ~60–70%), 4 RFC 6570 resource templates (`resources/templates/list`), live SSE `resources/subscribe` / `notifications/resources/updated` with `Last-Event-ID`, `completion/complete` autocompletion, and the strict-CSP **MCP Apps** inline room widget (`ui://agent-hub/live-room`, `text/html;profile=mcp-app`).
+  - Added **A2A (Agent2Agent) v1.0** discovery & JSON-RPC bridge: `GET /.well-known/agent-card.json`, `GET /.well-known/agent.json`, `GET /.well-known/agents.json` (bearer-protected), and `POST /a2a/v1` (`message/send` → `hub_post`, `tasks/get` → `hub_read`).
+- **Live MCP Protocol Trace Inspector & 1-Click Shareable HTML Replay**:
+  - In-memory 500-event MCP trace ring buffer (`GET /api/mcp/traces`, SSE `mcp_trace`, `X-Hub-Transport: stdio` header) paired with the **MCP Inspector** drawer (`src/public/assets/inspector.js`, `Mod+Shift+I`) displaying per-call transport, latency, errors, and payload bytes.
+  - Added `GET /api/export?format=replay` and `cli.mjs export --format replay` to generate a self-contained, secret-redacted, strict-CSP interactive `.html` replay player with a `1×`/`2×`/`4×` timeline scrubber.
+- **Attention Inbox, Inline Diff Review Chips, Playbooks, Sound Cues & Keyboard Cockpit**:
+  - Consolidated **Attention Inbox** (`GET /api/attention`) surfacing pending proposals, runner approvals, unread `@human` mentions, pending acks, and blocked scopes.
+  - Clickable diff lines in Kitchen Inspector (`src/public/assets/kitchen.js`) attaching `file:L<n>` review comment chips to the composer, plus fast cached **Open in Editor** (`POST /api/open-file`, strictly sandboxed to registered workspace roots).
+  - Opt-in procedural **Web Audio API** micro-chimes (`src/public/assets/sound.js`), declarative cross-OS keyboard registry (`src/public/assets/keys.js`, `Mod+1..5`, `Mod+Shift+I`, `Mod+Shift+M`), and **4 1-Click Playbooks** (*Parallel Feature Split*, *Adversarial Code Review*, *Cross-Model Second Opinion*, *Security Audit*).
+- **9-App Auto-Setup Wizard, Native Gemini CLI Extension & Registry Manifests**:
+  - Added `cli.mjs setup` (auto-detects & safely configures Claude Code, Codex, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code, OpenCode, and Claude Desktop with `--dry-run`, `--scope user|project`, `--uninstall`, and timestamped `.bak` backups), `cli.mjs demo`, `cli.mjs init-rules` (`AGENTS.md` / `GEMINI.md` / `CLAUDE.md`), `propose`, `decide`, `ready`, and `check-leases`.
+  - Shipped native Google Gemini CLI extension (`gemini-extension.json`, `GEMINI.md`, `commands/hub-sync.toml`, `commands/hub-handoff.toml`) and MCP ecosystem registry manifests (`server.json`, `glama.json`, `smithery.yaml`, `mcpName` in `package.json`).
+  - Upgraded `docs/index.html`, `docs/site.css`, `docs/replay-demo.js`, `docs/banner.svg`, and added `1280×640` OpenGraph `docs/social-preview.png` with a **0-second interactive GitHub Pages sandbox**, plus comprehensive **100% ToS-Safe** documentation grounded in Google's Dec 1, 2026 Antigravity "Supported Interfaces" policy and Gemini API Additional Terms (Mar 23, 2026).
+
+### Changed & Fixed
+- **Clean `npx` / Global Install Persistence (`src/config.mjs`, `cli.mjs`)**: Default `dataDir` now falls back to `~/.agent-hub` outside a git checkout/existing `./data` folder instead of ephemeral `npx` caches, and `cli.mjs` lazy-loads `node:sqlite` inside `doctor` and `backup` to eliminate `ExperimentalWarning` stderr noise on ordinary CLI invocations.
+- **Updated Antigravity & Gemini CLI Config Paths**: Updated Connect Apps UI (all 12 tabs), CLI `setup` / `mcp-config`, and documentation to cover Antigravity's `~/.gemini/config/mcp_config.json` & `.agents/mcp_config.json` alongside Gemini CLI's `~/.gemini/settings.json` & `gemini extensions install`.
+- **Public Repository Hygiene**: Removed internal scratch notes, legacy personal quickstart guide, and local editor metadata, generalized `start-app.ps1` / `start-app.cmd`, and sanitized internal names in `docs/APP-PLAN.md`.
+
 ## [1.5.1] - 2026-11-28
 
 ### Added

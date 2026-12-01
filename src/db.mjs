@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { looksLikeSecret } from './runners/schema.mjs';
+import { looksLikeSecret, redactSecrets } from './runners/schema.mjs';
 import {
   DEFAULT_ALIASES,
   deterministicAgentColor,
@@ -12,6 +12,134 @@ import {
   nowIso,
   timingSafeTokenEqual,
 } from './config.mjs';
+
+const GLOB_META_RE = /[*?[\]{}]/;
+const PRIORITY_RANK = { urgent: 0, high: 1, medium: 2, low: 3 };
+
+export function normalizeLeasePath(raw) {
+  let s = String(raw || '').trim().replace(/\\/g, '/');
+  while (s.startsWith('./')) s = s.slice(2);
+  s = s.replace(/\/+/g, '/');
+  if (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+  return s;
+}
+
+function hasGlobMeta(p) {
+  return GLOB_META_RE.test(p);
+}
+
+function staticDirPrefix(pattern) {
+  const parts = pattern.split('/');
+  const kept = [];
+  for (const seg of parts) {
+    if (hasGlobMeta(seg)) break;
+    kept.push(seg);
+  }
+  return kept.join('/');
+}
+
+function literalFileExt(pattern) {
+  const last = pattern.split('/').pop() || '';
+  if (!last || last === '**') return '';
+  const m = /\.([a-zA-Z0-9_-]+)$/.exec(last);
+  if (!m) return '';
+  return `.${m[1].toLowerCase()}`;
+}
+
+export function pathMatchesLeasePattern(rawPath, rawPattern) {
+  const target = normalizeLeasePath(rawPath);
+  const pattern = normalizeLeasePath(rawPattern);
+  if (!target || !pattern) return false;
+  if (target === pattern) return true;
+  if (!hasGlobMeta(pattern)) {
+    return target.startsWith(`${pattern}/`);
+  }
+  if (pattern === '**' || pattern === '**/*') return true;
+  if (pattern.endsWith('/**')) {
+    const base = pattern.slice(0, -3);
+    if (!base || target === base || target.startsWith(`${base}/`)) return true;
+  }
+  try {
+    if (typeof path.posix.matchesGlob === 'function' && path.posix.matchesGlob(target, pattern)) {
+      return true;
+    }
+    if (typeof path.matchesGlob === 'function' && path.matchesGlob(target, pattern)) {
+      return true;
+    }
+  } catch {
+    /* ignore malformed glob */
+  }
+  return false;
+}
+
+export function leasePatternsOverlap(rawA, rawB) {
+  const a = normalizeLeasePath(rawA);
+  const b = normalizeLeasePath(rawB);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const globA = hasGlobMeta(a);
+  const globB = hasGlobMeta(b);
+
+  if (!globA && !globB) {
+    return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+  }
+  if (globA !== globB) {
+    const concrete = globA ? b : a;
+    const glob = globA ? a : b;
+    if (pathMatchesLeasePattern(concrete, glob)) return true;
+    if (glob === '**' || glob === '**/*') return true;
+    const gPrefix = staticDirPrefix(glob);
+    if (gPrefix && (gPrefix === concrete || gPrefix.startsWith(`${concrete}/`))) return true;
+    return false;
+  }
+
+  // Both are globs
+  if (pathMatchesLeasePattern(a, b) || pathMatchesLeasePattern(b, a)) return true;
+  const prefA = staticDirPrefix(a);
+  const prefB = staticDirPrefix(b);
+  const aCoversB = !prefA || prefB === prefA || prefB.startsWith(`${prefA}/`);
+  const bCoversA = !prefB || prefA === prefB || prefA.startsWith(`${prefB}/`);
+  if (!aCoversB && !bCoversA) return false;
+
+  const hasDeepA = a.includes('**');
+  const hasDeepB = b.includes('**');
+  if (!hasDeepA && !hasDeepB && a.split('/').length !== b.split('/').length) {
+    return false;
+  }
+  const extA = literalFileExt(a);
+  const extB = literalFileExt(b);
+  if (extA && extB && extA !== extB) return false;
+
+  return true;
+}
+
+function parseStringList(val, max = 50) {
+  const raw = Array.isArray(val) ? val : typeof val === 'string' && val.trim() ? val.split(',') : [];
+  const out = [];
+  for (const item of raw) {
+    const s = String(item || '').trim();
+    if (s && !out.includes(s)) out.push(s);
+  }
+  return out.slice(0, max);
+}
+
+function escapeHtmlText(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeEmbedJson(obj) {
+  return JSON.stringify(obj)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
 
 function safeJsonParse(str, fallback) {
   try {
@@ -266,12 +394,31 @@ export class HubDB {
     this.addColumnIfMissing('messages', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
     this.addColumnIfMissing('messages', 'edited_at', 'TEXT');
     this.addColumnIfMissing('messages', 'deleted_at', 'TEXT');
+    this.addColumnIfMissing('messages', 'ack_required', 'INTEGER NOT NULL DEFAULT 0');
+    this.addColumnIfMissing('messages', 'delivery_mode', "TEXT NOT NULL DEFAULT 'steer'");
+    this.addColumnIfMissing('messages', 'proposal_status', 'TEXT');
+    this.addColumnIfMissing('messages', 'proposal_decided_by', 'TEXT');
+    this.addColumnIfMissing('messages', 'proposal_decision_note', 'TEXT');
+    this.addColumnIfMissing('messages', 'proposal_decided_at', 'TEXT');
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS message_acks (
+        seq INTEGER NOT NULL,
+        agent_id TEXT NOT NULL,
+        acked_at TEXT NOT NULL,
+        PRIMARY KEY (seq, agent_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_message_acks_seq ON message_acks(seq);
+    `);
     this.db.exec(`CREATE TRIGGER IF NOT EXISTS remove_deleted_screenshot AFTER UPDATE OF deleted_at ON messages
       WHEN NEW.deleted_at IS NOT NULL BEGIN DELETE FROM message_screenshots WHERE seq = NEW.seq; END;`);
     this.addColumnIfMissing('claims', 'expires_at', 'TEXT');
     this.addColumnIfMissing('claims', 'file_path', "TEXT NOT NULL DEFAULT ''");
     this.addColumnIfMissing('claims', 'content_hash', "TEXT NOT NULL DEFAULT ''");
     this.addColumnIfMissing('claims', 'workspace_id', "TEXT NOT NULL DEFAULT 'default'");
+    this.addColumnIfMissing('claims', 'paths_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.addColumnIfMissing('claims', 'mode', "TEXT NOT NULL DEFAULT 'exclusive'");
+    this.addColumnIfMissing('claims', 'depends_on_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.addColumnIfMissing('claims', 'priority', "TEXT NOT NULL DEFAULT 'medium'");
     this.addColumnIfMissing('findings', 'kind', "TEXT NOT NULL DEFAULT 'note'");
     this.addColumnIfMissing('findings', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
     this.addColumnIfMissing('findings', 'workspace_id', "TEXT NOT NULL DEFAULT 'default'");
@@ -1137,7 +1284,7 @@ export class HubDB {
         exportPath = path.join(exportDir, `channel-${ch}-${nowIso().replace(/[:.]/g, '-')}-${crypto.randomUUID()}.json`);
         fs.writeFileSync(exportPath, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
       }
-      for (const t of ['message_reactions', 'message_mentions', 'message_deliveries']) {
+      for (const t of ['message_reactions', 'message_mentions', 'message_deliveries', 'message_acks']) {
         this.db.prepare(`DELETE FROM ${t} WHERE seq IN (${seqs})`).run(ch);
       }
       this.db.prepare(`DELETE FROM bridge_files WHERE hub_seq IN (${seqs})`).run(ch);
@@ -1265,6 +1412,21 @@ export class HubDB {
     return map;
   }
 
+  getAcksForSeqs(seqs) {
+    const map = new Map();
+    if (!seqs.length) return map;
+    const placeholders = seqs.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT seq, agent_id, acked_at FROM message_acks WHERE seq IN (${placeholders}) ORDER BY acked_at ASC`)
+      .all(...seqs);
+    for (const r of rows) {
+      const s = Number(r.seq);
+      if (!map.has(s)) map.set(s, []);
+      map.get(s).push({ agent: r.agent_id, acked_at: r.acked_at });
+    }
+    return map;
+  }
+
   hydrateMessages(rows) {
     if (!rows.length) return [];
     const seqs = rows.map((r) => Number(r.seq));
@@ -1273,17 +1435,37 @@ export class HubDB {
     const replyCounts = this.getReplyCountsForSeqs(seqs);
     const replyPreviews = this.getReplyPreviewsForSeqs(replyTargets);
     const deliveries = this.getDeliveriesForSeqs(seqs);
+    const acksMap = this.getAcksForSeqs(seqs);
 
     return rows.map((r) => {
       const seq = Number(r.seq);
       const replyTo = r.reply_to != null ? Number(r.reply_to) : null;
+      const toList = safeJsonParse(r.to_agents_json, []);
+      const mentionsList = safeJsonParse(r.mentions_json, []);
+      const deliveredTo = deliveries.get(seq) || [];
+      const acks = acksMap.get(seq) || [];
+      const ackRequired = Boolean(r.ack_required);
+      let awaitingAck = [];
+      if (ackRequired && !r.deleted_at) {
+        const ackedSet = new Set(acks.map((a) => a.agent));
+        const targets = new Set();
+        for (const d of deliveredTo) {
+          if (d.agent && d.agent !== '*' && d.agent !== r.sender) targets.add(d.agent);
+        }
+        if (targets.size === 0) {
+          for (const t of [...mentionsList, ...toList]) {
+            if (t && t !== '*' && t !== r.sender) targets.add(t);
+          }
+        }
+        awaitingAck = [...targets].filter((t) => !ackedSet.has(t));
+      }
       return {
         seq,
         id: r.id,
         channel: r.channel,
         sender: r.sender,
-        to: safeJsonParse(r.to_agents_json, []),
-        mentions: safeJsonParse(r.mentions_json, []),
+        to: toList,
+        mentions: mentionsList,
         reply_to: replyTo,
         reply_count: replyCounts.get(seq) || 0,
         reply_preview: replyTo ? replyPreviews.get(replyTo) || null : null,
@@ -1294,7 +1476,15 @@ export class HubDB {
         meta: safeJsonParse(r.meta_json, {}),
         pinned: Boolean(r.pinned),
         reactions: reactionsMap.get(seq) || {},
-        delivered_to: deliveries.get(seq) || [],
+        delivered_to: deliveredTo,
+        ack_required: ackRequired,
+        delivery_mode: r.delivery_mode || 'steer',
+        acks,
+        awaiting_ack: awaitingAck,
+        proposal_status: r.proposal_status || (r.kind === 'proposal' ? 'pending' : null),
+        proposal_decided_by: r.proposal_decided_by || null,
+        proposal_decision_note: r.proposal_decision_note || null,
+        proposal_decided_at: r.proposal_decided_at || null,
         edited_at: r.edited_at || null,
         deleted_at: r.deleted_at || null,
         created_at: r.created_at,
@@ -1322,6 +1512,9 @@ export class HubDB {
     allowArchived = false,
     screenshot = null,
     screenshots = screenshot ? [screenshot] : [],
+    ack_required = false,
+    delivery_mode = 'steer',
+    proposal_status = null,
   }) {
     const ch = normalizeChannel(channel);
     const from = normalizeAgent(sender, this.aliases) || 'system';
@@ -1348,6 +1541,18 @@ export class HubDB {
     const cleanFiles = (Array.isArray(files) ? files : []).map((f) => String(f).trim()).filter(Boolean);
     const id = crypto.randomUUID();
     const ts = created_at || nowIso();
+    const cleanKind = String(kind || 'chat');
+    const cleanAckReq = ack_required ? 1 : 0;
+    const cleanDeliveryMode = String(delivery_mode || 'steer').trim().toLowerCase() === 'queue' ? 'queue' : 'steer';
+    const cleanProposalStatus =
+      cleanKind === 'proposal'
+        ? (['pending', 'approved', 'changes_requested', 'rejected'].includes(String(proposal_status || '').toLowerCase())
+            ? String(proposal_status).toLowerCase()
+            : 'pending')
+        : proposal_status
+          ? String(proposal_status).toLowerCase()
+          : null;
+    const replyToNum = reply_to != null && Number.isFinite(Number(reply_to)) ? Number(reply_to) : null;
 
     const metaObj = { ...meta };
     if (screenshots.length) metaObj.screenshot = true;
@@ -1360,20 +1565,23 @@ export class HubDB {
     let seq;
     try {
     const info = this.db.prepare(`
-      INSERT INTO messages (id, channel, sender, to_agents_json, mentions_json, reply_to, kind, subject, body, files_json, meta_json, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO messages (id, channel, sender, to_agents_json, mentions_json, reply_to, kind, subject, body, files_json, meta_json, ack_required, delivery_mode, proposal_status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       ch,
       from,
       JSON.stringify([...new Set(explicitTo)]),
       JSON.stringify(finalMentions),
-      reply_to != null && Number.isFinite(Number(reply_to)) ? Number(reply_to) : null,
-      String(kind || 'chat'),
+      replyToNum,
+      cleanKind,
       String(subject || '').slice(0, 240),
       text,
       JSON.stringify(cleanFiles),
       JSON.stringify(metaObj),
+      cleanAckReq,
+      cleanDeliveryMode,
+      cleanProposalStatus,
       ts,
     );
 
@@ -1392,6 +1600,14 @@ export class HubDB {
       const ins = this.db.prepare('INSERT OR IGNORE INTO message_mentions (seq, agent_id) VALUES (?, ?)');
       for (const target of mentionTargets) {
         ins.run(seq, target);
+      }
+    }
+
+    // Replying to an ack_required message automatically acknowledges it for the replying participant.
+    if (replyToNum != null && from !== 'system') {
+      const parent = this.db.prepare('SELECT ack_required FROM messages WHERE seq = ? AND deleted_at IS NULL').get(replyToNum);
+      if (parent && parent.ack_required) {
+        this.db.prepare('INSERT OR IGNORE INTO message_acks (seq, agent_id, acked_at) VALUES (?, ?, ?)').run(replyToNum, from, ts);
       }
     }
 
@@ -1498,6 +1714,7 @@ export class HubDB {
       .prepare('SELECT 1 FROM message_reactions WHERE seq = ? AND agent_id = ? AND reaction = ?')
       .get(num, normAgent, cleanReaction);
     let added = false;
+    const ts = nowIso();
     if (existing) {
       this.db
         .prepare('DELETE FROM message_reactions WHERE seq = ? AND agent_id = ? AND reaction = ?')
@@ -1505,10 +1722,187 @@ export class HubDB {
     } else {
       this.db
         .prepare('INSERT INTO message_reactions (seq, agent_id, reaction, created_at) VALUES (?, ?, ?, ?)')
-        .run(num, normAgent, cleanReaction, nowIso());
+        .run(num, normAgent, cleanReaction, ts);
       added = true;
+      if (cleanReaction === 'ack') {
+        this.db
+          .prepare('INSERT OR REPLACE INTO message_acks (seq, agent_id, acked_at) VALUES (?, ?, ?)')
+          .run(num, normAgent, ts);
+      }
     }
     return { added, message: this.getMessage(num) };
+  }
+
+  ackMessage(seq, agentId) {
+    const num = Number(seq);
+    const normAgent = normalizeAgent(agentId, this.aliases);
+    if (!Number.isInteger(num) || num <= 0) throw statusError(400, 'seq must be a positive integer');
+    if (!normAgent) throw statusError(400, 'agent is required');
+    const existing = this.db.prepare('SELECT seq FROM messages WHERE seq = ? AND deleted_at IS NULL').get(num);
+    if (!existing) return null;
+    const ts = nowIso();
+    this.db
+      .prepare('INSERT OR REPLACE INTO message_acks (seq, agent_id, acked_at) VALUES (?, ?, ?)')
+      .run(num, normAgent, ts);
+    return {
+      ok: true,
+      seq: num,
+      agent: normAgent,
+      acked_at: ts,
+      message: this.getMessage(num),
+    };
+  }
+
+  decideProposal(seq, { decision, note = '', agent = this.defaultHuman } = {}) {
+    const num = Number(seq);
+    if (!Number.isInteger(num) || num <= 0) throw statusError(400, 'seq must be a positive integer');
+    const rawDec = String(decision || '').trim().toLowerCase();
+    const map = {
+      approve: 'approved',
+      approved: 'approved',
+      changes: 'changes_requested',
+      request_changes: 'changes_requested',
+      'request-changes': 'changes_requested',
+      changes_requested: 'changes_requested',
+      reject: 'rejected',
+      rejected: 'rejected',
+      deny: 'rejected',
+      denied: 'rejected',
+    };
+    const cleanDecision = map[rawDec];
+    if (!cleanDecision) {
+      throw statusError(400, "decision must be 'approved', 'changes_requested', or 'rejected'");
+    }
+    const existing = this.db.prepare('SELECT * FROM messages WHERE seq = ? AND deleted_at IS NULL').get(num);
+    if (!existing) return null;
+    if (existing.kind !== 'proposal' && !existing.proposal_status) {
+      throw statusError(400, `Message #${num} is not a proposal`);
+    }
+    const decider = normalizeAgent(agent || this.defaultHuman, this.aliases) || this.defaultHuman;
+    const cleanNote = String(note || '').trim().slice(0, 2000);
+    const ts = nowIso();
+    this.db
+      .prepare(
+        'UPDATE messages SET proposal_status = ?, proposal_decided_by = ?, proposal_decision_note = ?, proposal_decided_at = ? WHERE seq = ?',
+      )
+      .run(cleanDecision, decider, cleanNote, ts, num);
+    return {
+      ok: true,
+      seq: num,
+      decision: cleanDecision,
+      decided_by: decider,
+      note: cleanNote,
+      decided_at: ts,
+      message: this.getMessage(num),
+    };
+  }
+
+  getAttentionSummary(humanAgent = this.defaultHuman) {
+    const human = normalizeAgent(humanAgent || this.defaultHuman, this.aliases) || this.defaultHuman;
+    const proposalRows = this.db
+      .prepare(
+        "SELECT * FROM messages WHERE deleted_at IS NULL AND kind = 'proposal' AND (proposal_status IS NULL OR proposal_status = 'pending') ORDER BY seq DESC LIMIT 50",
+      )
+      .all();
+    const proposals = this.hydrateMessages(proposalRows);
+    const proposalSeqs = new Set(proposals.map((p) => p.seq));
+
+    const cursor = this.getCursor(human);
+    const unread_mentions = this.readMessages({
+      since_seq: cursor,
+      delivered_for: human,
+      limit: 50,
+    }).filter((m) => m.sender !== human && !proposalSeqs.has(m.seq));
+
+    const ackRows = this.db
+      .prepare('SELECT * FROM messages WHERE deleted_at IS NULL AND ack_required = 1 ORDER BY seq DESC LIMIT 100')
+      .all();
+    const pending_acks = this.hydrateMessages(ackRows).filter((m) => m.awaiting_ack.length > 0);
+
+    const blocked_claims = this.listClaims({ status: 'blocked' });
+    const count = proposals.length + unread_mentions.length + pending_acks.length + blocked_claims.length;
+
+    return {
+      count,
+      proposals,
+      unread_mentions,
+      pending_acks,
+      blocked_claims,
+    };
+  }
+
+  sessionBootstrap(agent = '', activeWaiters = new Set(), options = {}) {
+    const me = agent ? normalizeAgent(agent, this.aliases) : '';
+    if (me) {
+      this.assertAgentAllowed(me);
+      this.touchAgent(me, options.status || 'online', options.client || null);
+    }
+    const excluded = me ? this.getAgentExcludedChannels(me) : new Set();
+    const latestSeq = this.getLatestSeq();
+    const cursor = me ? this.getCursor(me) : 0;
+    const recentLimit = Math.max(1, Math.min(Number(options.recent_limit) || 12, 50));
+
+    const unread_mentions = me
+      ? this.readMessages({ since_seq: cursor, delivered_for: me, limit: 25 }).filter(
+          (m) => m.sender !== me && !excluded.has(m.channel),
+        )
+      : [];
+    const recent_messages = this.readMessages({
+      channel: options.channel || null,
+      limit: recentLimit,
+    }).filter((m) => !excluded.has(m.channel));
+
+    const agents = this.listAgents(activeWaiters).map((a) => ({
+      id: a.id,
+      display_name: a.display_name,
+      role: a.role,
+      model: a.model,
+      status: a.status,
+      waiting: Boolean(a.waiting),
+      focus: a.focus,
+      client: a.client,
+      last_seen: a.last_seen,
+    }));
+    const channels = this.listChannels();
+    const active_claims = this.listClaims({ status: 'active' });
+    const ready_claims = this.listReadyClaims();
+    const attention = this.getAttentionSummary(me || this.defaultHuman);
+    const pending_acks = me
+      ? attention.pending_acks.filter((m) => m.awaiting_ack.includes(me))
+      : attention.pending_acks;
+
+    const ownerUid = options.owner_uid || (me ? `ext:${me}` : '');
+    const memory = ownerUid
+      ? this.recallMemory({
+          owner_uid: ownerUid,
+          channel: options.channel || 'general',
+          project_dir: options.project_dir || '',
+          limit: 10,
+        }).map((n) => ({
+          id: n.id,
+          scope: n.scope,
+          channel: n.channel || undefined,
+          content: n.content,
+          tags: n.tags,
+        }))
+      : [];
+
+    return {
+      latest_seq: latestSeq,
+      you: me || null,
+      your_cursor: cursor,
+      unread_mentions_count: unread_mentions.length,
+      unread_mentions,
+      recent_messages,
+      agents,
+      channels,
+      active_claims,
+      ready_claims,
+      pending_proposals: attention.proposals,
+      pending_acks,
+      memory,
+      attention_count: attention.count,
+    };
   }
 
   readMessages({
@@ -1709,12 +2103,18 @@ export class HubDB {
   hydrateClaim(r) {
     if (!r) return null;
     const expired = Boolean(r.expires_at && r.status === 'active' && Date.parse(r.expires_at) < Date.now());
+    const paths = safeJsonParse(r.paths_json, []);
+    const dependsOn = safeJsonParse(r.depends_on_json, []);
     return {
       ...r,
       id: Number(r.id),
       project: r.contest,
       file_path: r.file_path || '',
       content_hash: r.content_hash || '',
+      paths: Array.isArray(paths) ? paths : [],
+      mode: r.mode === 'shared' ? 'shared' : 'exclusive',
+      depends_on: Array.isArray(dependsOn) ? dependsOn : [],
+      priority: ['urgent', 'high', 'medium', 'low'].includes(r.priority) ? r.priority : 'medium',
       expired,
     };
   }
@@ -1730,6 +2130,10 @@ export class HubDB {
     notes = '',
     file_path = '',
     content_hash = '',
+    paths = [],
+    mode = 'exclusive',
+    depends_on = [],
+    priority = 'medium',
     ttl_minutes = null,
     force = false,
   }) {
@@ -1759,23 +2163,82 @@ export class HubDB {
       cleanHash = this.computeFileSha256(cleanFilePath);
     }
 
+    const cleanPaths = parseStringList(paths, 50)
+      .map((p) => normalizeLeasePath(p))
+      .filter(Boolean);
+    const cleanMode = String(mode || 'exclusive').trim().toLowerCase() === 'shared' ? 'shared' : 'exclusive';
+    const cleanDependsOn = parseStringList(depends_on, 50)
+      .map((d) => d.toLowerCase())
+      .filter((d) => d && d !== key);
+    const rawPri = String(priority || 'medium').trim().toLowerCase();
+    const cleanPriority = ['urgent', 'high', 'medium', 'low'].includes(rawPri) ? rawPri : 'medium';
+
     const existing = this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(key);
     const isExpired = existing?.expires_at && Date.parse(existing.expires_at) < Date.now();
     if (existing && existing.status === 'active' && !isExpired && existing.owner !== normOwner && !force) {
       return {
         ok: false,
         conflict: true,
+        owner: existing.owner,
         message: `Scope '${key}' is already actively claimed by @${existing.owner} (${existing.summary || existing.target}). Pass force=true to take over.`,
         claim: this.hydrateClaim(existing),
       };
     }
 
+    // Glob/prefix lease overlap check against other active unexpired exclusive leases
+    const candidatePatterns = [...cleanPaths];
+    if (cleanFilePath && !candidatePatterns.includes(normalizeLeasePath(cleanFilePath))) {
+      candidatePatterns.push(normalizeLeasePath(cleanFilePath));
+    }
+    if (!force && candidatePatterns.length > 0) {
+      const others = this.db
+        .prepare("SELECT * FROM claims WHERE status = 'active' AND scope_key != ? AND workspace_id = ?")
+        .all(key, cleanWs);
+      for (const row of others) {
+        const other = this.hydrateClaim(row);
+        if (other.expired || other.owner === normOwner) continue;
+        // Conflict if the existing lease is exclusive (or if incoming is exclusive against another active lease).
+        if (other.mode !== 'exclusive' && cleanMode !== 'exclusive') continue;
+        const otherPatterns = [...other.paths];
+        if (other.file_path && !otherPatterns.includes(normalizeLeasePath(other.file_path))) {
+          otherPatterns.push(normalizeLeasePath(other.file_path));
+        }
+        if (!otherPatterns.length) continue;
+        const overlapping = [];
+        for (const mine of candidatePatterns) {
+          for (const theirs of otherPatterns) {
+            if (leasePatternsOverlap(mine, theirs)) {
+              overlapping.push({ requested: mine, held: theirs });
+            }
+          }
+        }
+        if (overlapping.length > 0) {
+          const overlapPaths = [...new Set(overlapping.map((o) => o.requested))];
+          return {
+            ok: false,
+            conflict: true,
+            reason: 'lease_overlap',
+            owner: other.owner,
+            overlapping_paths: overlapPaths,
+            overlaps: overlapping,
+            message: `Lease conflict with @${other.owner} on '${other.scope_key}' (overlapping paths: ${overlapPaths.join(', ')}). Pass force=true to override.`,
+            claim: other,
+          };
+        }
+      }
+    }
+
     if (existing) {
       const nextFilePath = cleanFilePath || existing.file_path || '';
       const nextHash = cleanHash || (cleanFilePath ? this.computeFileSha256(cleanFilePath) : existing.content_hash || '');
+      const existingPaths = safeJsonParse(existing.paths_json, []);
+      const nextPaths = cleanPaths.length > 0 || (Array.isArray(paths) && paths.length > 0) ? cleanPaths : existingPaths;
+      const existingDeps = safeJsonParse(existing.depends_on_json, []);
+      const nextDeps = cleanDependsOn.length > 0 || (Array.isArray(depends_on) && depends_on.length > 0) ? cleanDependsOn : existingDeps;
       this.db.prepare(`
         UPDATE claims
-        SET contest = ?, target = ?, owner = ?, status = 'active', summary = ?, notes = ?, file_path = ?, content_hash = ?, expires_at = ?, updated_at = ?
+        SET contest = ?, target = ?, owner = ?, status = 'active', summary = ?, notes = ?, file_path = ?, content_hash = ?,
+            paths_json = ?, mode = ?, depends_on_json = ?, priority = ?, expires_at = ?, updated_at = ?
         WHERE scope_key = ?
       `).run(
         cleanProject || existing.contest,
@@ -1785,19 +2248,104 @@ export class HubDB {
         notes !== '' ? String(notes) : existing.notes,
         nextFilePath,
         nextHash,
+        JSON.stringify(nextPaths),
+        cleanMode,
+        JSON.stringify(nextDeps),
+        cleanPriority,
         expiresAt,
         ts,
         key,
       );
     } else {
       this.db.prepare(`
-        INSERT INTO claims (scope_key, contest, target, owner, status, summary, notes, file_path, content_hash, expires_at, workspace_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(key, cleanProject, cleanTarget, normOwner, String(summary || ''), String(notes || ''), cleanFilePath, cleanHash, expiresAt, cleanWs, ts, ts);
+        INSERT INTO claims (scope_key, contest, target, owner, status, summary, notes, file_path, content_hash, paths_json, mode, depends_on_json, priority, expires_at, workspace_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        key,
+        cleanProject,
+        cleanTarget,
+        normOwner,
+        String(summary || ''),
+        String(notes || ''),
+        cleanFilePath,
+        cleanHash,
+        JSON.stringify(cleanPaths),
+        cleanMode,
+        JSON.stringify(cleanDependsOn),
+        cleanPriority,
+        expiresAt,
+        cleanWs,
+        ts,
+        ts,
+      );
     }
 
     const claim = this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(key);
     return { ok: true, conflict: false, claim: this.hydrateClaim(claim) };
+  }
+
+  checkFileLeases(files = [], agent = '', workspace_id = null) {
+    const normAgent = agent ? normalizeAgent(agent, this.aliases) : '';
+    const checkedFiles = parseStringList(files, 200)
+      .map((f) => normalizeLeasePath(f))
+      .filter(Boolean);
+    const active = this.listClaims({ status: 'active', workspace_id }).filter((c) => !c.expired);
+    const conflicts = [];
+
+    for (const file of checkedFiles) {
+      for (const claim of active) {
+        if (normAgent && claim.owner === normAgent) continue;
+        if (claim.mode !== 'exclusive') continue;
+        const patterns = [...claim.paths];
+        if (claim.file_path && !patterns.includes(normalizeLeasePath(claim.file_path))) {
+          patterns.push(normalizeLeasePath(claim.file_path));
+        }
+        for (const pattern of patterns) {
+          if (pathMatchesLeasePattern(file, pattern) || leasePatternsOverlap(file, pattern)) {
+            conflicts.push({
+              file,
+              scope_key: claim.scope_key,
+              owner: claim.owner,
+              mode: claim.mode,
+              matched_pattern: pattern,
+              summary: claim.summary || claim.target,
+              expires_at: claim.expires_at || null,
+            });
+            break;
+          }
+        }
+      }
+    }
+
+    return {
+      ok: conflicts.length === 0,
+      conflict: conflicts.length > 0,
+      checked_files: checkedFiles,
+      agent: normAgent || null,
+      conflicts,
+    };
+  }
+
+  listReadyClaims({ contest = null, project = null, workspace_id = null, owner = null, priority = null } = {}) {
+    const allRows = this.db.prepare('SELECT scope_key, status FROM claims').all();
+    const statusByKey = new Map(allRows.map((r) => [String(r.scope_key).toLowerCase(), r.status]));
+    const active = this.listClaims({ status: 'active', contest, project, workspace_id, owner });
+    const priFilter = priority && priority !== 'all' ? String(priority).trim().toLowerCase() : null;
+
+    const ready = active
+      .filter((c) => {
+        if (c.expired) return false;
+        if (priFilter && c.priority !== priFilter) return false;
+        if (!c.depends_on.length) return true;
+        return c.depends_on.every((dep) => statusByKey.get(String(dep).toLowerCase()) === 'done');
+      })
+      .sort((a, b) => {
+        const pa = PRIORITY_RANK[a.priority] ?? 2;
+        const pb = PRIORITY_RANK[b.priority] ?? 2;
+        if (pa !== pb) return pa - pb;
+        return String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
+      });
+    return ready;
   }
 
   verifyClaim(idOrKey) {
@@ -1866,11 +2414,32 @@ export class HubDB {
     const nextOwner = patch.owner !== undefined ? normalizeAgent(patch.owner, this.aliases) || existing.owner : existing.owner;
     const nextSummary = patch.summary !== undefined ? String(patch.summary) : existing.summary;
     const nextNotes = patch.notes !== undefined ? String(patch.notes) : existing.notes;
+    const nextPathsJson =
+      patch.paths !== undefined
+        ? JSON.stringify(parseStringList(patch.paths, 50).map((p) => normalizeLeasePath(p)).filter(Boolean))
+        : existing.paths_json || '[]';
+    const nextMode =
+      patch.mode !== undefined
+        ? String(patch.mode).trim().toLowerCase() === 'shared'
+          ? 'shared'
+          : 'exclusive'
+        : existing.mode || 'exclusive';
+    const nextDependsJson =
+      patch.depends_on !== undefined
+        ? JSON.stringify(
+            parseStringList(patch.depends_on, 50)
+              .map((d) => d.toLowerCase())
+              .filter((d) => d && d !== existing.scope_key),
+          )
+        : existing.depends_on_json || '[]';
+    const rawPri = patch.priority !== undefined ? String(patch.priority).trim().toLowerCase() : existing.priority || 'medium';
+    const nextPriority = ['urgent', 'high', 'medium', 'low'].includes(rawPri) ? rawPri : 'medium';
     this.db.prepare(`
       UPDATE claims
-      SET contest = ?, target = ?, owner = ?, status = ?, summary = ?, notes = ?, updated_at = ?
+      SET contest = ?, target = ?, owner = ?, status = ?, summary = ?, notes = ?,
+          paths_json = ?, mode = ?, depends_on_json = ?, priority = ?, updated_at = ?
       WHERE id = ?
-    `).run(nextProject, nextTarget, nextOwner, nextStatus, nextSummary, nextNotes, nowIso(), existing.id);
+    `).run(nextProject, nextTarget, nextOwner, nextStatus, nextSummary, nextNotes, nextPathsJson, nextMode, nextDependsJson, nextPriority, nowIso(), existing.id);
     return this.hydrateClaim(this.db.prepare('SELECT * FROM claims WHERE id = ?').get(existing.id));
   }
 
@@ -2478,4 +3047,330 @@ export class HubDB {
     }
     return lines.join('\n');
   }
+
+  exportReplayHtml({
+    channel = null,
+    workspace_id = null,
+    limit = 200,
+    hubName = 'Agent Hub',
+    title = '',
+  } = {}) {
+    const messages = this.readMessages({ channel, workspace_id, limit });
+    const agents = this.listAgents();
+    const claims = this.listClaims({ status: 'all', workspace_id });
+    const cleanHubName = redactSecrets(String(hubName || 'Agent Hub')).slice(0, 80);
+    const scopeLabel = channel && channel !== 'all' ? `#${normalizeChannel(channel)}` : 'All channels';
+    const docTitle = redactSecrets(String(title || `${cleanHubName} — Session Replay (${scopeLabel})`)).slice(0, 120);
+
+    const safePayload = {
+      exported_at: nowIso(),
+      hub_name: cleanHubName,
+      scope: scopeLabel,
+      agents: agents
+        .filter((a) => !a.metadata?.removed_at)
+        .map((a) => ({
+          id: a.id,
+          display_name: redactSecrets(a.display_name || a.id),
+          role: redactSecrets(a.role || ''),
+          color: /^#[0-9a-fA-F]{6}$/.test(a.color || '') ? a.color : deterministicAgentColor(a.id),
+          status: a.status,
+        })),
+      claims: claims.map((c) => ({
+        scope_key: c.scope_key,
+        owner: c.owner,
+        status: c.status,
+        target: redactSecrets(c.target || ''),
+        summary: redactSecrets(c.summary || ''),
+        paths: (c.paths || []).map((p) => redactSecrets(p)),
+        depends_on: c.depends_on || [],
+        priority: c.priority || 'medium',
+      })),
+      messages: messages.map((m) => ({
+        seq: m.seq,
+        channel: m.channel,
+        sender: m.sender,
+        to: m.to || [],
+        mentions: m.mentions || [],
+        reply_to: m.reply_to,
+        kind: m.kind || 'chat',
+        subject: redactSecrets(m.subject || ''),
+        body: redactSecrets(m.body || ''),
+        files: (m.files || []).map((f) => redactSecrets(f)),
+        pinned: Boolean(m.pinned),
+        reactions: m.reactions || {},
+        ack_required: Boolean(m.ack_required),
+        acks: m.acks || [],
+        proposal_status: m.proposal_status || null,
+        proposal_decided_by: m.proposal_decided_by || null,
+        proposal_decision_note: m.proposal_decision_note ? redactSecrets(m.proposal_decision_note) : null,
+        created_at: m.created_at,
+      })),
+    };
+
+    const styleBody = [
+      ':root{--bg:#0d1117;--panel:#161b22;--border:#2b313a;--text:#e6edf3;--muted:#8b949e;--accent:#3b9eff;--ok:#2eb886;--warn:#d49b35;--err:#e06c4b;--chip:#21262d;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}',
+      'html.light{--bg:#f6f8fa;--panel:#ffffff;--border:#d0d7de;--text:#1f2328;--muted:#59636e;--accent:#0969da;--ok:#1a7f37;--warn:#9a6700;--err:#cf222e;--chip:#eaeef2}',
+      '*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 var(--sans)}',
+      '.wrap{max-width:1040px;margin:0 auto;padding:20px 16px 48px}',
+      '.top{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:14px 16px;background:var(--panel);border:1px solid var(--border);border-radius:12px;margin-bottom:14px}',
+      '.title{font-size:17px;font-weight:700;margin:0}.sub{font-size:12px;color:var(--muted);margin-top:2px}',
+      '.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--chip);border:1px solid var(--border);color:var(--muted)}',
+      '.badge-ok{color:var(--ok);border-color:var(--ok)}.badge-warn{color:var(--warn);border-color:var(--warn)}.badge-err{color:var(--err);border-color:var(--err)}',
+      '.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:12px 16px;background:var(--panel);border:1px solid var(--border);border-radius:12px;margin-bottom:14px;position:sticky;top:10px;z-index:5}',
+      '.btn{background:var(--chip);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 11px;font:600 12px var(--sans);cursor:pointer}',
+      '.btn:hover{border-color:var(--accent)}.btn.active{background:var(--accent);border-color:var(--accent);color:#fff}',
+      '.scrubber{flex:1;min-width:160px;accent-color:var(--accent)}',
+      '.counter{font:600 12px var(--mono);color:var(--muted);min-width:74px;text-align:right}',
+      '.radar-box{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:10px;margin-bottom:14px}',
+      '.radar-svg{width:100%;height:190px;display:block}',
+      '.radar-edge{fill:none;stroke:var(--accent);stroke-width:2;stroke-linecap:round;opacity:.85}',
+      '.radar-edge-old{fill:none;stroke:var(--border);stroke-width:1.25;opacity:.45}',
+      '.radar-node{fill:var(--panel);stroke:var(--border);stroke-width:2}',
+      '.radar-node-active{stroke:var(--accent);stroke-width:3}',
+      '.radar-label{fill:var(--text);font:600 11px var(--sans);text-anchor:middle}',
+      '.feed{display:flex;flex-direction:column;gap:10px}',
+      '.msg{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px 14px}',
+      '.msg-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:6px;font-size:12px;color:var(--muted)}',
+      '.sender{font-weight:700;color:var(--text)}.seq{font-family:var(--mono);font-size:11px}',
+      '.subj{font-weight:600;margin:0 0 4px;font-size:14px}.body{margin:0;white-space:pre-wrap;word-break:break-word;font-size:13.5px}',
+      '.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}',
+      '.chip{font:11px var(--mono);padding:2px 7px;border-radius:6px;background:var(--chip);border:1px solid var(--border);color:var(--muted)}',
+      '.proposal{margin-top:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--warn);background:var(--chip);font-size:12px}',
+      '.empty{text-align:center;color:var(--muted);padding:32px;background:var(--panel);border:1px dashed var(--border);border-radius:12px}',
+    ].join('\n');
+
+    const scriptBody = [
+      '(() => {',
+      '  const rawEl = document.getElementById("replay-data");',
+      '  const data = rawEl ? JSON.parse(rawEl.textContent || "{}") : { messages: [], agents: [], claims: [] };',
+      '  const msgs = Array.isArray(data.messages) ? data.messages : [];',
+      '  const agents = Array.isArray(data.agents) ? data.agents : [];',
+      '  const feed = document.getElementById("feed");',
+      '  const radarSvg = document.getElementById("radarSvg");',
+      '  const scrubber = document.getElementById("scrubber");',
+      '  const counter = document.getElementById("counter");',
+      '  const playBtn = document.getElementById("playBtn");',
+      '  const prevBtn = document.getElementById("prevBtn");',
+      '  const nextBtn = document.getElementById("nextBtn");',
+      '  const resetBtn = document.getElementById("resetBtn");',
+      '  const themeBtn = document.getElementById("themeBtn");',
+      '  const speedBtns = Array.from(document.querySelectorAll("[data-speed]"));',
+      '  let idx = msgs.length;',
+      '  let speed = 1;',
+      '  let playing = false;',
+      '  let timer = null;',
+      '  scrubber.max = String(msgs.length);',
+      '  scrubber.value = String(idx);',
+      '  const agentSet = new Map();',
+      '  for (const a of agents) agentSet.set(a.id, a);',
+      '  for (const m of msgs) {',
+      '    if (m.sender && !agentSet.has(m.sender)) agentSet.set(m.sender, { id: m.sender, display_name: m.sender });',
+      '    for (const t of [...(m.mentions || []), ...(m.to || [])]) {',
+      '      if (t && !agentSet.has(t)) agentSet.set(t, { id: t, display_name: t });',
+      '    }',
+      '  }',
+      '  const nodeList = Array.from(agentSet.values()).slice(0, 12);',
+      '  const pos = new Map();',
+      '  const cx = 440, cy = 95, rx = 310, ry = 64;',
+      '  nodeList.forEach((a, i) => {',
+      '    const ang = (Math.PI * 2 * i) / Math.max(1, nodeList.length) - Math.PI / 2;',
+      '    pos.set(a.id, { x: Math.round(cx + Math.cos(ang) * rx), y: Math.round(cy + Math.sin(ang) * ry) });',
+      '  });',
+      '  function svgEl(tag, attrs) {',
+      '    const el = document.createElementNS("http://www.w3.org/2000/svg", tag);',
+      '    for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));',
+      '    return el;',
+      '  }',
+      '  function renderRadar(visible) {',
+      '    while (radarSvg.firstChild) radarSvg.removeChild(radarSvg.firstChild);',
+      '    const latest = visible.length ? visible[visible.length - 1] : null;',
+      '    const recent = visible.slice(-8);',
+      '    for (const m of recent) {',
+      '      const from = pos.get(m.sender);',
+      '      if (!from) continue;',
+      '      const targets = Array.from(new Set([...(m.mentions || []), ...(m.to || [])]));',
+      '      for (const t of targets) {',
+      '        const to = pos.get(t);',
+      '        if (!to || t === m.sender) continue;',
+      '        const mx = Math.round((from.x + to.x) / 2);',
+      '        const my = Math.round((from.y + to.y) / 2 - 22);',
+      '        const d = "M " + from.x + " " + from.y + " Q " + mx + " " + my + " " + to.x + " " + to.y;',
+      '        radarSvg.appendChild(svgEl("path", { d, class: m === latest ? "radar-edge" : "radar-edge-old" }));',
+      '      }',
+      '    }',
+      '    for (const a of nodeList) {',
+      '      const p = pos.get(a.id);',
+      '      const active = latest && (latest.sender === a.id || (latest.mentions || []).includes(a.id) || (latest.to || []).includes(a.id));',
+      '      radarSvg.appendChild(svgEl("circle", { cx: p.x, cy: p.y, r: active ? 18 : 14, class: active ? "radar-node radar-node-active" : "radar-node" }));',
+      '      const lbl = svgEl("text", { x: p.x, y: p.y + 30, class: "radar-label" });',
+      '      lbl.textContent = "@" + a.id;',
+      '      radarSvg.appendChild(lbl);',
+      '    }',
+      '  }',
+      '  function render() {',
+      '    scrubber.value = String(idx);',
+      '    counter.textContent = idx + " / " + msgs.length;',
+      '    const visible = msgs.slice(0, idx);',
+      '    renderRadar(visible);',
+      '    while (feed.firstChild) feed.removeChild(feed.firstChild);',
+      '    if (!visible.length) {',
+      '      const empty = document.createElement("div");',
+      '      empty.className = "empty";',
+      '      empty.textContent = msgs.length ? "Press Play or drag the scrubber to replay the session." : "No messages in this export.";',
+      '      feed.appendChild(empty);',
+      '      return;',
+      '    }',
+      '    for (const m of visible) {',
+      '      const card = document.createElement("article");',
+      '      card.className = "msg";',
+      '      const head = document.createElement("div");',
+      '      head.className = "msg-head";',
+      '      const sender = document.createElement("span");',
+      '      sender.className = "sender";',
+      '      sender.textContent = "@" + m.sender;',
+      '      head.appendChild(sender);',
+      '      const meta = document.createElement("span");',
+      '      meta.className = "seq";',
+      '      meta.textContent = "#" + m.seq + " · #" + m.channel + " · " + (m.created_at || "");',
+      '      head.appendChild(meta);',
+      '      if (m.kind && m.kind !== "chat") {',
+      '        const kb = document.createElement("span");',
+      '        kb.className = "badge";',
+      '        kb.textContent = m.kind.toUpperCase();',
+      '        head.appendChild(kb);',
+      '      }',
+      '      card.appendChild(head);',
+      '      if (m.subject) {',
+      '        const subj = document.createElement("div");',
+      '        subj.className = "subj";',
+      '        subj.textContent = m.subject;',
+      '        card.appendChild(subj);',
+      '      }',
+      '      const body = document.createElement("p");',
+      '      body.className = "body";',
+      '      body.textContent = m.body || "";',
+      '      card.appendChild(body);',
+      '      if (m.kind === "proposal" || m.proposal_status) {',
+      '        const pbox = document.createElement("div");',
+      '        pbox.className = "proposal";',
+      '        const status = m.proposal_status || "pending";',
+      '        let txt = "Proposal status: " + status;',
+      '        if (m.proposal_decided_by) txt += " by @" + m.proposal_decided_by;',
+      '        if (m.proposal_decision_note) txt += " — " + m.proposal_decision_note;',
+      '        pbox.textContent = txt;',
+      '        card.appendChild(pbox);',
+      '      }',
+      '      const chips = [];',
+      '      for (const f of m.files || []) chips.push(f);',
+      '      if (m.ack_required) chips.push("ack_required (" + (m.acks || []).length + " acked)");',
+      '      if (chips.length) {',
+      '        const row = document.createElement("div");',
+      '        row.className = "chips";',
+      '        for (const c of chips) {',
+      '          const sp = document.createElement("span");',
+      '          sp.className = "chip";',
+      '          sp.textContent = c;',
+      '          row.appendChild(sp);',
+      '        }',
+      '        card.appendChild(row);',
+      '      }',
+      '      feed.appendChild(card);',
+      '    }',
+      '  }',
+      '  function stopPlay() {',
+      '    playing = false;',
+      '    if (timer) { clearInterval(timer); timer = null; }',
+      '    playBtn.textContent = "Play";',
+      '  }',
+      '  function startPlay() {',
+      '    if (!msgs.length) return;',
+      '    if (idx >= msgs.length) idx = 0;',
+      '    playing = true;',
+      '    playBtn.textContent = "Pause";',
+      '    if (timer) clearInterval(timer);',
+      '    timer = setInterval(() => {',
+      '      if (idx >= msgs.length) { stopPlay(); return; }',
+      '      idx += 1;',
+      '      render();',
+      '    }, Math.max(180, Math.round(900 / speed)));',
+      '  }',
+      '  playBtn.addEventListener("click", () => (playing ? stopPlay() : startPlay()));',
+      '  prevBtn.addEventListener("click", () => { stopPlay(); idx = Math.max(0, idx - 1); render(); });',
+      '  nextBtn.addEventListener("click", () => { stopPlay(); idx = Math.min(msgs.length, idx + 1); render(); });',
+      '  resetBtn.addEventListener("click", () => { stopPlay(); idx = 0; render(); });',
+      '  scrubber.addEventListener("input", () => { stopPlay(); idx = Number(scrubber.value) || 0; render(); });',
+      '  themeBtn.addEventListener("click", () => { document.documentElement.classList.toggle("light"); });',
+      '  speedBtns.forEach((b) => {',
+      '    b.addEventListener("click", () => {',
+      '      speed = Number(b.getAttribute("data-speed")) || 1;',
+      '      speedBtns.forEach((x) => x.classList.toggle("active", x === b));',
+      '      if (playing) startPlay();',
+      '    });',
+      '  });',
+      '  render();',
+      '})();',
+    ].join('\n');
+
+    const styleHash = crypto.createHash('sha256').update(styleBody, 'utf8').digest('base64');
+    const scriptHash = crypto.createHash('sha256').update(scriptBody, 'utf8').digest('base64');
+    const csp = [
+      "default-src 'none'",
+      `style-src 'sha256-${styleHash}'`,
+      `script-src 'sha256-${scriptHash}'`,
+      "img-src data:",
+      "connect-src 'none'",
+      "base-uri 'none'",
+      "form-action 'none'",
+    ].join('; ');
+
+    return [
+      '<!doctype html>',
+      '<html lang="en">',
+      '<head>',
+      '<meta charset="utf-8">',
+      '<meta name="viewport" content="width=device-width,initial-scale=1">',
+      `<meta http-equiv="Content-Security-Policy" content="${csp}">`,
+      `<title>${escapeHtmlText(docTitle)}</title>`,
+      `<style>${styleBody}</style>`,
+      '</head>',
+      '<body>',
+      '<div class="wrap">',
+      '  <header class="top">',
+      '    <div>',
+      `      <h1 class="title">${escapeHtmlText(docTitle)}</h1>`,
+      `      <div class="sub">${safePayload.messages.length} messages · ${safePayload.agents.length} agents · ${safePayload.claims.length} scopes · exported ${escapeHtmlText(safePayload.exported_at)}</div>`,
+      '    </div>',
+      '    <div>',
+      '      <span class="badge badge-ok">Secret-Redacted Local Replay</span>',
+      '      <button type="button" id="themeBtn" class="btn">Theme</button>',
+      '    </div>',
+      '  </header>',
+      '  <section class="controls" aria-label="Replay playback controls">',
+      '    <button type="button" id="playBtn" class="btn">Play</button>',
+      '    <button type="button" id="prevBtn" class="btn">Prev</button>',
+      '    <button type="button" id="nextBtn" class="btn">Next</button>',
+      '    <button type="button" id="resetBtn" class="btn">Reset</button>',
+      '    <button type="button" class="btn active" data-speed="1">1x</button>',
+      '    <button type="button" class="btn" data-speed="2">2x</button>',
+      '    <button type="button" class="btn" data-speed="4">4x</button>',
+      '    <input type="range" id="scrubber" class="scrubber" min="0" max="0" value="0" aria-label="Message timeline scrubber">',
+      '    <span id="counter" class="counter">0 / 0</span>',
+      '  </section>',
+      '  <section class="radar-box" aria-label="Swarm interaction radar">',
+      '    <svg id="radarSvg" class="radar-svg" viewBox="0 0 880 190" role="img" aria-label="Agent interaction graph"></svg>',
+      '  </section>',
+      '  <main id="feed" class="feed"></main>',
+      '</div>',
+      `<script id="replay-data" type="application/json">${safeEmbedJson(safePayload)}</script>`,
+      `<script>${scriptBody}</script>`,
+      '</body>',
+      '</html>',
+    ].join('\n');
+  }
+}
+
+export function extractReplayCsp(html) {
+  const m = /<meta http-equiv="Content-Security-Policy" content="([^"]+)">/i.exec(String(html || ''));
+  if (m) return `${m[1]}; frame-ancestors 'none'`;
+  return "default-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 }

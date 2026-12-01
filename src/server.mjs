@@ -1,8 +1,11 @@
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { URL, fileURLToPath } from 'node:url';
+import { buildAgentCard, buildAgentsDirectory, handleA2aRpc } from './a2a.mjs';
 import { AgentBusBridge } from './bridge.mjs';
 import {
   VERSION,
@@ -14,14 +17,111 @@ import {
   nowIso,
   timingSafeTokenEqual,
 } from './config.mjs';
-import { HubDB } from './db.mjs';
+import { HubDB, extractReplayCsp } from './db.mjs';
 import { MAX_SCREENSHOTS, MAX_SCREENSHOT_BYTES, MAX_GALLERY_BYTES } from './public/assets/chat-images.js';
 import { desktopInventoryFile, readDesktopClients } from './desktop-clients.mjs';
-import { executeTool, handleMcpRpc } from './mcp-core.mjs';
+import {
+  SUPPORTED_MCP_VERSIONS,
+  createMcpTraceBuffer,
+  executeTool,
+  handleMcpRpc,
+} from './mcp-core.mjs';
 import { RunnerManager } from './runners/manager.mjs';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MCP_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const PATH_DIR_CACHE_TTL_MS = 30_000;
+
+const pathDirCache = new Map(); // dir -> { at, entries: Map<lowerName, actualName> }
+
+const ALLOWED_EDITORS = [
+  { id: 'cursor', bins: ['cursor'], exeNames: ['Cursor.exe'], gotoArgs: (f, l) => (l ? ['--goto', `${f}:${l}`] : [f]) },
+  { id: 'antigravity', bins: ['antigravity', 'agy'], exeNames: ['Antigravity.exe'], gotoArgs: (f, l) => (l ? ['--goto', `${f}:${l}`] : [f]) },
+  { id: 'code', bins: ['code'], exeNames: ['Code.exe'], gotoArgs: (f, l) => (l ? ['--goto', `${f}:${l}`] : [f]) },
+  { id: 'code-insiders', bins: ['code-insiders'], exeNames: ['Code - Insiders.exe'], gotoArgs: (f, l) => (l ? ['--goto', `${f}:${l}`] : [f]) },
+  { id: 'windsurf', bins: ['windsurf'], exeNames: ['Windsurf.exe'], gotoArgs: (f, l) => (l ? ['--goto', `${f}:${l}`] : [f]) },
+  { id: 'zed', bins: ['zed'], exeNames: ['zed.exe', 'Zed.exe'], gotoArgs: (f, l) => (l ? [`${f}:${l}`] : [f]) },
+  { id: 'subl', bins: ['subl'], exeNames: ['subl.exe', 'sublime_text.exe'], gotoArgs: (f, l) => (l ? [`${f}:${l}`] : [f]) },
+  { id: 'codium', bins: ['codium'], exeNames: ['VSCodium.exe'], gotoArgs: (f, l) => (l ? ['--goto', `${f}:${l}`] : [f]) },
+];
+
+function readCachedPathDir(dir) {
+  const now = Date.now();
+  const cached = pathDirCache.get(dir);
+  if (cached && now - cached.at < PATH_DIR_CACHE_TTL_MS) {
+    return cached.entries;
+  }
+  const entries = new Map();
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      entries.set(name.toLowerCase(), name);
+    }
+  } catch {
+    /* ignore unreadable PATH entry */
+  }
+  pathDirCache.set(dir, { at: now, entries });
+  return entries;
+}
+
+function resolveEditorExecutable(candidatePath, spec, platform = process.platform) {
+  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(candidatePath)) {
+    return { file: candidatePath, prefixArgs: [] };
+  }
+  const dir = path.dirname(candidatePath);
+  for (const exeName of spec.exeNames || []) {
+    const parentExe = path.join(dir, '..', exeName);
+    if (fs.existsSync(parentExe)) return { file: parentExe, prefixArgs: [] };
+    const siblingExe = path.join(dir, exeName);
+    if (fs.existsSync(siblingExe)) return { file: siblingExe, prefixArgs: [] };
+  }
+  try {
+    const shim = fs.readFileSync(candidatePath, 'utf8');
+    const jsMatch = /"%(?:~?dp0|dp0)%\\([^"]+?\.(?:m?js|cjs))"/i.exec(shim);
+    if (jsMatch) {
+      const script = path.join(dir, jsMatch[1]);
+      if (fs.existsSync(script)) return { file: process.execPath, prefixArgs: [script] };
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+function detectInstalledEditors(env = process.env, platform = process.platform) {
+  const rawPath = String(env.PATH || env.Path || '');
+  const dirs = [...new Set(rawPath.split(path.delimiter).map((d) => d.trim()).filter(Boolean))];
+  const dirMaps = dirs.map((dir) => ({ dir, entries: readCachedPathDir(dir) }));
+  const exts = platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
+  const found = [];
+
+  for (const spec of ALLOWED_EDITORS) {
+    let hit = null;
+    outer: for (const bin of spec.bins) {
+      for (const ext of exts) {
+        const needle = `${bin}${ext}`.toLowerCase();
+        for (const { dir, entries } of dirMaps) {
+          const actual = entries.get(needle);
+          if (!actual) continue;
+          const full = path.join(dir, actual);
+          const resolved = resolveEditorExecutable(full, spec, platform);
+          if (resolved) {
+            hit = { id: spec.id, ...resolved, gotoArgs: spec.gotoArgs };
+            break outer;
+          }
+        }
+      }
+    }
+    if (hit) found.push(hit);
+  }
+  return found;
+}
+
+function isPathInsideRoot(targetPath, rootPath) {
+  const normTarget = process.platform === 'win32' ? targetPath.toLowerCase() : targetPath;
+  const normRoot = process.platform === 'win32' ? rootPath.toLowerCase() : rootPath;
+  const trimmedRoot = normRoot.replace(/[\\/]+$/, '');
+  return normTarget === trimmedRoot || normTarget.startsWith(`${trimmedRoot}${path.sep}`);
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -210,15 +310,98 @@ export function createHubServer(options = {}) {
   }
 
   const sseClients = new Map();
-  const mcpStreams = new Set();
+  const mcpStreams = new Map(); // res -> { sid, agent }
+  const mcpSubscriptions = new Map(); // sessionKey ('*' or sid) -> Set<uri>
+  const mcpEventLog = []; // [{ id, uri, notification }]
+  const MAX_MCP_EVENT_LOG = 200;
+  let mcpEventSeq = 0;
+  const mcpTraces = createMcpTraceBuffer(500);
   const waiters = new Set();
+  const proposalWaiters = new Map(); // seq -> Set<waiter>
   const mcpSessions = new Map();
   let serverPort = port;
 
   function getActiveWaiters() {
     const set = new Set();
     for (const w of waiters) set.add(w.agent);
+    for (const pSet of proposalWaiters.values()) {
+      for (const w of pSet) {
+        if (w.agent) set.add(w.agent);
+      }
+    }
     return set;
+  }
+
+  function subscribeResource(sessionKey, uri) {
+    const key = sessionKey || '*';
+    if (!mcpSubscriptions.has(key)) mcpSubscriptions.set(key, new Set());
+    mcpSubscriptions.get(key).add(uri);
+  }
+
+  function unsubscribeResource(sessionKey, uri) {
+    const key = sessionKey || '*';
+    const set = mcpSubscriptions.get(key);
+    if (!set) return;
+    set.delete(uri);
+    if (set.size === 0) mcpSubscriptions.delete(key);
+  }
+
+  function isStreamSubscribedTo(info, uri) {
+    if (info?.sid && mcpSubscriptions.get(info.sid)?.has(uri)) return true;
+    if (mcpSubscriptions.get('*')?.has(uri)) return true;
+    return false;
+  }
+
+  function notifyResourceUpdated(uris = []) {
+    if (!uris.length) return;
+    const unique = [...new Set(uris.filter(Boolean))];
+    for (const uri of unique) {
+      const evId = ++mcpEventSeq;
+      const notification = {
+        jsonrpc: '2.0',
+        method: 'notifications/resources/updated',
+        params: { uri },
+      };
+      mcpEventLog.push({ id: evId, uri, notification });
+      if (mcpEventLog.length > MAX_MCP_EVENT_LOG) {
+        mcpEventLog.splice(0, mcpEventLog.length - MAX_MCP_EVENT_LOG);
+      }
+      if (!mcpStreams.size) continue;
+      const chunk = `id: ${evId}\nevent: message\ndata: ${JSON.stringify(notification)}\n\n`;
+      for (const [streamRes, info] of [...mcpStreams.entries()]) {
+        if (!isStreamSubscribedTo(info, uri)) continue;
+        try {
+          streamRes.write(chunk);
+        } catch {
+          mcpStreams.delete(streamRes);
+        }
+      }
+    }
+  }
+
+  function resourceUrisForEvent(event, data) {
+    if (!data || typeof data !== 'object') return [];
+    if (event === 'message' || event === 'message_updated' || event === 'message_deleted') {
+      const uris = ['hub://overview'];
+      if (data.channel) uris.push(`hub://channels/${data.channel}/messages`);
+      const threadRoot = data.reply_to || data.seq;
+      if (threadRoot) uris.push(`hub://threads/${threadRoot}`);
+      if (data.sender) uris.push(`hub://agents/${data.sender}`);
+      return uris;
+    }
+    if (event === 'agents_updated') return ['hub://overview', 'hub://agents'];
+    if (event === 'channels_updated') return ['hub://overview', 'hub://channels'];
+    if (event === 'claims_updated') {
+      const uris = ['hub://overview', 'hub://claims'];
+      if (data.claim?.owner) uris.push(`hub://agents/${data.claim.owner}`);
+      return uris;
+    }
+    if (event === 'findings_updated') {
+      const uris = ['hub://overview', 'hub://findings'];
+      if (data.finding?.project) uris.push(`hub://projects/${data.finding.project}/findings`);
+      return uris;
+    }
+    return [];
   }
 
   function broadcastEvent(event, data, eventId = null, ownerOnly = false) {
@@ -231,6 +414,10 @@ export function createHubServer(options = {}) {
       } catch {
         sseClients.delete(res);
       }
+    }
+    if (!ownerOnly && mcpSubscriptions.size > 0) {
+      const uris = resourceUrisForEvent(event, data);
+      if (uris.length) notifyResourceUpdated(uris);
     }
   }
 
@@ -400,6 +587,145 @@ export function createHubServer(options = {}) {
   let bridge = null;
   let runner = null;
 
+  function getAttentionPayload() {
+    const summary = db.getAttentionSummary(config.defaultHuman);
+    let runnerApprovals = [];
+    if (runner?.store && typeof runner.store.listApprovals === 'function') {
+      try {
+        runnerApprovals = runner.store.listApprovals({ status: 'pending', limit: 50 });
+      } catch {
+        runnerApprovals = [];
+      }
+    }
+    return {
+      ...summary,
+      runner_approvals: runnerApprovals,
+      count: summary.count + runnerApprovals.length,
+    };
+  }
+
+  function broadcastAttention() {
+    broadcastEvent('attention_updated', getAttentionPayload(), null, true);
+  }
+
+  function waitForProposalDecision({ seq, agent = '', timeoutMs = 60000, signal = null }) {
+    const numSeq = Number(seq);
+    const normAgent = agent ? normalizeAgent(agent, config.aliases) : '';
+    const current = db.getMessage(numSeq);
+    if (!current) {
+      return Promise.resolve({ decided: false, decision: 'pending', note: '', decided_by: null, message: null });
+    }
+    if (current.proposal_status && current.proposal_status !== 'pending') {
+      return Promise.resolve({
+        decided: true,
+        decision: current.proposal_status,
+        note: current.proposal_decision_note || '',
+        decided_by: current.proposal_decided_by || null,
+        message: current,
+      });
+    }
+    if (signal?.aborted) {
+      return Promise.resolve({
+        decided: false,
+        aborted: true,
+        decision: 'pending',
+        note: '',
+        decided_by: null,
+        message: current,
+      });
+    }
+
+    if (normAgent && normAgent !== 'system') {
+      db.touchAgent(normAgent, 'waiting');
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (val, nextStatus) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(waiter.timer);
+        const set = proposalWaiters.get(numSeq);
+        if (set) {
+          set.delete(waiter);
+          if (set.size === 0) proposalWaiters.delete(numSeq);
+        }
+        if (signal && waiter.onAbort) signal.removeEventListener('abort', waiter.onAbort);
+        if (normAgent && normAgent !== 'system') {
+          db.touchAgent(normAgent, nextStatus);
+        }
+        broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+        resolve(val);
+      };
+
+      const waiter = {
+        seq: numSeq,
+        agent: normAgent,
+        signal,
+        resolve: (val) => finish(val, 'online'),
+        timer: null,
+        onAbort: null,
+      };
+
+      waiter.timer = setTimeout(() => {
+        finish(
+          {
+            decided: false,
+            timeout: true,
+            decision: 'pending',
+            note: '',
+            decided_by: null,
+            message: db.getMessage(numSeq),
+          },
+          'idle',
+        );
+      }, timeoutMs);
+
+      if (signal) {
+        waiter.onAbort = () => {
+          finish(
+            {
+              decided: false,
+              aborted: true,
+              decision: 'pending',
+              note: '',
+              decided_by: null,
+              message: db.getMessage(numSeq),
+            },
+            'online',
+          );
+        };
+        signal.addEventListener('abort', waiter.onAbort, { once: true });
+      }
+
+      if (!proposalWaiters.has(numSeq)) proposalWaiters.set(numSeq, new Set());
+      proposalWaiters.get(numSeq).add(waiter);
+      broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+    });
+  }
+
+  function decideProposalAndNotify(seq, { decision, note = '', agent = config.defaultHuman } = {}) {
+    const res = db.decideProposal(seq, { decision, note, agent });
+    if (!res) return null;
+    broadcastEvent('message_updated', res.message);
+    broadcastEvent('proposal_decided', res);
+    broadcastAttention();
+
+    const set = proposalWaiters.get(res.seq);
+    if (set && set.size > 0) {
+      for (const w of [...set]) {
+        w.resolve({
+          decided: true,
+          decision: res.decision,
+          note: res.note,
+          decided_by: res.decided_by,
+          message: res.message,
+        });
+      }
+    }
+    return res;
+  }
+
   function routeToRunners(message) {
     if (!runner) return;
     try {
@@ -425,6 +751,13 @@ export function createHubServer(options = {}) {
     }
     broadcastNewMessage(message, wake);
     broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+    if (
+      message.kind === 'proposal' ||
+      message.ack_required ||
+      (wake && message.sender !== config.defaultHuman && (message.mentions.includes(config.defaultHuman) || message.to.includes(config.defaultHuman)))
+    ) {
+      broadcastAttention();
+    }
     notifyWaiters(message);
     routeToRunners(message);
     return { message, bus_delivered };
@@ -459,6 +792,13 @@ export function createHubServer(options = {}) {
     bridge,
     postAndBroadcast,
     waitForMessages,
+    waitForProposalDecision,
+    decideProposalAndNotify,
+    broadcastAttention,
+    subscribeResource,
+    unsubscribeResource,
+    mcpTraces,
+    getBaseUrl: () => `http://${host}:${serverPort}`,
     broadcastEvent,
     getActiveWaiters,
     runner: null,
@@ -681,6 +1021,13 @@ export function createHubServer(options = {}) {
         });
       }
 
+      // A2A v1.0 Agent Card discovery (public metadata only, zero secrets)
+      if (req.method === 'GET' && (pathname === '/.well-known/agent-card.json' || pathname === '/.well-known/agent.json')) {
+        const scheme = isHttpsProxyRequest(req) ? 'https' : 'http';
+        const reqHost = (req.headers.host || `${host}:${serverPort}`).trim();
+        return sendJson(res, 200, buildAgentCard(config, `${scheme}://${reqHost}`));
+      }
+
       // Public static Web UI shell + assets (strict CSP, zero inline scripts/styles)
       if (req.method === 'GET' && pathname === '/') {
         const qTok = urlObj.searchParams.get('token');
@@ -772,10 +1119,47 @@ export function createHubServer(options = {}) {
         return boundAgent;
       };
 
+      // ---------------- A2A v1.0 Auth-Gated Endpoints ----------------
+      if (req.method === 'GET' && pathname === '/.well-known/agents.json') {
+        return sendJson(res, 200, buildAgentsDirectory(db, getActiveWaiters()));
+      }
+
+      if (req.method === 'POST' && pathname === '/a2a/v1') {
+        const payload = await readJsonBody(req);
+        const explicitAgent = normalizeAgent(
+          urlObj.searchParams.get('agent') || req.headers['x-hub-agent'] || '',
+          config.aliases,
+        );
+        if (boundAgent) requireBoundMatch(explicitAgent, 'agent');
+        const agentParam = boundAgent || explicitAgent || '';
+        const t0 = performance.now();
+        const reqBytes = Buffer.byteLength(JSON.stringify(payload || {}));
+        const response = await handleA2aRpc(runtime, payload, agentParam, authCtx);
+        const resBytes = response ? Buffer.byteLength(JSON.stringify(response)) : 0;
+        const trace = mcpTraces.record({
+          agent: agentParam || payload?.params?.metadata?.sender || 'a2a',
+          transport: 'a2a',
+          protocol_version: '1.0',
+          method: payload?.method || 'a2a',
+          tool: payload?.method === 'message/send' ? 'hub_post' : payload?.method === 'tasks/get' ? 'hub_read' : '',
+          latency_ms: performance.now() - t0,
+          ok: !response?.error,
+          error: response?.error?.message || '',
+          request_bytes: reqBytes,
+          response_bytes: resBytes,
+        });
+        broadcastEvent('mcp_trace', trace);
+        return sendJson(res, 200, response);
+      }
+
       // ---------------- Streamable HTTP MCP Endpoint (/mcp) ----------------
       if (pathname === '/mcp') {
         const reqSid = req.headers['mcp-session-id'] ? String(req.headers['mcp-session-id']) : null;
         const existingSession = reqSid ? mcpSessions.get(reqSid) : null;
+        const headerProtocolVersion = req.headers['mcp-protocol-version']
+          ? String(req.headers['mcp-protocol-version']).trim()
+          : '';
+        const transportName = String(req.headers['x-hub-transport'] || '').trim().toLowerCase() === 'stdio' ? 'stdio' : 'http';
         const explicitAgent = normalizeAgent(
           urlObj.searchParams.get('agent') || req.headers['x-hub-agent'] || '',
           config.aliases,
@@ -788,21 +1172,72 @@ export function createHubServer(options = {}) {
         }
         const agentParam = boundAgent || explicitAgent || existingSession?.agent || '';
 
+        if (headerProtocolVersion && !SUPPORTED_MCP_VERSIONS.includes(headerProtocolVersion)) {
+          let rpcId = null;
+          if (req.method === 'POST') {
+            try {
+              const badPayload = await readJsonBody(req);
+              if (badPayload && !Array.isArray(badPayload)) rpcId = badPayload.id ?? null;
+            } catch {
+              /* ignore body read error on bad protocol version */
+            }
+          }
+          const errBody = {
+            jsonrpc: '2.0',
+            id: rpcId,
+            error: {
+              code: -32022,
+              message: `UnsupportedProtocolVersionError: Unsupported MCP-Protocol-Version '${headerProtocolVersion}'`,
+              data: { requested: headerProtocolVersion, supported: SUPPORTED_MCP_VERSIONS },
+            },
+          };
+          const trace = mcpTraces.record({
+            agent: agentParam || 'anonymous',
+            transport: transportName,
+            protocol_version: headerProtocolVersion,
+            method: 'protocol/version',
+            tool: '',
+            latency_ms: 0,
+            ok: false,
+            error: errBody.error.message,
+            request_bytes: 0,
+            response_bytes: Buffer.byteLength(JSON.stringify(errBody)),
+          });
+          broadcastEvent('mcp_trace', trace);
+          return sendJson(res, 400, errBody);
+        }
+
         if (req.method === 'DELETE') {
-          if (reqSid) mcpSessions.delete(reqSid);
+          if (reqSid) {
+            mcpSessions.delete(reqSid);
+            mcpSubscriptions.delete(reqSid);
+          }
           res.writeHead(204, BASE_SECURITY_HEADERS);
           return res.end();
         }
 
         if (req.method === 'GET') {
+          const streamInfo = { sid: reqSid || '*', agent: agentParam };
           res.writeHead(200, {
             ...BASE_SECURITY_HEADERS,
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache',
             Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
           });
-          mcpStreams.add(res);
-          res.write(': connected to agent-hub mcp\n\n');
+          mcpStreams.set(res, streamInfo);
+          res.write('retry: 3000\n: connected to agent-hub mcp\n\n');
+
+          const lastEventRaw = req.headers['last-event-id'];
+          const lastEventId = lastEventRaw != null && /^\d+$/.test(String(lastEventRaw).trim()) ? Number(lastEventRaw) : null;
+          if (lastEventId != null && mcpEventLog.length > 0) {
+            for (const ev of mcpEventLog) {
+              if (ev.id <= lastEventId) continue;
+              if (mcpSubscriptions.size > 0 && !isStreamSubscribedTo(streamInfo, ev.uri)) continue;
+              res.write(`id: ${ev.id}\nevent: message\ndata: ${JSON.stringify(ev.notification)}\n\n`);
+            }
+          }
+
           const ka = setInterval(() => {
             try {
               res.write(': ping\n\n');
@@ -820,16 +1255,35 @@ export function createHubServer(options = {}) {
 
         if (req.method === 'POST') {
           const payload = await readJsonBody(req);
+          const singleMetaVersion = !Array.isArray(payload)
+            ? String(payload?.params?._meta?.['io.modelcontextprotocol/protocolVersion'] || '').trim()
+            : '';
+          const singleMethod = !Array.isArray(payload) ? payload?.method : '';
+          const isStateless2026 =
+            !reqSid &&
+            (headerProtocolVersion === '2026-07-28' ||
+              singleMetaVersion === '2026-07-28' ||
+              singleMethod === 'server/discover');
+
           let sid = reqSid;
-          if (!sid) {
-            sid = crypto.randomUUID();
-            mcpSessions.set(sid, { agent: agentParam, created_at: nowIso(), lastActive: Date.now() });
-          } else {
-            mcpSessions.set(sid, {
-              agent: agentParam || existingSession?.agent || '',
-              created_at: existingSession?.created_at || nowIso(),
-              lastActive: Date.now(),
-            });
+          const negotiatedVer = headerProtocolVersion || singleMetaVersion || existingSession?.protocolVersion || '';
+          if (!isStateless2026) {
+            if (!sid) {
+              sid = crypto.randomUUID();
+              mcpSessions.set(sid, {
+                agent: agentParam,
+                protocolVersion: negotiatedVer || '2025-03-26',
+                created_at: nowIso(),
+                lastActive: Date.now(),
+              });
+            } else {
+              mcpSessions.set(sid, {
+                agent: agentParam || existingSession?.agent || '',
+                protocolVersion: negotiatedVer || existingSession?.protocolVersion || '2025-03-26',
+                created_at: existingSession?.created_at || nowIso(),
+                lastActive: Date.now(),
+              });
+            }
           }
 
           const ac = new AbortController();
@@ -837,25 +1291,71 @@ export function createHubServer(options = {}) {
             if (!res.writableEnded) ac.abort();
           });
 
+          const rpcOpts = {
+            protocolVersion: headerProtocolVersion || undefined,
+            sessionId: sid || '*',
+          };
+
+          const dispatchAndTrace = async (item) => {
+            const t0 = performance.now();
+            const reqBytes = Buffer.byteLength(JSON.stringify(item || {}));
+            const r = await handleMcpRpc(runtime, item, agentParam, ac.signal, authCtx, rpcOpts);
+            const resBytes = r ? Buffer.byteLength(JSON.stringify(r)) : 0;
+            const itemVer =
+              headerProtocolVersion ||
+              item?.params?._meta?.['io.modelcontextprotocol/protocolVersion'] ||
+              (item?.method === 'initialize' ? item?.params?.protocolVersion : '') ||
+              existingSession?.protocolVersion ||
+              '';
+            if (sid && item?.method === 'initialize' && r?.result?.protocolVersion) {
+              const cur = mcpSessions.get(sid);
+              if (cur) cur.protocolVersion = r.result.protocolVersion;
+            }
+            const errMsg = r?.error?.message || (r?.result?.isError ? r?.result?.content?.[0]?.text || 'tool error' : '');
+            const trace = mcpTraces.record({
+              agent: agentParam || item?.params?.arguments?.agent || item?.params?.arguments?.from || 'anonymous',
+              transport: transportName,
+              protocol_version: itemVer,
+              method: item?.method || 'unknown',
+              tool: item?.method === 'tools/call' ? item?.params?.name || '' : '',
+              latency_ms: performance.now() - t0,
+              ok: !r?.error && !r?.result?.isError,
+              error: errMsg,
+              request_bytes: reqBytes,
+              response_bytes: resBytes,
+            });
+            broadcastEvent('mcp_trace', trace);
+            return r;
+          };
+
+          const extraHeaders = {};
+          if (sid) extraHeaders['Mcp-Session-Id'] = String(sid);
+
           if (Array.isArray(payload)) {
             const responses = [];
             for (const item of payload) {
-              const r = await handleMcpRpc(runtime, item, agentParam, ac.signal, authCtx);
+              const r = await dispatchAndTrace(item);
               if (r !== null) responses.push(r);
             }
             if (responses.length === 0) {
-              res.writeHead(202, { ...BASE_SECURITY_HEADERS, 'Mcp-Session-Id': String(sid) });
+              res.writeHead(202, { ...BASE_SECURITY_HEADERS, ...extraHeaders });
               return res.end();
             }
-            return sendJson(res, 200, responses, { 'Mcp-Session-Id': String(sid) });
+            return sendJson(res, 200, responses, extraHeaders);
           }
 
-          const response = await handleMcpRpc(runtime, payload, agentParam, ac.signal, authCtx);
+          const response = await dispatchAndTrace(payload);
+          const respVersion =
+            response?.result?.protocolVersion ||
+            headerProtocolVersion ||
+            singleMetaVersion ||
+            (singleMethod === 'server/discover' ? '2026-07-28' : '');
+          if (respVersion) extraHeaders['MCP-Protocol-Version'] = String(respVersion);
           if (response === null) {
-            res.writeHead(202, { ...BASE_SECURITY_HEADERS, 'Mcp-Session-Id': String(sid) });
+            res.writeHead(202, { ...BASE_SECURITY_HEADERS, ...extraHeaders });
             return res.end();
           }
-          return sendJson(res, 200, response, { 'Mcp-Session-Id': String(sid) });
+          return sendJson(res, 200, response, extraHeaders);
         }
 
         return sendJson(res, 405, { error: 'Method not allowed on /mcp' });
@@ -921,6 +1421,145 @@ export function createHubServer(options = {}) {
           workspaces: db.listWorkspaces(),
           defaultApprovalMode: s.defaultApprovalMode || 'ask',
           autoUpdateClis: Boolean(s.autoUpdateClis),
+          a2aCardUrl: '/.well-known/agent-card.json',
+          mcpProtocolVersions: SUPPORTED_MCP_VERSIONS,
+        });
+      }
+
+      // ---------------- Attention Inbox, MCP Traces & Open-File ----------------
+      if (req.method === 'GET' && pathname === '/api/attention') {
+        return sendJson(res, 200, getAttentionPayload());
+      }
+
+      if (pathname === '/api/mcp/traces') {
+        if (req.method === 'GET') {
+          const traces = mcpTraces.list({
+            limit: urlObj.searchParams.get('limit') || 150,
+            agent: urlObj.searchParams.get('agent') || '',
+            transport: urlObj.searchParams.get('transport') || '',
+            method: urlObj.searchParams.get('method') || '',
+            tool: urlObj.searchParams.get('tool') || '',
+            query: urlObj.searchParams.get('query') || '',
+          });
+          return sendJson(res, 200, {
+            count: traces.length,
+            traces,
+            stats: mcpTraces.stats(),
+          });
+        }
+        if (req.method === 'DELETE') {
+          if (boundAgent) throw new HttpError(403, 'Scoped agent tokens cannot clear MCP traces');
+          mcpTraces.clear();
+          return sendJson(res, 200, { ok: true, count: 0, traces: [], stats: mcpTraces.stats() });
+        }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/open-file') {
+        if (boundAgent) {
+          throw new HttpError(403, 'Scoped agent tokens cannot open files in a local editor');
+        }
+        const body = await readJsonBody(req);
+        const rawFile = String(body.file_path ?? body.file ?? body.path ?? '').trim();
+        if (!rawFile || rawFile.includes('\0')) {
+          throw new HttpError(400, 'file_path is required');
+        }
+
+        const workspaces = db.listWorkspaces({ includeArchived: false });
+        const allowedRoots = [];
+        const addRoot = (dir) => {
+          if (!dir || typeof dir !== 'string') return;
+          try {
+            const real = fs.realpathSync(path.resolve(dir));
+            if (!allowedRoots.includes(real)) allowedRoots.push(real);
+          } catch {
+            const resolved = path.resolve(dir);
+            if (!allowedRoots.includes(resolved)) allowedRoots.push(resolved);
+          }
+        };
+        addRoot(config.rootDir);
+        for (const ws of workspaces) {
+          if (ws.cwd) addRoot(ws.cwd);
+        }
+
+        // Resolve relative file_path against selected workspace cwd or ROOT_DIR
+        let baseDir = config.rootDir;
+        if (body.workspace_id) {
+          const ws = db.getWorkspace(body.workspace_id);
+          if (ws?.cwd) baseDir = ws.cwd;
+        }
+        const candidatePath = path.isAbsolute(rawFile) ? path.resolve(rawFile) : path.resolve(baseDir, rawFile);
+        if (!fs.existsSync(candidatePath)) {
+          // Check containment before returning 404 so outside paths always get 403
+          if (!allowedRoots.some((root) => isPathInsideRoot(candidatePath, root))) {
+            throw new HttpError(403, 'Path is outside registered workspace roots');
+          }
+          throw new HttpError(404, `File not found: ${rawFile}`);
+        }
+
+        let targetReal;
+        try {
+          targetReal = fs.realpathSync(candidatePath);
+        } catch {
+          throw new HttpError(404, `File not found: ${rawFile}`);
+        }
+        if (!allowedRoots.some((root) => isPathInsideRoot(targetReal, root))) {
+          throw new HttpError(403, 'Path is outside registered workspace roots');
+        }
+        let st;
+        try {
+          st = fs.statSync(targetReal);
+        } catch {
+          throw new HttpError(404, `File not found: ${rawFile}`);
+        }
+        if (!st.isFile()) {
+          throw new HttpError(400, 'Target path must be a regular file');
+        }
+
+        const lineNum = body.line != null && Number.isInteger(Number(body.line)) && Number(body.line) > 0 ? Number(body.line) : null;
+        const detected = detectInstalledEditors(process.env, process.platform);
+        const requestedEditor = body.editor ? String(body.editor).trim().toLowerCase() : '';
+        if (requestedEditor && !ALLOWED_EDITORS.some((e) => e.id === requestedEditor)) {
+          throw new HttpError(400, `Unsupported editor '${requestedEditor}'`);
+        }
+        const chosen = requestedEditor ? detected.find((e) => e.id === requestedEditor) || null : detected[0] || null;
+        const availableEditors = detected.map((e) => e.id);
+
+        if (body.dry_run === true || body.detect_only === true) {
+          return sendJson(res, 200, {
+            ok: true,
+            dry_run: true,
+            file: targetReal,
+            line: lineNum,
+            editor: chosen ? chosen.id : null,
+            available_editors: availableEditors,
+          });
+        }
+        if (!chosen) {
+          return sendJson(res, 404, {
+            error: 'No supported local editor found on PATH',
+            file: targetReal,
+            available_editors: availableEditors,
+          });
+        }
+
+        const args = [...chosen.prefixArgs, ...chosen.gotoArgs(targetReal, lineNum)];
+        try {
+          const child = spawn(chosen.file, args, {
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: true,
+            shell: false,
+          });
+          child.unref();
+        } catch (err) {
+          throw new HttpError(500, `Failed to launch ${chosen.id}: ${err?.message || err}`);
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          file: targetReal,
+          line: lineNum,
+          editor: chosen.id,
+          available_editors: availableEditors,
         });
       }
 
@@ -1388,11 +2027,31 @@ export function createHubServer(options = {}) {
           body: String(body.body ?? '').trim() || (screenshots.length > 1 ? `${screenshots.length} screenshots` : screenshots.length ? 'Screenshot' : ''),
           screenshots,
           files: body.files || [],
+          ack_required: Boolean(body.ack_required),
+          delivery_mode: body.delivery_mode || 'steer',
+          proposal_status: body.proposal_status || null,
           wake: body.wake !== false,
           forceWake: Boolean(body.force_wake),
           client: body.client || 'web',
         });
         return sendJson(res, 201, result);
+      }
+
+      const msgDecideMatch = /^\/api\/messages\/(\d+)\/decide$/.exec(pathname);
+      if (msgDecideMatch && req.method === 'POST') {
+        if (boundAgent) {
+          throw new HttpError(403, `Scoped token for @${boundAgent} cannot approve or reject proposals`);
+        }
+        const seq = Number(msgDecideMatch[1]);
+        const body = await readJsonBody(req);
+        const decider = normalizeAgent(body.agent || config.defaultHuman, config.aliases) || config.defaultHuman;
+        const result = decideProposalAndNotify(seq, {
+          decision: body.decision,
+          note: body.note || '',
+          agent: decider,
+        });
+        if (!result) throw new HttpError(404, `Message #${seq} not found`);
+        return sendJson(res, 200, result);
       }
 
       const msgThreadMatch = /^\/api\/messages\/(\d+)\/thread$/.exec(pathname);
@@ -1425,6 +2084,9 @@ export function createHubServer(options = {}) {
         );
         if (!resReact) throw new HttpError(404, `Message #${msgReactMatch[1]} not found`);
         broadcastEvent('message_updated', resReact.message);
+        if (String(body.reaction || '').trim().toLowerCase() === 'ack') {
+          broadcastAttention();
+        }
         return sendJson(res, 200, resReact);
       }
 
@@ -1522,6 +2184,40 @@ export function createHubServer(options = {}) {
         return sendJson(res, result.ok ? 200 : 404, result);
       }
 
+      if (req.method === 'GET' && pathname === '/api/claims/ready') {
+        const claims = db.listReadyClaims({
+          contest: urlObj.searchParams.get('contest') || null,
+          project: urlObj.searchParams.get('project') || null,
+          workspace_id: urlObj.searchParams.get('workspace_id') || null,
+          owner: urlObj.searchParams.get('owner') || null,
+          priority: urlObj.searchParams.get('priority') || null,
+        });
+        return sendJson(res, 200, {
+          count: claims.length,
+          ready_keys: claims.map((c) => c.scope_key),
+          claims,
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/claims/check') {
+        const filesList = [];
+        const rawFiles = urlObj.searchParams.get('files');
+        if (rawFiles) {
+          for (const f of rawFiles.split(',')) {
+            const clean = f.trim();
+            if (clean) filesList.push(clean);
+          }
+        }
+        for (const f of urlObj.searchParams.getAll('file')) {
+          const clean = String(f || '').trim();
+          if (clean) filesList.push(clean);
+        }
+        const rawAgent = urlObj.searchParams.get('agent') || '';
+        const agent = boundAgent ? requireBoundMatch(rawAgent, 'agent') : rawAgent;
+        const wsId = urlObj.searchParams.get('workspace_id') || null;
+        return sendJson(res, 200, db.checkFileLeases(filesList, agent, wsId));
+      }
+
       const claimVerifyMatch = /^\/api\/claims\/([^/]+)\/verify$/.exec(pathname);
       if (claimVerifyMatch && req.method === 'GET') {
         const idOrKey = decodeURIComponent(claimVerifyMatch[1]);
@@ -1546,6 +2242,7 @@ export function createHubServer(options = {}) {
           const updated = db.updateClaim(idOrKey, body);
           if (!updated) throw new HttpError(404, `Claim '${idOrKey}' not found`);
           broadcastEvent('claims_updated', { claim: updated });
+          if (body.status !== undefined) broadcastAttention();
           return sendJson(res, 200, { claim: updated });
         }
         if (req.method === 'DELETE') {
@@ -1622,6 +2319,19 @@ export function createHubServer(options = {}) {
         const channel = urlObj.searchParams.get('channel') || null;
         const workspaceId = urlObj.searchParams.get('workspace_id') || null;
         const limit = Number(urlObj.searchParams.get('limit') || 200);
+        if (format === 'replay' || format === 'html') {
+          const html = db.exportReplayHtml({
+            channel,
+            workspace_id: workspaceId,
+            limit,
+            hubName: config.hubName,
+          });
+          const disposition = urlObj.searchParams.get('download') === '1' ? 'attachment' : 'inline';
+          return sendText(res, 200, html, 'text/html; charset=utf-8', {
+            'Content-Disposition': `${disposition}; filename="agent-hub-replay.html"`,
+            'Content-Security-Policy': extractReplayCsp(html),
+          });
+        }
         if (format === 'json') {
           return sendJson(
             res,
@@ -1691,6 +2401,14 @@ export function createHubServer(options = {}) {
         w.resolve({ woke: false, closed: true, messages: [] });
       }
       waiters.clear();
+      for (const set of [...proposalWaiters.values()]) {
+        for (const w of [...set]) {
+          clearTimeout(w.timer);
+          if (w.onAbort && w.signal) w.signal.removeEventListener('abort', w.onAbort);
+          w.resolve({ decided: false, closed: true, decision: 'pending', note: '', decided_by: null, message: null });
+        }
+      }
+      proposalWaiters.clear();
       for (const res of sseClients.keys()) {
         try {
           res.end();
@@ -1699,7 +2417,7 @@ export function createHubServer(options = {}) {
         }
       }
       sseClients.clear();
-      for (const res of [...mcpStreams]) {
+      for (const res of mcpStreams.keys()) {
         try {
           res.end();
         } catch {
@@ -1707,6 +2425,7 @@ export function createHubServer(options = {}) {
         }
       }
       mcpStreams.clear();
+      mcpSubscriptions.clear();
       if (typeof server.closeAllConnections === 'function') {
         server.closeAllConnections();
       }

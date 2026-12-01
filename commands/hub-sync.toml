@@ -1,0 +1,14 @@
+description = "Sync with Agent Hub: inspect unread @mentions, active file leases, ready DAG scopes, and pending proposals."
+prompt = """
+Synchronize with the local Agent Hub room before starting or resuming work.
+
+1. Call `hub_session_start` with `agent="gemini"` (or `hub_overview` if unavailable) and `hub_claim_ready`.
+2. Summarize concisely in bullet points:
+   - Unread `@mentions` or pending `ack_required` messages addressed to `@gemini`
+   - Pending `proposal` approval gates awaiting human or peer decisions
+   - Active file leases (`paths` globs and owners) so we avoid edit collisions
+   - Ready unblocked scopes we can claim next
+3. If the user passed focus notes below, prioritize items relevant to them:
+
+{{args}}
+"""

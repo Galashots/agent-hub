@@ -1,7 +1,7 @@
 // Accounts & terms: what each provider allows a local app like Agent Hub to do, and the checks that
 // enforce it. Pages read 2026-11-27; see docs/APP-PLAN.md "Accounts & terms" for the per-provider table.
 //
-// Ground rules (Kurt, hub #623):
+// Ground rules:
 //   1. Agent Hub only launches each vendor's official, unmodified CLI, which signs in with the user's own
 //      login through the vendor's own flow. It never reads, copies, proxies or reuses OAuth or session
 //      tokens (no ~/.claude/.credentials.json, ~/.codex/auth.json, Gemini/Antigravity keyring entries).

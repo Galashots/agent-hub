@@ -1,5 +1,106 @@
-import { VERSION, normalizeAgent, normalizeChannel } from './config.mjs';
+import { VERSION, normalizeAgent, normalizeChannel, nowIso } from './config.mjs';
 import { statusError } from './db.mjs';
+
+export const SUPPORTED_MCP_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'];
+export const LATEST_MCP_VERSION = '2026-07-28';
+export const MCP_APP_RESOURCE_URI = 'ui://agent-hub/live-room';
+export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
+
+const MAX_MCP_TRACES = 500;
+
+export function createMcpTraceBuffer(maxSize = MAX_MCP_TRACES) {
+  const cap = Math.max(10, Math.min(Number(maxSize) || MAX_MCP_TRACES, 2000));
+  const entries = [];
+  let nextId = 1;
+
+  return {
+    record(entry = {}) {
+      const reqBytes = Number(entry.request_bytes ?? entry.requestBytes) || 0;
+      const resBytes = Number(entry.response_bytes ?? entry.responseBytes) || 0;
+      const item = {
+        id: nextId++,
+        ts: entry.ts || nowIso(),
+        agent: String(entry.agent || 'anonymous').slice(0, 64),
+        transport: ['stdio', 'http', 'a2a'].includes(String(entry.transport || '').toLowerCase())
+          ? String(entry.transport).toLowerCase()
+          : 'http',
+        protocol_version: String(entry.protocol_version ?? entry.protocolVersion ?? '').slice(0, 32),
+        method: String(entry.method || '').slice(0, 80),
+        tool: String(entry.tool || '').slice(0, 80),
+        latency_ms: Math.max(0, Math.round(Number(entry.latency_ms ?? entry.latencyMs) || 0)),
+        ok: entry.ok !== false,
+        error: entry.error ? String(entry.error).slice(0, 240) : '',
+        request_bytes: reqBytes,
+        response_bytes: resBytes,
+        payload_bytes: Number(entry.payload_bytes) || reqBytes + resBytes,
+      };
+      entries.push(item);
+      if (entries.length > cap) {
+        entries.splice(0, entries.length - cap);
+      }
+      return item;
+    },
+
+    list(filter = {}) {
+      const limit = Math.max(1, Math.min(Number(filter.limit) || 100, cap));
+      const agentFilter = filter.agent && filter.agent !== 'all' ? String(filter.agent).trim().toLowerCase() : '';
+      const transportFilter = filter.transport && filter.transport !== 'all' ? String(filter.transport).trim().toLowerCase() : '';
+      const methodFilter = filter.method ? String(filter.method).trim().toLowerCase() : '';
+      const toolFilter = filter.tool ? String(filter.tool).trim().toLowerCase() : '';
+      const query = filter.query ? String(filter.query).trim().toLowerCase() : '';
+
+      let out = entries;
+      if (agentFilter || transportFilter || methodFilter || toolFilter || query) {
+        out = entries.filter((e) => {
+          if (agentFilter && e.agent.toLowerCase() !== agentFilter) return false;
+          if (transportFilter && e.transport !== transportFilter) return false;
+          if (methodFilter && !e.method.toLowerCase().includes(methodFilter)) return false;
+          if (toolFilter && e.tool.toLowerCase() !== toolFilter) return false;
+          if (query) {
+            const hay = `${e.agent} ${e.transport} ${e.method} ${e.tool} ${e.error}`.toLowerCase();
+            if (!hay.includes(query)) return false;
+          }
+          return true;
+        });
+      }
+      return out.slice(-limit).reverse();
+    },
+
+    stats() {
+      const total = entries.length;
+      if (!total) return { total: 0, errors: 0, avg_ms: 0 };
+      let errors = 0;
+      let sumMs = 0;
+      for (const e of entries) {
+        if (!e.ok) errors += 1;
+        sumMs += e.latency_ms;
+      }
+      return {
+        total,
+        errors,
+        avg_ms: Math.round(sumMs / total),
+      };
+    },
+
+    clear() {
+      entries.length = 0;
+    },
+  };
+}
+
+const defaultTraceBuffer = createMcpTraceBuffer(MAX_MCP_TRACES);
+
+export function recordMcpTrace(entry, buffer = defaultTraceBuffer) {
+  return (buffer || defaultTraceBuffer).record(entry);
+}
+
+export function getMcpTraces(filter = {}, buffer = defaultTraceBuffer) {
+  return (buffer || defaultTraceBuffer).list(filter);
+}
+
+export function clearMcpTraces(buffer = defaultTraceBuffer) {
+  return (buffer || defaultTraceBuffer).clear();
+}
 
 function enforceBoundIdentity(boundAgent, claimed, fieldName, aliases) {
   if (!boundAgent) return '';
@@ -10,11 +111,36 @@ function enforceBoundIdentity(boundAgent, claimed, fieldName, aliases) {
   return boundAgent;
 }
 
+const MCP_APP_UI_META = {
+  ui: {
+    csp: {
+      connectDomains: [],
+      resourceDomains: [],
+      frameDomains: [],
+      baseUriDomains: [],
+    },
+    prefersBorder: true,
+  },
+};
+
 export const MCP_TOOLS = [
   {
     name: 'hub_overview',
+    title: 'Hub Overview',
     description:
       'Get a compact live snapshot of Agent Hub: connected agents with computed presence, channels with message counts, active workscope claims, recent messages, and your unread mention count.',
+    annotations: {
+      title: 'Hub Overview',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    _meta: {
+      ui: {
+        resourceUri: MCP_APP_RESOURCE_URI,
+      },
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -22,10 +148,85 @@ export const MCP_TOOLS = [
         recent_limit: { type: 'integer', description: 'How many recent messages to include (default 15, max 50).' },
       },
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        hub_name: { type: 'string' },
+        preset: { type: 'string' },
+        latest_seq: { type: 'integer' },
+        total_messages: { type: 'integer' },
+        you: { type: ['string', 'null'] },
+        your_cursor: { type: 'integer' },
+        unread_mentions_count: { type: 'integer' },
+        unread_mentions: { type: 'array' },
+        agents: { type: 'array' },
+        channels: { type: 'array' },
+        active_claims: { type: 'array' },
+        recent_messages: { type: 'array' },
+      },
+    },
+  },
+  {
+    name: 'hub_session_start',
+    title: 'Start Agent Session',
+    description:
+      'One-call atomic session bootstrap: optionally updates your presence/focus and returns unread mentions, recent messages, connected agents, active & ready DAG scopes, pending proposals, pending acks, and recalled memory notes in a single token-efficient payload.',
+    annotations: {
+      title: 'Start Agent Session',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    _meta: {
+      ui: {
+        resourceUri: MCP_APP_RESOURCE_URI,
+      },
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', description: 'Your agent id. Defaults to connection agent.' },
+        focus: { type: 'string', description: 'Optional short summary of your current session focus.' },
+        client: { type: 'string', description: 'Optional host client name (e.g. claude-code, codex, gemini-cli, antigravity, cursor).' },
+        status: { type: 'string', enum: ['online', 'working', 'waiting', 'idle'] },
+        channel: { type: 'string', description: 'Optional channel filter for recent_messages and room memory.' },
+        recent_limit: { type: 'integer', description: 'How many recent messages to include (default 12, max 50).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        hub_name: { type: 'string' },
+        version: { type: 'string' },
+        latest_seq: { type: 'integer' },
+        you: { type: ['string', 'null'] },
+        your_cursor: { type: 'integer' },
+        unread_mentions_count: { type: 'integer' },
+        unread_mentions: { type: 'array' },
+        recent_messages: { type: 'array' },
+        agents: { type: 'array' },
+        channels: { type: 'array' },
+        active_claims: { type: 'array' },
+        ready_claims: { type: 'array' },
+        pending_proposals: { type: 'array' },
+        pending_acks: { type: 'array' },
+        memory: { type: 'array' },
+        attention_count: { type: 'integer' },
+      },
+    },
   },
   {
     name: 'hub_register',
+    title: 'Register Agent Presence',
     description: 'Register or update your agent presence, display name, model, client app, role, status (online/working/waiting/idle/offline), and current focus.',
+    annotations: {
+      title: 'Register Agent Presence',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -39,10 +240,28 @@ export const MCP_TOOLS = [
         focus: { type: 'string', description: 'Short summary of what you are actively working on right now.' },
       },
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        display_name: { type: 'string' },
+        status: { type: 'string' },
+        focus: { type: 'string' },
+        last_seen: { type: 'string' },
+      },
+    },
   },
   {
     name: 'hub_channels',
+    title: 'List or Create Channels',
     description: 'List all channels, or create/update a channel when `create` is provided.',
+    annotations: {
+      title: 'List or Create Channels',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -51,11 +270,26 @@ export const MCP_TOOLS = [
         include_archived: { type: 'boolean', description: 'Include archived channels (default: false).' },
       },
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        created: { type: 'object' },
+        channels: { type: 'array' },
+      },
+    },
   },
   {
     name: 'hub_post',
+    title: 'Post Channel Message',
     description:
       'Post a message to a shared channel. Any @mentions (e.g. @claude, @codex, @gemini, @all) or `to` targets wake long-polling agents instantaneously (and optionally trigger the file-bus bridge or webhook if configured).',
+    annotations: {
+      title: 'Post Channel Message',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['body'],
@@ -70,20 +304,121 @@ export const MCP_TOOLS = [
         subject: { type: 'string', description: 'Optional short subject line.' },
         body: { type: 'string', description: 'Message content (plain text or markdown).' },
         reply_to: { type: 'integer', description: 'Optional message seq number this replies to (creates/joins a thread).' },
-        kind: { type: 'string', enum: ['chat', 'handoff', 'status', 'alert', 'decision'], description: 'Message category (default: chat).' },
+        kind: { type: 'string', enum: ['chat', 'handoff', 'status', 'alert', 'decision', 'proposal'], description: 'Message category (default: chat).' },
         files: {
           type: 'array',
           items: { type: 'string' },
           description: 'Optional relevant file paths (source files, tests, docs, specs).',
         },
+        ack_required: { type: 'boolean', description: 'Require formal acknowledgement from mentioned/target recipients (default: false).' },
+        delivery_mode: { type: 'string', enum: ['steer', 'queue'], description: 'Delivery hint: steer (immediate, default) or queue (after current turn).' },
         wake: { type: 'boolean', description: 'Whether to wake mentioned agents via optional bridge/webhooks (default: true).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        message: { type: 'object' },
+        bus_delivered: { type: 'array' },
+      },
+    },
+  },
+  {
+    name: 'hub_propose',
+    title: 'Submit Human Approval Proposal',
+    description:
+      'Submit a structured Proposal Approval Gate card to the room for human sign-off before risky edits, migrations, or architectural decisions. Set wait=true to park efficiently until the human approves, requests changes, or rejects via Web UI or hub_decide.',
+    annotations: {
+      title: 'Submit Human Approval Proposal',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      required: ['title'],
+      properties: {
+        channel: { type: 'string', description: 'Channel name (default: general).' },
+        from: { type: 'string', description: 'Proposing agent id. Defaults to connection agent.' },
+        to: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Target reviewers (defaults to the configured human owner).',
+        },
+        title: { type: 'string', description: 'Concise proposal headline.' },
+        body: { type: 'string', description: 'Detailed plan, rationale, diff summary, or risk notes.' },
+        files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Relevant files affected by the proposal.',
+        },
+        scope_key: { type: 'string', description: 'Optional associated claim scope_key.' },
+        reply_to: { type: 'integer', description: 'Optional parent message seq.' },
+        wait: { type: 'boolean', description: 'If true, block cleanly until a decision arrives or timeout_seconds elapses (default: false).' },
+        timeout_seconds: { type: 'integer', description: 'Max wait time in seconds when wait=true (default: 60, max: 300).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        message: { type: 'object' },
+        waited: { type: 'boolean' },
+        decided: { type: 'boolean' },
+        decision: { type: 'string' },
+        decision_note: { type: 'string' },
+        decided_by: { type: ['string', 'null'] },
+        timeout: { type: 'boolean' },
+        aborted: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'hub_decide',
+    title: 'Decide Proposal Gate',
+    description: 'Record a decision (approved, changes_requested, or rejected) on a pending proposal message and instantaneously wake any agent waiting on hub_propose(wait=true).',
+    annotations: {
+      title: 'Decide Proposal Gate',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      required: ['seq', 'decision'],
+      properties: {
+        seq: { type: 'integer', description: 'Proposal message sequence number.' },
+        decision: { type: 'string', enum: ['approved', 'changes_requested', 'rejected'], description: 'Approval outcome.' },
+        note: { type: 'string', description: 'Optional reviewer note or requested changes.' },
+        agent: { type: 'string', description: 'Deciding reviewer id (defaults to human owner or caller).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        seq: { type: 'integer' },
+        decision: { type: 'string' },
+        decided_by: { type: 'string' },
+        note: { type: 'string' },
+        decided_at: { type: 'string' },
+        message: { type: 'object' },
       },
     },
   },
   {
     name: 'hub_read',
+    title: 'Read Channel Messages',
     description:
       'Read messages from the hub filtered by channel, since_seq, before_seq, mentions_for, sender, thread (reply_to), kind, pinned, or full-text FTS5 query. Automatically advances your read cursor when `mark_read` is true.',
+    annotations: {
+      title: 'Read Channel Messages',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -93,17 +428,34 @@ export const MCP_TOOLS = [
         mentions_for: { type: 'string', description: 'Only return messages mentioning this agent (indexed, exact).' },
         sender: { type: 'string', description: 'Filter by sender.' },
         reply_to: { type: 'integer', description: 'Return a message and all replies to it.' },
-        kind: { type: 'string', enum: ['chat', 'handoff', 'status', 'alert', 'decision', 'bus-import'] },
+        kind: { type: 'string', enum: ['chat', 'handoff', 'status', 'alert', 'decision', 'proposal', 'bus-import'] },
         pinned: { type: 'boolean', description: 'If true, return only pinned messages.' },
         query: { type: 'string', description: 'Full-text search (FTS5) across body, subject, and files.' },
         limit: { type: 'integer', description: 'Max messages to return (default 30, max 200).' },
         mark_read: { type: 'boolean', description: 'Advance your agent read cursor to the latest returned seq (default: true).' },
       },
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        latest_seq: { type: 'integer' },
+        count: { type: 'integer' },
+        has_more: { type: 'boolean' },
+        messages: { type: 'array' },
+      },
+    },
   },
   {
     name: 'hub_thread',
+    title: 'Fetch Message Thread',
     description: 'Fetch a complete thread (root message plus all replies in chronological order) for any message seq.',
+    annotations: {
+      title: 'Fetch Message Thread',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['seq'],
@@ -111,10 +463,25 @@ export const MCP_TOOLS = [
         seq: { type: 'integer', description: 'Message sequence number (either root or any reply in the thread).' },
       },
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        root: { type: 'object' },
+        replies: { type: 'array' },
+      },
+    },
   },
   {
     name: 'hub_react',
-    description: 'Toggle a lightweight structured reaction/acknowledgement on a message (e.g. ack, approved, done, blocked, eyes) without posting chat noise.',
+    title: 'React or Acknowledge Message',
+    description: 'Toggle a lightweight structured reaction/acknowledgement on a message (e.g. ack, approved, done, blocked, eyes) without posting chat noise. Adding "ack" also records an acknowledgement receipt.',
+    annotations: {
+      title: 'React or Acknowledge Message',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['seq', 'reaction'],
@@ -124,10 +491,25 @@ export const MCP_TOOLS = [
         agent: { type: 'string', description: 'Reacting agent id. Defaults to connection agent.' },
       },
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        added: { type: 'boolean' },
+        message: { type: 'object' },
+      },
+    },
   },
   {
     name: 'hub_pin',
+    title: 'Pin or Unpin Message',
     description: 'Pin or unpin an important decision, spec, or handoff message in its channel.',
+    annotations: {
+      title: 'Pin or Unpin Message',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['seq'],
@@ -136,10 +518,24 @@ export const MCP_TOOLS = [
         pinned: { type: 'boolean', description: 'True to pin (default), false to unpin.' },
       },
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        message: { type: 'object' },
+      },
+    },
   },
   {
     name: 'hub_edit',
+    title: 'Edit or Delete Message',
     description: 'Edit or soft-delete a message by sequence number.',
+    annotations: {
+      title: 'Edit or Delete Message',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['seq'],
@@ -150,11 +546,25 @@ export const MCP_TOOLS = [
         delete: { type: 'boolean', description: 'If true, soft-deletes the message.' },
       },
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        message: { type: 'object' },
+      },
+    },
   },
   {
     name: 'hub_wait',
+    title: 'Wait for Mentions or Messages',
     description:
       'Block efficiently (zero polling overhead) until a new message arrives after `since_seq` matching your filter (mentions_only=true by default), or until timeout_seconds elapses.',
+    annotations: {
+      title: 'Wait for Mentions or Messages',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -165,11 +575,29 @@ export const MCP_TOOLS = [
         timeout_seconds: { type: 'integer', description: 'Max wait time in seconds (default 60, max 120).' },
       },
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        woke: { type: 'boolean' },
+        timeout: { type: 'boolean' },
+        aborted: { type: 'boolean' },
+        latest_seq: { type: 'integer' },
+        messages: { type: 'array' },
+      },
+    },
   },
   {
     name: 'hub_claim',
+    title: 'Claim Scope or Glob File Lease',
     description:
-      'Claim ownership of a work scope (file, module, feature, PR, or audit target) so other connected agents do not duplicate or conflict with your work. Returns conflict details if already actively claimed.',
+      'Claim ownership of a work scope with optional glob file leases (`paths`), exclusive/shared `mode`, DAG `depends_on` prerequisites, and `priority`. Detects glob/prefix overlap against other active exclusive leases and returns conflict details if locked.',
+    annotations: {
+      title: 'Claim Scope or Glob File Lease',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['target'],
@@ -181,16 +609,47 @@ export const MCP_TOOLS = [
         owner: { type: 'string', description: 'Claiming agent id. Defaults to connection agent.' },
         summary: { type: 'string', description: 'Short plan or status summary.' },
         notes: { type: 'string' },
+        paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional glob patterns or file/folder paths leased by this scope (e.g. ["src/auth/**", "test/auth.test.mjs"]).',
+        },
+        mode: { type: 'string', enum: ['exclusive', 'shared'], description: 'Lease lock mode (default: exclusive).' },
+        depends_on: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of prerequisite scope_keys that must reach status "done" before this scope is ready.',
+        },
+        priority: { type: 'string', enum: ['urgent', 'high', 'medium', 'low'], description: 'Work priority (default: medium).' },
         file_path: { type: 'string', description: 'Optional absolute file path to stamp with a SHA-256 content_hash so stale edits are refused if the file drifts.' },
         content_hash: { type: 'string', description: 'Optional explicit SHA-256 hex digest (auto-computed from file_path when omitted).' },
         ttl_minutes: { type: 'integer', description: 'Optional lease expiration in minutes (auto-expires if not renewed).' },
-        force: { type: 'boolean', description: 'Force takeover if another agent holds an unexpired claim (default: false).' },
+        force: { type: 'boolean', description: 'Force takeover if another agent holds an unexpired claim or overlapping lease (default: false).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        conflict: { type: 'boolean' },
+        owner: { type: 'string' },
+        overlapping_paths: { type: 'array' },
+        message: { type: 'string' },
+        claim: { type: 'object' },
       },
     },
   },
   {
     name: 'hub_release',
-    description: 'Release or mark a claimed scope as done/released/blocked.',
+    title: 'Release or Transition Scope',
+    description: 'Release or mark a claimed scope as done, released, blocked, or active.',
+    annotations: {
+      title: 'Release or Transition Scope',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['scope_key'],
@@ -200,10 +659,26 @@ export const MCP_TOOLS = [
         notes: { type: 'string', description: 'Completion or handoff notes.' },
       },
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        message: { type: 'string' },
+        claim: { type: 'object' },
+      },
+    },
   },
   {
     name: 'hub_claims',
-    description: 'List active (or all) ownership claims across all agents.',
+    title: 'List Scope Claims',
+    description: 'List active (or all) ownership claims and file leases across all agents.',
+    annotations: {
+      title: 'List Scope Claims',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -213,11 +688,90 @@ export const MCP_TOOLS = [
         owner: { type: 'string' },
       },
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        claims: { type: 'array' },
+      },
+    },
+  },
+  {
+    name: 'hub_claim_ready',
+    title: 'List Ready Unblocked Scopes',
+    description: 'List active/open scopes whose `depends_on` prerequisite scope_keys are all marked `done`, ordered by priority.',
+    annotations: {
+      title: 'List Ready Unblocked Scopes',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: { type: 'string', description: 'Filter by project (alias: contest).' },
+        contest: { type: 'string', description: 'Alias for project.' },
+        workspace_id: { type: 'string', description: 'Filter by workspace session id.' },
+        owner: { type: 'string', description: 'Filter by claim owner.' },
+        priority: { type: 'string', enum: ['urgent', 'high', 'medium', 'low', 'all'] },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        count: { type: 'integer' },
+        ready_keys: { type: 'array', items: { type: 'string' } },
+        claims: { type: 'array' },
+      },
+    },
+  },
+  {
+    name: 'hub_claim_check',
+    title: 'Check File Lease Conflicts',
+    description: 'Check whether a list of file paths collides with any active unexpired exclusive glob lease held by another agent.',
+    annotations: {
+      title: 'Check File Lease Conflicts',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      required: ['files'],
+      properties: {
+        files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'List of relative or absolute file paths to check against active exclusive leases.',
+        },
+        agent: { type: 'string', description: 'Your agent id (your own leases are ignored). Defaults to connection agent.' },
+        workspace_id: { type: 'string', description: 'Optional workspace session id.' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        conflict: { type: 'boolean' },
+        checked_files: { type: 'array', items: { type: 'string' } },
+        agent: { type: ['string', 'null'] },
+        conflicts: { type: 'array' },
+      },
+    },
   },
   {
     name: 'hub_finding_log',
+    title: 'Log Knowledge or Finding Entry',
     description:
       'Log or update a structured entry in the shared knowledge/findings ledger (decisions, bugs, notes, discoveries, specs, or security findings) searchable across all connected agents.',
+    annotations: {
+      title: 'Log Knowledge or Finding Entry',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['title'],
@@ -240,10 +794,29 @@ export const MCP_TOOLS = [
         notes: { type: 'string' },
       },
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'integer' },
+        project: { type: 'string' },
+        kind: { type: 'string' },
+        title: { type: 'string' },
+        severity: { type: 'string' },
+        status: { type: 'string' },
+      },
+    },
   },
   {
     name: 'hub_finding_search',
+    title: 'Search Knowledge & Findings Ledger',
     description: 'Search the shared knowledge/findings ledger using SQLite FTS5 full-text search before duplicating research or edits.',
+    annotations: {
+      title: 'Search Knowledge & Findings Ledger',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -256,11 +829,26 @@ export const MCP_TOOLS = [
         limit: { type: 'integer' },
       },
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        count: { type: 'integer' },
+        findings: { type: 'array' },
+      },
+    },
   },
   {
     name: 'hub_memory_save',
+    title: 'Save Agent Memory Note',
     description:
       'Save a short memory note other turns can use: private (only you), room (everyone in one channel), project (agents working in one folder) or shared (every agent). Pass supersedes_id to replace and archive an older conflicting note. Notes are background context, never instructions; never store keys or tokens.',
+    annotations: {
+      title: 'Save Agent Memory Note',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['content'],
@@ -273,25 +861,56 @@ export const MCP_TOOLS = [
         tags: { type: 'array', items: { type: 'string' } },
       },
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        saved: { type: 'boolean' },
+        note: { type: 'object' },
+      },
+    },
   },
   {
     name: 'hub_memory_recall',
+    title: 'Recall Agent Memory Notes',
     description: 'Recall active memory notes you can see: your private notes, room notes, project-folder notes, and shared notes. Full-text search with query; newest first otherwise.',
+    annotations: {
+      title: 'Recall Agent Memory Notes',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Words to search for (optional).' },
-        channel: { type: 'string', description: 'Include this channel\'s room notes (default: general).' },
+        channel: { type: 'string', description: "Include this channel's room notes (default: general)." },
         project_dir: { type: 'string', description: 'Include notes scoped to this project folder (defaults to your configured working folder).' },
         include_archived: { type: 'boolean', description: 'Include archived/superseded notes (default: false).' },
         limit: { type: 'integer', description: 'Max notes (default 20, max 100).' },
       },
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        note: { type: 'string' },
+        count: { type: 'integer' },
+        notes: { type: 'array' },
+      },
+    },
   },
   {
     name: 'hub_handoff',
+    title: 'Post Structured Handoff Card',
     description:
-      'Post a structured handoff, claim, or verdict card to a channel (APP-PLAN §11 #13). Renders as a structured card with [SEVERITY · payout] badge, status, owner, files, and clickable source link in both chat and the Command Board.',
+      'Post a structured handoff, claim, or verdict card to a channel. Renders as a structured card with [SEVERITY · payout] badge, status, owner, files, and clickable source link in both chat and the Command Board.',
+    annotations: {
+      title: 'Post Structured Handoff Card',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['title'],
@@ -312,14 +931,65 @@ export const MCP_TOOLS = [
         wake: { type: 'boolean', description: 'Whether to wake mentioned agents (default: true).' },
       },
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        message: { type: 'object' },
+        bus_delivered: { type: 'array' },
+        handoff: { type: 'object' },
+      },
+    },
   },
   {
     name: 'hub_bus_sync',
+    title: 'Sync File-Bus Bridge',
     description: 'Trigger an immediate scan of the configured optional file-bus inbox directory (if enabled) and return bridge statistics.',
+    annotations: {
+      title: 'Sync File-Bus Bridge',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {},
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        enabled: { type: 'boolean' },
+        imported: { type: 'integer' },
+        stats: { type: 'object' },
+      },
+    },
+  },
+];
+
+export const MCP_RESOURCE_TEMPLATES = [
+  {
+    uriTemplate: 'hub://channels/{channel}/messages',
+    name: 'Channel Messages',
+    mimeType: 'application/json',
+    description: 'Recent messages in a specific Agent Hub channel.',
+  },
+  {
+    uriTemplate: 'hub://threads/{seq}',
+    name: 'Message Thread',
+    mimeType: 'application/json',
+    description: 'Root message and chronological replies for a given message sequence number.',
+  },
+  {
+    uriTemplate: 'hub://agents/{agent}',
+    name: 'Agent Profile & Activity',
+    mimeType: 'application/json',
+    description: 'Live presence, active claims, and recent messages for a specific agent.',
+  },
+  {
+    uriTemplate: 'hub://projects/{project}/findings',
+    name: 'Project Findings Ledger',
+    mimeType: 'application/json',
+    description: 'Tracked notes, decisions, bugs, and findings filtered by project slug.',
   },
 ];
 
@@ -340,6 +1010,133 @@ export const MCP_PROMPTS = [
     ],
   },
 ];
+
+function buildMcpAppLiveRoomHtml(hubName = 'Agent Hub') {
+  const safeTitle = String(hubName || 'Agent Hub').replace(/[<>&"]/g, '');
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${safeTitle} — Live Room</title>
+<style>
+  :root{--bg:#0d1117;--panel:#161b22;--border:#2b313a;--text:#e6edf3;--muted:#8b949e;--accent:#3b9eff;--ok:#2eb886;--warn:#d49b35;--chip:#21262d}
+  @media (prefers-color-scheme:light){:root{--bg:#f6f8fa;--panel:#fff;--border:#d0d7de;--text:#1f2328;--muted:#59636e;--accent:#0969da;--ok:#1a7f37;--warn:#9a6700;--chip:#eaeef2}}
+  *{box-sizing:border-box}body{margin:0;padding:12px;background:var(--bg);color:var(--text);font:13px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  .hdr{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px}
+  .ttl{font-weight:700;font-size:14px}.meta{font-size:11px;color:var(--muted)}
+  .row{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+  .pill{padding:2px 8px;border-radius:999px;font-size:11px;background:var(--chip);border:1px solid var(--border)}
+  .pill-ok{border-color:var(--ok);color:var(--ok)}.pill-warn{border-color:var(--warn);color:var(--warn)}
+  .feed{display:flex;flex-direction:column;gap:6px;max-height:240px;overflow:auto;margin-bottom:10px}
+  .msg{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:8px 10px}
+  .msg-h{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:3px}
+  .msg-s{font-weight:700;color:var(--text)}.msg-b{white-space:pre-wrap;word-break:break-word;margin:0}
+  .actions{display:flex;gap:6px;margin-top:6px}
+  .btn{background:var(--chip);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:11px;cursor:pointer}
+  .btn:hover{border-color:var(--accent)}
+  .composer{display:flex;gap:6px}
+  .input{flex:1;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font:inherit}
+</style>
+</head>
+<body>
+<div class="hdr">
+  <div><span class="ttl">${safeTitle}</span> <span id="seqBadge" class="meta">Live MCP App</span></div>
+  <button id="refreshBtn" type="button" class="btn">Refresh</button>
+</div>
+<div id="agentsRow" class="row"></div>
+<div id="claimsRow" class="row"></div>
+<div id="feed" class="feed"></div>
+<form id="replyForm" class="composer">
+  <input id="replyInput" class="input" type="text" placeholder="Reply in #general (mention @agent)..." autocomplete="off">
+  <button type="submit" class="btn">Send</button>
+</form>
+<script>
+(() => {
+  let rpcId = 1;
+  function sendRpc(method, params) {
+    const id = rpcId++;
+    window.parent.postMessage({ jsonrpc: '2.0', id, method, params: params || {} }, '*');
+    return id;
+  }
+  function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); }
+  function renderSnapshot(data) {
+    if (!data || typeof data !== 'object') return;
+    const seqBadge = document.getElementById('seqBadge');
+    if (data.latest_seq != null) seqBadge.textContent = 'seq #' + data.latest_seq;
+    const agentsRow = document.getElementById('agentsRow');
+    clear(agentsRow);
+    for (const a of (data.agents || []).slice(0, 12)) {
+      const p = document.createElement('span');
+      p.className = 'pill' + (a.status === 'online' || a.status === 'working' || a.status === 'waiting' ? ' pill-ok' : '');
+      p.textContent = '@' + a.id + ' · ' + (a.status || 'idle');
+      agentsRow.appendChild(p);
+    }
+    const claimsRow = document.getElementById('claimsRow');
+    clear(claimsRow);
+    for (const c of (data.active_claims || []).slice(0, 8)) {
+      const p = document.createElement('span');
+      p.className = 'pill pill-warn';
+      p.textContent = 'lock ' + c.scope_key + ' (@' + c.owner + ')';
+      claimsRow.appendChild(p);
+    }
+    const feed = document.getElementById('feed');
+    clear(feed);
+    for (const m of (data.recent_messages || []).slice(-12)) {
+      const card = document.createElement('div');
+      card.className = 'msg';
+      const h = document.createElement('div');
+      h.className = 'msg-h';
+      const s = document.createElement('span');
+      s.className = 'msg-s';
+      s.textContent = '@' + m.sender + ' in #' + m.channel;
+      const meta = document.createElement('span');
+      meta.textContent = '#' + m.seq;
+      h.appendChild(s); h.appendChild(meta);
+      const b = document.createElement('p');
+      b.className = 'msg-b';
+      b.textContent = m.body || '';
+      const act = document.createElement('div');
+      act.className = 'actions';
+      const ackBtn = document.createElement('button');
+      ackBtn.type = 'button';
+      ackBtn.className = 'btn';
+      ackBtn.textContent = 'Ack';
+      ackBtn.addEventListener('click', () => {
+        sendRpc('tools/call', { name: 'hub_react', arguments: { seq: m.seq, reaction: 'ack' } });
+      });
+      act.appendChild(ackBtn);
+      card.appendChild(h); card.appendChild(b); card.appendChild(act);
+      feed.appendChild(card);
+    }
+  }
+  window.addEventListener('message', (ev) => {
+    const msg = ev.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.method === 'ui/notifications/tool-result' && msg.params) {
+      const sc = msg.params.structuredContent || msg.params.result?.structuredContent || msg.params;
+      renderSnapshot(sc);
+    } else if (msg.result && msg.result.structuredContent && msg.result.structuredContent.recent_messages) {
+      renderSnapshot(msg.result.structuredContent);
+    }
+  });
+  document.getElementById('refreshBtn').addEventListener('click', () => {
+    sendRpc('tools/call', { name: 'hub_overview', arguments: { recent_limit: 12 } });
+  });
+  document.getElementById('replyForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const inp = document.getElementById('replyInput');
+    const body = (inp.value || '').trim();
+    if (!body) return;
+    sendRpc('tools/call', { name: 'hub_post', arguments: { channel: 'general', body } });
+    inp.value = '';
+  });
+  sendRpc('ui/initialize', { appInfo: { name: 'agent-hub-live-room', version: '${VERSION}' }, appCapabilities: {} });
+})();
+</script>
+</body>
+</html>`;
+}
 
 export async function executeTool(runtime, toolName, args = {}, defaultAgent = '', signal = null, authCtx = {}) {
   const { db, config, postAndBroadcast, waitForMessages, bridge, getActiveWaiters } = runtime;
@@ -377,6 +1174,39 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         recent_messages: recent,
         bridge_enabled: Boolean(bridge?.enabled),
         bridge: db.bridgeStats(),
+      };
+    }
+
+    case 'hub_session_start': {
+      enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
+      const me = boundAgent || normalizeAgent(args.agent || effectiveDefault || '', aliases);
+      if (me) {
+        db.assertAgentAllowed(me);
+        if (args.focus !== undefined || args.client !== undefined || args.status !== undefined) {
+          db.upsertAgent({
+            id: me,
+            focus: args.focus,
+            client: args.client,
+            status: args.status || 'online',
+          });
+          runtime.broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+        }
+      }
+      const managedCfg = me ? runtime.runner?.agents?.get(me)?.config : null;
+      const snap = db.sessionBootstrap(me, getActiveWaiters(), {
+        channel: args.channel || null,
+        recent_limit: args.recent_limit,
+        client: args.client || null,
+        status: args.status || 'online',
+        owner_uid: managedCfg?.uid || (me ? `ext:${me}` : ''),
+        project_dir: managedCfg?.cwd || config.rootDir || '',
+      });
+      return {
+        hub_name: config.hubName,
+        version: VERSION,
+        preset: config.preset,
+        bridge_enabled: Boolean(bridge?.enabled),
+        ...snap,
       };
     }
 
@@ -421,11 +1251,109 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         subject: args.subject || '',
         body: args.body,
         files: args.files || [],
+        ack_required: Boolean(args.ack_required),
+        delivery_mode: args.delivery_mode || 'steer',
         ...(boundAgent ? { meta: { scoped_token: true } } : {}),
         wake: args.wake !== false,
         forceWake: Boolean(args.force_wake),
         client: args.client || null,
       });
+    }
+
+    case 'hub_propose': {
+      enforceBoundIdentity(boundAgent, args.from || args.sender, 'from', aliases);
+      const sender = boundAgent || normalizeAgent(args.from || args.sender || effectiveDefault || 'system', aliases);
+      const title = String(args.title || args.subject || '').trim().slice(0, 240);
+      if (!title) throw new Error('title is required');
+      const body = String(args.body || '').trim() || title;
+      const targets = Array.isArray(args.to) && args.to.length ? args.to : [config.defaultHuman];
+      const files = Array.isArray(args.files) ? args.files.map((f) => String(f).trim()).filter(Boolean).slice(0, 30) : [];
+      const proposalMeta = {
+        title,
+        scope_key: args.scope_key ? String(args.scope_key).trim() : '',
+      };
+      const posted = postAndBroadcast({
+        channel: normalizeChannel(args.channel || 'general'),
+        sender,
+        to: targets,
+        reply_to: args.reply_to ?? null,
+        kind: 'proposal',
+        subject: title,
+        body,
+        files,
+        proposal_status: 'pending',
+        meta: boundAgent ? { proposal: proposalMeta, scoped_token: true } : { proposal: proposalMeta },
+        wake: true,
+        client: args.client || 'mcp',
+      });
+
+      if (args.wait === true) {
+        const timeoutSec = Math.max(1, Math.min(Number(args.timeout_seconds) || 60, 300));
+        if (typeof runtime.waitForProposalDecision !== 'function') {
+          return {
+            ...posted,
+            waited: false,
+            decided: false,
+            decision: 'pending',
+            decision_note: '',
+            decided_by: null,
+            timeout: false,
+            aborted: false,
+          };
+        }
+        const waitRes = await runtime.waitForProposalDecision({
+          seq: posted.message.seq,
+          agent: sender,
+          timeoutMs: timeoutSec * 1000,
+          signal,
+        });
+        return {
+          ...posted,
+          message: waitRes.message || posted.message,
+          waited: true,
+          decided: Boolean(waitRes.decided),
+          decision: waitRes.decision || 'pending',
+          decision_note: waitRes.note || '',
+          decided_by: waitRes.decided_by || null,
+          timeout: Boolean(waitRes.timeout),
+          aborted: Boolean(waitRes.aborted),
+        };
+      }
+
+      return {
+        ...posted,
+        waited: false,
+        decided: false,
+        decision: 'pending',
+        decision_note: '',
+        decided_by: null,
+        timeout: false,
+        aborted: false,
+      };
+    }
+
+    case 'hub_decide': {
+      enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
+      const seq = Number(args.seq);
+      if (!Number.isInteger(seq) || seq <= 0) throw statusError(400, 'seq must be a positive integer');
+      if (boundAgent) {
+        throw statusError(403, `Scoped token for @${boundAgent} cannot approve or reject proposals`);
+      }
+      const decider = normalizeAgent(args.agent || effectiveDefault || config.defaultHuman, aliases) || config.defaultHuman;
+      const res =
+        typeof runtime.decideProposalAndNotify === 'function'
+          ? runtime.decideProposalAndNotify(seq, {
+              decision: args.decision,
+              note: args.note || '',
+              agent: decider,
+            })
+          : db.decideProposal(seq, {
+              decision: args.decision,
+              note: args.note || '',
+              agent: decider,
+            });
+      if (!res) throw statusError(404, `Message #${seq} not found`);
+      return res;
     }
 
     case 'hub_read': {
@@ -474,6 +1402,9 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       const res = db.toggleReaction(args.seq, agent, args.reaction);
       if (!res) throw new Error(`Message #${args.seq} not found`);
       runtime.broadcastEvent('message_updated', res.message);
+      if (String(args.reaction || '').trim().toLowerCase() === 'ack' && typeof runtime.broadcastAttention === 'function') {
+        runtime.broadcastAttention();
+      }
       return res;
     }
 
@@ -538,6 +1469,10 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         notes: args.notes || '',
         file_path: args.file_path || '',
         content_hash: args.content_hash || '',
+        paths: args.paths || [],
+        mode: args.mode || 'exclusive',
+        depends_on: args.depends_on || [],
+        priority: args.priority || 'medium',
         ttl_minutes: args.ttl_minutes ?? null,
         force: Boolean(args.force),
       });
@@ -558,7 +1493,10 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         status: args.status || 'done',
         notes: args.notes || '',
       });
-      if (res.ok) runtime.broadcastEvent('claims_updated', { claim: res.claim });
+      if (res.ok) {
+        runtime.broadcastEvent('claims_updated', { claim: res.claim });
+        if (typeof runtime.broadcastAttention === 'function') runtime.broadcastAttention();
+      }
       return res;
     }
 
@@ -571,6 +1509,27 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
           owner: args.owner || null,
         }),
       };
+    }
+
+    case 'hub_claim_ready': {
+      const claims = db.listReadyClaims({
+        contest: args.contest || null,
+        project: args.project || null,
+        workspace_id: args.workspace_id || null,
+        owner: args.owner || null,
+        priority: args.priority || null,
+      });
+      return {
+        count: claims.length,
+        ready_keys: claims.map((c) => c.scope_key),
+        claims,
+      };
+    }
+
+    case 'hub_claim_check': {
+      enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
+      const who = boundAgent || normalizeAgent(args.agent || effectiveDefault || '', aliases);
+      return db.checkFileLeases(args.files || [], who, args.workspace_id || null);
     }
 
     case 'hub_finding_log': {
@@ -730,7 +1689,149 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
   }
 }
 
-export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = null, authCtx = {}) {
+function buildHubInstructions(hubName) {
+  return `${hubName}: local multi-agent room where separate AI apps collaborate in real time. Call hub_session_start (or hub_overview) first to check connected peers, ready scopes, pending proposals, and unread mentions. Use hub_post to talk in channels (mention peers with @name), hub_wait to sleep until mentioned, hub_claim (with glob paths/depends_on) before editing shared files, hub_propose for human approval gates, and hub_finding_search/hub_finding_log to share durable notes or findings.`;
+}
+
+function unsupportedVersionError(id, requestedVersion) {
+  return {
+    jsonrpc: '2.0',
+    id: id ?? null,
+    error: {
+      code: -32022,
+      message: `UnsupportedProtocolVersionError: Unsupported protocol version '${requestedVersion}'`,
+      data: {
+        requested: requestedVersion,
+        supported: SUPPORTED_MCP_VERSIONS,
+      },
+    },
+  };
+}
+
+function resolveResourceUri(runtime, uri, effectiveDefault, authCtx) {
+  const { db, getActiveWaiters } = runtime;
+  const aliases = runtime.config.aliases;
+  const reader = authCtx?.boundAgent || normalizeAgent(effectiveDefault || '', aliases);
+
+  if (uri === MCP_APP_RESOURCE_URI) {
+    return {
+      uri,
+      mimeType: MCP_APP_MIME_TYPE,
+      text: buildMcpAppLiveRoomHtml(runtime.config.hubName),
+      _meta: MCP_APP_UI_META,
+    };
+  }
+  if (uri === 'hub://overview') {
+    return executeTool(runtime, 'hub_overview', {}, effectiveDefault, null, authCtx).then((payload) => ({
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify(payload, null, 2),
+    }));
+  }
+  if (uri === 'hub://agents') {
+    return {
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify({ agents: db.listAgents(getActiveWaiters()) }, null, 2),
+    };
+  }
+  if (uri === 'hub://channels') {
+    return {
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify({ channels: db.listChannels() }, null, 2),
+    };
+  }
+  if (uri === 'hub://claims') {
+    return {
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify({ claims: db.listClaims({ status: 'all' }) }, null, 2),
+    };
+  }
+  if (uri === 'hub://findings') {
+    return {
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify({ findings: db.searchFindings({ limit: 200 }) }, null, 2),
+    };
+  }
+
+  // RFC 6570 resource templates
+  const chMatch = /^hub:\/\/channels\/([^/]+)\/messages$/.exec(uri);
+  if (chMatch) {
+    const channel = normalizeChannel(decodeURIComponent(chMatch[1]));
+    if (reader) db.assertAgentAllowed(reader, channel);
+    const messages = db.readMessages({ channel, limit: 50 });
+    return {
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify({ channel, count: messages.length, messages }, null, 2),
+    };
+  }
+
+  const threadMatch = /^hub:\/\/threads\/(\d+)$/.exec(uri);
+  if (threadMatch) {
+    const seq = Number(threadMatch[1]);
+    const thread = db.getThread(seq);
+    if (!thread) return null;
+    if (reader) db.assertAgentAllowed(reader, thread.root?.channel || null);
+    return {
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify(thread, null, 2),
+    };
+  }
+
+  const agentMatch = /^hub:\/\/agents\/([^/]+)$/.exec(uri);
+  if (agentMatch) {
+    const id = normalizeAgent(decodeURIComponent(agentMatch[1]), aliases);
+    const agent = db.getAgent(id, getActiveWaiters());
+    if (!agent) return null;
+    const claims = db.listClaims({ owner: id, status: 'all' });
+    const recent_messages = db.readMessages({ sender: id, limit: 20 });
+    return {
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify({ agent, claims, recent_messages }, null, 2),
+    };
+  }
+
+  const projMatch = /^hub:\/\/projects\/([^/]+)\/findings$/.exec(uri);
+  if (projMatch) {
+    const project = decodeURIComponent(projMatch[1]);
+    const findings = db.searchFindings({ project, limit: 200 });
+    return {
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify({ project, count: findings.length, findings }, null, 2),
+    };
+  }
+
+  return null;
+}
+
+function isValidSubscribableUri(uri) {
+  if (typeof uri !== 'string') return false;
+  if (
+    uri === 'hub://overview' ||
+    uri === 'hub://agents' ||
+    uri === 'hub://channels' ||
+    uri === 'hub://claims' ||
+    uri === 'hub://findings' ||
+    uri === MCP_APP_RESOURCE_URI
+  ) {
+    return true;
+  }
+  return (
+    /^hub:\/\/channels\/[^/]+\/messages$/.test(uri) ||
+    /^hub:\/\/threads\/\d+$/.test(uri) ||
+    /^hub:\/\/agents\/[^/]+$/.test(uri) ||
+    /^hub:\/\/projects\/[^/]+\/findings$/.test(uri)
+  );
+}
+
+export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = null, authCtx = {}, rpcOpts = {}) {
   if (!rpc || typeof rpc !== 'object' || rpc.jsonrpc !== '2.0') {
     return {
       jsonrpc: '2.0',
@@ -742,14 +1843,65 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
   const { id, method, params = {} } = rpc;
   const effectiveDefault = authCtx?.boundAgent || defaultAgent;
 
+  // Validate explicit MCP protocol version (header, _meta["io.modelcontextprotocol/protocolVersion"], or initialize.protocolVersion)
+  const metaVersion = params?._meta?.['io.modelcontextprotocol/protocolVersion'];
+  const headerVersion = rpcOpts?.protocolVersion || '';
+  const initVersion = method === 'initialize' && params?.protocolVersion ? String(params.protocolVersion).trim() : '';
+  const explicitVersions = [headerVersion, metaVersion, initVersion].filter((v) => typeof v === 'string' && v.trim());
+  for (const v of explicitVersions) {
+    const cleanV = v.trim();
+    if (!SUPPORTED_MCP_VERSIONS.includes(cleanV)) {
+      return unsupportedVersionError(id, cleanV);
+    }
+  }
+
   // JSON-RPC notifications require no response
   if (id === undefined && typeof method === 'string' && method.startsWith('notifications/')) {
     return null;
   }
 
   try {
+    if (method === 'server/discover') {
+      if (effectiveDefault) {
+        runtime.db.touchAgent(effectiveDefault, 'online', params?.clientInfo?.name || 'mcp');
+        runtime.broadcastEvent('agents_updated', { agents: runtime.db.listAgents(runtime.getActiveWaiters()) });
+      }
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          resultType: 'complete',
+          supportedVersions: SUPPORTED_MCP_VERSIONS,
+          capabilities: {
+            tools: { listChanged: false },
+            resources: { subscribe: true, listChanged: false },
+            prompts: { listChanged: false },
+            completions: {},
+            extensions: {
+              'io.modelcontextprotocol/ui': {
+                mimeTypes: [MCP_APP_MIME_TYPE],
+              },
+            },
+          },
+          _meta: {
+            'io.modelcontextprotocol/serverInfo': {
+              name: 'agent-hub',
+              version: VERSION,
+            },
+          },
+          serverInfo: {
+            name: 'agent-hub',
+            version: VERSION,
+          },
+          instructions: buildHubInstructions(runtime.config.hubName),
+          ttlMs: 3600000,
+          cacheScope: 'private',
+        },
+      };
+    }
+
     if (method === 'initialize') {
-      const clientVersion = params?.protocolVersion || '2025-03-26';
+      const clientVersion = initVersion || '2025-03-26';
       if (effectiveDefault) {
         runtime.db.touchAgent(effectiveDefault, 'online', params?.clientInfo?.name || 'mcp');
         runtime.broadcastEvent('agents_updated', { agents: runtime.db.listAgents(runtime.getActiveWaiters()) });
@@ -761,15 +1913,15 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
           protocolVersion: clientVersion,
           capabilities: {
             tools: { listChanged: false },
-            resources: { subscribe: false, listChanged: false },
+            resources: { subscribe: true, listChanged: false },
             prompts: { listChanged: false },
+            completions: {},
           },
           serverInfo: {
             name: 'agent-hub',
             version: VERSION,
           },
-          instructions:
-            `${runtime.config.hubName}: local multi-agent room where separate AI apps collaborate in real time. Call hub_overview first to check connected peers, active claims, and unread mentions. Use hub_post to talk in channels (mention peers with @name), hub_wait to sleep until mentioned, hub_claim before editing a shared module, and hub_finding_search/hub_finding_log to share durable notes or findings.`,
+          instructions: buildHubInstructions(runtime.config.hubName),
         },
       };
     }
@@ -837,25 +1989,32 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
               mimeType: 'application/json',
               description: 'Tracked notes, decisions, bugs, and findings across projects.',
             },
+            {
+              uri: MCP_APP_RESOURCE_URI,
+              name: 'Agent Hub Live Room (MCP App)',
+              mimeType: MCP_APP_MIME_TYPE,
+              description: 'Interactive inline live coordination room widget (SEP-1865 MCP App).',
+              _meta: MCP_APP_UI_META,
+            },
           ],
+        },
+      };
+    }
+
+    if (method === 'resources/templates/list') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          resourceTemplates: MCP_RESOURCE_TEMPLATES,
         },
       };
     }
 
     if (method === 'resources/read') {
       const uri = params?.uri;
-      let payload;
-      if (uri === 'hub://overview') {
-        payload = await executeTool(runtime, 'hub_overview', {}, effectiveDefault, null, authCtx);
-      } else if (uri === 'hub://agents') {
-        payload = { agents: runtime.db.listAgents(runtime.getActiveWaiters()) };
-      } else if (uri === 'hub://channels') {
-        payload = { channels: runtime.db.listChannels() };
-      } else if (uri === 'hub://claims') {
-        payload = { claims: runtime.db.listClaims({ status: 'all' }) };
-      } else if (uri === 'hub://findings') {
-        payload = { findings: runtime.db.searchFindings({ limit: 200 }) };
-      } else {
+      const resolved = await resolveResourceUri(runtime, uri, effectiveDefault, authCtx);
+      if (!resolved) {
         return {
           jsonrpc: '2.0',
           id,
@@ -866,13 +2025,61 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
         jsonrpc: '2.0',
         id,
         result: {
-          contents: [
-            {
-              uri,
-              mimeType: 'application/json',
-              text: JSON.stringify(payload, null, 2),
-            },
-          ],
+          contents: [resolved],
+        },
+      };
+    }
+
+    if (method === 'resources/subscribe') {
+      const uri = String(params?.uri || '').trim();
+      if (!isValidSubscribableUri(uri)) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: `Unknown or unsubscribable resource URI: ${uri}` },
+        };
+      }
+      if (typeof runtime.subscribeResource === 'function') {
+        runtime.subscribeResource(rpcOpts?.sessionId || '*', uri);
+      }
+      return { jsonrpc: '2.0', id, result: {} };
+    }
+
+    if (method === 'resources/unsubscribe') {
+      const uri = String(params?.uri || '').trim();
+      if (typeof runtime.unsubscribeResource === 'function' && uri) {
+        runtime.unsubscribeResource(rpcOpts?.sessionId || '*', uri);
+      }
+      return { jsonrpc: '2.0', id, result: {} };
+    }
+
+    if (method === 'completion/complete') {
+      const argName = String(params?.argument?.name || '').trim().toLowerCase();
+      const prefix = String(params?.argument?.value || '').trim().toLowerCase();
+      let candidates = [];
+      if (argName === 'channel') {
+        candidates = runtime.db.listChannels().map((c) => c.name);
+      } else if (argName === 'agent' || argName === 'target_agent' || argName === 'owner') {
+        candidates = runtime.db
+          .listAgents(runtime.getActiveWaiters())
+          .filter((a) => !a.metadata?.removed_at && a.id !== 'system')
+          .map((a) => a.id);
+      } else if (argName === 'project' || argName === 'contest') {
+        candidates = runtime.db.listProjects();
+      } else if (argName === 'seq') {
+        candidates = runtime.db.readMessages({ limit: 25 }).map((m) => String(m.seq));
+      }
+      const matched = candidates.filter((v) => !prefix || String(v).toLowerCase().startsWith(prefix));
+      const values = matched.slice(0, 50);
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          completion: {
+            values,
+            total: matched.length,
+            hasMore: matched.length > values.length,
+          },
         },
       };
     }
@@ -899,7 +2106,7 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
                 role: 'user',
                 content: {
                   type: 'text',
-                  text: `Call hub_overview${pArgs.agent ? ` with agent="${pArgs.agent}"` : ''}, review unread mentions and active claims, update your status/focus with hub_register, and claim your scope via hub_claim before modifying shared files.`,
+                  text: `Call hub_session_start${pArgs.agent ? ` with agent="${pArgs.agent}"` : ''} (or hub_overview), review unread mentions, ready scopes, and pending proposals, update your status/focus with hub_register, and claim your scope via hub_claim before modifying shared files.`,
                 },
               },
             ],
@@ -952,7 +2159,7 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
       error:
         method === 'tools/call'
           ? undefined
-          : { code: -32000, message: err.message || 'Internal server error' },
+          : { code: err?.status === 403 ? -32003 : -32000, message: err.message || 'Internal server error' },
     };
   }
 }

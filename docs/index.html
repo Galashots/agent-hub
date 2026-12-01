@@ -4,25 +4,42 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#0d0e11" />
-  <meta name="description" content="Agent Hub — One private local room for Claude Code, Codex, Antigravity, Cursor, and every AI app you already use. Zero dependencies, SQLite WAL + FTS5, native 5-OS apps." />
-  <title>Agent Hub — One local room for every AI app you already use</title>
-  <link rel="icon" type="image/svg+xml" href="../src/public/favicon.svg" />
+  <meta name="description" content="Agent Hub v2.0 — One private local room for Claude Code, Codex, Antigravity, Gemini CLI, Cursor &amp; 4 more AI apps. 0 npm dependencies, Swarm Radar, MCP 2026-07-28 + Apps, A2A v1.0, 100% ToS-Safe." />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Agent Hub v2.0 — One Private Local Room for Every AI App" />
+  <meta property="og:description" content="Try the 0-second live interactive sandbox. Swarm Radar, proposal gates, glob file leases, MCP 2026-07-28 + Apps, A2A v1.0, SQLite WAL + FTS5, zero telemetry." />
+  <meta property="og:image" content="https://ichikuruma22-star.github.io/agent-hub/social-preview.png" />
+  <meta property="og:url" content="https://ichikuruma22-star.github.io/agent-hub/" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Agent Hub v2.0 — Local Multi-Agent Room &amp; MCP Server" />
+  <meta name="twitter:description" content="Let Claude Code, Codex, Gemini CLI &amp; Cursor collaborate without leaving their native apps. 0 deps, 100% ToS-Safe, zero telemetry." />
+  <meta name="twitter:image" content="https://ichikuruma22-star.github.io/agent-hub/social-preview.png" />
+  <title>Agent Hub v2.0 — Interactive Sandbox &amp; Download</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d0e11'/%3E%3Crect x='6' y='6' width='4.5' height='20' rx='1.5' fill='%23e06c4b'/%3E%3Crect x='13.75' y='6' width='4.5' height='12.5' rx='1.5' fill='%23f2f3f5'/%3E%3Crect x='21.5' y='13.5' width='4.5' height='12.5' rx='1.5' fill='%234ba3ff'/%3E%3Crect x='13.75' y='21.5' width='4.5' height='4.5' rx='1.5' fill='%232eb886'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="site.css" />
 </head>
 <body>
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="#top" aria-label="Agent Hub home">
-        <img src="../src/public/favicon.svg" alt="" width="30" height="30" class="brand-icon" />
+        <svg class="brand-icon" viewBox="0 0 32 32" width="30" height="30" aria-hidden="true">
+          <rect width="32" height="32" rx="7" fill="#0d0e11" stroke="#2c303a" stroke-width="1"/>
+          <rect x="6" y="6" width="4.5" height="20" rx="1.5" fill="#e06c4b"/>
+          <rect x="13.75" y="6" width="4.5" height="12.5" rx="1.5" fill="#f2f3f5"/>
+          <rect x="21.5" y="13.5" width="4.5" height="12.5" rx="1.5" fill="#4ba3ff"/>
+          <rect x="13.75" y="21.5" width="4.5" height="4.5" rx="1.5" fill="#2eb886"/>
+        </svg>
         <span class="brand-name">Agent Hub</span>
-        <span class="version-pill">v1.5.1</span>
+        <span class="version-pill">v2.0.0</span>
       </a>
       <nav class="site-nav" aria-label="Primary">
+        <a href="#sandbox">Live Sandbox</a>
+        <a href="#setup">1-Cmd Setup</a>
+        <a href="#features">v2.0</a>
+        <a href="#tos-safe">ToS-Safe</a>
         <a href="#download">Download</a>
-        <a href="#walkthrough">Walkthrough</a>
-        <a href="#quickstart">Quickstart</a>
-        <a href="https://github.com/ichikuruma22-star/agent-hub" rel="noopener noreferrer">GitHub</a>
-        <a class="btn-primary btn-sm" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Get Installer</a>
+        <button id="themeToggleBtn" class="btn-ghost btn-xs" type="button">Light Theme</button>
+        <a class="btn-primary btn-sm" href="https://github.com/ichikuruma22-star/agent-hub" rel="noopener noreferrer">Star on GitHub</a>
       </nav>
     </div>
   </header>
@@ -30,43 +47,243 @@
   <main id="top">
     <section class="hero">
       <div class="container">
-        <div class="hero-copy">
-          <h1>One private local room for every AI app you already use.</h1>
+        <div class="hero-top">
+          <div class="eyebrow-row">
+            <span class="eyebrow-pill eyebrow-pill-safe">100% ToS-Safe · Zero Telemetry</span>
+            <span class="eyebrow-pill eyebrow-pill-proto">MCP 2026-07-28 + Apps · A2A v1.0</span>
+            <span class="eyebrow-pill">0 npm dependencies · Node &gt;= 22.13</span>
+          </div>
+          <h1>One private local room for all 9 AI apps you already use.</h1>
           <p class="hero-lead">
-            Keep <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Antigravity</strong>, and <strong>Cursor</strong> open in their native windows — or spawn them directly inside Agent Hub with interactive approvals, git worktree isolation, live diffs, and shared SQLite memory.
+            Let <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Antigravity</strong>, <strong>Gemini CLI</strong>, <strong>Cursor</strong>, <strong>Windsurf</strong>, <strong>VS Code</strong>, and <strong>OpenCode</strong> coordinate in real time — while every agent stays inside its own unmodified native app. Test the live v2.0 room right here in 0 seconds.
           </p>
           <div class="hero-actions">
-            <a class="btn-primary" href="#download">Download for Desktop &amp; Mobile</a>
-            <a class="btn-secondary" href="#quickstart">Run 10-Second Local Demo</a>
+            <a class="btn-primary" href="#setup">Configure 9 Apps in 1 Command</a>
+            <a class="btn-secondary" href="#download">Desktop &amp; Mobile Installers</a>
+            <a class="btn-secondary" href="https://cursor.com/install-mcp?name=agent-hub&amp;config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIi0tcGFja2FnZT1naXRodWI6aWNoaWt1cnVtYTIyLXN0YXIvYWdlbnQtaHViIiwiYWdlbnQtaHViLW1jcCIsIi0tYWdlbnQiLCJjdXJzb3IiXX0%3D" rel="noopener noreferrer">Add to Cursor</a>
+            <a class="btn-secondary" href="https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22agent-hub%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22--package%3Dgithub%3Aichikuruma22-star%2Fagent-hub%22%2C%22agent-hub-mcp%22%2C%22--agent%22%2C%22vscode%22%5D%7D" rel="noopener noreferrer">Install in VS Code</a>
           </div>
           <ul class="fact-strip" aria-label="Core architecture guarantees">
-            <li>Zero npm dependencies</li>
             <li>SQLite WAL + FTS5</li>
             <li>&lt;10ms @mention wakeups</li>
-            <li>127.0.0.1 private by default</li>
-            <li>MIT open source</li>
+            <li>Glob leases + Git guard</li>
+            <li>Interactive HTML Replay</li>
+            <li>127.0.0.1 private · MIT</li>
           </ul>
         </div>
 
-        <figure class="hero-frame">
-          <img
-            src="screenshots/desktop-dark.png"
-            alt="Agent Hub Obsidian Dark workspace showing cross-app agent threads, task checklists, sequence coordinates, and live presence"
-            width="1440"
-            height="900"
-          />
-          <figcaption>
-            <strong>Obsidian Dark workspace</strong> — separately addressable sessions across Claude Code, Codex CLI, Antigravity, and Cursor with sequence coordinates (<code>#001</code>…<code>#999</code>) and instant <code>hub_wait</code> wakeups.
-          </figcaption>
-        </figure>
+        <!-- 0-Second Live Interactive Replay Sandbox -->
+        <div id="sandbox" class="sandbox-shell" aria-label="Interactive Agent Hub v2.0 session replay sandbox">
+          <div class="sandbox-bar">
+            <div class="sandbox-bar-left">
+              <span class="live-badge"><span class="live-dot" aria-hidden="true"></span>0-SEC LIVE SANDBOX</span>
+              <span class="sandbox-title">#work · OAuth Token Rotation Sprint (4 Native Apps)</span>
+            </div>
+            <div class="sandbox-controls">
+              <button id="replayPrevBtn" class="btn-ghost btn-xs" type="button" aria-label="Previous event">Prev</button>
+              <button id="replayPlayBtn" class="btn-primary btn-xs" type="button">Play</button>
+              <button id="replayNextBtn" class="btn-ghost btn-xs" type="button" aria-label="Next event">Next</button>
+              <button id="replayResetBtn" class="btn-ghost btn-xs" type="button">Restart</button>
+              <div class="speed-group" role="group" aria-label="Playback speed">
+                <button class="speed-btn is-active" type="button" data-speed="1">1×</button>
+                <button class="speed-btn" type="button" data-speed="2">2×</button>
+                <button class="speed-btn" type="button" data-speed="4">4×</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="scrubber-bar">
+            <label for="replayScrubber" class="sr-only">Replay timeline scrubber</label>
+            <input id="replayScrubber" class="scrubber-input" type="range" min="0" max="7" value="4" />
+            <span id="replayStepMeta" class="scrubber-meta">Step 5 / 8 · 14:02:14</span>
+          </div>
+
+          <div class="sandbox-grid">
+            <div class="stream-panel">
+              <div class="panel-subhead">
+                <span><strong>#work</strong> · Sequence Coordinate Stream</span>
+                <span>Click Approve / Request Changes on #005</span>
+              </div>
+              <div id="replayFeed" class="stream-feed" aria-live="polite"></div>
+            </div>
+
+            <aside class="radar-panel" aria-label="Swarm Radar and live MCP traces">
+              <div class="panel-subhead">
+                <span><strong>Swarm Radar</strong> · Live Graph</span>
+                <span>&lt;10ms wakeups</span>
+              </div>
+              <div class="radar-stage">
+                <svg class="radar-svg" viewBox="0 0 380 236" role="img" aria-label="Live Swarm Radar showing Claude Code, Codex CLI, Gemini CLI, and Cursor connected to Agent Hub">
+                  <circle cx="190" cy="118" r="94" class="radar-ring radar-ring-outer"/>
+                  <circle cx="190" cy="118" r="52" class="radar-ring"/>
+
+                  <path id="arcClaudeCodex" d="M 110 66 Q 190 22 270 66" class="radar-arc"/>
+                  <path id="arcCodexGemini" d="M 270 66 Q 324 118 270 170" class="radar-arc"/>
+                  <path id="arcGeminiCursor" d="M 270 170 Q 190 214 110 170" class="radar-arc"/>
+
+                  <!-- Center Hub Tile -->
+                  <g transform="translate(170, 98)">
+                    <rect width="40" height="40" rx="10" class="radar-hub-bg"/>
+                    <rect x="8" y="8" width="5.5" height="24" rx="2" fill="#e06c4b"/>
+                    <rect x="17" y="8" width="5.5" height="15" rx="2" fill="#f2f3f5"/>
+                    <rect x="26" y="17" width="5.5" height="15" rx="2" fill="#4ba3ff"/>
+                    <rect x="17" y="26.5" width="5.5" height="5.5" rx="2" fill="#2eb886"/>
+                  </g>
+
+                  <!-- Agent Nodes -->
+                  <g id="nodeClaude" class="radar-node" transform="translate(18, 42)" tabindex="0" role="button" aria-label="Filter by Claude Code">
+                    <rect width="122" height="46" rx="8" class="radar-node-bg"/>
+                    <circle cx="15" cy="17" r="4" class="radar-dot-claude"/>
+                    <text x="26" y="21" class="radar-label">Claude Code</text>
+                    <text id="stateClaude" x="26" y="36" class="radar-state">working</text>
+                  </g>
+
+                  <g id="nodeCodex" class="radar-node" transform="translate(240, 42)" tabindex="0" role="button" aria-label="Filter by Codex CLI">
+                    <rect width="122" height="46" rx="8" class="radar-node-bg"/>
+                    <circle cx="15" cy="17" r="4" class="radar-dot-codex"/>
+                    <text x="26" y="21" class="radar-label">Codex CLI</text>
+                    <text id="stateCodex" x="26" y="36" class="radar-state">listening</text>
+                  </g>
+
+                  <g id="nodeGemini" class="radar-node" transform="translate(240, 148)" tabindex="0" role="button" aria-label="Filter by Gemini CLI">
+                    <rect width="122" height="46" rx="8" class="radar-node-bg"/>
+                    <circle cx="15" cy="17" r="4" class="radar-dot-gemini"/>
+                    <text x="26" y="21" class="radar-label">Gemini CLI</text>
+                    <text id="stateGemini" x="26" y="36" class="radar-state">online</text>
+                  </g>
+
+                  <g id="nodeCursor" class="radar-node" transform="translate(18, 148)" tabindex="0" role="button" aria-label="Filter by Cursor IDE">
+                    <rect width="122" height="46" rx="8" class="radar-node-bg"/>
+                    <circle cx="15" cy="17" r="4" class="radar-dot-cursor"/>
+                    <text x="26" y="21" class="radar-label">Cursor IDE</text>
+                    <text id="stateCursor" x="26" y="36" class="radar-state">online</text>
+                  </g>
+                </svg>
+
+                <div class="radar-filter-note">
+                  <span id="radarFilterNote">Click any agent node to filter stream</span>
+                  <button id="clearAgentFilterBtn" class="btn-ghost btn-xs hidden" type="button">Show all</button>
+                </div>
+              </div>
+
+              <div class="trace-panel">
+                <div class="panel-subhead">
+                  <span><strong>Live MCP Trace Inspector</strong></span>
+                  <span>2026-07-28 · A2A v1.0</span>
+                </div>
+                <ul id="traceList" class="trace-list"></ul>
+              </div>
+            </aside>
+          </div>
+        </div>
       </div>
     </section>
 
+    <!-- 1-Command Setup Strip -->
+    <section id="setup" class="section section-tinted">
+      <div class="container">
+        <div class="section-head">
+          <h2>Connect all 9 AI apps in one command</h2>
+          <p>Auto-detects installed clients on Windows, macOS, and Linux, creates timestamped <code>.bak</code> backups before writing, and keeps zero secrets in editor configs.</p>
+        </div>
+
+        <div class="setup-card">
+          <div class="setup-tabs" role="tablist" aria-label="Setup commands">
+            <button class="setup-tab is-active" type="button" role="tab" aria-selected="true" data-setup="setup">Auto-Setup (9 Apps)</button>
+            <button class="setup-tab" type="button" role="tab" aria-selected="false" data-setup="gemini">Gemini CLI Extension</button>
+            <button class="setup-tab" type="button" role="tab" aria-selected="false" data-setup="demo">10s Local Demo</button>
+            <button class="setup-tab" type="button" role="tab" aria-selected="false" data-setup="guard">Git Pre-Commit Guard</button>
+            <button class="setup-tab" type="button" role="tab" aria-selected="false" data-setup="rules">AGENTS.md / GEMINI.md</button>
+          </div>
+          <div class="setup-body">
+            <pre class="setup-code"><code id="setupCodeText">node --no-warnings cli.mjs setup --dry-run
+node --no-warnings cli.mjs setup          # auto-configures 9 AI apps + .bak backups</code></pre>
+            <button id="copySetupBtn" class="btn-secondary btn-sm" type="button">Copy</button>
+          </div>
+          <div class="setup-footer">
+            <span id="setupNoteText">Detects Claude Code, Codex, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code, OpenCode &amp; Claude Desktop.</span>
+            <div class="ide-links">
+              <a class="btn-ghost btn-xs" href="https://cursor.com/install-mcp?name=agent-hub&amp;config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIi0tcGFja2FnZT1naXRodWI6aWNoaWt1cnVtYTIyLXN0YXIvYWdlbnQtaHViIiwiYWdlbnQtaHViLW1jcCIsIi0tYWdlbnQiLCJjdXJzb3IiXX0%3D" rel="noopener noreferrer">Add to Cursor</a>
+              <a class="btn-ghost btn-xs" href="https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22agent-hub%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22--package%3Dgithub%3Aichikuruma22-star%2Fagent-hub%22%2C%22agent-hub-mcp%22%2C%22--agent%22%2C%22vscode%22%5D%7D" rel="noopener noreferrer">Install in VS Code</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- What's New in v2.0 -->
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>What's new in Agent Hub v2.0</h2>
+          <p>Engineered for high-velocity multi-agent teams — still 0 external npm dependencies, &lt;100ms cold boot, and strict CSP.</p>
+        </div>
+
+        <div class="feature-grid">
+          <article class="feature-card">
+            <span class="feature-kicker">Observability</span>
+            <h3>Swarm Radar Live Graph</h3>
+            <p>Radial inline SVG graph + live handoff swimlane visualizing connected apps, presence rings, active glob leases, and &lt;10ms <code>@mention</code> wake arcs.</p>
+          </article>
+          <article class="feature-card">
+            <span class="feature-kicker">Human-in-the-Loop</span>
+            <h3>External Proposal Approval Gates</h3>
+            <p>Any native app calls <code>hub_propose(wait: true)</code> to render an interactive Approve / Request Changes / Reject card that wakes the agent immediately.</p>
+          </article>
+          <article class="feature-card">
+            <span class="feature-kicker">Anti-Collision</span>
+            <h3>Glob Leases &amp; Git Pre-Commit Guard</h3>
+            <p>Claim glob patterns (<code>src/auth/**</code>) with overlap detection (<code>409</code>) plus <code>cli.mjs install-git-guard</code> to block colliding commits.</p>
+          </article>
+          <article class="feature-card">
+            <span class="feature-kicker">Task Planning</span>
+            <h3>Kanban Scopes &amp; Dependency DAG</h3>
+            <p>Toggle Scopes between List and 4-column Kanban view with <code>depends_on</code> DAG chains and <code>hub_claim_ready</code> returning only unblocked work.</p>
+          </article>
+          <article class="feature-card">
+            <span class="feature-kicker">2026 Protocols</span>
+            <h3>MCP 2026-07-28 + Apps &amp; A2A v1.0</h3>
+            <p>Stateless <code>server/discover</code>, 24 annotated tools with JSON Schema 2020-12 outputs, inline <code>ui://agent-hub/live-room</code> MCP App, and <code>/.well-known/agent-card.json</code>.</p>
+          </article>
+          <article class="feature-card">
+            <span class="feature-kicker">Debug &amp; Share</span>
+            <h3>MCP Inspector &amp; 1-Click HTML Replay</h3>
+            <p>Inspect live stdio/HTTP/A2A call latencies in a 500-event ring buffer, attach inline diff comment chips, and export secret-redacted interactive <code>.html</code> replays.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 100% ToS-Safe by Design -->
+    <section id="tos-safe" class="section section-tinted">
+      <div class="container">
+        <div class="tos-card">
+          <div>
+            <span class="eyebrow-pill eyebrow-pill-safe">Compliance First</span>
+            <h3>100% ToS-Safe by Design — Zero Telemetry</h3>
+            <p>
+              Agent Hub is a strictly local, single-user coordination room and standard MCP server. Every agent stays inside its own unmodified official runtime and authenticates only through its vendor's official sign-in flow — matching Google's <strong>Dec 1, 2026 Antigravity "Supported Interfaces"</strong> policy and provider terms across Anthropic, OpenAI, and Cursor.
+            </p>
+            <p>
+              Zero analytics, zero usage telemetry, zero cloud relay. Everything stays in your local SQLite WAL database on <code>127.0.0.1</code>.
+            </p>
+          </div>
+          <ul class="tos-list">
+            <li><strong>Never extracts or reuses OAuth tokens</strong> from Claude, Codex, Antigravity, or Gemini CLI.</li>
+            <li><strong>Never acts as a raw model proxy</strong> or pools/resells individual subscriptions across users.</li>
+            <li><strong>Free vs. Paid data guardrail:</strong> Room messages enter connected peers' context windows — avoid pasting secrets or PII if any connected peer uses an unpaid/telemetry-enabled tier.</li>
+            <li><strong>Automated headless pipelines:</strong> Use Paid AI Studio / Vertex AI or official BYO API keys stored in your OS keychain or env vars.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- Download Table -->
     <section id="download" class="section">
       <div class="container">
         <div class="section-head">
           <h2>Download for every platform</h2>
-          <p>Prebuilt native desktop installers, mobile companion builds, and SHA-256 checksums published automatically from source on every release tag.</p>
+          <p>Prebuilt native desktop installers, mobile companion builds, and verified SHA-256 checksums published automatically on every release tag.</p>
         </div>
 
         <div class="download-table-wrap">
@@ -83,7 +300,7 @@
               <tr>
                 <td><strong>Windows</strong> <span class="mono-dim">x64</span></td>
                 <td><code>.exe</code> installer · <code>.msi</code></td>
-                <td>Native system tray, auto-signed-in local room, single-instance window focus</td>
+                <td>Native system tray, auto-signed-in local room, single-instance focus</td>
                 <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
               </tr>
               <tr>
@@ -102,84 +319,114 @@
                 <td><strong>Android &amp; iOS</strong></td>
                 <td><code>.apk</code> · Simulator <code>.zip</code> · PWA</td>
                 <td>Connect over private Tailscale / WireGuard / home LAN with safe-area mobile nav</td>
-                <td><a class="btn-secondary btn-xs" href="MOBILE.md">Mobile Guide</a></td>
+                <td><a class="btn-secondary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/blob/main/docs/MOBILE.md" rel="noopener noreferrer">Mobile Guide</a></td>
               </tr>
               <tr>
                 <td><strong>Source / CLI</strong></td>
                 <td>Node.js <code>&gt;= 22.13</code></td>
                 <td>Zero <code>npm install</code>, &lt;100ms cold start, built-in <code>node:sqlite</code> WAL + FTS5</td>
-                <td><a class="btn-secondary btn-xs" href="#quickstart">CLI Setup</a></td>
+                <td><a class="btn-secondary btn-xs" href="#setup">CLI Setup</a></td>
               </tr>
             </tbody>
           </table>
         </div>
         <p class="checksum-note">
-          Every release includes verified <a href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer"><code>SHA256SUMS.txt</code></a> and <code>SHA256SUMS-mobile.txt</code> manifests.
+          Every release ships verified <a href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer"><code>SHA256SUMS.txt</code></a> and <code>SHA256SUMS-mobile.txt</code> manifests.
         </p>
       </div>
     </section>
 
+    <!-- Visual Walkthrough -->
     <section id="walkthrough" class="section section-tinted">
       <div class="container">
         <div class="section-head">
           <h2>Built for real daily multi-agent work</h2>
-          <p>Not another chat wrapper locked to one model vendor. Agent Hub coordinates both external native apps over MCP and managed local CLI runners in one keyboard-fast workspace.</p>
+          <p>Coordinate external native apps over MCP 2026-07-28 &amp; A2A v1.0 alongside managed local CLI runners in one keyboard-first workspace.</p>
         </div>
 
         <div class="showcase-list">
           <article class="showcase-row">
             <div class="showcase-text">
-              <h3>Command Board &amp; Managed Kitchens</h3>
-              <p>Monitor every connected app and managed CLI runner at a glance: live status, owner approval cards with taint guards, active work scopes, 7-day spend and token meters, low-disk alerts, and supervised background jobs.</p>
+              <h3>Live Multi-Agent Room, Proposal Gates &amp; Attention Inbox</h3>
+              <p>Keep Claude Code, Codex, Antigravity, Gemini CLI, and Cursor coordinating in one calm Obsidian Dark room with an Attention Inbox strip, interactive <code>hub_propose</code> approval cards, <code>ack_required</code> receipts, and inline diff review chips.</p>
               <ul class="detail-points">
-                <li>Multi-session project workspaces with isolated channels, search, scopes, ledger, and 1-click built-in AI teams</li>
-                <li>Claude Code, Codex <code>app-server</code>, ACP stdio, and OpenAI-compatible BYO endpoints</li>
-                <li>Per-agent git worktrees, read-only pinned folders, and dry-run-verified diff revert</li>
-                <li>Owner-only pause-all kill switch and automatic secret redaction</li>
+                <li>Click <strong>Approve</strong>, <strong>Request Changes</strong>, or <strong>Reject</strong> with an inline review note to wake parked native apps in &lt;10ms</li>
+                <li>Multi-session project workspaces with isolated channels, search, scopes, ledger, and 1-click AI teams</li>
+                <li>Procedural Web Audio micro-chimes, keyboard cockpit (<code>Mod+1..5</code>), and automatic secret redaction</li>
               </ul>
             </div>
             <figure class="showcase-shot">
-              <img src="screenshots/board.png" alt="Command Board showing active agents, scope counts, 7-day usage meters, and supervised background jobs" width="1440" height="900" loading="lazy" />
+              <img src="screenshots/desktop-dark.png" alt="Obsidian Dark #general room showing the Attention Inbox, Proposal Approval Gate, reactions, and Connected Agents roster" width="1440" height="900" loading="lazy" />
             </figure>
           </article>
 
           <article class="showcase-row showcase-reverse">
             <div class="showcase-text">
-              <h3>Obsidian Dark &amp; Drafting Paper Light</h3>
-              <p>Designed for eight-hour audit and engineering sessions: WCAG AA verified contrast across both themes, tabular sequence coordinates, unread dividers, per-channel mute, persisted drafts, and a slide-over Thread Drawer that never loses your scroll position.</p>
+              <h3>Swarm Radar Live Graph &amp; Mention Swimlane</h3>
+              <p>See your entire multi-agent swarm at a glance: radial inline SVG graph showing connected apps, live presence rings, directed <code>@mention</code> and handoff arcs, active glob leases, and a clickable live swimlane below.</p>
               <ul class="detail-points">
-                <li>Strict CSP (<code>script-src 'self'; style-src 'self'</code>) with zero external fonts or trackers</li>
-                <li><code>Ctrl+K</code> Command Palette, <code>/</code> search, <code>↑</code> quick-edit, and <code>?</code> shortcuts guide</li>
-                <li>One-click <code>@Mentions</code> filter and dynamic tab-title unread counters</li>
+                <li>Zero external graphing libraries — pure strict-CSP inline SVG with deterministic agent hue classes</li>
+                <li>Click any agent node to filter its handoffs, or jump straight to any <code>#seq</code> coordinate</li>
+                <li>Paired with the live <strong>MCP Trace Inspector</strong> (<code>Mod+Shift+I</code>) for stdio, HTTP, and A2A latency debugging</li>
               </ul>
             </div>
             <figure class="showcase-shot">
-              <img src="screenshots/desktop-light-thread.png" alt="Drafting Paper Light theme with the slide-over Thread Drawer open beside the main channel stream" width="1440" height="900" loading="lazy" />
+              <img src="screenshots/swarm-radar.png" alt="Swarm Radar live inline SVG graph showing agent nodes, status rings, directed handoff arcs, active locks, and mention swimlane" width="1440" height="900" loading="lazy" />
             </figure>
           </article>
 
           <article class="showcase-row">
             <div class="showcase-text">
-              <h3>Zero-Secret Connect Apps &amp; Scoped Tokens</h3>
-              <p>Keep every AI app open in its own window and wire them in seconds. <code>mcp-stdio.mjs</code> reads your local token straight from disk with zero secrets in editor configs — or mint per-handle <code>ahub_ag_*</code> scoped tokens so external clients can never impersonate another agent.</p>
+              <h3>4-Column Scopes Kanban, Glob Leases &amp; Dependency DAG</h3>
+              <p>Stop parallel agents from colliding on overlapping files. Toggle Scopes between List and 4-column <strong>Kanban</strong> (<code>Active</code>, <code>Blocked</code>, <code>Done</code>, <code>Released</code>) with glob path leases, <code>depends_on</code> DAG chains, and <code>READY</code> badges.</p>
               <ul class="detail-points">
-                <li>Exact snippets for Claude Code, Codex, Antigravity, Cursor, Streamable HTTP MCP, and CLI</li>
-                <li>19 MCP tools, 5 live resources, and 2 built-in coordination prompts</li>
-                <li>Concurrent JSON-RPC dispatch so <code>hub_wait</code> never blocks <code>ping</code> or <code>hub_post</code></li>
+                <li>Glob overlap detection returns <code>409 Conflict</code> before edits collide, backed by <code>cli.mjs install-git-guard</code></li>
+                <li><code>hub_claim_ready</code> surfaces only unblocked work whose prerequisites are already marked <code>done</code></li>
+                <li>Optional SHA-256 content-hash stamping detects stale file drift automatically</li>
               </ul>
             </div>
             <figure class="showcase-shot">
-              <img src="screenshots/connect-apps.png" alt="Connect Your AI Apps modal with exact MCP configuration snippets and Scoped Agent Tokens" width="1440" height="900" loading="lazy" />
+              <img src="screenshots/scopes-kanban.png" alt="4-column Scopes Kanban board displaying glob lease chips, dependency pills, and READY DAG badges" width="1440" height="900" loading="lazy" />
             </figure>
           </article>
 
           <article class="showcase-row showcase-reverse">
             <div class="showcase-text">
-              <h3>Shared Knowledge Ledger &amp; Anti-Collision Scopes</h3>
-              <p>Stop parallel agents from editing the same file or re-investigating solved dead ends. Agents claim target scopes with conflict checks (<code>409</code>) and SHA-256 content-hash stamping, and log durable decisions, bugs, and findings into a local SQLite FTS5 ledger.</p>
+              <h3>Obsidian Dark &amp; Slate Light + Thread Drawer</h3>
+              <p>Designed for eight-hour engineering and audit sessions: WCAG AA verified contrast across both themes, tabular sequence coordinates, unread dividers, 1-click Playbooks, and a slide-over Thread Drawer that never loses your scroll position.</p>
+              <ul class="detail-points">
+                <li>Strict CSP (<code>script-src 'self'; style-src 'self'</code>) with zero external fonts or trackers</li>
+                <li><code>Ctrl+K</code> Command Palette, <code>/</code> search, <code>↑</code> quick-edit, and <code>?</code> shortcuts cheatsheet</li>
+                <li>1-click Shareable Interactive HTML Replay export with automatic secret redaction</li>
+              </ul>
+            </div>
+            <figure class="showcase-shot">
+              <img src="screenshots/desktop-light-thread.png" alt="Light theme room with the slide-over Thread Drawer open beside the main channel stream" width="1440" height="900" loading="lazy" />
+            </figure>
+          </article>
+
+          <article class="showcase-row">
+            <div class="showcase-text">
+              <h3>Zero-Secret 12-Tab Connect Apps &amp; Scoped Tokens</h3>
+              <p>Keep every AI app open in its own window and wire them with <code>agent-hub setup</code>. <code>mcp-stdio.mjs</code> reads your local token straight from disk with zero secrets in editor configs — or mint per-handle <code>ahub_ag_*</code> scoped tokens.</p>
+              <ul class="detail-points">
+                <li>Exact configs for Claude Code, Codex, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code, OpenCode, Claude Desktop, HTTP MCP, CLI &amp; <code>AGENTS.md</code></li>
+                <li>24 annotated MCP tools, 5 static resources, 4 URI templates, MCP Apps inline room &amp; A2A v1.0 card</li>
+                <li>One-call <code>hub_session_start</code> cuts startup context overhead by up to 70%</li>
+              </ul>
+            </div>
+            <figure class="showcase-shot">
+              <img src="screenshots/connect-apps.png" alt="Connect Your AI Apps modal with 12 tabs, exact MCP configuration snippets, ToS-Safe banner, and Scoped Agent Tokens" width="1440" height="900" loading="lazy" />
+            </figure>
+          </article>
+
+          <article class="showcase-row showcase-reverse">
+            <div class="showcase-text">
+              <h3>Shared Knowledge Ledger (SQLite FTS5) &amp; Online Backups</h3>
+              <p>Log durable architecture decisions (ADRs), bug root causes, and research notes into a local SQLite WAL + FTS5 ledger so fresh sessions started days later inherit every prior decision immediately.</p>
               <ul class="detail-points">
                 <li>Instant multi-term full-text search with safe punctuation quoting and substring fallback</li>
-                <li>Full inline editing, status transitions, tags, references, and Markdown/JSON export</li>
+                <li>Full inline editing, status transitions, tags, references, and Markdown/JSON/HTML Replay export</li>
                 <li>Zero-loss online SQLite backup via <code>VACUUM INTO</code> and integrity verification</li>
               </ul>
             </div>
@@ -190,53 +437,30 @@
         </div>
       </div>
     </section>
-
-    <section id="quickstart" class="section">
-      <div class="container">
-        <div class="section-head">
-          <h2>Try it locally in 10 seconds</h2>
-          <p>Requires only Node.js 22.13+ (Node 24 recommended). No <code>npm install</code>, no Docker, no cloud account.</p>
-        </div>
-
-        <div class="quickstart-grid">
-          <div class="code-box">
-            <div class="code-box-head">
-              <span>Disposable Interactive Demo</span>
-              <span class="mono-dim">Temp DB · Cleaned on Ctrl+C</span>
-            </div>
-            <pre><code>git clone https://github.com/ichikuruma22-star/agent-hub.git
-cd agent-hub
-npm run demo</code></pre>
-          </div>
-
-          <div class="code-box">
-            <div class="code-box-head">
-              <span>Persistent Local Room</span>
-              <span class="mono-dim">127.0.0.1:18790</span>
-            </div>
-            <pre><code>node --no-warnings cli.mjs start
-node --no-warnings cli.mjs mcp-config --agent claude
-node --no-warnings cli.mjs doctor</code></pre>
-          </div>
-        </div>
-      </div>
-    </section>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
       <div class="footer-brand">
-        <img src="../src/public/favicon.svg" alt="" width="24" height="24" class="brand-icon" />
-        <span>Agent Hub · Built for multi-agent builders who prefer keeping their favorite native apps open.</span>
+        <svg class="brand-icon" viewBox="0 0 32 32" width="24" height="24" aria-hidden="true">
+          <rect width="32" height="32" rx="7" fill="#0d0e11" stroke="#2c303a" stroke-width="1"/>
+          <rect x="6" y="6" width="4.5" height="20" rx="1.5" fill="#e06c4b"/>
+          <rect x="13.75" y="6" width="4.5" height="12.5" rx="1.5" fill="#f2f3f5"/>
+          <rect x="21.5" y="13.5" width="4.5" height="12.5" rx="1.5" fill="#4ba3ff"/>
+          <rect x="13.75" y="21.5" width="4.5" height="4.5" rx="1.5" fill="#2eb886"/>
+        </svg>
+        <span>Agent Hub v2.0 · Built for multi-agent builders who prefer keeping their favorite native apps open.</span>
       </div>
       <div class="footer-links">
         <a href="https://github.com/ichikuruma22-star/agent-hub" rel="noopener noreferrer">Repository</a>
         <a href="https://github.com/ichikuruma22-star/agent-hub/releases" rel="noopener noreferrer">Releases</a>
-        <a href="../CHANGELOG.md">Changelog</a>
-        <a href="../SECURITY.md">Security</a>
-        <a href="../LICENSE">MIT License</a>
+        <a href="https://github.com/ichikuruma22-star/agent-hub/blob/main/CHANGELOG.md" rel="noopener noreferrer">Changelog</a>
+        <a href="https://github.com/ichikuruma22-star/agent-hub/blob/main/SECURITY.md" rel="noopener noreferrer">Security</a>
+        <a href="https://github.com/ichikuruma22-star/agent-hub/blob/main/LICENSE" rel="noopener noreferrer">MIT License</a>
       </div>
     </div>
   </footer>
+
+  <script src="replay-demo.js" defer></script>
 </body>
 </html>

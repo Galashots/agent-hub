@@ -276,7 +276,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
   const knownAgents = state.agents.map((a) => a.id);
   const hue = agentHueClass(m.sender);
   const author = state.agents.find((a) => a.id === m.sender) || { id: m.sender || 'system' };
-  const card = ['handoff', 'decision', 'alert'].includes(m.kind);
+  const card = ['handoff', 'decision', 'alert', 'proposal'].includes(m.kind);
   const recorded = m.delivered_to?.map((d) => d.agent) || [];
   const declared = m.edited_at ? m.to || [] : [...(m.to || []), ...(m.mentions || [])];
   const addresses = card ? [...new Set(recorded.length ? recorded : declared)].filter(Boolean) : [];
@@ -295,6 +295,10 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
       ? `<span class="tag-pill tag-kind-${escHtml(m.kind)}">${escHtml(m.kind)}</span>`
       : '';
   const pinnedBadge = m.pinned ? `<span class="tag-pill tag-kind-handoff">pinned</span>` : '';
+  const deliveryBadge =
+    m.delivery_mode === 'queue'
+      ? `<span class="tag-pill tag-delivery-queue" title="Queued for delivery after current turn">queued</span>`
+      : '';
   const compareAgents = Array.isArray(m.meta?.compare?.agents) ? m.meta.compare.agents : [];
   const compareBadge = compareAgents.length >= 2 ? `<span class="tag-pill tag-kind-handoff">Compare · ${compareAgents.length} agents</span>` : '';
 
@@ -310,7 +314,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
     ? `<div class="msg-files">${m.files
         .map(
           (f) =>
-            `<button type="button" class="file-chip" data-copy-text="${escHtml(f)}" title="Click to copy path">${iconSvg('file')}<span>${escHtml(f)}</span></button>`,
+            `<button type="button" class="file-chip" data-open-file="${escHtml(f)}" data-copy-text="${escHtml(f)}" title="Click to open in editor or copy path">${iconSvg('file')}<span>${escHtml(f)}</span></button>`,
         )
         .join('')}</div>`
     : '';
@@ -324,6 +328,9 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
     }).join('');
     screenshotHtml = count > 1 ? `<div class="screenshot-gallery">${buttons}</div>` : buttons;
   }
+
+  const proposalHtml = m.kind === 'proposal' && !m.deleted_at ? renderProposalCard(m) : '';
+  const ackHtml = m.ack_required && !m.deleted_at ? renderAckReceiptBar(m, currentActor) : '';
 
   const reactionEntries = Object.entries(m.reactions || {});
   const reactionsHtml = reactionEntries
@@ -370,7 +377,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
           <div class="msg-head">
             ${senderIdentity(m.sender, state)}
             <span class="mono-meta">#${m.seq} · ${escHtml(formatTime(m.created_at))}</span>
-            ${direction}${kindBadge}${severityBadge}
+            ${direction}${kindBadge}${severityBadge}${deliveryBadge}
             ${editedDetail(m)}
           </div>
           <div class="thread-actions" role="toolbar" aria-label="Thread message actions">
@@ -382,7 +389,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
         ${m.subject ? `<div class="msg-subject">${escHtml(m.subject)}</div>` : ''}
         ${m.meta?.handoff ? renderHandoffCard(m.meta.handoff) : ''}
         <div class="msg-body">${renderMarkdown(m.body, knownAgents)}</div>
-        ${screenshotHtml}${filesHtml}
+        ${proposalHtml}${ackHtml}${screenshotHtml}${filesHtml}
         ${threadFooter}
       </article>
     `;
@@ -402,18 +409,19 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
       <div class="msg-content">
         ${replyQuote}
         ${
-          grouped && !m.subject && !kindBadge && !chBadge && !pinnedBadge && !m.edited_at // edited rows keep their indicator
+          grouped && !m.subject && !kindBadge && !chBadge && !pinnedBadge && !deliveryBadge && !m.ack_required && !m.edited_at // edited/ack rows keep their header
             ? ''
             : `<div class="msg-head">
                  ${senderIdentity(m.sender, state)}
                  <span class="mobile-seq-meta">#${m.seq} · ${escHtml(formatTime(m.created_at))}</span>
-                 ${direction}${chBadge}${kindBadge}${severityBadge}${pinnedBadge}${compareBadge}
+                 ${direction}${chBadge}${kindBadge}${severityBadge}${pinnedBadge}${deliveryBadge}${compareBadge}
                  ${editedDetail(m)}
                </div>`
         }
         ${m.subject ? `<div class="msg-subject">${escHtml(m.subject)}</div>` : ''}
         ${m.meta?.handoff ? renderHandoffCard(m.meta.handoff) : ''}
         ${bodyBlock}
+        ${proposalHtml}${ackHtml}
         ${runMetaHtml}
         ${screenshotHtml}${filesHtml}
         ${footerHtml}
@@ -436,6 +444,98 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
       </div>
     </article>
   `;
+}
+
+function renderProposalCard(m) {
+  const rawStatus = String(m.proposal_status || m.meta?.proposal?.status || 'pending').toLowerCase();
+  const status = ['pending', 'approved', 'changes_requested', 'rejected'].includes(rawStatus) ? rawStatus : 'pending';
+  const statusLabel = {
+    pending: 'Pending approval',
+    approved: 'Approved',
+    changes_requested: 'Changes requested',
+    rejected: 'Rejected',
+  }[status];
+  const proposalKind = String(m.meta?.proposal?.kind || '').trim();
+  const decidedBy = String(m.proposal_decided_by || m.meta?.proposal?.decided_by || '').trim();
+  const decisionNote = String(m.proposal_decision_note || m.meta?.proposal?.decision_note || '').trim();
+  const decidedAt = m.proposal_decided_at || m.meta?.proposal?.decided_at || '';
+
+  const bodyHtml =
+    status === 'pending'
+      ? `<div class="proposal-decide-row">
+           <input type="text" class="field-input compact proposal-note-input" data-decide-note-seq="${Number(m.seq)}" placeholder="Optional decision note or requested changes…" maxlength="500" aria-label="Decision note for proposal #${Number(m.seq)}" />
+         </div>
+         <div class="proposal-actions">
+           <button type="button" class="btn-primary btn-xs proposal-btn-approve" data-decide-seq="${Number(m.seq)}" data-decision="approved">${iconSvg('check')} Approve</button>
+           <button type="button" class="btn-secondary btn-xs proposal-btn-changes" data-decide-seq="${Number(m.seq)}" data-decision="changes_requested">Request Changes</button>
+           <button type="button" class="btn-danger btn-xs proposal-btn-reject" data-decide-seq="${Number(m.seq)}" data-decision="rejected">Reject</button>
+         </div>`
+      : `<div class="proposal-decision-meta">
+           ${decidedBy ? `<span class="mono-meta">Decided by @${escHtml(decidedBy)}${decidedAt ? ` · ${escHtml(formatRelativeTime(decidedAt))}` : ''}</span>` : ''}
+           ${decisionNote ? `<div class="proposal-decision-note">${escHtml(decisionNote)}</div>` : ''}
+         </div>`;
+
+  return `<div class="proposal-card proposal-status-${escHtml(status)}" data-proposal-seq="${Number(m.seq)}" role="region" aria-label="Proposal approval gate">
+    <div class="proposal-card-head">
+      <span class="proposal-title">${iconSvg('shield')} Proposal Gate${proposalKind ? ` · ${escHtml(proposalKind)}` : ''}</span>
+      <span class="tag-pill proposal-pill proposal-pill-${escHtml(status)}">${escHtml(statusLabel)}</span>
+    </div>
+    ${bodyHtml}
+  </div>`;
+}
+
+function renderAckReceiptBar(m, currentActor) {
+  const senderLower = String(m.sender || '').toLowerCase();
+  const targets = [
+    ...new Set([
+      ...(Array.isArray(m.to) ? m.to : []),
+      ...(Array.isArray(m.mentions) ? m.mentions : []),
+      ...(Array.isArray(m.delivered_to) ? m.delivered_to.map((d) => d?.agent) : []),
+    ]),
+  ]
+    .map((id) => String(id || '').trim())
+    .filter((id) => id && id !== '*' && id.toLowerCase() !== 'all' && id.toLowerCase() !== senderLower);
+
+  const ackedMap = new Map();
+  if (Array.isArray(m.acks)) {
+    for (const a of m.acks) {
+      if (typeof a === 'string' && a.trim()) ackedMap.set(a.trim().toLowerCase(), { id: a.trim(), at: '' });
+      else if (a && (a.agent_id || a.agent)) {
+        const id = String(a.agent_id || a.agent).trim();
+        ackedMap.set(id.toLowerCase(), { id, at: a.acked_at || '' });
+      }
+    }
+  }
+  if (Array.isArray(m.reactions?.ack)) {
+    for (const u of m.reactions.ack) {
+      const id = String(u || '').trim();
+      if (id && !ackedMap.has(id.toLowerCase())) ackedMap.set(id.toLowerCase(), { id, at: '' });
+    }
+  }
+
+  const pending = targets.filter((id) => !ackedMap.has(id.toLowerCase()));
+  const acked = [...ackedMap.values()];
+  const actorLower = String(currentActor || '').toLowerCase();
+  const canQuickAck = Boolean(actorLower && actorLower !== senderLower && !ackedMap.has(actorLower));
+
+  const ackedChips = acked
+    .map(
+      (a) =>
+        `<span class="tag-pill ack-pill ack-pill-done" title="${escHtml(a.at ? `Acked by @${a.id} at ${formatTime(a.at)}` : `Acked by @${a.id}`)}">✓ @${escHtml(a.id)}</span>`,
+    )
+    .join('');
+  const pendingChips = pending
+    .map((id) => `<span class="tag-pill ack-pill ack-pill-pending" title="Awaiting acknowledgement from @${escHtml(id)}">Awaiting @${escHtml(id)}</span>`)
+    .join('');
+  const fallbackPending = !acked.length && !pending.length ? `<span class="tag-pill ack-pill ack-pill-pending">Awaiting ack</span>` : '';
+  const ackBtn = canQuickAck
+    ? `<button type="button" class="btn-secondary btn-xs ack-action-btn" data-react-seq="${Number(m.seq)}" data-reaction="ack">Acknowledge</button>`
+    : '';
+
+  return `<div class="ack-receipt-bar" role="group" aria-label="Acknowledgement status">
+    <span class="tag-pill ack-req-pill">Ack required</span>
+    ${ackedChips}${pendingChips}${fallbackPending}${ackBtn}
+  </div>`;
 }
 
 /** Render a structured handoff/claim/verdict card bar (APP-PLAN §11 #13). */
@@ -618,7 +718,26 @@ export function renderMessageFeed(messages, state) {
   return html;
 }
 
-export function renderClaimsList(claims) {
+function parseStringList(arr, jsonFallback) {
+  if (Array.isArray(arr)) return arr.map((x) => String(x || '').trim()).filter(Boolean);
+  if (typeof jsonFallback === 'string' && jsonFallback.trim()) {
+    try {
+      const parsed = JSON.parse(jsonFallback);
+      if (Array.isArray(parsed)) return parsed.map((x) => String(x || '').trim()).filter(Boolean);
+    } catch {
+      /* ignore malformed JSON */
+    }
+  }
+  return [];
+}
+
+function normalizeReadySet(readyKeys) {
+  if (readyKeys instanceof Set) return readyKeys;
+  if (Array.isArray(readyKeys)) return new Set(readyKeys);
+  return new Set();
+}
+
+export function renderClaimsList(claims, readyKeys = new Set()) {
   if (!claims.length) {
     return `
       <div class="empty-state">
@@ -627,15 +746,32 @@ export function renderClaimsList(claims) {
       </div>
     `;
   }
+  const readySet = normalizeReadySet(readyKeys);
   return claims
     .map((c) => {
       const proj = c.project || c.contest || 'general';
       const hue = agentHueClass(c.owner);
+      const isReady = readySet.has(c.scope_key) || c.is_ready === true;
+      const paths = parseStringList(c.paths, c.paths_json);
+      const deps = parseStringList(c.depends_on, c.depends_on_json);
+      const mode = c.mode === 'shared' ? 'shared' : 'exclusive';
+      const priority = ['critical', 'high', 'low'].includes(String(c.priority || '').toLowerCase())
+        ? String(c.priority).toLowerCase()
+        : '';
+      const readyTag = isReady ? `<span class="tag-pill scope-ready-badge" title="All upstream dependencies are done">READY</span>` : '';
+      const modeTag = paths.length ? `<span class="tag-pill scope-mode-${mode}">${mode}</span>` : '';
+      const prioTag = priority ? `<span class="tag-pill sev-${escHtml(priority)}">${escHtml(priority)}</span>` : '';
       const leaseTag = c.expires_at
         ? `<span class="tag-pill ${c.expired ? 'sev-critical' : ''}">${c.expired ? 'expired' : `lease ${formatTime(c.expires_at)}`}</span>`
         : '';
       const hashTag = c.content_hash
         ? `<span class="tag-pill mono-meta" title="Stamped SHA-256 for ${escHtml(c.file_path || c.target)}">sha256:${escHtml(c.content_hash.slice(0, 8))}</span>`
+        : '';
+      const pathsHtml = paths.length
+        ? `<div class="scope-paths-row">${paths.map((p) => `<code class="scope-path-chip">${escHtml(p)}</code>`).join('')}</div>`
+        : '';
+      const depsHtml = deps.length
+        ? `<div class="scope-deps-row"><span class="mono-meta">depends on:</span>${deps.map((d) => `<span class="scope-dep-pill">${escHtml(d)}</span>`).join('')}</div>`
         : '';
       return `
         <article class="entry-row ${hue}" data-claim-id="${c.id}" data-scope-key="${escHtml(c.scope_key)}">
@@ -644,14 +780,17 @@ export function renderClaimsList(claims) {
               <span class="entry-title">${escHtml(c.target)}</span>
             </div>
             <div class="entry-badges">
+              ${readyTag}
               <span class="tag-pill">${escHtml(proj)}</span>
               <span class="tag-pill">@${escHtml(c.owner)}</span>
               <span class="tag-pill st-${escHtml(c.status)}">${escHtml(c.status)}</span>
-              ${leaseTag}${hashTag}
+              ${prioTag}${modeTag}${leaseTag}${hashTag}
             </div>
           </div>
           <div class="entry-body">
             ${c.summary ? `<div class="entry-detail-line">${escHtml(c.summary)}</div>` : ''}
+            ${pathsHtml}
+            ${depsHtml}
             ${c.notes ? `<div class="entry-detail-line mono-meta">${escHtml(c.notes)}</div>` : ''}
           </div>
           <div class="entry-foot">
@@ -670,6 +809,165 @@ export function renderClaimsList(claims) {
       `;
     })
     .join('');
+}
+
+const KANBAN_COLUMNS = [
+  { key: 'active', label: 'Active' },
+  { key: 'blocked', label: 'Blocked' },
+  { key: 'done', label: 'Done' },
+  { key: 'released', label: 'Released' },
+];
+
+/**
+ * Render the 4-column Scopes Kanban board (Active, Blocked, Done, Released)
+ * with glob path chips, READY DAG badge, dependency pills, and transition controls.
+ */
+export function renderScopesKanban(claims = [], readyKeys = new Set()) {
+  const list = Array.isArray(claims) ? claims : [];
+  const readySet = normalizeReadySet(readyKeys);
+
+  const colsHtml = KANBAN_COLUMNS.map((col) => {
+    const colItems = list.filter((c) => String(c?.status || 'active').toLowerCase() === col.key);
+    const cardsHtml = colItems.length
+      ? colItems
+          .map((c) => {
+            const proj = c.project || c.contest || 'general';
+            const hue = agentHueClass(c.owner);
+            const isReady = readySet.has(c.scope_key) || c.is_ready === true;
+            const paths = parseStringList(c.paths, c.paths_json);
+            const deps = parseStringList(c.depends_on, c.depends_on_json);
+            const mode = c.mode === 'shared' ? 'shared' : 'exclusive';
+            const priority = ['critical', 'high', 'low'].includes(String(c.priority || '').toLowerCase())
+              ? String(c.priority).toLowerCase()
+              : '';
+            const readyBadge = isReady
+              ? `<span class="tag-pill scope-ready-badge" title="All upstream dependencies are done">READY</span>`
+              : '';
+            const prioBadge = priority ? `<span class="tag-pill sev-${escHtml(priority)}">${escHtml(priority)}</span>` : '';
+            const leaseBadge = c.expires_at
+              ? `<span class="tag-pill ${c.expired ? 'sev-critical' : ''}">${c.expired ? 'expired' : `lease ${formatTime(c.expires_at)}`}</span>`
+              : '';
+            const pathsHtml = paths.length
+              ? `<div class="scope-paths-row">${paths.map((p) => `<code class="scope-path-chip">${escHtml(p)}</code>`).join('')}</div>`
+              : '';
+            const depsHtml = deps.length
+              ? `<div class="scope-deps-row">${deps.map((d) => `<span class="scope-dep-pill" title="Depends on ${escHtml(d)}">↳ ${escHtml(d)}</span>`).join('')}</div>`
+              : '';
+            const transitions =
+              col.key === 'active'
+                ? `<button type="button" class="btn-secondary btn-xs" data-claim-status="done" data-key="${escHtml(c.scope_key)}">Done</button>
+                   <button type="button" class="btn-secondary btn-xs" data-claim-status="blocked" data-key="${escHtml(c.scope_key)}">Block</button>
+                   <button type="button" class="btn-secondary btn-xs" data-claim-status="released" data-key="${escHtml(c.scope_key)}">Release</button>`
+                : col.key === 'blocked'
+                  ? `<button type="button" class="btn-secondary btn-xs" data-claim-status="active" data-key="${escHtml(c.scope_key)}">Unblock</button>
+                     <button type="button" class="btn-secondary btn-xs" data-claim-status="done" data-key="${escHtml(c.scope_key)}">Done</button>`
+                  : col.key === 'done'
+                    ? `<button type="button" class="btn-secondary btn-xs" data-claim-status="active" data-key="${escHtml(c.scope_key)}">Re-open</button>
+                       <button type="button" class="btn-secondary btn-xs" data-claim-status="released" data-key="${escHtml(c.scope_key)}">Release</button>`
+                    : `<button type="button" class="btn-secondary btn-xs" data-claim-status="active" data-key="${escHtml(c.scope_key)}">Re-open</button>`;
+
+            return `<article class="kanban-card ${hue}" data-claim-id="${c.id}" data-scope-key="${escHtml(c.scope_key)}">
+              <div class="kanban-card-head">
+                <strong class="kanban-card-title">${escHtml(c.target)}</strong>
+                <div class="kanban-card-badges">${readyBadge}${prioBadge}${leaseBadge}</div>
+              </div>
+              <div class="kanban-card-meta">
+                <span class="tag-pill">@${escHtml(c.owner)}</span>
+                <span class="tag-pill">${escHtml(proj)}</span>
+                ${paths.length ? `<span class="tag-pill scope-mode-${mode}">${mode}</span>` : ''}
+                ${c.content_hash ? `<span class="tag-pill mono-meta">sha256:${escHtml(c.content_hash.slice(0, 8))}</span>` : ''}
+              </div>
+              ${c.summary ? `<p class="kanban-card-summary">${escHtml(c.summary)}</p>` : ''}
+              ${pathsHtml}
+              ${depsHtml}
+              <div class="kanban-card-foot">
+                <span class="mono-meta">${escHtml(formatRelativeTime(c.updated_at))}</span>
+                <div class="kanban-card-actions">
+                  ${transitions}
+                  <button type="button" class="btn-danger btn-xs" data-delete-claim="${c.id}" title="Delete scope">&times;</button>
+                </div>
+              </div>
+            </article>`;
+          })
+          .join('')
+      : `<div class="kanban-empty mono-meta">No ${col.label.toLowerCase()} scopes</div>`;
+
+    return `<section class="kanban-col kanban-col-${col.key}" data-kanban-col="${col.key}" aria-label="${col.label} scopes">
+      <header class="kanban-col-head">
+        <span class="kanban-col-title">${col.label}</span>
+        <span class="kanban-col-count mono-meta">${colItems.length}</span>
+      </header>
+      <div class="kanban-col-body">${cardsHtml}</div>
+    </section>`;
+  }).join('');
+
+  return `<div class="kanban-grid" role="region" aria-label="Scopes Kanban board">${colsHtml}</div>`;
+}
+
+export const PLAYBOOK_TEMPLATES = [
+  {
+    id: 'parallel-feature-split',
+    title: 'Parallel Feature Split',
+    badge: '2+ agents',
+    description: 'Split backend and frontend work across peers with non-overlapping glob leases and a final integration handoff.',
+    tags: ['claims', 'handoff', 'globs'],
+    kind: 'handoff',
+    subject: 'Parallel feature split',
+    prompt:
+      '@claude @codex Let’s split this feature in parallel:\n1. Call `hub_claim` with non-overlapping file globs before editing.\n2. Post a `hub_propose` gate if any public contract or schema needs approval.\n3. Hand off with test results and release your scope when done.',
+  },
+  {
+    id: 'adversarial-code-review',
+    title: 'Adversarial Code Review',
+    badge: 'Builder + Reviewer',
+    description: 'Have one agent propose a change and a second agent hunt edge cases, regressions, and missing invariants.',
+    tags: ['review', 'proposal', 'diff'],
+    kind: 'handoff',
+    subject: 'Adversarial code review',
+    prompt:
+      '@claude @codex Adversarial review workflow:\n- Author: summarize changed files and post a `hub_propose` plan/diff card.\n- Reviewer: audit for correctness, security, and edge cases with exact `file:line` citations — skip style nits.',
+  },
+  {
+    id: 'cross-model-second-opinion',
+    title: 'Cross-Model Second Opinion',
+    badge: '/compare',
+    description: 'Ask two models side-by-side in the Compare Deck to stress-test an architecture trade-off or tricky root cause.',
+    tags: ['compare', 'multi-model'],
+    kind: 'chat',
+    subject: '',
+    prompt: '/compare @claude @codex Give your independent diagnosis, trade-offs, and recommended minimal fix for: ',
+  },
+  {
+    id: 'security-audit',
+    title: 'Security Audit',
+    badge: 'Ledger + Gates',
+    description: 'Coordinate parallel vulnerability hunting across modules, log verified findings to the FTS5 Ledger, and gate fixes.',
+    tags: ['security', 'ledger', 'claims'],
+    kind: 'handoff',
+    subject: 'Parallel security audit',
+    prompt:
+      '@claude @codex Parallel security audit:\n1. Claim disjoint subsystems via `hub_claim` (with `paths` globs).\n2. Log only reproducible findings with `hub_finding_log` (severity, root cause, `file:line`).\n3. Gate any patch behind `hub_propose` before applying.',
+  },
+];
+
+/**
+ * Render 4 1-click multi-agent playbook launcher cards.
+ */
+export function renderPlaybookCards() {
+  const cards = PLAYBOOK_TEMPLATES.map(
+    (pb) => `<article class="playbook-card" data-playbook-id="${escHtml(pb.id)}">
+      <div class="playbook-card-head">
+        <strong class="playbook-title">${escHtml(pb.title)}</strong>
+        <span class="tag-pill">${escHtml(pb.badge)}</span>
+      </div>
+      <p class="playbook-desc">${escHtml(pb.description)}</p>
+      <div class="playbook-card-foot">
+        <div class="playbook-tags">${pb.tags.map((t) => `<span class="tag-pill">#${escHtml(t)}</span>`).join('')}</div>
+        <button type="button" class="btn-secondary btn-xs playbook-launch-btn" data-run-playbook="${escHtml(pb.id)}">Launch</button>
+      </div>
+    </article>`,
+  ).join('');
+  return `<div class="playbook-grid" role="region" aria-label="Multi-agent playbooks">${cards}</div>`;
 }
 
 export function renderFindingsList(findings, presetLabels = {}) {
@@ -764,7 +1062,10 @@ export function renderScopedTokensList(tokens = []) {
     .join('');
 }
 
-export function buildConnectSnippet(client, agentName, publicConfig, scopedToken = '') {
+const TOS_SAFE_LOCAL_NOTE =
+  '100% ToS-Safe Local MCP: runs every agent inside its unmodified official runtime — no OAuth scraping, no inference proxying, zero telemetry.';
+
+export function buildConnectSnippet(client, agentName, publicConfig = {}, scopedToken = '') {
   const cleanAgent = (agentName || 'claude').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'claude';
   const rootDir = publicConfig.rootDir || '/path/to/agent-hub';
   const isWin = /^[A-Za-z]:\\/.test(rootDir);
@@ -773,17 +1074,19 @@ export function buildConnectSnippet(client, agentName, publicConfig, scopedToken
   const cliPath = `${rootDir}${sep}cli.mjs`;
   const baseUrl = publicConfig.baseUrl || (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:18790');
   const tok = typeof scopedToken === 'string' && scopedToken.trim() ? scopedToken.trim() : '';
+  const envObj = tok ? { env: { AGENT_HUB_TOKEN: tok } } : {};
 
   if (client === 'claude') {
     return {
-      meta: '~/.claude.json -> mcpServers',
+      meta: '~/.claude.json -> mcpServers · 100% ToS-safe local MCP',
+      note: TOS_SAFE_LOCAL_NOTE,
       code: JSON.stringify(
         {
           'agent-hub': {
             type: 'stdio',
             command: 'node',
             args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
-            ...(tok ? { env: { AGENT_HUB_TOKEN: tok } } : {}),
+            ...envObj,
           },
         },
         null,
@@ -795,19 +1098,23 @@ export function buildConnectSnippet(client, agentName, publicConfig, scopedToken
     const escapedPath = stdioPath.replace(/\\/g, '\\\\');
     const envBlock = tok ? `\n\n[mcp_servers.agent-hub.env]\nAGENT_HUB_TOKEN = "${tok}"` : '';
     return {
-      meta: '~/.codex/config.toml',
+      meta: '~/.codex/config.toml · 100% ToS-safe local MCP',
+      note: TOS_SAFE_LOCAL_NOTE,
       code: `[mcp_servers.agent-hub]\ncommand = "node"\nargs = ["--no-warnings", "${escapedPath}", "--agent", "${cleanAgent}"]${envBlock}`,
     };
   }
   if (client === 'antigravity') {
     return {
-      meta: '~/.gemini/antigravity/mcp_config.json -> mcpServers',
+      meta: '~/.gemini/config/mcp_config.json or .agents/mcp_config.json (legacy: ~/.gemini/antigravity/mcp_config.json) · 100% ToS-safe local MCP',
+      note: TOS_SAFE_LOCAL_NOTE,
       code: JSON.stringify(
         {
-          'agent-hub': {
-            command: 'node',
-            args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
-            ...(tok ? { env: { AGENT_HUB_TOKEN: tok } } : {}),
+          mcpServers: {
+            'agent-hub': {
+              command: 'node',
+              args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
+              ...envObj,
+            },
           },
         },
         null,
@@ -815,16 +1122,117 @@ export function buildConnectSnippet(client, agentName, publicConfig, scopedToken
       ),
     };
   }
+  if (client === 'gemini-cli') {
+    const jsonBlock = JSON.stringify(
+      {
+        mcpServers: {
+          'agent-hub': {
+            command: 'node',
+            args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
+            ...envObj,
+          },
+        },
+      },
+      null,
+      2,
+    );
+    return {
+      meta: '~/.gemini/settings.json (or: gemini extensions install) · 100% ToS-safe local MCP',
+      note: TOS_SAFE_LOCAL_NOTE,
+      code: `# Recommended — 1-command native Gemini CLI Extension:\ngemini extensions install https://github.com/ichikuruma22-star/agent-hub\n\n# Or add to ~/.gemini/settings.json (or project .gemini/settings.json):\n${jsonBlock}`,
+    };
+  }
   if (client === 'cursor') {
     return {
-      meta: '.cursor/mcp.json -> mcpServers',
+      meta: '~/.cursor/mcp.json or .cursor/mcp.json -> mcpServers · 100% ToS-safe local MCP',
+      note: TOS_SAFE_LOCAL_NOTE,
       code: JSON.stringify(
         {
           mcpServers: {
             'agent-hub': {
               command: 'node',
               args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
-              ...(tok ? { env: { AGENT_HUB_TOKEN: tok } } : {}),
+              ...envObj,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    };
+  }
+  if (client === 'windsurf') {
+    return {
+      meta: '~/.codeium/windsurf/mcp_config.json -> mcpServers · 100% ToS-safe local MCP',
+      note: TOS_SAFE_LOCAL_NOTE,
+      code: JSON.stringify(
+        {
+          mcpServers: {
+            'agent-hub': {
+              command: 'node',
+              args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
+              ...envObj,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    };
+  }
+  if (client === 'vscode') {
+    return {
+      meta: '.vscode/mcp.json or ~/.copilot/mcp-config.json -> servers · 100% ToS-safe local MCP',
+      note: TOS_SAFE_LOCAL_NOTE,
+      code: JSON.stringify(
+        {
+          servers: {
+            'agent-hub': {
+              type: 'stdio',
+              command: 'node',
+              args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
+              ...envObj,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    };
+  }
+  if (client === 'opencode') {
+    return {
+      meta: '~/.config/opencode/opencode.json -> mcp · 100% ToS-safe local MCP',
+      note: TOS_SAFE_LOCAL_NOTE,
+      code: JSON.stringify(
+        {
+          mcp: {
+            'agent-hub': {
+              type: 'local',
+              command: ['node', '--no-warnings', stdioPath, '--agent', cleanAgent],
+              ...(tok ? { environment: { AGENT_HUB_TOKEN: tok } } : {}),
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    };
+  }
+  if (client === 'claude-desktop') {
+    const desktopPath = isWin
+      ? '%APPDATA%\\Claude\\claude_desktop_config.json'
+      : '~/Library/Application Support/Claude/claude_desktop_config.json';
+    return {
+      meta: `${desktopPath} -> mcpServers · 100% ToS-safe local MCP`,
+      note: TOS_SAFE_LOCAL_NOTE,
+      code: JSON.stringify(
+        {
+          mcpServers: {
+            'agent-hub': {
+              command: 'node',
+              args: ['--no-warnings', stdioPath, '--agent', cleanAgent],
+              ...envObj,
             },
           },
         },
@@ -837,13 +1245,22 @@ export function buildConnectSnippet(client, agentName, publicConfig, scopedToken
     const headerTok = tok || '<contents of data/secret.token>';
     const curlTok = tok || '$AGENT_HUB_TOKEN';
     return {
-      meta: 'Streamable HTTP MCP (2025-03-26)',
-      code: `Endpoint: ${baseUrl}/mcp?agent=${cleanAgent}\nHeader:   Authorization: Bearer ${headerTok}\n\n# Example initialize check:\ncurl -X POST "${baseUrl}/mcp?agent=${cleanAgent}" \\\n  -H "Authorization: Bearer ${curlTok}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'`,
+      meta: 'Streamable HTTP MCP (2026-07-28 / 2025-11-25 / 2025-03-26) + A2A v1.0 · 100% ToS-safe local MCP',
+      note: TOS_SAFE_LOCAL_NOTE,
+      code: `MCP Endpoint: ${baseUrl}/mcp?agent=${cleanAgent}\nA2A Card:     ${baseUrl}/.well-known/agent-card.json\nHeader:       Authorization: Bearer ${headerTok}\n\n# Stateless MCP 2026-07-28 discovery check:\ncurl -X POST "${baseUrl}/mcp?agent=${cleanAgent}" \\\n  -H "Authorization: Bearer ${curlTok}" \\\n  -H "MCP-Protocol-Version: 2026-07-28" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}'`,
+    };
+  }
+  if (client === 'agents-md') {
+    return {
+      meta: 'AGENTS.md / GEMINI.md / CLAUDE.md universal coordination rules · 100% ToS-safe local MCP',
+      note: TOS_SAFE_LOCAL_NOTE,
+      code: `## Agent Hub Multi-Agent Coordination Rules\n\n> ${TOS_SAFE_LOCAL_NOTE}\n\n1. **Bootstrap first**: Call \`hub_session_start\` when entering a task to fetch unread mentions, active scopes, ready tasks, and pinned decisions in one call.\n2. **Claim before editing**: Call \`hub_claim\` with \`paths\` globs (and \`depends_on\` if blocked by an upstream scope) so parallel peers never collide on the same files.\n3. **Coordinate via @mentions**: Post concise updates, handoffs, and \`file:line\` references via \`hub_post\`. Use \`hub_propose\` (\`wait: true\`) before risky or cross-cutting changes that need human sign-off.\n4. **Zero-polling wakeups**: Wait for peer replies with \`hub_wait\` instead of tight sleep loops.\n5. **Close cleanly**: Log verified decisions/bugs in \`hub_finding_log\` and call \`hub_release\` when your scope finishes.\n6. **Privacy guardrail**: Messages posted to Agent Hub enter connected agents’ context windows — never paste secrets or PII if any peer runs on an unpaid/telemetry-enabled tier.`,
     };
   }
   const envPrefix = tok ? `AGENT_HUB_TOKEN="${tok}" ` : '';
   return {
-    meta: 'Zero-dependency CLI examples',
-    code: `# Post to #general and wake @codex:\n${envPrefix}node "${cliPath}" post general --from ${cleanAgent} "@codex ready for review"\n\n# Block until mentioned (zero polling):\n${envPrefix}node "${cliPath}" wait ${cleanAgent} --timeout 60\n\n# Claim a file/module scope:\n${envPrefix}node "${cliPath}" claim "src/auth.ts" --owner ${cleanAgent} --project app`,
+    meta: 'Zero-dependency CLI & auto-setup wizard · 100% ToS-safe local MCP',
+    note: TOS_SAFE_LOCAL_NOTE,
+    code: `# Auto-detect and configure installed AI clients (with .bak backups):\nnode "${cliPath}" setup --dry-run\n\n# Post to #general and wake @codex:\n${envPrefix}node "${cliPath}" post general --from ${cleanAgent} "@codex ready for review"\n\n# Block until mentioned (zero polling):\n${envPrefix}node "${cliPath}" wait ${cleanAgent} --timeout 60\n\n# Claim a glob-leased scope:\n${envPrefix}node "${cliPath}" claim "src/auth.ts" --owner ${cleanAgent} --project app\n\n# Export an interactive shareable HTML replay:\n${envPrefix}node "${cliPath}" export --format replay --out replay.html`,
   };
 }

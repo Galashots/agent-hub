@@ -58,6 +58,7 @@ function parseArgs(argv) {
 const opts = parseArgs(process.argv.slice(2));
 const { config, agent, baseUrl } = opts;
 let mcpSessionId = null;
+let mcpProtocolVersion = null;
 let framingMode = 'ndjson';
 let startServerPromise = null;
 
@@ -182,9 +183,13 @@ async function forwardRpc(rpc) {
   const headers = {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',
+    'X-Hub-Transport': 'stdio',
   };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (mcpSessionId) headers['Mcp-Session-Id'] = mcpSessionId;
+  if (mcpProtocolVersion && rpc?.method !== 'initialize' && rpc?.method !== 'server/discover') {
+    headers['MCP-Protocol-Version'] = mcpProtocolVersion;
+  }
 
   try {
     const res = await httpRequest(targetUrl, {
@@ -195,6 +200,8 @@ async function forwardRpc(rpc) {
     });
     const newSid = res.headers['mcp-session-id'];
     if (newSid) mcpSessionId = Array.isArray(newSid) ? newSid[0] : newSid;
+    const newVer = res.headers['mcp-protocol-version'];
+    if (newVer) mcpProtocolVersion = Array.isArray(newVer) ? newVer[0] : newVer;
 
     if (res.status === 202 || res.status === 204) return;
     if (!res.text.trim()) return;

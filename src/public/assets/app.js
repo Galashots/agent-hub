@@ -2,8 +2,17 @@ import { api, copyToClipboard, setUnauthorizedHandler, showToast } from './api.j
 import { MAX_SCREENSHOTS, MAX_SCREENSHOT_BYTES, MAX_GALLERY_BYTES } from './chat-images.js';
 import { buildBoardModel, renderBoardView } from './board.js';
 import { bindChannelMenu } from './channel-menu.js';
+import { bindSwarmGraphEvents, renderSwarmGraph } from './graph.js';
 import { hydrateIcons, iconSvg } from './icons.js';
-import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, resolveActiveChef } from './kitchen.js';
+import { renderAttentionStrip, renderMcpInspector } from './inspector.js';
+import { createKeyRegistry } from './keys.js';
+import {
+  renderDetectedClients,
+  renderKitchenBar,
+  renderKitchenInspector,
+  resolveActiveChef,
+  setDiffCommentHandler,
+} from './kitchen.js';
 import { escHtml } from './markdown.js';
 import {
   isDesktopNotifyEnabled,
@@ -18,7 +27,9 @@ import {
   renderToolsSettingsTab,
 } from './settings.js';
 import { matchSlashCommands, parseSlashCommand } from './slash.js';
+import { isSoundEnabled, playCue, setSoundEnabled } from './sound.js';
 import {
+  PLAYBOOK_TEMPLATES,
   buildConnectSnippet,
   formatRelativeTime,
   renderChannelList,
@@ -27,8 +38,10 @@ import {
   renderFindingsList,
   renderMessageFeed,
   renderMessageHtml,
+  renderPlaybookCards,
   renderRosterList,
   renderScopedTokensList,
+  renderScopesKanban,
 } from './views.js';
 import {
   attachRunnerSSE,
@@ -53,7 +66,6 @@ import {
   getChannelDraft,
   getLastRead,
   isChannelMuted,
-  isEditableTarget,
   loadActiveWorkspace,
   loadDrafts,
   loadLastRead,
@@ -101,10 +113,17 @@ const state = {
   unreadByChannel: {},
   unreadBelow: 0,
   claims: [],
+  claimsViewMode: localStorage.getItem('ahub_claims_view') === 'kanban' ? 'kanban' : 'list',
+  readyClaimKeys: new Set(),
   findings: [],
   boardMessages: [],
   boardClaims: [],
   boardFindings: [],
+  radarFilterAgent: 'all',
+  attention: null,
+  mcpTraces: [],
+  mcpTraceFilter: { query: '', agent: 'all' },
+  diffChips: [],
   selectedChefId: null,
   inspectedAgentId: null,
   inspectedData: { runs: [], memory: [] },
@@ -134,7 +153,7 @@ function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', next);
   localStorage.setItem('ahub_theme', next);
   const metaTheme = document.querySelector('meta[name="theme-color"]');
-  if (metaTheme) metaTheme.setAttribute('content', next === 'light' ? '#f7f6f1' : '#0d0e11');
+  if (metaTheme) metaTheme.setAttribute('content', next === 'light' ? '#f5f7fa' : '#0d0e11');
   const iconWrap = $('themeIcon');
   if (iconWrap) iconWrap.innerHTML = iconSvg(next === 'dark' ? 'sun' : 'moon');
   const labelEl = $('themeLabelText');
@@ -347,10 +366,11 @@ async function selectWorkspace(nextWsId, { load = true } = {}) {
 
   if (load) {
     if (state.view === 'board') await loadBoardData();
+    else if (state.view === 'radar') await loadRadarData();
     else if (state.view === 'claims') await loadClaims();
     else if (state.view === 'findings') await loadFindings();
     else await loadMessages();
-    await loadOverview();
+    await Promise.all([loadOverview(), loadAttention()]);
   }
 }
 
@@ -544,6 +564,11 @@ function updateHeader() {
     $('topTopic').textContent = state.workspaceId !== 'default'
       ? `Live kitchen floor, approvals, scopes & handoffs · ${ws.name}`
       : 'Live kitchen floor, approvals, active scopes, and handoffs';
+  } else if (state.view === 'radar') {
+    $('topTitle').textContent = 'Swarm Radar';
+    $('topTopic').textContent = state.workspaceId !== 'default'
+      ? `${ws.name} · Live agent topology, @mention arcs, and scope locks`
+      : 'Live agent topology, directed @mentions, handoffs, and scope locks';
   } else if (state.view === 'claims') {
     $('topTitle').textContent = labels.claimsTitle || 'Work Scopes & Claims';
     $('topTopic').textContent = state.workspaceId !== 'default'
@@ -1102,6 +1127,7 @@ function renderMessages({ stickToBottom = false } = {}) {
   const nearBottom = stickToBottom || pane.scrollHeight - pane.scrollTop - pane.clientHeight < 120;
 
   $('messageList').innerHTML = renderMessageFeed(state.messages, state);
+  renderPlaybookStrip();
   $('loadOlderWrap').classList.toggle('hidden', !state.hasMoreMessages || state.messages.length === 0);
   $('feedStats').textContent = `${state.messages.length} shown`;
   renderLiveRuns();
@@ -1113,9 +1139,327 @@ function renderMessages({ stickToBottom = false } = {}) {
   }
 }
 
+function renderPlaybookStrip() {
+  const strip = $('playbookStrip');
+  if (!strip) return;
+  const hasFilters = Boolean(
+    state.search.trim() || state.pinnedOnly || state.mentionsOnly || (state.kindFilter && state.kindFilter !== 'all'),
+  );
+  const show = state.view === 'chat' && state.messages.length === 0 && !hasFilters;
+  strip.classList.toggle('hidden', !show);
+  if (show) {
+    strip.innerHTML = `<div class="playbook-strip-head">
+      <h3>${iconSvg('sparkles')}<span>Quick-Start Multi-Agent Playbooks</span></h3>
+      <span class="mono-meta">1-click composer templates</span>
+    </div>${renderPlaybookCards()}`;
+  } else if (strip.innerHTML) {
+    strip.innerHTML = '';
+  }
+}
+
+function syncClaimsViewToggle() {
+  const isKanban = state.claimsViewMode === 'kanban';
+  $('claimViewListBtn')?.classList.toggle('active', !isKanban);
+  $('claimViewListBtn')?.setAttribute('aria-pressed', String(!isKanban));
+  $('claimViewKanbanBtn')?.classList.toggle('active', isKanban);
+  $('claimViewKanbanBtn')?.setAttribute('aria-pressed', String(isKanban));
+}
+
+function setClaimsViewMode(mode) {
+  const next = mode === 'kanban' ? 'kanban' : 'list';
+  state.claimsViewMode = next;
+  try {
+    localStorage.setItem('ahub_claims_view', next);
+  } catch {
+    /* ignore */
+  }
+  syncClaimsViewToggle();
+  if (next === 'kanban' && $('claimStatusFilter')?.value === 'active') {
+    $('claimStatusFilter').value = 'all';
+    loadClaims();
+    return;
+  }
+  renderClaims();
+}
+
 function renderClaims() {
-  $('claimsCount').textContent = `${state.claims.length} ${state.claims.length === 1 ? 'scope' : 'scopes'}`;
-  $('claimsList').innerHTML = renderClaimsList(state.claims);
+  const readyCount = state.claims.filter((c) => state.readyClaimKeys.has(c.scope_key) || c.is_ready === true).length;
+  const baseCount = `${state.claims.length} ${state.claims.length === 1 ? 'scope' : 'scopes'}`;
+  $('claimsCount').textContent = readyCount > 0 ? `${baseCount} · ${readyCount} ready` : baseCount;
+  if (state.claimsViewMode === 'kanban') {
+    $('claimsList').innerHTML = renderScopesKanban(state.claims, state.readyClaimKeys);
+  } else {
+    $('claimsList').innerHTML = renderClaimsList(state.claims, state.readyClaimKeys);
+  }
+}
+
+// ---------- v2.0 Swarm Radar, Attention Inbox, MCP Inspector, Sound, Diff Chips & Playbooks ----------
+
+function syncSoundToggleBtn() {
+  const on = isSoundEnabled();
+  const btn = $('soundToggleBtn');
+  if (!btn) return;
+  btn.setAttribute('aria-pressed', String(on));
+  btn.classList.toggle('active-toggle', on);
+  btn.title = on
+    ? 'Audio cues ON (Ctrl+Shift+M) — click to mute'
+    : 'Audio cues OFF (Ctrl+Shift+M) — click to enable micro-chimes';
+  const icon = $('soundToggleIcon');
+  if (icon) icon.innerHTML = iconSvg(on ? 'volume' : 'volumeOff');
+}
+
+function toggleSoundCues() {
+  const next = setSoundEnabled(!isSoundEnabled());
+  syncSoundToggleBtn();
+  if (next) playCue('done', { force: true });
+  showToast(next ? 'Audio cues enabled' : 'Audio cues muted', next ? 'success' : 'info', 2000);
+}
+
+function renderAttention() {
+  const slot = $('attentionStrip');
+  if (!slot) return;
+  const html = renderAttentionStrip(state.attention);
+  slot.innerHTML = html;
+  slot.classList.toggle('hidden', !html);
+}
+
+async function loadAttention() {
+  const actor = state.currentSender || state.publicConfig.defaultHuman || 'human';
+  const qs = new URLSearchParams({ agent: actor, workspace_id: state.workspaceId || 'default' });
+  try {
+    const data = await api(`/api/attention?${qs.toString()}`);
+    if (data && typeof data === 'object') {
+      state.attention = data;
+      renderAttention();
+    }
+  } catch {
+    // Graceful no-op if backend endpoint unavailable
+  }
+}
+
+function syncInspectorPill() {
+  const pill = $('inspectorCountPill');
+  if (!pill) return;
+  const count = state.mcpTraces.length;
+  pill.textContent = String(count);
+  pill.classList.toggle('hidden', count === 0);
+}
+
+function renderInspector() {
+  const body = $('inspectorBody');
+  if (!body) return;
+  const activeEl = document.activeElement;
+  const restoreQueryFocus = Boolean(activeEl && body.contains(activeEl) && activeEl.matches?.('[data-trace-query]'));
+  const selStart = restoreQueryFocus ? activeEl.selectionStart : null;
+  const selEnd = restoreQueryFocus ? activeEl.selectionEnd : null;
+
+  body.innerHTML = renderMcpInspector(state.mcpTraces, state.mcpTraceFilter);
+
+  if (restoreQueryFocus) {
+    const nextInput = body.querySelector('[data-trace-query]');
+    if (nextInput) {
+      nextInput.focus();
+      if (selStart != null && selEnd != null) {
+        try {
+          nextInput.setSelectionRange(selStart, selEnd);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+}
+
+async function loadMcpTraces() {
+  try {
+    const data = await api('/api/mcp/traces?limit=200');
+    if (Array.isArray(data?.traces)) {
+      state.mcpTraces = data.traces.slice(-500);
+      syncInspectorPill();
+      if ($('inspectorDialog')?.open) renderInspector();
+    }
+  } catch {
+    // Graceful no-op if backend endpoint unavailable
+  }
+}
+
+function openInspectorDialog() {
+  const dlg = $('inspectorDialog');
+  if (!dlg) return;
+  renderInspector();
+  if (!dlg.open) dlg.showModal();
+  loadMcpTraces();
+}
+
+function toggleInspectorDialog() {
+  const dlg = $('inspectorDialog');
+  if (!dlg) return;
+  if (dlg.open) dlg.close();
+  else openInspectorDialog();
+}
+
+function renderRadar() {
+  if (state.view !== 'radar') return;
+  const container = $('viewRadar');
+  if (!container) return;
+  const radarState = {
+    ...state,
+    managed: managedAgentStates(),
+    claims: state.boardClaims.length ? state.boardClaims : state.claims,
+  };
+  container.innerHTML = renderSwarmGraph(radarState);
+  bindSwarmGraphEvents(container, {
+    onSelectAgent(agentId, { source } = {}) {
+      state.radarFilterAgent = agentId || 'all';
+      if (source === 'node' && agentId && state.agents.some((a) => a.id === agentId)) {
+        openKitchenInspector(agentId);
+      }
+    },
+    onJumpSeq(seq, ch) {
+      jumpToMessageInChannel(seq, ch || null);
+    },
+  });
+}
+
+async function loadRadarData() {
+  try {
+    const wsQs = encodeURIComponent(state.workspaceId || 'default');
+    const [claimsRes, msgsRes] = await Promise.all([
+      api(`/api/claims?status=all&workspace_id=${wsQs}`),
+      api(`/api/messages?limit=60&mark_read=false&workspace_id=${wsQs}`),
+    ]);
+    state.boardClaims = claimsRes.claims || [];
+    state.boardMessages = msgsRes.messages || [];
+  } catch {
+    /* keep existing snapshot */
+  }
+  renderRadar();
+}
+
+function openPlaybooksDialog() {
+  const dlg = $('playbooksDialog');
+  const body = $('playbooksModalBody');
+  if (!dlg || !body) return;
+  body.innerHTML = renderPlaybookCards();
+  if (!dlg.open) dlg.showModal();
+}
+
+function launchPlaybook(playbookId) {
+  const pb = PLAYBOOK_TEMPLATES.find((p) => p.id === playbookId);
+  if (!pb) return;
+  if ($('playbooksDialog')?.open) $('playbooksDialog').close();
+  switchView('chat');
+  const box = $('msgInput');
+  box.value = pb.prompt;
+  if ($('kindSelect') && pb.kind) $('kindSelect').value = pb.kind;
+  if ($('subjectInput')) $('subjectInput').value = pb.subject || '';
+  if (pb.subject || (pb.kind && pb.kind !== 'chat')) {
+    setComposerOptionsOpen(true);
+  }
+  syncComposerRows(box, 2, 8);
+  persistCurrentDraft();
+  updateNotifyBar();
+  renderKitchenBarUI();
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+  showToast(`Loaded playbook: ${pb.title}`, 'success', 2400);
+}
+
+function renderDiffChipsBar() {
+  const bar = $('diffChipsBar');
+  if (!bar) return;
+  if (!state.diffChips.length) {
+    bar.innerHTML = '';
+    bar.classList.add('hidden');
+    return;
+  }
+  const chipsHtml = state.diffChips
+    .map((chip) => {
+      const ref = `${chip.file}:L${chip.line}`;
+      const note = chip.comment ? `<span class="diff-chip-comment" title="${escHtml(chip.comment)}">${escHtml(chip.comment)}</span>` : '';
+      return `<span class="diff-chip">
+        <button type="button" class="diff-chip-ref" data-open-file="${escHtml(ref)}" title="Open ${escHtml(ref)} in editor">${escHtml(ref)}</button>
+        ${note}
+        <button type="button" class="diff-chip-remove" data-remove-diff-chip="${escHtml(chip.id)}" aria-label="Remove ${escHtml(ref)} review chip">&times;</button>
+      </span>`;
+    })
+    .join('');
+  const clearBtn = state.diffChips.length > 1
+    ? `<button type="button" class="btn-secondary btn-xs" data-clear-diff-chips="1">Clear</button>`
+    : '';
+  bar.innerHTML = `<span class="diff-chips-head">Review chips</span><div class="diff-chips-list">${chipsHtml}</div>${clearBtn}`;
+  bar.classList.remove('hidden');
+}
+
+function attachDiffChip({ file, line, lineText = '', comment = '' } = {}) {
+  if (!file || !(Number(line) > 0)) return;
+  const chip = {
+    id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    file: String(file),
+    line: Number(line),
+    lineText: String(lineText || '').trim(),
+    comment: String(comment || '').trim(),
+  };
+  state.diffChips.push(chip);
+  renderDiffChipsBar();
+  showToast(`Attached ${chip.file}:L${chip.line} (${state.diffChips.length} in composer)`, 'success', 2400);
+}
+
+async function openFileInEditor(fileSpec) {
+  const raw = String(fileSpec || '').trim();
+  if (!raw) return;
+  const lineMatch = /^(.*?):(?:L)?(\d+)(?::\d+)?$/i.exec(raw);
+  const file = lineMatch && lineMatch[1] ? lineMatch[1] : raw;
+  const line = lineMatch ? Number(lineMatch[2]) : null;
+  try {
+    const res = await api('/api/open-file', {
+      method: 'POST',
+      body: JSON.stringify({
+        file,
+        path: file,
+        ...(line ? { line } : {}),
+        workspace_id: state.workspaceId || 'default',
+      }),
+    });
+    showToast(`Opened ${file}${line ? `:${line}` : ''}${res?.editor ? ` in ${res.editor}` : ''}`, 'success', 2200);
+  } catch {
+    await copyToClipboard(raw, `Copied ${raw}`);
+  }
+}
+
+async function decideProposal(seq, decision, note = '', cardEl = null) {
+  const numSeq = Number(seq);
+  if (!(numSeq > 0) || !decision) return;
+  const buttons = cardEl ? [...cardEl.querySelectorAll('[data-decide-seq]')] : [];
+  buttons.forEach((b) => { b.disabled = true; });
+  try {
+    const res = await api(`/api/messages/${numSeq}/decide`, {
+      method: 'POST',
+      body: JSON.stringify({
+        decision,
+        note: String(note || '').trim(),
+        agent: state.currentSender || state.publicConfig.defaultHuman || 'human',
+      }),
+    });
+    if (res?.message) {
+      const idx = state.messages.findIndex((m) => m.seq === numSeq);
+      if (idx !== -1) state.messages[idx] = res.message;
+      const bIdx = state.boardMessages.findIndex((m) => m.seq === numSeq);
+      if (bIdx !== -1) state.boardMessages[bIdx] = res.message;
+      renderMessages({ stickToBottom: false });
+      if (state.view === 'radar') renderRadar();
+      if (state.view === 'board') renderBoard();
+      if (state.threadSeq && (state.threadSeq === numSeq || state.threadData?.replies?.some((r) => r.seq === numSeq))) {
+        openThread(state.threadSeq, { refresh: true });
+      }
+    }
+    playCue('done');
+    showToast(`Proposal #${numSeq} ${String(decision).replace(/_/g, ' ')}`, 'success', 2600);
+    loadAttention();
+  } catch (err) {
+    showToast(err.message, 'error');
+    buttons.forEach((b) => { if (b.isConnected) b.disabled = false; });
+  }
 }
 
 function renderFindings() {
@@ -1506,10 +1850,26 @@ async function loadMessages({ beforeSeq = null, appendOlder = false } = {}) {
 }
 
 async function loadClaims() {
-  const qs = new URLSearchParams({ status: $('claimStatusFilter').value, workspace_id: state.workspaceId || 'default' });
+  const wsId = state.workspaceId || 'default';
+  const qs = new URLSearchParams({ status: $('claimStatusFilter').value, workspace_id: wsId });
   const proj = $('claimProjectFilter').value;
   if (proj && proj !== 'all') qs.set('project', proj);
-  const data = await api(`/api/claims?${qs.toString()}`);
+  const readyQs = new URLSearchParams({ workspace_id: wsId });
+  if (proj && proj !== 'all') readyQs.set('project', proj);
+
+  const [data, readyRes] = await Promise.all([
+    api(`/api/claims?${qs.toString()}`),
+    api(`/api/claims/ready?${readyQs.toString()}`).catch(() => null),
+  ]);
+  const readyList = Array.isArray(readyRes?.claims)
+    ? readyRes.claims
+    : Array.isArray(readyRes?.ready)
+      ? readyRes.ready
+      : [];
+  state.readyClaimKeys = new Set(
+    readyList.map((item) => (typeof item === 'string' ? item : item?.scope_key)).filter(Boolean),
+  );
+
   let rows = data.claims || [];
   if (state.search.trim()) {
     const q = state.search.trim().toLowerCase();
@@ -1613,6 +1973,7 @@ function switchView(view) {
   $('viewChat').classList.toggle('hidden', view !== 'chat');
   $('composerWrap').classList.toggle('hidden', view !== 'chat');
   $('viewBoard').classList.toggle('hidden', view !== 'board');
+  $('viewRadar')?.classList.toggle('hidden', view !== 'radar');
   renderLiveRuns();
   renderKitchenBarUI();
   $('viewClaims').classList.toggle('hidden', view !== 'claims');
@@ -1621,6 +1982,7 @@ function switchView(view) {
   renderChannels();
   updateHeader();
   if (view === 'board') loadBoardData();
+  if (view === 'radar') loadRadarData();
   if (view === 'claims') loadClaims();
   if (view === 'findings') loadFindings();
   closeMobileDrawers();
@@ -1736,10 +2098,22 @@ function connectSSE() {
     }
     const msgChObj = state.channels.find((c) => c.name === msg.channel);
     const msgWsId = msgChObj ? msgChObj.workspace_id || 'default' : (msg.channel.includes('__') ? msg.channel.split('__')[0] : 'default');
-    if (msgWsId === (state.workspaceId || 'default') && state.boardMessages.length && !state.boardMessages.some((m) => m.seq === msg.seq)) {
+    if (msgWsId === (state.workspaceId || 'default') && !state.boardMessages.some((m) => m.seq === msg.seq)) {
       state.boardMessages.push(msg);
       if (state.boardMessages.length > 80) state.boardMessages.shift();
       if (state.view === 'board') renderBoard();
+      if (state.view === 'radar') renderRadar();
+    }
+    if (isNew) {
+      const actor = state.currentSender || state.publicConfig.defaultHuman || 'human';
+      if (msg.sender !== actor) {
+        if (msg.kind === 'proposal') playCue('proposal');
+        else if (msg.kind === 'alert') playCue('alert');
+        else if (msg.kind === 'handoff' || messageMentionsActor(msg, actor)) playCue('mention');
+      }
+      if (msg.kind === 'proposal' || msg.ack_required || messageMentionsActor(msg, actor)) {
+        loadAttention();
+      }
     }
     if (state.inspectedAgentId && msg.sender === state.inspectedAgentId) renderKitchenInspectorUI();
   });
@@ -1755,6 +2129,7 @@ function connectSSE() {
     if (bIdx !== -1) {
       state.boardMessages[bIdx] = updated;
       if (state.view === 'board') renderBoard();
+      if (state.view === 'radar') renderRadar();
     }
     if (state.threadSeq && (updated.seq === state.threadSeq || updated.reply_to === state.threadSeq)) {
       openThread(state.threadSeq, { refresh: true });
@@ -1768,6 +2143,7 @@ function connectSSE() {
     state.totalMessages = Math.max(0, state.totalMessages - 1);
     renderMessages({ stickToBottom: false });
     if (state.view === 'board') renderBoard();
+    if (state.view === 'radar') renderRadar();
     if (state.threadSeq === deleted.seq) closeThread();
   });
 
@@ -1778,6 +2154,7 @@ function connectSSE() {
       populateAgentControls();
       renderRoster();
       renderBoard();
+      renderRadar();
       renderKitchenInspectorUI();
     }
   });
@@ -1866,7 +2243,45 @@ function connectSSE() {
     loadOverview();
     if (state.view === 'claims') loadClaims();
     if (state.view === 'board') loadBoardData();
+    if (state.view === 'radar') loadRadarData();
     if (state.inspectedAgentId) openKitchenInspector(state.inspectedAgentId);
+    loadAttention();
+  });
+
+  es.addEventListener('mcp_trace', (ev) => {
+    try {
+      const trace = JSON.parse(ev.data);
+      if (trace && typeof trace === 'object') {
+        state.mcpTraces.push(trace);
+        if (state.mcpTraces.length > 500) state.mcpTraces.splice(0, state.mcpTraces.length - 500);
+        syncInspectorPill();
+        if ($('inspectorDialog')?.open) renderInspector();
+      }
+    } catch {
+      /* ignore malformed trace */
+    }
+  });
+
+  es.addEventListener('attention_updated', (ev) => {
+    try {
+      const payload = JSON.parse(ev.data);
+      if (payload && typeof payload === 'object') {
+        const prevProposals = Array.isArray(state.attention?.proposals) ? state.attention.proposals.length : 0;
+        const nextProposals = Array.isArray(payload.proposals) ? payload.proposals.length : 0;
+        state.attention = payload;
+        renderAttention();
+        if (nextProposals > prevProposals) playCue('proposal');
+      } else {
+        loadAttention();
+      }
+    } catch {
+      loadAttention();
+    }
+  });
+
+  es.addEventListener('proposal_decided', () => {
+    loadAttention();
+    if (state.view === 'radar') renderRadar();
   });
 
   es.addEventListener('findings_updated', () => {
@@ -1881,6 +2296,7 @@ function connectSSE() {
   es.addEventListener('owner_mention', (ev) => {
     try {
       const payload = JSON.parse(ev.data);
+      playCue('mention');
       sendDesktopNotification('owner_mention', payload, async () => {
         if (payload.channel && payload.channel !== state.channel) {
           state.channel = payload.channel;
@@ -1899,6 +2315,8 @@ function connectSSE() {
   es.addEventListener('approval_requested', (ev) => {
     try {
       const { approval } = JSON.parse(ev.data);
+      playCue('proposal');
+      loadAttention();
       if (approval) sendDesktopNotification('approval', approval, () => jumpToApprovalById(approval.id));
     } catch {
       /* ignore */
@@ -1909,12 +2327,15 @@ function connectSSE() {
     try {
       const data = JSON.parse(ev.data);
       if (data?.status === 'error') {
+        playCue('alert');
         sendDesktopNotification('run_error', data, () => {
           if (data.message_seq) {
             switchView('chat');
             jumpToMessage(Number(data.message_seq));
           }
         });
+      } else if (data?.status === 'done') {
+        playCue('done');
       }
     } catch {
       /* ignore */
@@ -2137,13 +2558,14 @@ async function sendCurrentMessage() {
   clearScreenshotForOtherChannel();
   const draft = screenshotDrafts.room;
   if (draft?.items.some((item) => !item.url)) return showToast('Wait for the image previews before sending.', 'info');
-  const body = $('msgInput').value.trim();
-  if (!body && !draft) return;
+  const rawBody = $('msgInput').value.trim();
+  const chips = state.diffChips.slice();
+  if (!rawBody && !draft && !chips.length) return;
 
-  if (!draft && body.startsWith('/')) {
+  if (!draft && !chips.length && rawBody.startsWith('/')) {
     const snap = runnerSnapshot();
-    const activeChef = resolveActiveChef(body, { selectedChefId: state.selectedChefId, managedAgents: snap.agents });
-    const parsed = parseSlashCommand(body, {
+    const activeChef = resolveActiveChef(rawBody, { selectedChefId: state.selectedChefId, managedAgents: snap.agents });
+    const parsed = parseSlashCommand(rawBody, {
       defaultAgentId: activeChef?.config?.id || null,
       managedIds: snap.agents.map((a) => a.config.id),
     });
@@ -2166,10 +2588,26 @@ async function sendCurrentMessage() {
   }
 
   const channel = state.channel === 'all' ? $('postChannelSelect').value || defaultChannelForWorkspace() : state.channel;
-  const files = $('filesInput')
+  const typedFiles = $('filesInput')
     .value.split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+  const chipFiles = chips.map((c) => `${c.file}:L${c.line}`);
+  const files = [...new Set([...typedFiles, ...chipFiles])];
+
+  let body = rawBody;
+  if (chips.length) {
+    const chipLines = chips.map((c) => {
+      const ref = `\`${c.file}:L${c.line}\``;
+      if (c.comment) return `- ${ref}: ${c.comment}`;
+      return c.lineText ? `- ${ref}: \`${c.lineText.slice(0, 120)}\`` : `- ${ref}`;
+    });
+    const block = `**Review comments:**\n${chipLines.join('\n')}`;
+    body = body ? `${body}\n\n${block}` : block;
+  }
+
+  const ackRequired = Boolean($('reqAckToggle')?.checked);
+  const deliveryMode = $('deliveryModeSelect')?.value === 'queue' ? 'queue' : 'steer';
 
   sendingMessage = true;
   $('sendBtn').disabled = true;
@@ -2185,12 +2623,20 @@ async function sendCurrentMessage() {
         reply_to: state.replyTo,
         files,
         body,
+        ack_required: ackRequired,
+        delivery_mode: deliveryMode,
         ...screenshotPayload(draft),
         wake: true,
       }),
     });
     if (draft && screenshotDrafts.room === draft) clearScreenshot('room');
-    if (channel !== composerChannel() || $('msgInput').value.trim() !== body) {
+    if (chips.length) {
+      state.diffChips = [];
+      renderDiffChipsBar();
+    }
+    if ($('reqAckToggle')) $('reqAckToggle').checked = false;
+    if ($('deliveryModeSelect')) $('deliveryModeSelect').value = 'steer';
+    if (channel !== composerChannel() || $('msgInput').value.trim() !== rawBody) {
       state.drafts = saveChannelDraft(window.localStorage, channel, '', state.workspaceId);
       renderChannels();
       return;
@@ -2442,10 +2888,24 @@ function buildPaletteItems(query) {
     ...(seqJump != null
       ? [{ label: `Jump to message #${seqJump}`, hint: 'seq', run: () => { switchView('chat'); jumpToMessage(seqJump); } }]
       : []),
-    { label: 'View: Command Board (Kitchen Floor & Approvals)', hint: 'Alt+2', run: () => switchView('board') },
-    { label: 'View: Rooms (All channels)', hint: 'Alt+1', run: () => selectChannel('all') },
-    { label: 'View: Work Scopes & Claims', hint: 'Alt+3', run: () => switchView('claims') },
-    { label: `View: ${state.publicConfig.labels?.ledgerTitle || 'Shared Ledger'}`, hint: 'Alt+4', run: () => switchView('findings') },
+    { label: 'View: Rooms (All channels)', hint: 'Mod+1', run: () => selectChannel('all') },
+    { label: 'View: Command Board (Kitchen Floor & Approvals)', hint: 'Mod+2', run: () => switchView('board') },
+    { label: 'View: Work Scopes & Claims', hint: 'Mod+3', run: () => switchView('claims') },
+    { label: `View: ${state.publicConfig.labels?.ledgerTitle || 'Shared Ledger'}`, hint: 'Mod+4', run: () => switchView('findings') },
+    { label: 'View: Swarm Radar (Live Agent Graph & Swimlane)', hint: 'Mod+5', run: () => switchView('radar') },
+    { label: 'Tool: MCP Protocol Trace Inspector', hint: 'Mod+Shift+I', run: () => openInspectorDialog() },
+    { label: 'Action: Open Multi-Agent Playbooks Launcher', hint: 'playbooks', run: () => openPlaybooksDialog() },
+    ...PLAYBOOK_TEMPLATES.map((pb) => ({
+      label: `Playbook: ${pb.title}`,
+      hint: pb.badge,
+      run: () => launchPlaybook(pb.id),
+    })),
+    {
+      label: `Action: ${isSoundEnabled() ? 'Mute Audio Cues' : 'Enable Audio Cues'}`,
+      hint: 'Mod+Shift+M',
+      run: () => toggleSoundCues(),
+    },
+    { label: 'Action: Export Interactive Replay (.html)', hint: 'replay', run: () => triggerExport('replay') },
     {
       label: `Filter: ${state.mentionsOnly ? 'Show all messages (clear @Mentions)' : 'Only messages mentioning me (@me)'}`,
       hint: '@me',
@@ -2935,6 +3395,103 @@ function bindEvents() {
   });
 
   $('exportBtn').addEventListener('click', () => triggerExport('md'));
+  $('exportReplayBtn')?.addEventListener('click', () => triggerExport('replay'));
+  $('soundToggleBtn')?.addEventListener('click', toggleSoundCues);
+  $('inspectorToggleBtn')?.addEventListener('click', toggleInspectorDialog);
+  $('closeInspectorBtn')?.addEventListener('click', () => $('inspectorDialog')?.close());
+  $('refreshInspectorBtn')?.addEventListener('click', loadMcpTraces);
+  $('inspectorDialog')?.addEventListener('click', (e) => {
+    if (e.target === $('inspectorDialog')) $('inspectorDialog').close();
+  });
+  $('inspectorBody')?.addEventListener('change', (e) => {
+    const sel = e.target.closest('[data-trace-agent]');
+    if (!sel) return;
+    state.mcpTraceFilter.agent = sel.value || 'all';
+    renderInspector();
+  });
+  $('inspectorBody')?.addEventListener('input', (e) => {
+    const inp = e.target.closest('[data-trace-query]');
+    if (!inp) return;
+    state.mcpTraceFilter.query = inp.value;
+    renderInspector();
+  });
+  $('inspectorBody')?.addEventListener('click', async (e) => {
+    const clearBtn = e.target.closest('[data-trace-clear]');
+    if (!clearBtn) return;
+    if (state.mcpTraceFilter.query || state.mcpTraceFilter.agent !== 'all') {
+      state.mcpTraceFilter = { query: '', agent: 'all' };
+    } else {
+      state.mcpTraces = [];
+      syncInspectorPill();
+      api('/api/mcp/traces', { method: 'DELETE' }).catch(() => {});
+    }
+    renderInspector();
+  });
+
+  // Playbooks launcher (empty state strip + Command Palette modal)
+  $('closePlaybooksBtn')?.addEventListener('click', () => $('playbooksDialog')?.close());
+  $('playbooksDialog')?.addEventListener('click', (e) => {
+    if (e.target === $('playbooksDialog')) $('playbooksDialog').close();
+  });
+  for (const el of [$('playbookStrip'), $('playbooksModalBody')]) {
+    el?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-run-playbook]');
+      if (btn) launchPlaybook(btn.dataset.runPlaybook);
+    });
+  }
+
+  // Attention Inbox strip delegation
+  $('attentionStrip')?.addEventListener('click', async (e) => {
+    const jumpEl = e.target.closest('[data-jump-seq]');
+    if (jumpEl) {
+      await jumpToMessageInChannel(Number(jumpEl.dataset.jumpSeq), jumpEl.dataset.jumpCh || null);
+      return;
+    }
+    const approvalEl = e.target.closest('[data-board-jump-approval]');
+    if (approvalEl && approvalEl.dataset.boardJumpApproval) {
+      jumpToApprovalById(approvalEl.dataset.boardJumpApproval);
+      return;
+    }
+    if (e.target.closest('[data-open-board]')) {
+      switchView('board');
+      return;
+    }
+    const claimsEl = e.target.closest('[data-open-claims]');
+    if (claimsEl) {
+      switchView('claims');
+      const key = claimsEl.dataset.scopeKey;
+      if (key) {
+        setTimeout(() => {
+          const card = $('claimsList')?.querySelector(`[data-scope-key="${CSS.escape(key)}"]`);
+          if (card) {
+            card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            card.classList.add('highlight-flash');
+            setTimeout(() => card.classList.remove('highlight-flash'), 1600);
+          }
+        }, 180);
+      }
+    }
+  });
+
+  // Diff Review Comment Chips bar + inline diff comment hook
+  setDiffCommentHandler(attachDiffChip);
+  $('diffChipsBar')?.addEventListener('click', async (e) => {
+    const openBtn = e.target.closest('[data-open-file]');
+    if (openBtn) {
+      await openFileInEditor(openBtn.dataset.openFile);
+      return;
+    }
+    const remBtn = e.target.closest('[data-remove-diff-chip]');
+    if (remBtn) {
+      state.diffChips = state.diffChips.filter((c) => c.id !== remBtn.dataset.removeDiffChip);
+      renderDiffChipsBar();
+      return;
+    }
+    if (e.target.closest('[data-clear-diff-chips]')) {
+      state.diffChips = [];
+      renderDiffChipsBar();
+    }
+  });
 
   function syncNotifyToggleBtn() {
     const on = isDesktopNotifyEnabled() && typeof Notification !== 'undefined' && Notification.permission === 'granted';
@@ -3055,6 +3612,24 @@ function bindEvents() {
       return;
     }
 
+    const decideBtn = e.target.closest('[data-decide-seq]');
+    if (decideBtn) {
+      const cardEl = decideBtn.closest('.proposal-card');
+      const note = cardEl?.querySelector('[data-decide-note-seq]')?.value || '';
+      await decideProposal(Number(decideBtn.dataset.decideSeq), decideBtn.dataset.decision, note, cardEl);
+      return;
+    }
+
+    const openFileBtn = e.target.closest('[data-open-file]');
+    if (openFileBtn) {
+      if (e.shiftKey) {
+        await copyToClipboard(openFileBtn.dataset.openFile, `Copied ${openFileBtn.dataset.openFile}`);
+      } else {
+        await openFileInEditor(openFileBtn.dataset.openFile);
+      }
+      return;
+    }
+
     const copyBtn = e.target.closest('[data-copy-text]');
     if (copyBtn) {
       await copyToClipboard(copyBtn.dataset.copyText, `Copied ${copyBtn.dataset.copyText}`);
@@ -3112,6 +3687,7 @@ function bindEvents() {
           method: 'POST',
           body: JSON.stringify({ agent: state.currentSender, reaction: reactBtn.dataset.reaction }),
         });
+        if (reactBtn.dataset.reaction === 'ack') loadAttention();
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -3224,6 +3800,22 @@ function bindEvents() {
       await copyMessageBySeq(Number(copyMsgBtn.dataset.copyMsg));
       return;
     }
+    const decideBtn = e.target.closest('[data-decide-seq]');
+    if (decideBtn) {
+      const cardEl = decideBtn.closest('.proposal-card');
+      const note = cardEl?.querySelector('[data-decide-note-seq]')?.value || '';
+      await decideProposal(Number(decideBtn.dataset.decideSeq), decideBtn.dataset.decision, note, cardEl);
+      return;
+    }
+    const openFileBtn = e.target.closest('[data-open-file]');
+    if (openFileBtn) {
+      if (e.shiftKey) {
+        await copyToClipboard(openFileBtn.dataset.openFile, `Copied ${openFileBtn.dataset.openFile}`);
+      } else {
+        await openFileInEditor(openFileBtn.dataset.openFile);
+      }
+      return;
+    }
     const copyBtn = e.target.closest('[data-copy-text]');
     if (copyBtn) {
       await copyToClipboard(copyBtn.dataset.copyText, `Copied ${copyBtn.dataset.copyText}`);
@@ -3236,6 +3828,7 @@ function bindEvents() {
           method: 'POST',
           body: JSON.stringify({ agent: state.currentSender, reaction: reactBtn.dataset.reaction }),
         });
+        if (reactBtn.dataset.reaction === 'ack') loadAttention();
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -3491,6 +4084,11 @@ function bindEvents() {
 
   // Agent Kitchen Inspector Drawer interactions
   $('kitchenBody').addEventListener('click', async (e) => {
+    const openFileBtn = e.target.closest('[data-open-file]');
+    if (openFileBtn) {
+      if (e.shiftKey) return copyToClipboard(openFileBtn.dataset.openFile, `Copied ${openFileBtn.dataset.openFile}`);
+      return openFileInEditor(openFileBtn.dataset.openFile);
+    }
     const copyBtn = e.target.closest('[data-copy-text]');
     if (copyBtn) return copyToClipboard(copyBtn.dataset.copyText, 'Copied');
     const mentionBtn = e.target.closest('[data-insert-mention]');
@@ -3974,9 +4572,11 @@ function bindEvents() {
     }
   });
 
-  // Claims View CRUD
+  // Claims View CRUD + List/Kanban toggle
   $('claimStatusFilter').addEventListener('change', loadClaims);
   $('claimProjectFilter').addEventListener('change', loadClaims);
+  $('claimViewListBtn')?.addEventListener('click', () => setClaimsViewMode('list'));
+  $('claimViewKanbanBtn')?.addEventListener('click', () => setClaimsViewMode('kanban'));
   $('toggleClaimFormBtn').addEventListener('click', () => {
     $('newClaimForm').classList.toggle('hidden');
     $('claimConflictBanner').classList.add('hidden');
@@ -3991,6 +4591,14 @@ function bindEvents() {
     const target = $('claimTargetInput').value.trim();
     if (!target) return;
     const ttlRaw = $('claimTtlInput').value.trim();
+    const paths = ($('claimPathsInput')?.value || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const depends_on = ($('claimDependsInput')?.value || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
     const res = await api('/api/claims', {
       method: 'POST',
       allowConflict: true,
@@ -4001,17 +4609,24 @@ function bindEvents() {
         owner: $('claimOwnerSelect').value,
         summary: $('claimSummaryInput').value.trim(),
         ttl_minutes: ttlRaw ? Number(ttlRaw) : null,
+        paths,
+        depends_on,
         force,
       }),
     });
     if (res.status === 409 && res.data?.conflict) {
-      $('claimConflictText').textContent = res.data.message || 'Scope is already claimed by another agent.';
+      const overlaps = Array.isArray(res.data.overlapping_paths) && res.data.overlapping_paths.length
+        ? ` (overlap: ${res.data.overlapping_paths.join(', ')})`
+        : '';
+      $('claimConflictText').textContent = `${res.data.message || 'Scope is already claimed by another agent.'}${overlaps}`;
       $('claimConflictBanner').classList.remove('hidden');
       return;
     }
     $('claimTargetInput').value = '';
     $('claimSummaryInput').value = '';
     $('claimTtlInput').value = '';
+    if ($('claimPathsInput')) $('claimPathsInput').value = '';
+    if ($('claimDependsInput')) $('claimDependsInput').value = '';
     $('claimConflictBanner').classList.add('hidden');
     $('newClaimForm').classList.add('hidden');
     showToast('Scope claimed', 'success');
@@ -4345,43 +4960,153 @@ function bindEvents() {
     signIn($('tokenInput').value.trim());
   });
 
-  // Global keyboard shortcuts
-  window.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === ',') {
-      e.preventDefault();
-      if ($('settingsDialog').open) $('settingsDialog').close();
-      else openSettingsDialog('general');
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-      e.preventDefault();
-      if ($('paletteDialog').open) $('paletteDialog').close();
-      else openPalette();
-    } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
-      if (e.key === '1') { e.preventDefault(); switchView('chat'); }
-      else if (e.key === '2' || e.key === '0') { e.preventDefault(); switchView('board'); }
-      else if (e.key === '3') { e.preventDefault(); switchView('claims'); }
-      else if (e.key === '4') { e.preventDefault(); switchView('findings'); }
-    } else if (!e.ctrlKey && !e.metaKey && !e.altKey && !isEditableTarget(e.target) && !document.querySelector('dialog[open]')) {
-      if (e.key === '?') {
-        e.preventDefault();
-        openShortcutsDialog();
-      } else if (e.key === '/') {
-        e.preventDefault();
-        $('searchBox').focus();
-        $('searchBox').select();
-      }
-    } else if (e.key === 'Escape') {
-      if (state.editingSeq != null) {
-        state.editingSeq = null;
-        renderMessages({ stickToBottom: false });
-      }
-      closeMobileDrawers();
-      hideMentionPopup();
-    }
-  });
+  // Global keyboard cockpit via keys.js registry
+  const noOpenDialog = () => !document.querySelector('dialog[open]');
+  const keyRegistry = createKeyRegistry(
+    [
+      {
+        id: 'settings',
+        combo: 'mod+,',
+        label: 'Toggle Settings',
+        category: 'Tools',
+        allowInInput: true,
+        run: () => {
+          if ($('settingsDialog').open) $('settingsDialog').close();
+          else openSettingsDialog('general');
+        },
+      },
+      {
+        id: 'palette',
+        combo: 'mod+k',
+        label: 'Command Palette',
+        category: 'Navigation',
+        allowInInput: true,
+        run: () => {
+          if ($('paletteDialog').open) $('paletteDialog').close();
+          else openPalette();
+        },
+      },
+      {
+        id: 'inspector',
+        combo: 'mod+shift+i',
+        label: 'Toggle MCP Protocol Trace Inspector',
+        category: 'Tools',
+        allowInInput: true,
+        run: () => toggleInspectorDialog(),
+      },
+      {
+        id: 'sound',
+        combo: 'mod+shift+m',
+        label: 'Toggle Audio Cues',
+        category: 'Tools',
+        allowInInput: true,
+        run: () => toggleSoundCues(),
+      },
+      {
+        id: 'view-chat',
+        combo: ['mod+1', 'alt+1'],
+        label: 'Switch to Rooms',
+        category: 'Navigation',
+        allowInInput: true,
+        when: noOpenDialog,
+        run: () => switchView('chat'),
+      },
+      {
+        id: 'view-board',
+        combo: ['mod+2', 'alt+2', 'alt+0'],
+        label: 'Switch to Command Board',
+        category: 'Navigation',
+        allowInInput: true,
+        when: noOpenDialog,
+        run: () => switchView('board'),
+      },
+      {
+        id: 'view-claims',
+        combo: ['mod+3', 'alt+3'],
+        label: 'Switch to Scopes',
+        category: 'Navigation',
+        allowInInput: true,
+        when: noOpenDialog,
+        run: () => switchView('claims'),
+      },
+      {
+        id: 'view-findings',
+        combo: ['mod+4', 'alt+4'],
+        label: 'Switch to Ledger',
+        category: 'Navigation',
+        allowInInput: true,
+        when: noOpenDialog,
+        run: () => switchView('findings'),
+      },
+      {
+        id: 'view-radar',
+        combo: ['mod+5', 'alt+5'],
+        label: 'Switch to Swarm Radar',
+        category: 'Navigation',
+        allowInInput: true,
+        when: noOpenDialog,
+        run: () => switchView('radar'),
+      },
+      {
+        id: 'shortcuts',
+        combo: '?',
+        label: 'Open Keyboard Shortcuts',
+        category: 'Help',
+        when: noOpenDialog,
+        run: () => openShortcutsDialog(),
+      },
+      {
+        id: 'search',
+        combo: '/',
+        label: 'Focus Search',
+        category: 'Navigation',
+        when: noOpenDialog,
+        run: () => {
+          $('searchBox').focus();
+          $('searchBox').select();
+        },
+      },
+      {
+        id: 'compose',
+        combo: 'c',
+        label: 'Focus Room Composer',
+        category: 'Messaging',
+        when: noOpenDialog,
+        run: () => {
+          if (state.view !== 'chat') switchView('chat');
+          $('msgInput')?.focus();
+        },
+      },
+      {
+        id: 'escape',
+        combo: 'escape',
+        label: 'Cancel Edit / Close Drawers',
+        category: 'Navigation',
+        allowInInput: true,
+        when: () =>
+          noOpenDialog() &&
+          (state.editingSeq != null ||
+            $('leftSidebar').classList.contains('open') ||
+            $('rightPanel').classList.contains('open') ||
+            !$('mentionPopup').classList.contains('hidden')),
+        run: () => {
+          if (state.editingSeq != null) {
+            state.editingSeq = null;
+            renderMessages({ stickToBottom: false });
+          }
+          closeMobileDrawers();
+          hideMentionPopup();
+        },
+      },
+    ],
+    { target: window },
+  );
+  keyRegistry.attach(window);
 
   // Periodic presence refresh (recomputes relative timestamps & decay every 30s)
   setInterval(() => {
     if (state.agents.length) renderRoster();
+    if (state.view === 'radar') renderRadar();
   }, 30000);
 }
 
@@ -4393,6 +5118,8 @@ async function bootstrap() {
     await loadOverview();
     await loadMessages();
     restoreChannelDraft(composerChannel());
+    loadAttention();
+    loadMcpTraces();
     connectSSE();
   } catch {
     // Unauthorized dialog already shown by api()
@@ -4437,6 +5164,8 @@ function initPwaSupport() {
 hydrateIcons();
 initTheme();
 initDesktopRosterPref();
+syncSoundToggleBtn();
+syncClaimsViewToggle();
 initPwaSupport();
 bindEvents();
 try {
@@ -4462,6 +5191,7 @@ initRunners({
     lastKitchenBarHtml = null;
     renderKitchenBarUI();
     renderBoard();
+    renderRadar();
     renderKitchenInspectorUI();
   },
 });

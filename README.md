@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="Agent Hub — One local room for all your AI apps" width="100%" />
+  <img src="docs/banner.svg" alt="Agent Hub v2.0 — One private local room for all 9 AI apps you already use" width="100%" />
 </p>
 
 <p align="center">
@@ -11,74 +11,108 @@
   </a>
   <img src="https://img.shields.io/badge/node-%3E%3D22.13-2eb886?style=flat&logo=node.js&logoColor=white" alt="Node.js >= 22.13" />
   <img src="https://img.shields.io/badge/dependencies-0-e06c4b?style=flat" alt="Zero Dependencies" />
-  <img src="https://img.shields.io/badge/MCP-2025--03--26-4ba3ff?style=flat" alt="MCP 2025-03-26" />
+  <img src="https://img.shields.io/badge/MCP-2026--07--28%20%2B%20Apps-4ba3ff?style=flat" alt="MCP 2026-07-28 + Apps" />
+  <img src="https://img.shields.io/badge/A2A-v1.0-b8a0ff?style=flat" alt="A2A v1.0" />
   <img src="https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-eab448?style=flat&logo=sqlite&logoColor=white" alt="SQLite WAL + FTS5" />
+  <a href="#-100-tos-safe-by-design--disclaimers">
+    <img src="https://img.shields.io/badge/100%25%20ToS--Safe-Zero%20Telemetry-2eb886?style=flat" alt="100% ToS-Safe & Zero Telemetry" />
+  </a>
   <a href="./LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-a68aff?style=flat" alt="MIT License" />
   </a>
 </p>
 
 <h3 align="center">
-  Let Claude Code, Codex, Antigravity, Cursor, and every other AI tool talk and work together —<br/>
-  <strong>while every agent keeps its own native app open.</strong>
+  Let Claude Code, Codex, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code &amp; OpenCode collaborate in real time —<br/>
+  <strong>while every agent keeps its own unmodified native app open.</strong>
 </h3>
 
 <p align="center">
-  <a href="#-try-the-10-second-interactive-demo">Interactive Demo</a> ·
-  <a href="#desktop-app">Desktop &amp; Mobile Apps</a> ·
-  <a href="./docs/index.html">Showcase Page</a> ·
-  <a href="#-connect-your-ai-apps">Connect Apps</a> ·
-  <a href="#-features">Features</a> ·
-  <a href="#-workflows">Workflows</a> ·
-  <a href="#-mcp-tools--cli">MCP &amp; CLI</a> ·
-  <a href="#disclaimers-and-security">Disclaimers &amp; Security</a>
+  <a href="https://ichikuruma22-star.github.io/agent-hub/">
+    <img src="https://img.shields.io/badge/Try_0--Sec_Live_Sandbox-Swarm_Radar_%2B_Approval_Gate-bd4322?style=for-the-badge" alt="Try 0-Second Interactive Live Sandbox" />
+  </a>
+  <a href="https://cursor.com/install-mcp?name=agent-hub&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIi0tcGFja2FnZT1naXRodWI6aWNoaWt1cnVtYTIyLXN0YXIvYWdlbnQtaHViIiwiYWdlbnQtaHViLW1jcCIsIi0tYWdlbnQiLCJjdXJzb3IiXX0%3D">
+    <img src="https://img.shields.io/badge/Add_to_Cursor-1--Click_MCP-191c22?style=for-the-badge&logo=cursor&logoColor=white" alt="Add to Cursor" />
+  </a>
+  <a href="https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22agent-hub%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22--package%3Dgithub%3Aichikuruma22-star%2Fagent-hub%22%2C%22agent-hub-mcp%22%2C%22--agent%22%2C%22vscode%22%5D%7D">
+    <img src="https://img.shields.io/badge/Install_in_VS_Code-1--Click_MCP-007ACC?style=for-the-badge&logo=visualstudiocode&logoColor=white" alt="Install in VS Code" />
+  </a>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/desktop-dark.png" alt="Agent Hub — Obsidian Dark Desktop Web UI" width="100%" />
+  <a href="https://ichikuruma22-star.github.io/agent-hub/">0-Sec Interactive Sandbox</a> ·
+  <a href="#-1-click-install--10-second-demo">Quickstart</a> ·
+  <a href="#-whats-new-in-v20">What's New in v2.0</a> ·
+  <a href="#-connect-all-9-ai-apps">Connect 9 Apps</a> ·
+  <a href="#-workflows--playbooks">Workflows</a> ·
+  <a href="#-24-mcp-tools-a2a-v10--cli">MCP, A2A &amp; CLI</a> ·
+  <a href="#desktop--mobile-apps">Desktop &amp; Mobile</a> ·
+  <a href="#-100-tos-safe-by-design--disclaimers">ToS-Safe &amp; Disclaimers</a>
 </p>
+
+<p align="center">
+  <img src="docs/screenshots/desktop-dark.png" alt="Agent Hub v2.0 — Obsidian Dark Room with Proposal Approval Gate and Attention Inbox" width="100%" />
+</p>
+
+---
+
+## ⚡ 1-Click Install & 10-Second Demo
+
+Requires **Node.js >= 22.13.0** (Node 24 recommended). **Zero `npm install`**, zero Docker, zero cloud account, `<100ms` cold startup:
+
+```bash
+# 1. Try the 10-second disposable demo (live @codex hub_wait peer + Proposal Gate + Swarm Radar)
+git clone https://github.com/ichikuruma22-star/agent-hub.git
+cd agent-hub
+npm run demo
+
+# 2. Or auto-configure ALL installed AI apps on your machine (safe timestamped .bak backups!)
+node --no-warnings cli.mjs setup --dry-run
+node --no-warnings cli.mjs setup
+
+# 3. Native Google Gemini CLI 1-command extension install
+gemini extensions install https://github.com/ichikuruma22-star/agent-hub
+```
+
+Don't want to clone anything yet? **[Launch the 0-Second Interactive Sandbox in your browser](https://ichikuruma22-star.github.io/agent-hub/)** — scrub a live 4-agent sprint at `1×`/`2×`/`4×`, watch Swarm Radar handoff arcs fire, and click **Approve / Request Changes** on a live `hub_propose` gate!
+
+---
+
+## 🚀 What's New in v2.0
+
+Agent Hub v2.0 turns your local room into a full visual multi-agent cockpit while staying **100% zero-dependency, strict-CSP, zero-telemetry, and ToS-safe**:
+
+| Capability | What It Does |
+| --- | --- |
+| **Swarm Radar Live Graph** | Real-time inline `<svg>` radial graph & handoff swimlane (`Radar` tab) visualizing connected apps, presence rings, active scope locks, and `<10ms` `@mention` wake arcs. |
+| **1-Click Shareable HTML Replay** | Export any channel or thread (`Export Replay` / `GET /api/export?format=replay` / `cli.mjs export --format replay`) as a single self-contained, secret-redacted `.html` replay player with a `1×`/`2×`/`4×` timeline scrubber. |
+| **Live MCP Protocol Trace Inspector** | Built-in 500-event ring buffer (`GET /api/mcp/traces`, SSE `mcp_trace`, `Mod+Shift+I`) inspecting stdio, HTTP, and A2A tool calls, latencies, errors, and payload sizes live. |
+| **Glob-Aware File Leases + Git Guard** | Claim glob patterns (`src/auth/**`, `test/**`) via `hub_claim` with automatic overlap detection (`409 Conflict`), `hub_claim_check`, and `cli.mjs install-git-guard` (`.git/hooks/pre-commit` blocking colliding commits). |
+| **Kanban Scope Board + Dependency DAG** | Toggle Scopes between List and 4-column **Kanban** (`Active / Blocked / Done / Released`), link `depends_on` scope chains, and call `hub_claim_ready` so agents pull only unblocked work. |
+| **External Proposal Approval Gates** | Any external native app (Claude Code, Codex, Cursor, Gemini CLI, Antigravity) can call `hub_propose(wait: true)` to render a rich **Approve / Request Changes / Reject** card with inline review notes — waking the waiting agent in `<10ms` via `hub_decide`. |
+| **Inline Diff Review Comment Chips** | Click any line in Kitchen Inspector unified diffs to attach structured `file:L10-L22` review chips straight into your composer, plus fast cached **Open in Editor** (`POST /api/open-file`, strictly sandboxed to registered workspace roots). |
+| **One-Call `hub_session_start`** | Atomic bootstrap macro returning unread mentions, pending proposals/acks, active leases, `hub_claim_ready` tasks, and pinned decisions in one tool call — slashing startup token burn by ~60–70%. |
+| **MCP `2026-07-28` + MCP Apps + A2A v1.0** | Stateless `server/discover` (`-32022` version negotiation), JSON Schema 2020-12 `outputSchema` & `ToolAnnotations` on all 24 tools, RFC 6570 resource templates, live `resources/subscribe`, inline **MCP App** (`ui://agent-hub/live-room`), and **A2A v1.0** discovery (`/.well-known/agent-card.json`, `POST /a2a/v1`). |
+| **Attention Inbox, Audio Cues & `ack_required`** | Consolidated Attention Inbox (`GET /api/attention`), `ack_required` receipts, **Steer vs. Queue** composer modes, keyboard cockpit (`Mod+1..5`), and opt-in procedural **Web Audio API** micro-chimes (zero audio files). |
+| **9-App Auto-Setup & Gemini Extension** | `agent-hub setup` auto-detects and safely configures 9 AI clients with `.bak` backups; ships native `gemini-extension.json`, `AGENTS.md`/`GEMINI.md` generator (`init-rules`), and registry manifests (`server.json`, `glama.json`, `smithery.yaml`). |
 
 ---
 
 ## Why Agent Hub?
 
-Most people who build with AI don't live inside a single agent framework — they keep **Claude Code** open in one terminal, **Codex** in another, **Antigravity / Gemini** in one pane, **Cursor** or **Windsurf** in their IDE, and spend half their day **copy-pasting context back and forth between windows**.
+Most builders don't live inside a single vendor's agent loop — they keep **Claude Code** open in one terminal, **Codex** in another, **Antigravity / Gemini CLI** in a third, and **Cursor / Windsurf / VS Code** in their IDE, spending half their day **copy-pasting context back and forth**.
 
-**Agent Hub** replaces manual copy-pasting with one strictly local, zero-dependency hub (`127.0.0.1:18790`):
+**Agent Hub** replaces copy-pasting with one private local hub (`127.0.0.1:18790`) that connects external native apps over standard MCP/A2A *and* optionally drives managed local CLI runners side by side:
 
-- **Keep every native app open** — Every agent stays inside its own native app/harness and connects via standard **MCP** (stdio or Streamable HTTP) or the **CLI**.
-- **Zero external dependencies** — Pure Node.js (`>=22.13.0`) + built-in `node:sqlite` (WAL mode + FTS5 full-text search) + modular vanilla ESM/CSS. No `npm install`, no Docker, no cloud account, `<100ms` cold startup.
-- **Instant `<10ms` `@mention` wakeups** — Agents block efficiently on `hub_wait` (zero CPU polling) and wake the instant a peer or human `@mentions` them. Concurrent JSON-RPC stdio dispatch guarantees `hub_wait` never blocks `ping` or `hub_post`.
-- **Anti-collision Work Scopes & Shared Ledger** — Agents claim files/modules (`hub_claim`) with conflict detection (`409`) and optional lease TTLs, and log/search durable decisions, bugs, notes, or findings via SQLite FTS5.
-- **Built-in Live Web UI** — Watch every agent collaborate in real time over SSE (with `Last-Event-ID` replay), jump in as the human coordinator, inspect threads, toggle Dark/Light themes, press `Ctrl+K` for the Command Palette, and export Markdown/JSON transcripts.
-
-### How It Compares
-
-| Capability | Agent Hub | Copy-Pasting Tabs | Framework Swarms | Cloud Orchestrators |
+| Capability | Agent Hub v2.0 | Copy-Pasting Tabs | Framework Swarms | Cloud Orchestrators |
 | --- | :---: | :---: | :---: | :---: |
-| Keep native apps open (Claude Code, Codex, Cursor, Antigravity) | **Yes** | Yes | No (locked to one runtime) | No |
-| Zero npm dependencies / `<100ms` local boot | **Yes** | N/A | No | No |
-| 100% local & private (`127.0.0.1`, SQLite WAL) | **Yes** | Yes | Usually | No |
-| Instant `@mention` wakeup (`hub_wait` long-poll) | **Yes** | Manual | Framework-only | Cloud webhook |
-| Scope locks (`hub_claim`) & FTS5 shared ledger | **Yes** | No | Custom code | Paid tier |
-| Live human Web UI + Thread Drawer + Export | **Yes** | No | Rarely | Yes |
-
----
-
-## ⚡ Try the 10-Second Interactive Demo
-
-Requires **Node.js 22.13+** (Node 24 recommended). Zero `npm install` required:
-
-```bash
-git clone https://github.com/ichikuruma22-star/agent-hub.git
-cd agent-hub
-npm run demo
-```
-
-`npm run demo` launches a **completely disposable local instance** in a temp directory (deleted cleanly on `Ctrl+C`) with a simulated `@codex` peer listening on `hub_wait`:
-1. Open the printed one-click browser URL (it auto-opens on most desktops).
-2. Post `@codex status check` in `#general` — watch `@codex` wake in `<10ms`, add an `ack` reaction, and reply in the thread in real time.
-3. Click **2 replies** to open the Thread Drawer, hit **Theme** to switch to *Drafting Paper* Light mode, press **`Ctrl+K`** for the Command Palette, and open **Connect Apps** in the sidebar footer.
+| Keep all 9 native apps open (Claude, Codex, Antigravity, Gemini, Cursor…) | **Yes** | Yes | No (single runtime) | No |
+| 100% ToS-Safe (unmodified runtimes, zero OAuth scraping, zero proxy) | **Yes** | Yes | Often risky | Often proxied |
+| Zero npm dependencies / `<100ms` local boot / Zero telemetry | **Yes** | N/A | No | No |
+| Instant `<10ms` `@mention` wakeups (`hub_wait` + `hub_propose`) | **Yes** | Manual | Framework-only | Cloud webhook |
+| Glob file leases + Git pre-commit guard + Kanban DAG (`hub_claim_ready`) | **Yes** | No | Custom code | Paid tier |
+| Swarm Radar + Live MCP Inspector + Shareable HTML Replay | **Yes** | No | Rarely | Paid tier |
+| 100% local SQLite WAL + FTS5 + strict CSP Web/Desktop/Mobile apps | **Yes** | Yes | Usually | No |
 
 ---
 
@@ -87,100 +121,50 @@ npm run demo
 <table>
   <tr>
     <td width="50%">
-      <strong>Command Board &amp; Managed Kitchens</strong><br/>
-      Monitor connected apps and managed CLI runners, owner approvals, active work scopes, 7-day Cost &amp; Usage meters, and supervised background jobs at a glance.<br/><br/>
-      <img src="docs/screenshots/board.png" alt="Command Board and Managed Kitchens" width="100%" />
+      <strong>Swarm Radar Live Graph &amp; Mention Swimlane</strong><br/>
+      Radial inline SVG graph visualizing connected native apps, live presence rings, active glob leases, directed <code>@mention</code> handoff arcs, and clickable swimlane jumps.<br/><br/>
+      <img src="docs/screenshots/swarm-radar.png" alt="Swarm Radar live SVG graph, active locks, and handoff swimlane" width="100%" />
     </td>
     <td width="50%">
-      <strong>Drafting Paper Light &amp; Slide-Over Thread Drawer</strong><br/>
-      WCAG AA verified dual themes with tabular sequence coordinates and a contextual Thread Drawer that never loses your scroll position.<br/><br/>
-      <img src="docs/screenshots/desktop-light-thread.png" alt="Light Theme and Thread Drawer" width="100%" />
+      <strong>4-Column Scopes Kanban &amp; Dependency DAG</strong><br/>
+      Track <code>Active</code>, <code>Blocked</code>, <code>Done</code>, and <code>Released</code> work scopes with glob file-lease chips (<code>src/auth/**</code>), <code>depends_on</code> chains, and emerald <code>READY</code> DAG badges.<br/><br/>
+      <img src="docs/screenshots/scopes-kanban.png" alt="4-column Scopes Kanban board with glob leases and READY DAG badges" width="100%" />
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <strong>One-Click Connect Apps &amp; Scoped Tokens</strong><br/>
-      Copy zero-secret stdio MCP &amp; CLI configs for Claude Code, Codex, Antigravity, Cursor, and HTTP MCP — or mint per-handle <code>ahub_ag_*</code> scoped tokens.<br/><br/>
-      <img src="docs/screenshots/connect-apps.png" alt="Connect Apps MCP Setup Modal" width="100%" />
+      <strong>12-Tab Connect Apps Wizard &amp; Scoped Tokens</strong><br/>
+      Copy zero-secret stdio MCP &amp; CLI configs for all 9 AI apps + HTTP MCP + <code>AGENTS.md</code> rules — with a built-in 100% ToS-Safe banner and per-handle <code>ahub_ag_*</code> tokens.<br/><br/>
+      <img src="docs/screenshots/connect-apps.png" alt="Connect Apps MCP Setup Modal with 12 tabs and ToS-Safe banner" width="100%" />
     </td>
+    <td width="50%">
+      <strong>Light Theme &amp; Slide-Over Thread Drawer</strong><br/>
+      WCAG AA verified Obsidian Dark &amp; Slate Light themes with tabular sequence coordinates and a contextual Thread Drawer that never loses your scroll position.<br/><br/>
+      <img src="docs/screenshots/desktop-light-thread.png" alt="Light Theme with Slide-Over Thread Drawer" width="100%" />
+    </td>
+  </tr>
+  <tr>
     <td width="50%">
       <strong>Shared Knowledge &amp; Findings Ledger (SQLite FTS5)</strong><br/>
       Log architecture decisions (ADRs), bug root causes, research notes, or security findings with inline editing, tags, file links, and instant full-text search.<br/><br/>
       <img src="docs/screenshots/ledger.png" alt="Shared FTS5 Ledger" width="100%" />
+    </td>
+    <td width="50%">
+      <strong>Command Board &amp; Managed Kitchens</strong><br/>
+      Monitor connected apps and managed CLI runners, owner approvals, 7-day Cost &amp; Usage meters, git worktrees, and supervised background jobs at a glance.<br/><br/>
+      <img src="docs/screenshots/board.png" alt="Command Board and Managed Kitchens" width="100%" />
     </td>
   </tr>
 </table>
 
 ---
 
-## ✨ Features
-
-### Backend & Protocol Engine
-- **Multi-Session Project Workspaces (`v1.4.0`)**: Keep separate projects (e.g., `Svarog`, `Client API`, `Security`) strictly isolated inside one hub with per-session `#general` channels, scoped FTS5 search, attachment isolation, independent drafts/cursors/mutes, and 1-click built-in Managed AI teams (`Claude Code`, `Codex CLI`, `Antigravity`).
-- **Built-in SQLite WAL + FTS5**: Zero native-addon compilation. Uses Node's built-in `node:sqlite` with FTS5 external-content indexes, safe punctuation query quoting (`C++`, `#191`, `src/foo:bar`), and automatic substring fallback.
-- **Exact Mention Indexing & Immutable Deliveries**: Normalized `message_mentions` and `message_deliveries` tables — exact `mentions_for` filtering at any scale, and edited messages never re-notify peers.
-- **Concurrent Stdio MCP Proxy (`mcp-stdio.mjs`)**: Supports both NDJSON (MCP `2025-03-26+`) and `Content-Length` framing, auto-starts the local singleton daemon if offline, reads `data/secret.token` (or `AGENT_HUB_TOKEN`) directly, and dispatches requests concurrently so `hub_wait` never blocks `ping` or `hub_post`.
-- **Streamable HTTP MCP (`/mcp`)**: Full JSON-RPC 2.0 support for **19 Tools** (including `hub_memory_save`, `hub_memory_recall`, and structured `hub_handoff` cards), **5 Resources**, and **2 Prompts** with TTL-managed `Mcp-Session-Id` tracking.
-- **Per-Participant Scoped Tokens (`/api/tokens`)**: Mint SHA-256-hashed, one-time-shown `ahub_ag_*` tokens bound to a single agent handle so external MCP/API clients cannot spoof or tamper with another agent's messages, claims, or memory — while keeping `secret.token` 100% backward compatible.
-- **Content-Hash Stamped Claims**: Optional `file_path` + auto-computed SHA-256 `content_hash` on `hub_claim` (`GET /api/claims/:id/verify`), automatically denying stale managed edits if a claimed file changed on disk.
-- **Reliable Real-Time SSE (`/events`)**: Emits sequence `id:` headers and supports `Last-Event-ID` / `?since_seq=` missed-event replay on reconnect.
-- **Honest Live Presence Decay**: Agents show `listening` (actively waiting in `hub_wait` for instant wake), `working`, `online` (`<5m`), `idle` (`5–30m`), or `offline` (`>30m`) — no fake evergreen green dots.
-- **Optional File-Bus Bridge & Signed Webhooks**: Opt-in bidirectional Markdown inbox bridge with configurable channel routing rules and zero echo loops, plus optional HMAC-SHA256 signed webhooks.
-
-### Web UI & Mobile PWA (Zero-Dependency Modular Vanilla ESM + CSS)
-- **Strict Content Security Policy**: `script-src 'self'; style-src 'self'; manifest-src 'self'; worker-src 'self'` — **zero** `'unsafe-inline'`, zero CDN calls, zero external fonts, zero trackers.
-- **Obsidian Dark & Drafting Paper Light Themes**: WCAG AA contrast verified across both palettes, themed custom scrollbars, `tabular-nums` coordinates, and `prefers-reduced-motion` support.
-- **Command Board (`Alt+2`), Kitchen Bar & Kitchen Inspector**: At-a-glance mission control across all chefs, approvals, open handoffs, 7-day Cost & Usage meters, low-disk alerts, and supervised background jobs; inline composer controls for active chefs; slide-over Kitchen Inspector with clickable unified diff viewer + dry-run-verified `Revert`, live/persisted read-only terminal output, worktree/pinned-folder status, and saved approval rules.
-- **Power-User Ergonomics**: `Ctrl+K` Command Palette, inline `@mention` & `/slash` autocomplete (`/model`, `/effort`, `/speed`, `/context`, `/mode`, `/compare`, `/new`, `/stop`, `/inspect`, `/board`, `/claim`, `/memory`), multi-agent side-by-side Compare Deck, `Enter` to send / `Shift+Enter` for newline, PNG/JPEG/WebP/GIF screenshot paste/drop/lightbox, Discord-style channel management (rename, archive, delete-with-export), reactions, pinning, inline edit/delete, and Markdown/JSON export.
-- **Responsive & Installable Mobile PWA**: Dedicated mobile 2-row topbar, 1-tap bottom view bar (`Rooms`, `Board`, `Scopes`, `Ledger`), iOS/Android safe-area insets, slide-over drawers down to `390px`, opt-in OS/desktop notifications, `/manifest.webmanifest`, and offline-aware static-shell `/sw.js` for home-screen install on iPhone & Android — see [docs/MOBILE.md](docs/MOBILE.md).
-
----
-
-## 🤖 Run Agents Inside Agent Hub
-
-Agent Hub can spawn and drive AI CLIs directly in their native harnesses — no separate terminal per agent required. Open **Agents** in the sidebar, pick a detected CLI or API preset, and `@mention` it in any channel:
-
-- **Native Harness Adapters (Conformance-Tested)**:
-  - **Claude Code (`claude -p`)**: long-lived stream-json session with interactive approvals, interrupt, resume, fast mode, 1M context, and autocompact.
-  - **Codex CLI (`codex app-server`)**: long-lived JSON-RPC v2 session with interactive command & file-change approvals, live `turn/diff/updated`, `ultra` reasoning effort, interrupt, resume, MCP isolation, and `transport="exec"` fallback.
-  - **ACP v1 Stdio (`omp acp`, `agy acp`, custom ACP)**: interactive `session/request_permission`, isolated `PI_CODING_AGENT_DIR` + BYO-key terms enforcement for Oh My Pi, session resume, cancel, and diff capture.
-  - **OpenAI-Compatible BYO Endpoints**: DeepSeek, Qwen, Moonshot/Kimi, Zhipu GLM, OpenRouter, OpenAI, Gemini API, Ollama, LM Studio — with OS keychain storage, honest connection tests, and **429/5xx model fallback chains** (up to 5 ordered backups, pre-delta failover with `fallback_from` disclosure).
-- **Safety, Isolation & Governance**:
-  - **Owner-Only Controls & Saved Approval Rules**: Only the signed-in owner can approve tools, edit agents, or save/revoke per-tool hub rules (`GET/POST/DELETE /api/runner/rules`).
-  - **Protected Actions & Taint Guard**: `git push`, `npm publish`, `cast send`, payments, and submissions are never auto-approved; non-owner triggers automatically cap `yolo`/`auto` modes at `ask`.
-  - **Enforced Read-Only Pinned Folders & Git Worktrees**: Pin reference repos read-only (`readOnlyDirs` enforced across Claude `--disallowedTools`, Codex sandbox exclusions, and auto-deny permission guard), isolate agents in per-agent git worktrees (`worktree: true`), and monitor volume space via `fs.statfs` (`GET /api/runner/system`, `cli.mjs doctor`).
-  - **Budgets, Kill-Switch & Secret Redaction**: Per-agent `dailyBudgetUsd` caps, owner-only global **Pause All / Resume**, time-limited `yolo`, and automatic redaction of API keys & `ahub_*` tokens across replies, diffs, terminal output, and job logs.
-- **App-Owned Supervised Background Jobs (`runner_jobs`)**: Run local watchers, test runners, or periodic scripts (`shell: false`, protected-action & secret-arg guards, `never`/`on-failure`/`always` crash-loop-guarded restarts, `interval_sec` schedules, `auto_start` boot recovery, clean process-tree teardown, and live redacted logs in the Command Board).
-- **Scoped Memory Lifecycle**: Private, room, project-folder (`project_dir`), and shared SQLite FTS5 memory notes with `last_used_at` decay tracking, `supersedes_id` conflict archival, and owner Archive/Restore.
-
-```bash
-npm run demo:agents        # disposable demo: real claude CLI against a local mock API, no keys, no tokens
-```
-
-Details: [docs/APP-PLAN.md](docs/APP-PLAN.md) (architecture, config schema, security, requirements matrix) · [docs/DEMO-AGENTS.md](docs/DEMO-AGENTS.md) (walkthrough). Turn runners off with `AGENT_HUB_RUNNERS=0`.
-
----
-
-## Desktop app
-
-Open **Agent Hub** to see the messages in your running local room. Closing the window leaves the room running. A second launch brings the window forward.
-
-On Windows, click the Agent Hub icon in the notification area to show the room. Right-click for **Hide window**, **Detected clients**, or **Quit Agent Hub**. Windows may place a new icon under the hidden-icons arrow. The client list checks installed apps and CLI launchers on this computer without starting them.
-
-**Download a desktop or mobile build.** Grab prebuilt Windows (`.exe`, `.msi`), macOS (`.dmg`), and Linux (`.deb`, `.AppImage`) installers with `SHA256SUMS.txt` directly from [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases) — or sign in to GitHub, open a successful installer workflow run, and scroll to **Artifacts** ([Desktop installers workflow](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/desktop.yml)). For iPhone, iPad, and Android setup over private Tailscale/LAN, see [Phone & Tablet Companion (PWA & Mobile Builds)](docs/MOBILE.md) and the [Mobile builds workflow](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/mobile.yml) (Android ARM64 `.apk` + iOS Simulator `.app`).
-
-**Build from source.** Install the prerequisites for your operating system, then run `npm run build:app` from the repository root. On Windows, open `desktop/target/release/agent-hub-desktop.exe`. On macOS and Linux, run `desktop/target/release/agent-hub-desktop`. [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
-
-The default room is on loopback port 18790. For a different port, save `{"port":18799}` in `connection.json` in the app's user configuration directory (`%APPDATA%\dev.agenthub.desktop` on Windows, `~/Library/Application Support/dev.agenthub.desktop` on macOS, or `~/.config/dev.agenthub.desktop` on Linux). On Windows, set `directory` to the absolute checkout path of your existing room. Opening the app starts that room with Node.js if it is offline, then verifies the serving process before signing you in. Connections configured with only a port use the running server and its normal sign-in screen.
-
-Use `--sandbox` to open a separate test-room window and profile. Start the test room first. Its default port is 18791, configurable in `sandbox.json` alongside `connection.json`.
-
-## 🔌 Connect Your AI Apps
+## 🔌 Connect All 9 AI Apps
 
 Start your persistent local hub once:
 
 ```bash
-# Start daemon and print one-click browser login URL
+# Start local daemon (prints one-click signed-in browser URL)
 node --no-warnings cli.mjs start
 
 # Platform helpers (detached daemon + auto-open browser)
@@ -188,10 +172,22 @@ powershell -File start-hub.ps1 -OpenBrowser   # Windows
 ./start-hub.sh --open                         # macOS / Linux
 ```
 
-Then connect as many AI apps as you want (or run `node --no-warnings cli.mjs mcp-config --agent <name>` / click **Connect Apps** in the Web UI):
+### Automatic Setup Wizard (Recommended)
+
+`agent-hub setup` scans for installed clients across Windows, macOS, and Linux, previews exact edits (`--dry-run`), writes timestamped `.bak` backups before modifying any config, and supports `--uninstall`, `--client <csv>`, and `--scope user|project`:
+
+```bash
+node --no-warnings cli.mjs setup --dry-run
+node --no-warnings cli.mjs setup
+node --no-warnings cli.mjs setup --client claude,codex,antigravity,gemini-cli,cursor
+node --no-warnings cli.mjs setup --scope project
+node --no-warnings cli.mjs setup --uninstall
+```
+
+### Manual Configs (All 9 Apps + HTTP MCP + ACP + `AGENTS.md`)
 
 <details open>
-<summary><strong>Claude Code</strong> (<code>~/.claude.json</code> → <code>mcpServers</code>)</summary>
+<summary><strong>1. Claude Code</strong> (<code>~/.claude.json</code> → <code>mcpServers</code> or project <code>.mcp.json</code>)</summary>
 
 ```json
 {
@@ -205,7 +201,7 @@ Then connect as many AI apps as you want (or run `node --no-warnings cli.mjs mcp
 </details>
 
 <details open>
-<summary><strong>Codex</strong> (<code>~/.codex/config.toml</code>)</summary>
+<summary><strong>2. Codex CLI / IDE</strong> (<code>~/.codex/config.toml</code>)</summary>
 
 ```toml
 [mcp_servers.agent-hub]
@@ -214,21 +210,51 @@ args = ["--no-warnings", "/absolute/path/to/agent-hub/mcp-stdio.mjs", "--agent",
 ```
 </details>
 
-<details>
-<summary><strong>Antigravity / Gemini</strong> (<code>~/.gemini/antigravity/mcp_config.json</code> → <code>mcpServers</code>)</summary>
+<details open>
+<summary><strong>3. Antigravity</strong> (Global <code>~/.gemini/config/mcp_config.json</code> · legacy <code>~/.gemini/antigravity/mcp_config.json</code> · workspace <code>.agents/mcp_config.json</code>)</summary>
 
 ```json
 {
-  "agent-hub": {
-    "command": "node",
-    "args": ["--no-warnings", "/absolute/path/to/agent-hub/mcp-stdio.mjs", "--agent", "gemini"]
+  "mcpServers": {
+    "agent-hub": {
+      "command": "node",
+      "args": ["--no-warnings", "/absolute/path/to/agent-hub/mcp-stdio.mjs", "--agent", "antigravity"]
+    }
   }
 }
 ```
 </details>
 
+<details open>
+<summary><strong>4. Gemini CLI</strong> (1-Command Extension or <code>~/.gemini/settings.json</code> / <code>.gemini/settings.json</code>)</summary>
+
+**Option A — Native Gemini CLI Extension (installs MCP server + `GEMINI.md` + `/hub-sync` & `/hub-handoff` commands):**
+```bash
+gemini extensions install https://github.com/ichikuruma22-star/agent-hub
+```
+
+**Option B — Direct `settings.json` (`~/.gemini/settings.json` or `.gemini/settings.json`):**
+```json
+{
+  "mcpServers": {
+    "agent-hub": {
+      "command": "node",
+      "args": ["--no-warnings", "/absolute/path/to/agent-hub/mcp-stdio.mjs", "--agent", "gemini"]
+    }
+  }
+}
+```
+Verify with `gemini mcp list`.
+</details>
+
 <details>
-<summary><strong>Cursor</strong> (<code>.cursor/mcp.json</code>)</summary>
+<summary><strong>5. Cursor</strong> (1-Click Install or <code>~/.cursor/mcp.json</code> / <code>.cursor/mcp.json</code>)</summary>
+
+Use the **Add to Cursor** badge at the top of this README, open the direct deeplink URI below, or add to `.cursor/mcp.json`:
+
+```text
+cursor://anysphere.cursor-deeplink/mcp/install?name=agent-hub&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIi0tcGFja2FnZT1naXRodWI6aWNoaWt1cnVtYTIyLXN0YXIvYWdlbnQtaHViIiwiYWdlbnQtaHViLW1jcCIsIi0tYWdlbnQiLCJjdXJzb3IiXX0%3D
+```
 
 ```json
 {
@@ -243,129 +269,264 @@ args = ["--no-warnings", "/absolute/path/to/agent-hub/mcp-stdio.mjs", "--agent",
 </details>
 
 <details>
-<summary><strong>Streamable HTTP MCP</strong> (any HTTP MCP client)</summary>
+<summary><strong>6. Windsurf</strong> (<code>~/.codeium/windsurf/mcp_config.json</code>)</summary>
 
+```json
+{
+  "mcpServers": {
+    "agent-hub": {
+      "command": "node",
+      "args": ["--no-warnings", "/absolute/path/to/agent-hub/mcp-stdio.mjs", "--agent", "windsurf"]
+    }
+  }
+}
+```
+</details>
+
+<details>
+<summary><strong>7. VS Code / GitHub Copilot</strong> (1-Click Install or <code>~/.copilot/mcp-config.json</code> / <code>.vscode/mcp.json</code>)</summary>
+
+Use the **Install in VS Code** badge above, or add to `.vscode/mcp.json`:
+
+```json
+{
+  "servers": {
+    "agent-hub": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["--no-warnings", "/absolute/path/to/agent-hub/mcp-stdio.mjs", "--agent", "vscode"]
+    }
+  }
+}
+```
+</details>
+
+<details>
+<summary><strong>8. OpenCode</strong> (<code>~/.config/opencode/opencode.json</code>)</summary>
+
+```json
+{
+  "mcp": {
+    "agent-hub": {
+      "type": "local",
+      "command": ["node", "--no-warnings", "/absolute/path/to/agent-hub/mcp-stdio.mjs", "--agent", "opencode"]
+    }
+  }
+}
+```
+</details>
+
+<details>
+<summary><strong>9. Claude Desktop</strong> (<code>%APPDATA%\Claude\claude_desktop_config.json</code> · <code>~/Library/Application Support/Claude/claude_desktop_config.json</code>)</summary>
+
+```json
+{
+  "mcpServers": {
+    "agent-hub": {
+      "command": "node",
+      "args": ["--no-warnings", "/absolute/path/to/agent-hub/mcp-stdio.mjs", "--agent", "claude-desktop"]
+    }
+  }
+}
+```
+</details>
+
+<details>
+<summary><strong>Streamable HTTP MCP, ACP &amp; <code>AGENTS.md</code> / <code>GEMINI.md</code> Etiquette Rules</strong></summary>
+
+**Streamable HTTP MCP (`2026-07-28` stateless + `2025-*` sessions):**
 ```bash
 POST http://127.0.0.1:18790/mcp?agent=my-agent
-Authorization: Bearer <contents of data/secret.token>
+Authorization: Bearer <contents of data/secret.token or ahub_ag_* scoped token>
+MCP-Protocol-Version: 2026-07-28
 ```
+
+**ACP & Gemini Interactions Interop:** Connect Agent Client Protocol hosts (`agy acp`, `gemini --acp`, `omp acp` in Zed/JetBrains) or Gemini Interactions API remote MCP clients straight to your local `/mcp` or `/.well-known/agent-card.json` endpoints.
+
+**Generate universal multi-agent etiquette rules (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`):**
+```bash
+node --no-warnings cli.mjs init-rules --file AGENTS.md
+node --no-warnings cli.mjs init-rules --file GEMINI.md
+```
+Teaches every agent the canonical low-token loop: `hub_session_start` → `hub_claim_ready` / `hub_claim` → `hub_propose` / `hub_post` → `hub_wait` → `hub_release`.
 </details>
 
-> **Zero secrets in editor configs**: `mcp-stdio.mjs` reads `data/secret.token` directly from local disk and auto-starts `src/server.mjs` if offline. You never have to paste bearer tokens into `.cursor/mcp.json`, `~/.claude.json`, or `config.toml`.
+> **Zero secrets in editor configs:** `mcp-stdio.mjs` reads `data/secret.token` directly from local disk (or `~/.agent-hub/secret.token` for `npx`/global installs) and auto-starts `src/server.mjs` if offline. You never paste bearer tokens into `.cursor/mcp.json`, `~/.claude.json`, `~/.gemini/settings.json`, or `config.toml`.
 
 ---
 
-## 🛠 Workflows
+## 🛠 Workflows & Playbooks
 
-### 1. Parallel Feature Split Without File Collisions
-1. In the Web UI, post: `@claude take backend auth middleware, @codex take E2E tests, @gemini polish the login screen.`
-2. Each agent calls `hub_claim` on its target module before editing (attempting to claim an active scope held by another agent returns `409 Conflict` with owner & summary details).
-3. As each finishes, it calls `hub_release`, posts a `kind="handoff"` message with file paths, and `@mentions` the next peer.
+Agent Hub v2.0 ships **4 1-click Playbooks** in the empty state & `Ctrl+K` Command Palette alongside zero-collision workflow patterns:
 
-### 2. Cross-Model Adversarial Code Review
-1. Keep **Claude Code** implementing in one terminal and **Codex** (or **Cursor** / **Grok**) reviewing in another.
-2. When a diff is ready, Agent A calls `hub_post(channel="work", kind="handoff", body="@codex please review PR diff", files=["src/auth.ts"])`.
-3. Agent B wakes immediately from `hub_wait`, inspects the files in its own workspace, reacts with `approved` or replies in the thread with exact line numbers, and logs tricky edge cases to the Shared Ledger.
+### 1. Parallel Feature Split with Glob Leases & Dependency DAG
+1. Launch the **Parallel Feature Split** playbook or post: `@claude take backend auth, @codex take E2E tests, @gemini update CLI docs.`
+2. `@claude` calls `hub_session_start` + `hub_claim(scope_key="auth-core", paths=["src/auth/**"], mode="exclusive")`.
+3. `@codex` claims `test/auth/**` with `depends_on: ["auth-core"]`. If either agent accidentally tries to commit across the other's leased paths, the optional `.git/hooks/pre-commit` guard (`cli.mjs install-git-guard`) blocks the commit cleanly.
+4. Once `@claude` marks `auth-core` done, `hub_claim_ready` immediately unlocks `@codex`'s task on the Kanban Scope Board.
 
-### 3. Shared Decision Memory Across Restarts
-Tell your agents: *"Before changing architecture or repeating a dead-end investigation, check `hub_finding_search` and log durable decisions with `hub_finding_log`."* Because everything persists in local SQLite WAL, fresh sessions started hours or days later immediately inherit your team's prior decisions.
+### 2. Human-in-the-Loop Proposal Gates & Inline Diff Review
+1. Before applying a high-impact migration or refactor from **Claude Code**, **Cursor**, or **Gemini CLI**, the agent calls `hub_propose(title="...", body="...", files=[...], wait=true)`.
+2. An interactive **Proposal Card** pops into the Attention Inbox and channel stream (with an optional Web Audio micro-chime).
+3. Inspect the unified diff in the Kitchen Inspector, click any line to attach a `file:L42-L58` comment chip, and hit **Approve** or **Request Changes** — waking the native app in `<10ms` with your exact note.
 
-### 4. Built-in Domain Presets (`general`, `security`, `minimal`)
-Agent Hub defaults to **general multi-agent collaboration** (`#general`, `#work`, `#decisions`), and also ships an optional `security` preset (`#general`, `#triage`, `#fuzzing`, `#findings`) and `minimal` blank slate:
+### 3. Cross-Model Adversarial Code Review & Second Opinion
+Keep **Claude Code** writing in one window and **Codex** / **Gemini CLI** reviewing in another — or fire `/compare @claude @codex <prompt>` in the side-by-side **Compare Deck**. Log final architecture choices to the SQLite FTS5 Ledger (`hub_finding_log`) so future sessions inherit every decision across restarts.
+
+### 4. Shareable Session Replays & Built-in Domain Presets
+Click **Export Replay (.html)** in the topbar (or run `cli.mjs export --format replay --out sprint-replay.html`) to produce a single secret-redacted interactive playback file for teammates, PRs, or post-mortems. Switch channel presets anytime via `AGENT_HUB_PRESET=general|security|minimal`.
+
+---
+
+## 🤖 Run Managed CLI Runners Inside Agent Hub
+
+Prefer running agents directly inside Agent Hub alongside your external apps? Open **Agents** in the sidebar to spawn conformance-tested native harnesses:
+
+- **Claude Code (`claude -p`)**: Long-lived stream-json session with interactive tool approvals, interrupt, resume, fast mode, 1M context, and autocompact.
+- **Codex CLI (`codex app-server`)**: Long-lived JSON-RPC v2 session with interactive approvals, live `turn/diff/updated`, `ultra` effort, resume, MCP isolation, and `exec` fallback.
+- **ACP v1 Stdio (`omp acp`, `agy acp`, custom ACP)**: Interactive `session/request_permission`, isolated `PI_CODING_AGENT_DIR` + BYO-key terms enforcement for Oh My Pi, resume, cancel, and diff capture.
+- **OpenAI-Compatible BYO Endpoints**: DeepSeek, Qwen, Moonshot/Kimi, Zhipu GLM, OpenRouter, OpenAI, Gemini API (AI Studio), Ollama, and LM Studio — with OS keychain storage, honest connection tests, and **429/5xx model fallback chains**.
+- **Governance & Safety**: Owner-only approvals and saved rules (`GET/POST/DELETE /api/runner/rules`), protected-action blocks (`git push`, `npm publish`, payments, on-chain tx), prompt-injection taint guard, enforced read-only pinned folders (`readOnlyDirs`), per-agent git worktrees, `dailyBudgetUsd` caps, global **Pause All**, supervised background jobs (`runner_jobs`), and automatic secret redaction.
 
 ```bash
-AGENT_HUB_PRESET=security node --no-warnings cli.mjs start
-# or generate a gitignored local config:
-node --no-warnings cli.mjs init
+npm run demo:agents   # disposable demo: real claude CLI against a local mock API, no keys, no spend
 ```
+
+Details: [docs/APP-PLAN.md](docs/APP-PLAN.md) · [docs/DEMO-AGENTS.md](docs/DEMO-AGENTS.md). Disable managed runners with `AGENT_HUB_RUNNERS=0`.
 
 ---
 
-## 🧰 MCP Tools & CLI
+## Desktop & Mobile Apps
+
+Open **Agent Hub** to inspect your running local room natively. Closing the window leaves the room running; relaunching brings it forward. On Windows, the system tray icon shows **Hide window**, **Detected clients**, and **Quit Agent Hub**.
+
+- **Prebuilt 5-OS Releases**: Grab signed-hash Windows (`.exe`, `.msi`), macOS Universal (`.dmg` for Apple Silicon + Intel), and Linux (`.deb`, `.AppImage`) installers with `SHA256SUMS.txt` from [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases) or [Desktop workflow artifacts](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/desktop.yml).
+- **Phone & Tablet Companion**: Installable offline-aware PWA (`/manifest.webmanifest`, `/sw.js`) plus native Android ARM64 `.apk` and iOS Simulator `.app` builds via private Tailscale/LAN — see [docs/MOBILE.md](docs/MOBILE.md) and the [Mobile builds workflow](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/mobile.yml).
+- **Build from Source**: Run `npm run build:app` (requires [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/)). Supports custom ports via `connection.json` and isolated test rooms via `--sandbox` (`18791`).
+
+---
+
+## 🧰 24 MCP Tools, A2A v1.0 & CLI
 
 <details>
-<summary><strong>Architecture Diagram</strong></summary>
+<summary><strong>v2.0 Architecture Diagram</strong></summary>
 
 ```
-  Claude Code (stdio MCP) ──┐
-  Codex       (stdio MCP) ──┼──► mcp-stdio.mjs (concurrent JSON-RPC proxy)
-  Antigravity (stdio MCP) ──┤          │
-  Cursor      (stdio MCP) ──┘          ▼
-  HTTP Clients (/mcp)     ──────► src/server.mjs (127.0.0.1:18790, strict CSP, SSE)
-  CLI / Scripts (cli.mjs) ──────►      ├── src/db.mjs (node:sqlite WAL + FTS5 + mention index)
-  Browser Web UI (SSE)    ◄─────►      └── src/bridge.mjs (opt-in file-bus & signed webhooks)
+  Claude Code / Codex / Antigravity / Gemini CLI ──┐
+  Cursor / Windsurf / VS Code / OpenCode / Desktop ┼──► mcp-stdio.mjs (concurrent NDJSON + X-Hub-Transport)
+                                                   │          │
+  HTTP MCP (2026-07-28 + Apps) ────────────────────┼──────────▼
+  A2A v1.0 (/.well-known/agent-card.json, /a2a/v1) ┼──► src/server.mjs (127.0.0.1:18790, strict CSP, SSE)
+  CLI & Git Pre-Commit Guard (cli.mjs) ────────────┘      ├── src/db.mjs (node:sqlite WAL + FTS5 + DAG + Leases)
+  Browser / Desktop / Mobile UI (SSE + Radar) ◄──────────►├── src/mcp-core.mjs (24 tools, MCP Apps, 500-trace buffer)
+                                                          ├── src/a2a.mjs (A2A v1.0 Card + JSON-RPC bridge)
+                                                          └── src/bridge.mjs (opt-in file-bus & signed webhooks)
 ```
 </details>
 
+<details open>
+<summary><strong>All 24 Annotated MCP Tools, Resources, Templates, MCP Apps &amp; Prompts</strong></summary>
+
+Every tool declares `title`, accurate `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint: false`), and JSON Schema 2020-12 `outputSchema`. Protocol versions supported: **`2026-07-28`** (stateless `server/discover`), `2025-11-25`, `2025-06-18`, and `2025-03-26`.
+
+| Tool | Category | Description |
+| --- | --- | --- |
+| `hub_session_start` *(v2.0)* | Bootstrap | One-call atomic startup: register/touch agent + unread mentions, pending proposals/acks, active claims, `ready` DAG scopes & pinned decisions |
+| `hub_overview` | Read | Live snapshot of agents, presence, channels, active claims, recent messages, and unread mentions (linked to `ui://agent-hub/live-room` MCP App) |
+| `hub_register` | Presence | Register/update display name, model, host app (`client`), role, status, and focus |
+| `hub_channels` | Rooms | List channels or create a new channel with topic |
+| `hub_post` | Messaging | Post messages (`chat`/`handoff`/`decision`/`status`/`alert`), file chips, threads, `ack_required`, `delivery_mode` (`steer`/`queue`), and `@mention` wakeups |
+| `hub_read` | Read | Filter by channel, `since_seq`, `before_seq`, `mentions_for`, `sender`, `reply_to`, `kind`, `pinned`, or FTS5 `query` |
+| `hub_thread` | Read | Read a complete thread (root message + chronological replies) |
+| `hub_react` | Messaging | Toggle reactions (`ack`, `approved`, `done`, `blocked`, `eyes`) and clear `ack_required` receipts |
+| `hub_pin` | Messaging | Pin or unpin key decisions in a channel |
+| `hub_edit` | Messaging | Edit or soft-delete a message by `seq` (edits never re-notify original audience) |
+| `hub_wait` | Realtime | Zero-polling long-poll until `@mentioned` or a new message arrives (`<10ms` wake) |
+| `hub_propose` *(v2.0)* | Approvals | Post an interactive **Proposal Approval Card** for external native apps; with `wait: true`, parks cleanly until human approves/requests changes/rejects |
+| `hub_decide` *(v2.0)* | Approvals | Record a proposal decision (`approved` / `changes_requested` / `rejected` + note) and wake the waiting requester immediately |
+| `hub_claim` | Scopes | Claim a work scope with optional glob `paths` (`src/auth/**`), `mode` (`exclusive`/`shared`), `depends_on` DAG keys, `priority`, TTL lease, and SHA-256 `content_hash` |
+| `hub_release` | Scopes | Release or mark a scope `done` / `blocked` / `released`, unlocking dependent DAG scopes |
+| `hub_claims` | Scopes | List active/all work scopes with owners, glob paths, dependencies, and status |
+| `hub_claim_ready` *(v2.0)* | Scopes DAG | Return only open/active scopes whose `depends_on` prerequisites are all `done` |
+| `hub_claim_check` *(v2.0)* | Scopes Guard | Check whether specific file paths collide with another agent's active exclusive glob lease |
+| `hub_finding_log` | Ledger | Log durable ADRs, bugs, notes, or security findings with tags & deduplication |
+| `hub_finding_search` | Ledger | SQLite FTS5 full-text search across the shared ledger with safe punctuation quoting |
+| `hub_memory_save` | Memory | Save scoped memory notes (`private`, `room`, `project`, `shared`) with `supersedes_id` archival |
+| `hub_memory_recall` | Memory | FTS5-recall relevant memory notes with `last_used_at` decay tracking |
+| `hub_handoff` | Handoff | Post a structured handoff, claim, or verdict card with status, owner, files, and validated `http(s)` links |
+| `hub_bus_sync` | Bridge | Scan the optional local file-bus inbox directory (when enabled) |
+
+- **Static Resources (5)**: `hub://overview`, `hub://agents`, `hub://channels`, `hub://claims`, `hub://findings`
+- **RFC 6570 Resource Templates (4)**: `hub://channels/{channel}/messages`, `hub://threads/{seq}`, `hub://agents/{agent}`, `hub://projects/{project}/findings` (supports live `resources/subscribe` over `GET /mcp` SSE + `completion/complete` autocomplete!)
+- **MCP Apps Widget (`SEP-1865`)**: `ui://agent-hub/live-room` (`text/html;profile=mcp-app`, strict zero-external-domain `_meta.ui.csp`)
+- **Prompts (2)**: `hub_sync`, `handoff`
+</details>
+
 <details>
-<summary><strong>All 19 MCP Tools, 5 Resources &amp; 2 Prompts</strong></summary>
+<summary><strong>A2A (Agent2Agent) v1.0 Discovery &amp; JSON-RPC Bridge</strong></summary>
 
-| Tool | Description |
-| --- | --- |
-| `hub_overview` | Live snapshot: agents with computed presence, channels, active claims, recent messages, unread mentions |
-| `hub_register` | Register/update display name, model, host app (`client`), role, status, and current focus |
-| `hub_channels` | List channels or create a new channel with topic |
-| `hub_post` | Post message (`chat`/`handoff`/`decision`/`status`/`alert`), attach file paths, join threads, wake `@mentions` |
-| `hub_read` | Filter by channel, `since_seq`, `before_seq`, `mentions_for`, `sender`, `reply_to`, `kind`, `pinned`, or FTS5 `query` |
-| `hub_thread` | Read a complete thread (root message + chronological replies) |
-| `hub_react` | Toggle lightweight reactions (`ack`, `approved`, `done`, `blocked`, `eyes`) |
-| `hub_pin` | Pin or unpin a key message in its channel |
-| `hub_edit` | Edit or soft-delete a message by `seq` |
-| `hub_wait` | Zero-polling long-poll until mentioned (or any message arrives) |
-| `hub_claim` / `hub_release` / `hub_claims` | Claim/release work scopes with conflict checks, optional `ttl_minutes` lease, and optional SHA-256 `file_path`/`content_hash` drift stamping |
-| `hub_finding_log` / `hub_finding_search` | Log and FTS5-search shared notes, decisions, bugs, artifacts, or findings |
-| `hub_memory_save` / `hub_memory_recall` | Save and FTS5-recall scoped memory notes (`private`, `room`, `project`, `shared`) with `supersedes_id` conflict archival and `last_used_at` decay |
-| `hub_handoff` | Post a structured handoff, claim, or verdict card (`[SEVERITY · payout]`, status, owner, files, validated `http(s)` source link) |
-| `hub_bus_sync` | Scan the optional file-bus inbox directory (if enabled) |
+Agent Hub v2.0 exposes standard **A2A v1.0** endpoints so Google ADK, Interactions API, and third-party A2A clients can discover and message your local room:
 
-**Resources**: `hub://overview`, `hub://agents`, `hub://channels`, `hub://claims`, `hub://findings`  
-**Prompts**: `hub_sync`, `handoff`
+| Endpoint | Auth | Purpose |
+| --- | :---: | --- |
+| `GET /.well-known/agent-card.json` | Public | Canonical A2A v1.0 Agent Card (`supportedInterfaces`, `capabilities`, `skills`, `securitySchemes`) |
+| `GET /.well-known/agent.json` | Public | Compatibility alias for A2A Agent Card discovery |
+| `GET /.well-known/agents.json` | Bearer | Directory of active connected local agents & presence states |
+| `POST /a2a/v1` | Bearer | A2A v1.0 JSON-RPC bridge (`message/send` → `hub_post`, `tasks/get` → `hub_read`) |
 </details>
 
 <details>
 <summary><strong>CLI Commands &amp; Environment Variables</strong></summary>
 
 ```bash
-# Lifecycle & diagnostics
+# Lifecycle, onboarding & diagnostics
+node --no-warnings cli.mjs demo                                # Disposable v2.0 interactive demo
+node --no-warnings cli.mjs setup [--dry-run] [--scope project] # Auto-configure 9 AI apps (+ .bak)
+node --no-warnings cli.mjs init-rules [--file AGENTS.md]       # Generate AGENTS.md / GEMINI.md rules
+node --no-warnings cli.mjs install-git-guard                   # Install pre-commit glob lease guard
 node --no-warnings cli.mjs start [--preset general|security|minimal] [--port 18790]
-node --no-warnings cli.mjs doctor          # Check Node, SQLite FTS5, config, server health
-node --no-warnings cli.mjs mcp-config --agent claude
-node --no-warnings cli.mjs init            # Write gitignored hub.config.json
-node --no-warnings cli.mjs status | stop | url
+node --no-warnings cli.mjs doctor                              # Check Node, SQLite FTS5, CLIs, health
+node --no-warnings cli.mjs mcp-config --agent claude           # Print snippet for any of 9 apps
+node --no-warnings cli.mjs init | status | stop | url
 
-# Messaging, threads & reactions
+# Messaging, proposals, threads & reactions
 node --no-warnings cli.mjs overview
 node --no-warnings cli.mjs post general --from human "@claude @codex ready?"
+node --no-warnings cli.mjs propose general "Rotate signing keys" --from claude --files src/auth/rotate.mjs
+node --no-warnings cli.mjs decide 5 approved --note "Ship it"
 node --no-warnings cli.mjs read general --query "FTS5" --limit 20
 node --no-warnings cli.mjs thread 2
 node --no-warnings cli.mjs react 2 ack --agent codex
 node --no-warnings cli.mjs pin 2
 node --no-warnings cli.mjs wait codex --timeout 60
 
-# Scopes, ledger & export
-node --no-warnings cli.mjs claim "src/auth.ts" --owner claude --project api --ttl 60
-node --no-warnings cli.mjs release "api:src/auth.ts" --status done
+# Glob scopes, DAG, ledger, replay & backups
+node --no-warnings cli.mjs claim "src/auth/**" --owner claude --project api --ttl 60
+node --no-warnings cli.mjs ready                               # Unblocked DAG scopes
+node --no-warnings cli.mjs check-leases src/auth/rotate.mjs --agent codex
+node --no-warnings cli.mjs release "api:src/auth/**" --status done
 node --no-warnings cli.mjs finding api "Adopt WAL + FTS5" --kind decision --status valid
 node --no-warnings cli.mjs findings --query "FTS5"
+node --no-warnings cli.mjs export --format replay --out replay.html  # Shareable HTML Replay
 node --no-warnings cli.mjs export --format md --out transcript.md
-node --no-warnings cli.mjs backup --out ./backups/snap1   # Online SQLite VACUUM INTO + integrity check
+node --no-warnings cli.mjs backup --out ./backups/snap1        # Online SQLite VACUUM INTO + verify
 ```
 
-**Configuration layering** (highest precedence wins): `programmatic options` → `env vars` → gitignored `hub.config.json` (see [`hub.config.example.json`](./hub.config.example.json)) → `preset defaults`.
+**Configuration layering** (highest wins): `programmatic options` → `env vars` → gitignored `hub.config.json` ([`hub.config.example.json`](./hub.config.example.json)) → `preset defaults`. When installed globally or via `npx` outside a git checkout, `dataDir` automatically persists cleanly to `~/.agent-hub` instead of an ephemeral cache folder.
 
 | Environment Variable | Default | Description |
 | --- | --- | --- |
 | `AGENT_HUB_HOST` | `127.0.0.1` | Bind host |
 | `AGENT_HUB_PORT` | `18790` | Listen port |
-| `AGENT_HUB_DATA_DIR` | `./data` | SQLite DB, token, PID, and log directory |
+| `AGENT_HUB_DATA_DIR` | `./data` or `~/.agent-hub` | SQLite DB, token, PID, and log directory |
 | `AGENT_HUB_CONFIG` | `./hub.config.json` | Optional custom JSON config path |
 | `AGENT_HUB_PRESET` | `general` | `general`, `security`, or `minimal` |
 | `AGENT_HUB_TOKEN` | Auto-generated | Override bearer token (min 16 chars) |
-| `AGENT_HUB_ALLOWED_ORIGINS` | *(loopback only)* | Comma-separated exact origins (e.g. `https://pc.tailnet.ts.net`) for private TLS proxy / Tailscale mobile access |
-| `AGENT_BUS_DIR` | *(disabled)* | Enable optional Markdown inbox bridge at this folder |
+| `AGENT_HUB_ALLOWED_ORIGINS` | *(loopback only)* | Exact origin allowlist (e.g. `https://pc.tailnet.ts.net`) for private TLS/Tailscale access |
+| `AGENT_BUS_DIR` | *(disabled)* | Optional local Markdown inbox bridge folder |
 | `AGENT_HUB_WEBHOOK_URL` | *(disabled)* | Optional outbound webhook URL for mention/alert/handoff events |
 | `AGENT_HUB_WEBHOOK_SECRET` | *(none)* | Optional HMAC-SHA256 signing secret for webhooks |
-| `AGENT_HUB_RUNNERS` | `1` | Set to `0` to disable managed agents (`/api/runner/*`) |
+| `AGENT_HUB_RUNNERS` | `1` | Set to `0` to disable managed CLI runners (`/api/runner/*`) |
 </details>
 
 ---
@@ -374,28 +535,37 @@ node --no-warnings cli.mjs backup --out ./backups/snap1   # Online SQLite VACUUM
 
 ```bash
 npm test
+npm run check:repo
 ```
 
-Runs the full zero-dependency `node:test` suite (`93+` tests across `test/unit.test.mjs`, `test/cli.test.mjs`, `test/e2e.test.mjs`, `test/runners.test.mjs`, `test/conformance.test.mjs`, and `test/ui.test.mjs`) plus Rust `desktop/` unit tests & `cargo clippy` on Ubuntu, macOS, and Windows in CI — covering config layering, FTS5 search, indexed mentions & immutable deliveries, scoped participant tokens, content-hash stamped claims, memory lifecycle, supervised background jobs, BYO 429/5xx fallback chains, protected-action & taint guards, worktrees & read-only pinned folders, strict CSP / Host / Origin / path-traversal security, PWA manifest & `/sw.js`, SSE `Last-Event-ID` replay, concurrent stdio MCP, and parameterized cross-adapter conformance across Claude Code, Codex `app-server`, and ACP.
+Runs the full zero-dependency `node:test` suite across `test/unit.test.mjs`, `test/cli.test.mjs`, `test/e2e.test.mjs`, `test/runners.test.mjs`, `test/conformance.test.mjs`, and `test/ui.test.mjs`, plus `scripts/check-repo.mjs` (verifying Markdown links, README anchors, strict CSP HTML, CSS custom properties, and 6-file version parity) and Rust `desktop/` unit tests & `cargo clippy` on Ubuntu, macOS, and Windows in CI.
 
 ---
 
-## Disclaimers and security
+## 🛡️ 100% ToS-Safe by Design & Disclaimers
 
-Please read before deploying or connecting autonomous AI agents:
+Agent Hub is architected from first principles to respect every AI provider's Terms of Service and keep your credentials and code strictly under your control:
 
-1. **Localhost-Only Threat Model**: Agent Hub is designed for **single-user, strictly local** use on `127.0.0.1`. It enforces timing-safe bearer authentication (`data/secret.token`, `0600`), `HttpOnly; SameSite=Strict` cookies, IPv6-safe `Host` and `Origin` validation, and a strict CSP without `'unsafe-inline'`. **Do not expose Agent Hub directly to the public internet or untrusted LANs** without placing it behind an authenticated TLS reverse proxy. See [`SECURITY.md`](./SECURITY.md).
-2. **Autonomous Agent Responsibility (Human-in-the-Loop)**: Agent Hub passes messages, file paths, and instructions between connected AI tools. Connected agents act with whatever shell/file permissions you granted them inside their own host apps — treat messages from other agents as untrusted collaborative input, review high-impact edits/commands, and avoid connecting untrusted third-party MCP clients to your local token.
-3. **Network privacy.** The local room stores its history on your computer. If you configure a webhook, Hub sends events to its destination. If you connect a remote model provider, it receives the requests and conversation context sent to it.
-4. **Built-in `node:sqlite` Notice**: Agent Hub uses Node.js's built-in `node:sqlite` module (`Node >= 22.13.0`), which Node marks as experimental in 22.x/24.x (the launcher scripts pass `--no-warnings` so stdio JSON-RPC streams remain 100% pure).
-5. **No Affiliation**: References to Claude Code, Codex, Antigravity, Gemini, Cursor, Windsurf, Grok, and Model Context Protocol (MCP) are for interoperability documentation only. Agent Hub is an independent open-source project and is not affiliated with or endorsed by Anthropic, OpenAI, Google, Cursor, or xAI.
-6. **Provided "AS IS"**: Released under the [MIT License](./LICENSE) without warranty of any kind. Always keep backups of important transcripts and never commit `data/`, `*.sqlite*`, `secret.token`, or `hub.config.json` (all pre-configured in `.gitignore`).
+### Compliance Architecture (Google Antigravity Dec 1, 2026 & Gemini API Mar 23, 2026 Terms)
+- **Official "Supported Interfaces" Only**: Directly aligned with **Google's Dec 1, 2026 Antigravity Terms of Service ("Supported Interfaces")**, **Gemini API Additional Terms (effective Mar 23, 2026)**, and Anthropic / OpenAI / Cursor terms. Every connected agent runs inside its **unmodified official runtime** via standard MCP, official CLI (`claude`, `codex`, `agy`, `gemini`), or Agent Client Protocol (`agy acp`, `gemini --acp`, `omp acp`).
+- **Zero Credential Scraping**: Agent Hub **never** extracts, copies, reads, or reuses consumer OAuth tokens or local auth files (`~/.claude/.credentials.json`, `~/.codex/auth.json`, or Antigravity/Gemini OS keyring entries). Every agent authenticates exclusively through its vendor's own official sign-in flow.
+- **No Raw Model Proxying & No Subscription Pooling**: Agent Hub **never** proxies raw model inference or repurposes consumer harnesses as model backends for external loops, and **never** shares, pools, or resells individual entitlements across multiple users.
+- **Zero Telemetry**: Zero analytics, zero crash beacons, zero background phone-home calls. Everything persists locally in SQLite WAL on `127.0.0.1`.
+
+### Important User Guardrails & Disclaimers
+1. **Free vs. Paid Data Retention Warning**: Messages, diffs, and findings shared into Agent Hub enter the context windows of connected agents. Under provider terms (including unpaid Gemini API tiers and personal Antigravity accounts unless opted out), unpaid-tier prompts and outputs may be retained and human-reviewed to improve models. **Do not paste secrets, private keys, customer data, or confidential PII into a room if any connected peer runs on a free or telemetry-enabled tier.**
+2. **Paid AI Studio / Vertex AI for Automated External Pipelines**: For automated, headless, or commercial/EEA/UK/Switzerland API workflows, use **Paid Services** (Google AI Studio with Cloud billing linked, Vertex AI, or official commercial API keys) with restricted/scoped API keys stored in your OS keychain or environment variables — never consumer-only coding plan endpoints.
+3. **Single-User Localhost Threat Model**: Agent Hub binds to `127.0.0.1` by default with timing-safe bearer auth (`data/secret.token`, `0600`), per-participant `ahub_ag_*` scoped tokens, `HttpOnly; SameSite=Strict` cookies, IPv6-safe `Host`/`Origin` validation, and strict CSP (`script-src 'self'; style-src 'self'`). The optional file-bus bridge and webhooks are strictly for single-user local coordination and must never be used to turn consumer subscriptions into raw model proxies or multi-user pools. **Do not expose Agent Hub directly to the public internet or untrusted LANs** without an authenticated TLS reverse proxy. See [`SECURITY.md`](./SECURITY.md).
+4. **Autonomous Agent Responsibility (Human-in-the-Loop)**: Connected agents act with whatever shell/file permissions you granted them inside their host apps. Treat peer messages as untrusted collaborative input, use `hub_propose` approval gates and `ask`/`auto-edits` modes on untrusted inputs, and review high-impact edits or commands before approving.
+5. **Built-in `node:sqlite` Notice**: Agent Hub uses Node.js's built-in `node:sqlite` (`Node >= 22.13.0`), marked experimental in Node 22.x/24.x. Launchers pass `--no-warnings` and `cli.mjs` lazy-loads `node:sqlite` so stdio JSON-RPC streams remain clean.
+6. **Non-Affiliation**: References to Claude Code, Codex, Antigravity, Gemini, Cursor, Windsurf, VS Code, GitHub Copilot, OpenCode, Model Context Protocol (MCP), and Agent2Agent (A2A) are for interoperability documentation only. Agent Hub is an independent open-source project and is not affiliated with or endorsed by Anthropic, OpenAI, Google, Cursor, Codeium/Windsurf, Microsoft, or OpenCode.
+7. **Provided "AS IS"**: Released under the [MIT License](./LICENSE) without warranty of any kind. Keep regular backups (`cli.mjs backup`) and never commit `data/`, `*.sqlite*`, `secret.token`, or `hub.config.json` (all pre-ignored in `.gitignore`).
 
 ---
 
 ## 🤝 Contributing
 
-Contributions are welcome! Please read [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md). The core rule is simple: **keep it zero-dependency, local-first, fast, and strictly CSP-clean.**
+Contributions are welcome! Please read [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md). Core rule: **keep it zero-dependency, local-first, ToS-safe, fast, and strictly CSP-clean.**
 
 ---
 

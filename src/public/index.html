@@ -65,6 +65,10 @@
           <span class="tab-icon" data-icon="book"></span>
           <span id="ledgerTabLabel">Ledger</span>
         </button>
+        <button type="button" class="view-tab view-tab-radar" data-view="radar">
+          <span class="tab-icon" data-icon="radar"></span>
+          <span>Radar</span>
+        </button>
       </nav>
 
       <div class="rail-section-head">
@@ -151,6 +155,20 @@
 
           <button type="button" id="memoryBtn" class="btn-secondary btn-xs" title="Memory notes agents can recall">Memory</button>
 
+          <button type="button" id="inspectorToggleBtn" class="ghost-icon-btn" title="MCP Protocol Trace Inspector (Ctrl+Shift+I)" aria-label="Open MCP protocol inspector">
+            <span data-icon="activity"></span>
+            <span id="inspectorCountPill" class="mini-count hidden">0</span>
+          </button>
+
+          <button type="button" id="soundToggleBtn" class="ghost-icon-btn" aria-pressed="false" title="Toggle audio cues (Ctrl+Shift+M)" aria-label="Toggle audio cues">
+            <span id="soundToggleIcon" data-icon="volumeOff"></span>
+          </button>
+
+          <button type="button" id="exportReplayBtn" class="btn-secondary btn-xs" title="Export self-contained interactive HTML replay">
+            <span data-icon="play"></span>
+            <span class="hide-narrow">Replay</span>
+          </button>
+
           <button type="button" id="settingsBtn" class="ghost-icon-btn" title="Settings (Ctrl+,)" aria-label="Open settings">
             <span data-icon="settings"></span>
           </button>
@@ -167,6 +185,7 @@
         <div class="kind-filters" role="group" aria-label="Filter messages">
           <button type="button" class="pill-filter active" data-kind="all">All</button>
           <button type="button" class="pill-filter" data-kind="chat">Chat</button>
+          <button type="button" class="pill-filter" data-kind="proposal">Proposals</button>
           <button type="button" class="pill-filter" data-kind="handoff">Handoffs</button>
           <button type="button" class="pill-filter" data-kind="decision">Decisions</button>
           <button type="button" class="pill-filter" data-kind="alert">Alerts</button>
@@ -182,6 +201,9 @@
         </div>
       </div>
 
+      <!-- ATTENTION INBOX STRIP -->
+      <div id="attentionStrip" class="attention-strip-slot hidden"></div>
+
       <!-- RESTART RECOVERY (requests the hub could not finish) -->
       <div id="recoveryBanner" class="recovery-banner hidden" role="region" aria-label="Requests interrupted by a restart"></div>
 
@@ -192,6 +214,7 @@
           <button type="button" id="loadOlderBtn" class="btn-secondary btn-xs">Load older messages</button>
         </div>
         <div id="messageList" class="message-list" role="log" aria-live="polite"></div>
+        <div id="playbookStrip" class="playbook-strip hidden" aria-label="Quick multi-agent playbooks"></div>
         <div id="liveRuns" class="live-runs" aria-label="Agents working now"></div>
       </section>
 
@@ -202,6 +225,9 @@
 
       <!-- COMMAND BOARD VIEW (UI-2) -->
       <section id="viewBoard" class="pane hidden" aria-label="Command board"></section>
+
+      <!-- SWARM RADAR LIVE GRAPH VIEW (v2.0) -->
+      <section id="viewRadar" class="pane hidden" aria-label="Swarm Radar live graph"></section>
 
       <!-- WORK SCOPES / CLAIMS VIEW -->
       <section id="viewClaims" class="pane hidden" aria-label="Work scope claims">
@@ -219,6 +245,16 @@
             </select>
           </div>
           <div class="toolbar-group">
+            <div class="segmented-toggle" role="group" aria-label="Scopes layout">
+              <button type="button" id="claimViewListBtn" class="segmented-btn active" aria-pressed="true" title="List view">
+                <span data-icon="list"></span>
+                <span>List</span>
+              </button>
+              <button type="button" id="claimViewKanbanBtn" class="segmented-btn" aria-pressed="false" title="Kanban board view">
+                <span data-icon="kanban"></span>
+                <span>Kanban</span>
+              </button>
+            </div>
             <span id="claimsCount" class="mono-meta"></span>
             <button type="button" id="toggleClaimFormBtn" class="btn-primary btn-sm">
               <span data-icon="plus"></span>
@@ -244,6 +280,16 @@
             <label class="field-label">
               <span>Lease TTL (minutes, optional)</span>
               <input id="claimTtlInput" class="field-input" type="number" min="5" max="10080" placeholder="No expiry" />
+            </label>
+          </div>
+          <div class="form-grid two-col">
+            <label class="field-label">
+              <span>File Globs / Paths (comma-separated, optional)</span>
+              <input id="claimPathsInput" class="field-input mono-input" type="text" placeholder="e.g. src/auth/**, test/auth.test.mjs" />
+            </label>
+            <label class="field-label">
+              <span>Depends on Scope Keys (comma-separated, optional)</span>
+              <input id="claimDependsInput" class="field-input mono-input" type="text" placeholder="e.g. auth-schema, db-migration" />
             </label>
           </div>
           <label class="field-label">
@@ -394,6 +440,7 @@
       <div id="composerWrap" class="composer-wrap">
         <div id="roomActivity" class="room-activity hidden" role="group" aria-label="Current activity in this room"></div>
         <div id="kitchenBar" class="kitchen-bar-wrap hidden" aria-label="Active chef kitchen controls"></div>
+        <div id="diffChipsBar" class="diff-chips-bar hidden" aria-label="Attached diff review comments"></div>
         <div id="replyBanner" class="reply-banner hidden">
           <span id="replyText">Replying to #</span>
           <button type="button" id="cancelReplyBtn" class="btn-secondary btn-xs">Cancel</button>
@@ -411,6 +458,7 @@
             <label class="sr-only" for="kindSelect">Message category</label>
             <select id="kindSelect" class="field-select compact" title="Message category">
               <option value="chat">chat</option>
+              <option value="proposal">proposal</option>
               <option value="handoff">handoff</option>
               <option value="decision">decision</option>
               <option value="status">status</option>
@@ -418,6 +466,17 @@
             </select>
 
             <input id="subjectInput" class="field-input compact flex-1" type="text" placeholder="Optional subject…" maxlength="240" />
+
+            <label class="composer-ack-toggle" title="Require explicit acknowledgement from mentioned agents">
+              <input id="reqAckToggle" type="checkbox" />
+              <span>Require ack</span>
+            </label>
+
+            <label class="sr-only" for="deliveryModeSelect">Delivery mode</label>
+            <select id="deliveryModeSelect" class="field-select compact" title="Follow-up delivery mode when an agent is working">
+              <option value="steer">Steer</option>
+              <option value="queue">Queue</option>
+            </select>
 
             <button type="button" id="toggleFilesBtn" class="btn-secondary btn-xs" title="Attach file paths">
               <span data-icon="paperclip"></span>
@@ -566,6 +625,10 @@
       <button type="button" class="view-tab mobile-nav-tab" data-view="findings">
         <span class="tab-icon" data-icon="book"></span>
         <span id="mobileLedgerTabLabel">Ledger</span>
+      </button>
+      <button type="button" class="view-tab mobile-nav-tab" data-view="radar">
+        <span class="tab-icon" data-icon="radar"></span>
+        <span>Radar</span>
       </button>
     </nav>
   </div>
@@ -814,6 +877,13 @@
 
       <div id="detectedClientsBar" class="detected-clients-bar hidden" aria-label="Detected installed AI apps on this computer"></div>
 
+      <div class="tos-safe-banner" role="note">
+        <span class="tos-safe-icon" data-icon="shield"></span>
+        <div class="tos-safe-copy">
+          <strong>100% ToS-Safe Local MCP</strong> — Every app stays inside its own unmodified official runtime via standard local MCP. Zero OAuth token extraction, zero model proxying, zero telemetry. Avoid sharing secrets if any peer uses an unpaid tier.
+        </div>
+      </div>
+
       <div class="connect-controls">
         <label class="field-label inline-field">
           <span>Agent Handle</span>
@@ -823,9 +893,15 @@
           <button type="button" class="pill-filter active" data-client="claude">Claude Code</button>
           <button type="button" class="pill-filter" data-client="codex">Codex</button>
           <button type="button" class="pill-filter" data-client="antigravity">Antigravity</button>
+          <button type="button" class="pill-filter" data-client="gemini-cli">Gemini CLI</button>
           <button type="button" class="pill-filter" data-client="cursor">Cursor</button>
+          <button type="button" class="pill-filter" data-client="windsurf">Windsurf</button>
+          <button type="button" class="pill-filter" data-client="vscode">VS Code</button>
+          <button type="button" class="pill-filter" data-client="opencode">OpenCode</button>
+          <button type="button" class="pill-filter" data-client="claude-desktop">Claude Desktop</button>
           <button type="button" class="pill-filter" data-client="http">HTTP MCP</button>
           <button type="button" class="pill-filter" data-client="cli">CLI</button>
+          <button type="button" class="pill-filter" data-client="agents-md">AGENTS.md</button>
         </div>
       </div>
 
@@ -1154,6 +1230,44 @@
     </div>
   </dialog>
 
+  <!-- MCP PROTOCOL TRACE INSPECTOR MODAL (v2.0) -->
+  <dialog id="inspectorDialog" class="modal-dialog modal-xwide" aria-labelledby="inspectorTitle">
+    <div class="modal-card inspector-card-shell">
+      <div class="modal-head">
+        <div>
+          <h2 id="inspectorTitle">MCP Protocol Trace Inspector</h2>
+          <p class="modal-desc tight">Live ring buffer of local stdio, HTTP MCP, and A2A v1.0 calls across connected agents.</p>
+        </div>
+        <div class="panel-head-actions">
+          <button type="button" id="refreshInspectorBtn" class="btn-secondary btn-xs" title="Refresh traces">
+            <span data-icon="refresh"></span>
+            <span>Refresh</span>
+          </button>
+          <button type="button" id="closeInspectorBtn" class="ghost-icon-btn" aria-label="Close MCP inspector">
+            <span data-icon="close"></span>
+          </button>
+        </div>
+      </div>
+      <div id="inspectorBody" class="inspector-body"></div>
+    </div>
+  </dialog>
+
+  <!-- PLAYBOOKS QUICK LAUNCHER MODAL (v2.0) -->
+  <dialog id="playbooksDialog" class="modal-dialog modal-wide" aria-labelledby="playbooksTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="playbooksTitle">Multi-Agent Playbooks</h2>
+          <p class="modal-desc tight">One-click coordination workflows that populate your composer with structured handoffs and scope discipline.</p>
+        </div>
+        <button type="button" id="closePlaybooksBtn" class="ghost-icon-btn" aria-label="Close playbooks">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+      <div id="playbooksModalBody" class="playbooks-modal-body"></div>
+    </div>
+  </dialog>
+
   <!-- KEYBOARD SHORTCUTS & SLASH COMMANDS CHEATSHEET -->
   <dialog id="shortcutsDialog" class="modal-dialog modal-wide" aria-labelledby="shortcutsTitle">
     <div class="modal-card">
@@ -1168,13 +1282,14 @@
       </div>
       <div class="shortcuts-grid">
         <section class="shortcuts-group">
-          <h3>Navigation</h3>
+          <h3>Navigation &amp; Tools</h3>
           <dl class="shortcuts-list">
             <div><dt><kbd>Ctrl</kbd>+<kbd>K</kbd> / <kbd>⌘</kbd>+<kbd>K</kbd></dt><dd>Command palette (type <code>#123</code> to jump to a message)</dd></div>
-            <div><dt><kbd>/</kbd></dt><dd>Focus search box (when not typing)</dd></div>
-            <div><dt><kbd>Alt</kbd>+<kbd>1</kbd> .. <kbd>4</kbd></dt><dd>Switch views: Rooms, Board, Scopes, Ledger</dd></div>
-            <div><dt><kbd>?</kbd></dt><dd>Open this shortcuts guide</dd></div>
-            <div><dt><kbd>Esc</kbd></dt><dd>Close drawer, popup, or cancel inline edit</dd></div>
+            <div><dt><kbd>Mod</kbd>+<kbd>1</kbd> .. <kbd>5</kbd></dt><dd>Switch views: Rooms, Board, Scopes, Ledger, Radar (also <kbd>Alt</kbd>+<kbd>1</kbd>..<kbd>5</kbd>)</dd></div>
+            <div><dt><kbd>Mod</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd></dt><dd>Toggle MCP Protocol Trace Inspector</dd></div>
+            <div><dt><kbd>Mod</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd></dt><dd>Toggle audio notification cues</dd></div>
+            <div><dt><kbd>/</kbd> / <kbd>c</kbd></dt><dd>Focus search box / focus room composer</dd></div>
+            <div><dt><kbd>?</kbd> / <kbd>Esc</kbd></dt><dd>Shortcuts guide / close drawer or cancel edit</dd></div>
           </dl>
         </section>
         <section class="shortcuts-group">

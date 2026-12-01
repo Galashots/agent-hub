@@ -9,7 +9,7 @@
  *      schema migration + `/health` + row preservation succeed BEFORE modifying <target>.
  *   4. Unless `--dry-run` is set, snapshots existing runtime files and updates core runtime files
  *      (`src/`, `cli.mjs`, `mcp-stdio.mjs`, `package.json`, `scripts/`, `docs/`, launchers) while
- *      strictly preserving `<target>/data/` and any custom user scripts (e.g. `watch_kurt.py`).
+ *      strictly preserving `<target>/data/` and any custom user scripts (e.g. `custom_watcher.py`).
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';

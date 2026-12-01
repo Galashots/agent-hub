@@ -111,7 +111,7 @@ test('Phase 5D: scripts/upgrade-room.mjs validates backup + migration dry-run an
   try {
     await hub.listen();
     fs.writeFileSync(path.join(roomDir, 'custom_watcher.py'), '# custom script preserved\n', 'utf8');
-    fs.writeFileSync(path.join(dataDir, 'hub.config.json'), JSON.stringify({ port: 18790, defaultHuman: 'kurt' }), 'utf8');
+    fs.writeFileSync(path.join(dataDir, 'hub.config.json'), JSON.stringify({ port: 18790, defaultHuman: 'owner' }), 'utf8');
 
     // 1. Dry-run backs up and validates migration without writing runtime files
     const dry = await upgradeRoom({ target: roomDir, dryRun: true });

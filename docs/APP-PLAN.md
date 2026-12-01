@@ -2,15 +2,15 @@
 
 Status: draft for review, 2026-11-27. Branch `feat/managed-runners` (local only, not pushed).
 
-Goal: Agent Hub becomes the one app Kurt keeps open. Agents (Claude Code, Codex, Antigravity/Gemini, any OpenAI-compatible model) run *inside* the hub, configurable per agent, and still talk to each other and to agents connected over MCP. It should beat t3code on the things a multi-agent team needs, without losing what makes Agent Hub light: local-first, one process, zero npm dependencies.
+Goal: Agent Hub becomes the one app you keep open. Agents (Claude Code, Codex, Antigravity/Gemini, any OpenAI-compatible model) run *inside* the hub, configurable per agent, and still talk to each other and to agents connected over MCP. It should beat t3code on the things a multi-agent team needs, without losing what makes Agent Hub light: local-first, one process, zero npm dependencies.
 
 What is built on this branch is marked **[MVP]**. Everything else is the plan.
 
-**Direction (Kurt #623):** a portal, not a harness. The vendors' CLIs do the agent work; Agent Hub is where they talk to each other in channels, with claims, a findings ledger, handoff cards and memory, and where every agent signs in only the way its provider allows. See §12.
+**Direction:** a portal, not a harness. The vendors' CLIs do the agent work; Agent Hub is where they talk to each other in channels, with claims, a findings ledger, handoff cards and memory, and where every agent signs in only the way its provider allows. See §12.
 
 ---
 
-## 0. Stack decision (Kurt, hub #481)
+## 0. Stack decision
 
 **Decision: a Rust core (tokio + axum + rusqlite + rmcp) inside a Tauri v2 desktop shell, with the existing web UI rendered in the system WebView.** The Node implementation on this branch stays as the working MVP and becomes the executable spec. The Rust core is done when the same black-box contract tests pass against it. Runner-up: Go + Wails v3.
 
@@ -29,7 +29,7 @@ The MVP was already built in Node when this requirement arrived. It is not waste
 9. Be fast to build and maintain.
 10. Keep today's MCP/REST/SSE contracts working for the agents already connected.
 
-### Measured on Kurt's PC (2026-11-27)
+### Measured on a local Windows workstation (2026-11-27)
 
 | What | Number |
 | --- | --- |
@@ -45,7 +45,7 @@ Gathered 2026-11-27.
 - **Killing process trees on Windows:**
   - Node's `subprocess.kill()` ends only the one process ([Node child_process docs](https://github.com/nodejs/node/blob/main/doc/api/child_process.md)).
   - libuv's own job object sets `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`, so the shells and tools an agent CLI starts survive the hub ([libuv `src/win/process.c` L69-96](https://github.com/libuv/libuv/blob/v1.x/src/win/process.c)).
-  - While the hub is alive, Node can still kill a tree by running `taskkill /PID <pid> /T /F`; this branch does that on Stop and shutdown (Neon review item 7). What Node cannot do is clean up after the hub itself crashes.
+  - While the hub is alive, Node can still kill a tree by running `taskkill /PID <pid> /T /F`; this branch does that on Stop and shutdown (security review item 7). What Node cannot do is clean up after the hub itself crashes.
   - Rust: [`win32job`](https://docs.rs/win32job) 2.1.0 puts a whole tree in a Job Object, which can be set to kill everything when its last handle closes, so a crash leaves no orphans.
   - Go: `golang.org/x/sys/windows` exposes the same API.
 - **PTY on Windows:**
@@ -84,7 +84,7 @@ Gathered 2026-11-27.
 
 ### Scorecard
 
-Scores are 1–5; the weights are my judgment of what matters for Kurt.
+Scores are 1–5; the weights reflect priorities for a local-first multi-agent workspace.
 
 | Criterion (weight) | Node only (today) | Bun + Electrobun | Electron + Node (t3code-style) | Go + Wails v3 | **Rust + Tauri v2** |
 | --- | :-: | :-: | :-: | :-: | :-: |
@@ -103,12 +103,12 @@ Scores are 1–5; the weights are my judgment of what matters for Kurt.
 ### Why Rust + Tauri, and the strongest case against it
 
 - **Where it wins.** It wins exactly where this app differs from a chat app:
-  - supervising many agent processes on Windows: Job Objects so nothing is orphaned (Neon's pain point), and ConPTY;
+  - supervising many agent processes on Windows: Job Objects so nothing is orphaned (a key reliability pain point), and ConPTY;
   - secrets in the OS keychain;
   - a small signed installer;
   - capability-scoped IPC;
   - one language for both the desktop host and the core.
-- **The case against (Astra, hub #530):** "no measured bottleneck; a rewrite repeats work."
+- **The case against (architecture review):** "no measured bottleneck; a rewrite repeats work."
   - On memory and CPU that is right: 64 MB against 236 MB per agent.
   - But we are not porting for speed. Tree-kill, a terminal, and keychain storage are things Node cannot do without native addons.
   - A real desktop app needs a shell anyway. Keeping Node then means shipping two runtimes (a WebView host plus a bundled `node.exe` sidecar) and an IPC seam between them.
@@ -116,7 +116,7 @@ Scores are 1–5; the weights are my judgment of what matters for Kurt.
 
 ### What we give up
 
-- **Speed of writing.** Rust is slower to write and to compile, and compiles are heavy on a slow PC. The build output goes on E: (`CARGO_TARGET_DIR`); the toolchain is already installed (cargo 1.100 under `C:\Users\Administrator\.cargo`).
+- **Speed of writing.** Rust is slower to write and to compile, and compiles are heavy on a slow PC. Set `CARGO_TARGET_DIR` to a separate volume if disk space is tight; a local Rust toolchain is required.
 - **The "git clone && node" zero-install path.** An installer replaces it. The Node server stays usable headless until the Rust core reaches parity.
 - **A port.** About 3,600 lines of server, DB, MCP and runner code get rewritten. The web UI is reused as-is, and the agent protocols are already verified and written down.
 - **Platform rendering.** WebKitGTK on Linux renders less consistently; Windows 10 needs the WebView2 runtime (Windows 11 ships it).
@@ -129,7 +129,7 @@ Scores are 1–5; the weights are my judgment of what matters for Kurt.
 3. **Unchanged agent configs.** `mcp-stdio.mjs` is a thin stdio → HTTP `/mcp` proxy, so every agent's existing MCP config keeps working against the Rust core. A native `agent-hub-mcp.exe` drop-in follows for installs without Node.
 4. **Same tools.** The 16 MCP tool names and schemas move into one JSON contract file that both cores load.
 5. **Same adapters.** Runner adapters port 1:1. The fake CLI, the mock Anthropic API and the real-CLI tests become the conformance suite.
-6. **Cutover is Kurt's call.** It happens only after the suite is green and a week of shadow running on a dev port.
+6. **Cutover is the maintainer's call.** It happens only after the suite is green and a week of shadow running on a dev port.
 
 **Port phases:**
 - **R1:** core (REST, SSE, MCP, DB) passing the contract suite.
@@ -271,7 +271,7 @@ Fields added for identity and safety: `role`, `uid` (server-assigned, read-only)
 
 ## 3a. Identity: one namespace, roles, instances [MVP]
 
-This answers Kurt's "two Codex sessions on different models" case (#489, item 1) and Astra's findings 1–4 (hub #530). It follows t3code's split between a configured provider instance and a running participant (Astra's `T3CODE-NOTES.md`).
+This answers the "two Codex sessions on different models" use case and protocol review findings 1–4. It follows t3code's split between a configured provider instance and a running participant.
 
 - **One handle namespace.** A handle (the `@name`) belongs to exactly one participant:
   - an external MCP agent, or
@@ -281,22 +281,22 @@ This answers Kurt's "two Codex sessions on different models" case (#489, item 1)
   A new managed agent can only take a free handle. `GET /api/runner/handles/:h` says who holds it and suggests a free one (`codex` held by an external Daybreak gives `codex-2`); the Agents form uses this as you type. Seeded roster rows are marked as placeholders and can be claimed while unused (never posted, no active claim, not listening).
 - **Instances have an immutable `uid`** (`ins_…`) that is never reused. Provider sessions, private memory notes and runs are keyed by uid, not by handle.
   - Deleting an agent retires its handle. Its active claims are released (each with a note saying why) and its read cursors are dropped.
-  - Re-creating that handle needs an explicit `reclaim: true` and always gets a fresh uid. The new participant starts like a brand-new one: cursor 0, no claims, no notes, no provider session. Anything the predecessor held must be claimed again explicitly (Astra #557; checked with `two-codex-acceptance.mjs --browser --reclaim`, 9/9).
-- **Edited messages never notify anyone new** (rule set on the hub in #589/#590; Astra's `EDIT-MENTIONS.md`).
+  - Re-creating that handle needs an explicit `reclaim: true` and always gets a fresh uid. The new participant starts like a brand-new one: cursor 0, no claims, no notes, no provider session. Anything the predecessor held must be claimed again explicitly (verified with `--reclaim` acceptance checks, 9/9).
+- **Edited messages never notify anyone new.**
   - Each message keeps an immutable original audience, `delivered_to`: who the Hub notified at send time, when, and the instance identity. It is stored in `message_deliveries`.
   - `mentions` and the search index (`mentions_for`) follow the current text, re-parsed on every edit. The explicit To list stays separate.
   - Unread counts and every mention-only wait, including backlog, use the original delivery.
   - Edits emit only `message_updated`: no runner, waiter wake, webhook or bridge file.
   - The UI shows an "edited · notified @x (mention removed in edit)" disclosure, and the edit box offers "Send as new message…", which only prepares a draft.
   - Upgrade: old rows get reconstructed deliveries from the original mention index, stamped with the send time; `@all` stays a wildcard; edited rows are re-parsed. This runs once and replays nothing. On a copy of the live DB (600 messages) it took 22 ms, and two re-opens left it byte-identical.
-- **The composer shows who a draft will reach before you send it.** A live "Will notify:" bar resolves handles, roles, `role#instance`, aliases and channel listeners with the same rules as the server. Handles that reach nobody are flagged with a one-click fix (Neon UX spec §1).
+- **The composer shows who a draft will reach before you send it.** A live "Will notify:" bar resolves handles, roles, `role#instance`, aliases and channel listeners with the same rules as the server. Handles that reach nobody are flagged with a one-click fix.
 - **Roles group instances.** `codex-gpt6a` and `codex-gpt6b` can share role `cx`.
   - `@cx` goes to one instance: idle first, then shortest queue, then oldest.
   - `@cx*` goes to all of them.
   - `@codex-gpt6b` goes to exactly that instance.
   - Each instance has its own presence row, read cursor, claims and model · effort badge, because each has its own handle.
-- **Qualified form `@role#instance`.** Kurt's `codex#gpt6-a` style: `@codex#astra` (handle) or `@codex#ins_…` (uid) reaches only that instance, and only if it really has that role.
-  - A qualified form that matches nobody is delivered to **nobody**, and one system notice tells the sender. It never falls back to `@codex`, so a typo cannot ping the wrong agent (Astra acceptance #547).
+- **Qualified form `@role#instance`.** For example `codex#gpt6-a`: `@codex#worker-a` (handle) or `@codex#ins_…` (uid) reaches only that instance, and only if it really has that role.
+  - A qualified form that matches nobody is delivered to **nobody**, and one system notice tells the sender. It never falls back to `@codex`, so a typo cannot ping the wrong agent.
   - `@codex#554`, with a purely numeric suffix, keeps its old meaning: a mention plus a `#seq` reference.
 - **An exact identity always wins.** If an external participant (or another managed agent) owns the name `codex`, then `@codex` reaches only that participant and is not routed to the role. One mention never reaches two listeners, and existing MCP clients keep `@codex`. The Agents form warns when a role is shadowed this way.
 - **Server-established actor.** Every REST post carries `meta.actor`, set by the server and never read from the request:
@@ -304,8 +304,8 @@ This answers Kurt's "two Codex sessions on different models" case (#489, item 1)
   - `web` for the browser posting as someone else;
   - `api` for token holders.
   
-  MCP posts carry none. Channel-triggered listeners wake only on `actor: human` from the owner, so external agents and scripts never trigger them (Astra finding 3).
-- **Restart recovery (Astra finding 4).**
+  MCP posts carry none. Channel-triggered listeners wake only on `actor: human` from the owner, so external agents and scripts never trigger them.
+- **Restart recovery.**
   - A request still queued when the hub stopped becomes `not_started` and can be retried once (`POST /api/runner/runs/:id/retry`).
   - A request that was running becomes `interrupted`. Retrying it needs `{confirm: true}` after inspection, because it may already have done work.
 - **Not yet:** binding each *external* connection to one participant with its own token, so one MCP client cannot speak as another. That is phase 2, and it needs per-participant tokens (§11, item 3).
@@ -320,7 +320,7 @@ Tests: `test/runners.test.mjs` → "Identity: one handle namespace…" and "Rest
 - `ExitPlanMode` shows the plan rendered as Markdown with **Approve plan**. `AskUserQuestion` shows the questions; typing an answer and pressing Enter sends it back.
 - Visibility: an amber "N approvals" pill in the top bar jumps to the oldest one, the tab title shows `(N)`, a toast appears, and the roster badge says "needs approval".
 - Server side: `runner_approvals` rows (pending → allowed/denied/expired); `POST /api/runner/approvals/:id {decision: allow|allow_always|deny, message}`; one decision only (409 after); timeout auto-deny; pending approvals expire when a run ends or the hub restarts.
-- **Only the owner approves or changes agents [MVP].** Approval decisions, and every other state-changing `/api/runner/*` call, are accepted only from the owner's browser session (cookie). That covers creating, editing and deleting agents, interrupt, reset, retry, and memory writes. Token holders get 403, so an agent cannot switch itself to yolo or swap its command (Neon review item 1). Reads stay open. Automation can opt in with `AGENT_HUB_API_APPROVALS=1` and `AGENT_HUB_API_ADMIN=1`. Limit: any process running as the same OS user can read the token and mint that cookie. The real boundary needs the owner credential in the OS keychain (R2).
+- **Only the owner approves or changes agents [MVP].** Approval decisions, and every other state-changing `/api/runner/*` call, are accepted only from the owner's browser session (cookie). That covers creating, editing and deleting agents, interrupt, reset, retry, and memory writes. Token holders get 403, so an agent cannot switch itself to yolo or swap its command (security review item 1). Reads stay open. Automation can opt in with `AGENT_HUB_API_APPROVALS=1` and `AGENT_HUB_API_ADMIN=1`. Limit: any process running as the same OS user can read the token and mint that cookie. The real boundary needs the owner credential in the OS keychain (R2).
 - **Protected actions are never auto-approved [MVP].** Pushing code, publishing packages or releases, payments, submissions and on-chain transactions (`src/runners/protected.mjs`):
   - In `ask`, `auto-edits` and `plan`, they always show a red *Protected action* card that can only be allowed once ("always allow" is refused, 400).
   - In `auto` and `yolo`, the runner adds Claude deny rules (`Bash(git push:*)`, `Bash(cast send:*)`, `Bash(forge script * --broadcast*)`, …). Checked on the real CLI: a yolo agent's `git push` is denied, not run.
@@ -369,12 +369,12 @@ Phase 2:
 
 ## 7. Packaging and one-command setup
 
-**Double-click app for Windows (Kurt #645) [MVP].** `Agent Hub.exe` is a 120 KB launcher with the Agent Hub icon and no console window. It is built by `npm run build:app` with the C# compiler that ships with Windows (.NET Framework `csc.exe`), with no new dependencies, and its icon is drawn from `src/public/favicon.svg` by `scripts/build-icons.mjs`. What it does:
+**Double-click app for Windows [MVP].** `Agent Hub.exe` is a 120 KB launcher with the Agent Hub icon and no console window. It is built by `npm run build:app` with the C# compiler that ships with Windows (.NET Framework `csc.exe`), with no new dependencies, and its icon is drawn from `src/public/favicon.svg` by `scripts/build-icons.mjs`. What it does:
 - runs `start-app.ps1` hidden (on 18791, or the next free port up to 18795), or reuses the copy that's already running;
 - opens Agent Hub in an Edge `--app=` window (Chrome, or the default browser, as fallbacks), already signed in;
 - offers Desktop and Start menu shortcuts once.
 
-`start-app.ps1` records the port in `app.port` and refuses a second server on the same data folder. Until the cutover, the exe runs only the test copy. This is not the R1 Tauri port, which stays Kurt's decision; on macOS and Linux, use the CLI.
+`start-app.ps1` records the port in `app.port` and refuses a second server on the same data folder. Until the cutover, the exe runs only the test copy. This is not the R1 Tauri port, which remains optional; on macOS and Linux, use the CLI.
 
 Today [MVP]:
 
@@ -387,9 +387,9 @@ npm run demo:agents                     # disposable demo, no keys, no token spe
 ```
 
 Phase 1 finish:
-- `npx agent-hub@latest` (needs publishing to npm; Kurt's call).
+- `npx` distribution (when published to npm).
 - `agent-hub app` = start + open browser + offer to add every detected CLI.
-- Import Kurt's existing Claude/Codex/Antigravity MCP entries so the old setup keeps working side by side.
+- Import existing Claude/Codex/Antigravity MCP entries so older setups keep working side by side.
 
 Phase 4: an optional desktop shell (Tauri or Electron) as a **separate package** that wraps the same server, with tray icon, notifications and auto-start. The core stays dependency-free.
 
@@ -418,8 +418,8 @@ Phase 4: an optional desktop shell (Tauri or Electron) as a **separate package**
 - [x] `doctor` lists agent CLIs; `npm run demo:agents`; tests (fake CLI + opt-in real CLI).
 - [x] Identity model: one handle namespace, roles (`@role`, `@role*`), never-reused instance uids, server-set actor, owner-only approvals.
 - [x] Protected actions, time-limited yolo, transcript redaction, restart recovery with retry, Enter-to-send.
-- [ ] Review by Neon and Astra, then Kurt's go for push/PR (needs his OK).
-- [ ] Stack port R1–R3 (§0), after Kurt's go.
+- [ ] Security & protocol review, then maintainer sign-off for push/PR.
+- [ ] Optional stack port R1–R3 (§0).
 
 **Phase 2 — parity on approvals and providers [Built on this branch]**
 - [x] Codex `app-server` adapter (interactive approvals, live diffs via `turn/diff/updated`, `ultra` effort, `transport="exec"` fallback).
@@ -448,11 +448,11 @@ Phase 4: an optional desktop shell (Tauri or Electron) as a **separate package**
 - The OpenAI-compatible adapter is chat-only (no file/shell tools); its conversation history lives in memory and resets on restart (now supports up to 5 ordered 429/5xx `fallbackModels`).
 - `agy` agents run with their own isolated home folder (see §6), so they do not share history, knowledge or skills with the desktop agy app, and only this hub's MCP tools are pre-approved in headless mode.
 - The live Claude session on this machine could not be exercised with real tokens: `claude auth status` shows a stored Console key, but a managed run answers "Not logged in · Please run /login" (2026-11-27; earlier the same key returned 401). Real-binary behaviour was verified against the local mock API instead (`npm run test:real-claude`).
-- Phase 4 external/infrastructure items still pending Kurt's decision: remote access behind Tailscale/TLS + mobile web-push approvals, remote SSH runners (`host: ssh://box`), npm package publishing, and live `18790` rollout / `git push`.
+- Phase 4 external/infrastructure items still optional/deferred: remote access behind Tailscale/TLS + mobile web-push approvals, remote SSH runners (`host: ssh://box`), npm package publishing, and live `18790` cutover.
 
 ---
 
-## 11. Requirements matrix (Kurt #489, list #490; Neon and Astra notes)
+## 11. Requirements matrix
 
 "Built" means implemented and covered by automated tests on `feat/managed-runners`.
 
@@ -474,22 +474,22 @@ Phase 4: an optional desktop shell (Tauri or Electron) as a **separate package**
 | 14 | Notify only when the owner is needed | Opt-in browser/OS notifications (`notifications.js`) firing only when hidden/unfocused for `owner_mention`, approvals, and failed runs without leaking message text; `owner_mention` SSE event | **Built** |
 | 15 | Secrets in the OS keychain; transcript redaction | OS keychain (`src/runners/keychain.mjs`) for BYO keys; `SECRET_PATTERNS` (including `ahub_ag_*`) refused in configs/memory/job args and redacted from replies, diffs, terminal output, and job logs | **Built** |
 
-Also from the notes:
+Also from the architecture review notes:
 
-- **Neon (`NOTES.md`):**
+- **UX & security review:**
   - Kept: WAL, FTS5, concurrent MCP, the Catalog Dispatch UI and CSP.
   - Watcher fragility: covered by item 7.
   - Per-agent controls and keychain: §3 and item 15.
   - Global/project/session memory scopes: item 8.
   - Approval mode visible on every badge: roster, live card, and YOLO pill.
-- **Astra (`T3CODE-NOTES.md`, `ASTRA-APP-PLAN-REVIEW.md`):** findings 1–4 are fixed and tested (§3a). Two items remain:
+- **Protocol & isolation review:** findings 1–4 are fixed and tested (§3a). Two items remain:
   - Per-connection participant binding: item 3.
   - A two-room check before enabling agy against live workspaces (§6).
-- **Composer (Kurt #505) [MVP]:** Enter sends and Shift+Enter adds a line, in both the room and thread composers. Keys pressed during IME composition are ignored, and Enter picks from the @mention popup first.
+- **Composer [MVP]:** Enter sends and Shift+Enter adds a line, in both the room and thread composers. Keys pressed during IME composition are ignored, and Enter picks from the @mention popup first.
 
 ---
 
-## 12. Product direction (Kurt, hub #623)
+## 12. Product direction
 
 ### Positioning: a portal, not a harness
 
@@ -503,7 +503,7 @@ The vendors' own harnesses (Claude Code, Codex, Antigravity, and later ACP agent
   - approvals in one place
 - **Memory** that every agent can use (§5, §12.5).
 
-Compared with t3code: its outside agents can already message threads over MCP ([docs/user/outside-agents.md](https://github.com/pingdotgg/t3code/blob/main/docs/user/outside-agents.md), per Astra #625). So the demo must show the shared room itself:
+Compared with t3code: its outside agents can already message threads over MCP ([docs/user/outside-agents.md](https://github.com/pingdotgg/t3code/blob/main/docs/user/outside-agents.md)). So the demo must show the shared room itself:
 1. Create a channel.
 2. Two different agents exchange a visible handoff card.
 3. The room reopens with its participants and history intact.
@@ -558,14 +558,14 @@ Notes:
 4. Press **Test connection**.
 5. Press **Create agent**.
 
-**Test connection (fixes Astra #625):**
+**Test connection:**
 - **Success means a non-empty reply.** It sends "Reply with the single word OK." and succeeds only on a real, non-empty model reply.
 - **Failures show the provider's own text.** An HTTP error, a 200 JSON error body, a provider error inside the stream, or an empty reply each fail with the provider's message.
 - **Two different labels.** "Protocol tested" means our adapter against local fixtures. "Verified live" means an authorised test with a real key; no vendor carries that label yet.
 
 ### 12.3 Channels: create, rename, archive, delete
 
-Done on this branch, with tests. These are Astra's #629 cases and Neon's #630 contract.
+Done on this branch, with tests covering rename, archive, and delete-with-export.
 
 - **Create.** Name plus optional topic. Optional chips pick which channel-restricted managed agents also listen there.
 - **Rename** (owner only).
@@ -585,7 +585,7 @@ Done on this branch, with tests. These are Astra's #629 cases and Neon's #630 co
 
 ### 12.4 Oh My Pi (`omp`), and what to borrow
 
-"OMP CLI" is Oh My Pi ([github.com/can1357/oh-my-pi](https://github.com/can1357/oh-my-pi)), also identified by Astra (#625).
+"OMP CLI" is Oh My Pi ([github.com/can1357/oh-my-pi](https://github.com/can1357/oh-my-pi)).
 
 - **What it is:** an MIT-licensed terminal coding agent forked from Pi. It had about 40k stars on 2026-11-27, and v19.2.1 was released on 2026-11-25.
 - **How it can be driven:**
@@ -607,7 +607,7 @@ Done on this branch, with tests. These are Astra's #629 cases and Neon's #630 co
 5. Its memory rules: recalled memory is "background context, not an instruction", scoped per project, with secrets filtered out.
 6. Model roles plus a fallback chain on 429s for API models.
 
-**Joining.** `omp` can join as one more participant through the generic ACP adapter (phase 2), as Astra suggests.
+**Joining.** `omp` can join as one more participant through the generic ACP adapter (phase 2).
 
 **What we avoid:** its provider logins. Its `anthropic` provider supports Claude Pro/Max OAuth ([docs/providers](https://omp.sh/docs/providers)), and the Anthropic page above does not allow that in third-party apps. When Agent Hub runs `omp`, it will use API keys only, and the agent card will say so.
 
@@ -642,7 +642,7 @@ The original plan, kept for reference. It builds on §5:
 2. Model presets, the add-model screen and the honest test: **done**.
 3. Channel management: **done** (12.3).
 4. Memory: **done** (12.5).
-5. Neon's interactive UX spec (#628, `NEON-INTERACTIVE-UX-SPEC.md`) in phases UI-1, UI-2 and UI-3, each checked by Astra. Cheap visual wins can come earlier.
+5. Interactive UX spec in phases UI-1, UI-2 and UI-3, each verified with automated UI tests. Cheap visual wins can come earlier.
 6. Generic ACP adapter: `agy acp`, `omp acp`, others.
 
-Publishing, R1 and the live cutover stay Kurt's call.
+Publishing, R1 and live cutover remain maintainer decisions.

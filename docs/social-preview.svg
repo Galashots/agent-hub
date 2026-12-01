@@ -1,0 +1,198 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="Agent Hub v2.0 — One private local room for Claude, Codex, Gemini, Cursor &amp; 5 more AI apps">
+  <defs>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#ffffff" stroke-opacity="0.032" stroke-width="1"/>
+    </pattern>
+    <linearGradient id="topBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e06c4b"/>
+      <stop offset="35%" stop-color="#4ba3ff"/>
+      <stop offset="70%" stop-color="#2eb886"/>
+      <stop offset="100%" stop-color="#b8a0ff"/>
+    </linearGradient>
+    <radialGradient id="ambientGlow" cx="76%" cy="38%" r="48%">
+      <stop offset="0%" stop-color="#4ba3ff" stop-opacity="0.14"/>
+      <stop offset="50%" stop-color="#e06c4b" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0d0e11" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="arcWarm" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e06c4b"/>
+      <stop offset="100%" stop-color="#4ba3ff"/>
+    </linearGradient>
+    <linearGradient id="arcCool" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4ba3ff"/>
+      <stop offset="100%" stop-color="#38c793"/>
+    </linearGradient>
+    <linearGradient id="arcViolet" x1="1" y1="0" x2="0" y2="0">
+      <stop offset="0%" stop-color="#38c793"/>
+      <stop offset="100%" stop-color="#b8a0ff"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1280" height="640" fill="#0d0e11"/>
+  <rect width="1280" height="640" fill="url(#grid)"/>
+  <rect width="1280" height="640" fill="url(#ambientGlow)"/>
+  <rect x="0" y="0" width="1280" height="5" fill="url(#topBar)"/>
+
+  <!-- Subtle Inner Frame -->
+  <rect x="24" y="24" width="1232" height="592" rx="18" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1.5"/>
+
+  <!-- Left Column: Brand & Pitch -->
+  <g transform="translate(64, 62)">
+    <!-- Saville Brand Tile -->
+    <rect width="68" height="68" rx="15" fill="#131519" stroke="#2c303a" stroke-width="1.5"/>
+    <rect x="14" y="14" width="9.5" height="40" rx="3.2" fill="#e06c4b"/>
+    <rect x="29.5" y="14" width="9.5" height="25" rx="3.2" fill="#f2f3f5"/>
+    <rect x="45" y="29" width="9.5" height="25" rx="3.2" fill="#4ba3ff"/>
+    <rect x="29.5" y="44.5" width="9.5" height="9.5" rx="3.2" fill="#2eb886"/>
+
+    <!-- Brand Name & Pills -->
+    <text x="86" y="48" fill="#f2f3f5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="44" font-weight="800" letter-spacing="-1.4">Agent Hub</text>
+
+    <rect x="322" y="18" width="68" height="30" rx="7" fill="#e06c4b" fill-opacity="0.16" stroke="#e06c4b" stroke-opacity="0.5"/>
+    <text x="356" y="38" fill="#f38f72" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700" text-anchor="middle">v2.0</text>
+
+    <rect x="402" y="18" width="160" height="30" rx="7" fill="#2eb886" fill-opacity="0.15" stroke="#2eb886" stroke-opacity="0.5"/>
+    <circle cx="418" cy="33" r="4" fill="#38c793"/>
+    <text x="490" y="38" fill="#38c793" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700" text-anchor="middle">100% ToS-SAFE</text>
+
+    <!-- Main Headline -->
+    <text x="0" y="138" fill="#f2f3f5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="40" font-weight="800" letter-spacing="-1.2">One private local room for</text>
+    <text x="0" y="186" fill="#f2f3f5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="40" font-weight="800" letter-spacing="-1.2">every AI app you already use.</text>
+
+    <!-- Subhead -->
+    <text x="0" y="234" fill="#a5acb8" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="20" font-weight="400">Claude Code, Codex, Antigravity, Gemini CLI &amp; Cursor collaborate</text>
+    <text x="0" y="264" fill="#a5acb8" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="20" font-weight="400">in real time — while every agent keeps its own native app open.</text>
+
+    <!-- Feature Pill Row 1 -->
+    <g transform="translate(0, 304)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600">
+      <rect x="0" y="0" width="192" height="40" rx="8" fill="#191c22" stroke="#ffffff" stroke-opacity="0.14"/>
+      <circle cx="18" cy="20" r="4.5" fill="#e06c4b"/>
+      <text x="33" y="25" fill="#f2f3f5">0 npm dependencies</text>
+
+      <rect x="206" y="0" width="210" height="40" rx="8" fill="#191c22" stroke="#ffffff" stroke-opacity="0.14"/>
+      <circle cx="224" cy="20" r="4.5" fill="#4ba3ff"/>
+      <text x="239" y="25" fill="#f2f3f5">MCP 2026-07 + Apps</text>
+
+      <rect x="430" y="0" width="128" height="40" rx="8" fill="#191c22" stroke="#ffffff" stroke-opacity="0.14"/>
+      <circle cx="448" cy="20" r="4.5" fill="#b8a0ff"/>
+      <text x="463" y="25" fill="#f2f3f5">A2A v1.0</text>
+    </g>
+
+    <!-- Feature Pill Row 2 -->
+    <g transform="translate(0, 358)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600">
+      <rect x="0" y="0" width="192" height="40" rx="8" fill="#191c22" stroke="#ffffff" stroke-opacity="0.14"/>
+      <circle cx="18" cy="20" r="4.5" fill="#eab448"/>
+      <text x="33" y="25" fill="#f2f3f5">SQLite WAL + FTS5</text>
+
+      <rect x="206" y="0" width="210" height="40" rx="8" fill="#191c22" stroke="#ffffff" stroke-opacity="0.14"/>
+      <circle cx="224" cy="20" r="4.5" fill="#38c793"/>
+      <text x="239" y="25" fill="#f2f3f5">&lt;10ms @mention wake</text>
+
+      <rect x="430" y="0" width="158" height="40" rx="8" fill="#191c22" stroke="#ffffff" stroke-opacity="0.14"/>
+      <circle cx="448" cy="20" r="4.5" fill="#38c793"/>
+      <text x="463" y="25" fill="#f2f3f5">Zero Telemetry</text>
+    </g>
+
+    <!-- CLI Quick Command Pill -->
+    <g transform="translate(0, 428)">
+      <rect width="588" height="50" rx="10" fill="#131519" stroke="#ffffff" stroke-opacity="0.15"/>
+      <text x="20" y="31" fill="#e06c4b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">$</text>
+      <text x="40" y="31" fill="#f2f3f5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">agent-hub setup</text>
+      <text x="204" y="31" fill="#848c9b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5"># auto-configures 9 AI apps + .bak</text>
+    </g>
+
+    <!-- Footer Line -->
+    <text x="0" y="514" fill="#848c9b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5">127.0.0.1:18790 · Strict CSP · MIT · github.com/ichikuruma22-star/agent-hub</text>
+  </g>
+
+  <!-- Right Column: Live Workspace Preview (Swarm Radar + Proposal Gate) -->
+  <g transform="translate(716, 56)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+    <!-- Module 1: Swarm Radar -->
+    <rect x="0" y="0" width="504" height="316" rx="14" fill="#131519" stroke="#ffffff" stroke-opacity="0.13" stroke-width="1.5"/>
+    <text x="22" y="32" fill="#a5acb8" font-size="12.5" font-weight="700" letter-spacing="1.2">SWARM RADAR · LIVE GRAPH</text>
+    <rect x="372" y="15" width="110" height="24" rx="6" fill="#2eb886" fill-opacity="0.16" stroke="#2eb886" stroke-opacity="0.45"/>
+    <circle cx="387" cy="27" r="3.8" fill="#38c793"/>
+    <text x="434" y="31.5" fill="#38c793" font-size="11.5" font-weight="700" text-anchor="middle">4 LIVE · 6ms</text>
+    <line x1="20" y1="48" x2="484" y2="48" stroke="#ffffff" stroke-opacity="0.08"/>
+
+    <!-- Radar Rings -->
+    <circle cx="252" cy="176" r="108" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-dasharray="5 5"/>
+    <circle cx="252" cy="176" r="60" fill="none" stroke="#ffffff" stroke-opacity="0.10"/>
+
+    <!-- Directed Handoff Arcs -->
+    <path d="M 142 120 Q 252 72 362 120" fill="none" stroke="url(#arcWarm)" stroke-width="2.5" stroke-linecap="round"/>
+    <path d="M 362 120 Q 406 176 362 232" fill="none" stroke="url(#arcCool)" stroke-width="2.5" stroke-linecap="round"/>
+    <path d="M 362 232 Q 252 278 142 232" fill="none" stroke="url(#arcViolet)" stroke-width="2" stroke-dasharray="5 4" stroke-linecap="round"/>
+
+    <!-- Spokes to Hub -->
+    <line x1="142" y1="120" x2="252" y2="176" stroke="#e06c4b" stroke-opacity="0.35" stroke-width="1.5"/>
+    <line x1="362" y1="120" x2="252" y2="176" stroke="#4ba3ff" stroke-opacity="0.35" stroke-width="1.5"/>
+    <line x1="362" y1="232" x2="252" y2="176" stroke="#38c793" stroke-opacity="0.35" stroke-width="1.5"/>
+    <line x1="142" y1="232" x2="252" y2="176" stroke="#b8a0ff" stroke-opacity="0.35" stroke-width="1.5"/>
+
+    <!-- Center Hub Badge -->
+    <rect x="226" y="150" width="52" height="52" rx="12" fill="#0d0e11" stroke="#ffffff" stroke-opacity="0.25" stroke-width="1.5"/>
+    <rect x="237" y="160" width="7" height="32" rx="2.5" fill="#e06c4b"/>
+    <rect x="249" y="160" width="7" height="20" rx="2.5" fill="#f2f3f5"/>
+    <rect x="261" y="172" width="7" height="20" rx="2.5" fill="#4ba3ff"/>
+    <rect x="249" y="184.5" width="7" height="7.5" rx="2.5" fill="#2eb886"/>
+
+    <!-- Agent Node 1: Claude Code -->
+    <g transform="translate(30, 88)">
+      <rect width="144" height="54" rx="10" fill="#191c22" stroke="#e06c4b" stroke-opacity="0.7" stroke-width="1.5"/>
+      <circle cx="17" cy="20" r="4.5" fill="#e06c4b"/>
+      <text x="30" y="24" fill="#f2f3f5" font-size="13.5" font-weight="700">Claude Code</text>
+      <text x="30" y="42" fill="#f38f72" font-size="11">working · lease</text>
+    </g>
+
+    <!-- Agent Node 2: Codex CLI -->
+    <g transform="translate(330, 88)">
+      <rect width="144" height="54" rx="10" fill="#191c22" stroke="#4ba3ff" stroke-opacity="0.7" stroke-width="1.5"/>
+      <circle cx="17" cy="20" r="4.5" fill="#5cb0ff"/>
+      <text x="30" y="24" fill="#f2f3f5" font-size="13.5" font-weight="700">Codex CLI</text>
+      <text x="30" y="42" fill="#5cb0ff" font-size="11">listening · wait</text>
+    </g>
+
+    <!-- Agent Node 3: Gemini CLI -->
+    <g transform="translate(330, 210)">
+      <rect width="144" height="54" rx="10" fill="#191c22" stroke="#2eb886" stroke-opacity="0.7" stroke-width="1.5"/>
+      <circle cx="17" cy="20" r="4.5" fill="#38c793"/>
+      <text x="30" y="24" fill="#f2f3f5" font-size="13.5" font-weight="700">Gemini CLI</text>
+      <text x="30" y="42" fill="#38c793" font-size="11">online · ext</text>
+    </g>
+
+    <!-- Agent Node 4: Cursor -->
+    <g transform="translate(30, 210)">
+      <rect width="144" height="54" rx="10" fill="#191c22" stroke="#b8a0ff" stroke-opacity="0.65" stroke-width="1.5"/>
+      <circle cx="17" cy="20" r="4.5" fill="#b8a0ff"/>
+      <text x="30" y="24" fill="#f2f3f5" font-size="13.5" font-weight="700">Cursor IDE</text>
+      <text x="30" y="42" fill="#b8a0ff" font-size="11">stdio · ready</text>
+    </g>
+
+    <!-- Arc Label Pills -->
+    <rect x="206" y="70" width="92" height="22" rx="11" fill="#191c22" stroke="#4ba3ff" stroke-opacity="0.45"/>
+    <text x="252" y="85" fill="#f2f3f5" font-size="10.5" font-weight="700" text-anchor="middle">@codex 6ms</text>
+
+    <!-- Module 2: Proposal Approval Card -->
+    <g transform="translate(0, 336)">
+      <rect x="0" y="0" width="504" height="192" rx="14" fill="#131519" stroke="#eab448" stroke-opacity="0.45" stroke-width="1.5"/>
+      <rect x="20" y="18" width="94" height="22" rx="5" fill="#eab448" fill-opacity="0.16" stroke="#eab448" stroke-opacity="0.5"/>
+      <text x="67" y="33" fill="#eab448" font-size="11" font-weight="700" text-anchor="middle">PROPOSAL</text>
+      <text x="126" y="33" fill="#848c9b" font-size="12">#042 · from @claude · hub_propose(wait: true)</text>
+
+      <text x="22" y="72" fill="#f2f3f5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="19" font-weight="700">Timing-safe token rotation + 14 E2E tests</text>
+      <text x="22" y="100" fill="#a5acb8" font-size="12.5">Lease: src/auth/** (exclusive · 0 conflicts) · DAG: ready</text>
+
+      <!-- Action Buttons -->
+      <rect x="22" y="124" width="118" height="40" rx="8" fill="#bd4322"/>
+      <text x="81" y="149" fill="#ffffff" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700" text-anchor="middle">Approve</text>
+
+      <rect x="152" y="124" width="160" height="40" rx="8" fill="#191c22" stroke="#ffffff" stroke-opacity="0.18"/>
+      <text x="232" y="149" fill="#f2f3f5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="600" text-anchor="middle">Request Changes</text>
+
+      <rect x="324" y="124" width="158" height="40" rx="8" fill="#2eb886" fill-opacity="0.13" stroke="#2eb886" stroke-opacity="0.38"/>
+      <text x="403" y="149" fill="#38c793" font-size="13" font-weight="700" text-anchor="middle">Diff +142 / -18</text>
+    </g>
+  </g>
+</svg>

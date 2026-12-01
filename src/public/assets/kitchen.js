@@ -188,10 +188,15 @@ function fmtDuration(startIso, endIso) {
 
 export function mapDetectedClientTab(name) {
   const s = String(name || '').toLowerCase();
+  if (s.includes('claude desktop')) return 'claude-desktop';
   if (s.includes('claude')) return 'claude';
   if (s.includes('codex')) return 'codex';
   if (s.includes('antigravity')) return 'antigravity';
+  if (s.includes('gemini')) return 'gemini-cli';
   if (s.includes('cursor')) return 'cursor';
+  if (s.includes('windsurf')) return 'windsurf';
+  if (s.includes('vscode') || s.includes('vs code') || s.includes('copilot')) return 'vscode';
+  if (s.includes('opencode')) return 'opencode';
   return 'cli';
 }
 
@@ -215,34 +220,256 @@ export function renderDetectedClients(scan) {
   return `<div class="detected-clients-head"><strong>Detected on this PC</strong><span class="mono-meta">${escHtml(when.replace(/^ · /, ''))}</span></div><div class="detected-clients-pills">${pills}</div>`;
 }
 
-/** Render a compact, CSP-safe unified diff preview for a managed agent run (with safe Revert trigger). */
+let diffCommentHandler = null;
+let diffEventsBound = false;
+
+function stripDiffPrefix(rawPath) {
+  const clean = String(rawPath || '').trim().replace(/^"(.*)"$/, '$1');
+  if (!clean || clean === '/dev/null') return '';
+  return clean.replace(/^[ab]\//, '');
+}
+
+/**
+ * Parse a unified diff patch into structured lines with file path and line numbers.
+ */
+export function parseDiffLines(patch, fallbackFile = 'diff', maxLines = 160) {
+  const rawLines = String(patch || '').split('\n').slice(0, maxLines);
+  let currentFile = String(fallbackFile || 'diff');
+  let oldLine = 0;
+  let newLine = 0;
+  let inHunk = false;
+  const out = [];
+
+  for (const line of rawLines) {
+    if (line.startsWith('diff --git ')) {
+      const m = /^diff --git\s+(?:"?a\/(.+?)"?)\s+(?:"?b\/(.+?)"?)$/.exec(line);
+      if (m) currentFile = m[2] || m[1] || currentFile;
+      inHunk = false;
+      out.push({ cls: 'meta', text: line, file: currentFile, line: null, commentable: false });
+      continue;
+    }
+    if (line.startsWith('--- ')) {
+      const p = stripDiffPrefix(line.slice(4).split('\t')[0]);
+      if (p) currentFile = p;
+      out.push({ cls: 'meta', text: line, file: currentFile, line: null, commentable: false });
+      continue;
+    }
+    if (line.startsWith('+++ ')) {
+      const p = stripDiffPrefix(line.slice(4).split('\t')[0]);
+      if (p) currentFile = p;
+      out.push({ cls: 'meta', text: line, file: currentFile, line: null, commentable: false });
+      continue;
+    }
+    if (line.startsWith('@@')) {
+      const m = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/.exec(line);
+      if (m) {
+        oldLine = Number(m[1]) || 1;
+        newLine = Number(m[2]) || 1;
+        inHunk = true;
+      }
+      out.push({ cls: 'hunk', text: line, file: currentFile, line: null, commentable: false });
+      continue;
+    }
+    if (line.startsWith('+')) {
+      const ln = inHunk ? newLine : null;
+      if (inHunk) newLine += 1;
+      out.push({ cls: 'add', text: line, file: currentFile, line: ln, commentable: Boolean(ln && ln > 0) });
+      continue;
+    }
+    if (line.startsWith('-')) {
+      const ln = inHunk ? oldLine : null;
+      if (inHunk) oldLine += 1;
+      out.push({ cls: 'del', text: line, file: currentFile, line: ln, commentable: Boolean(ln && ln > 0) });
+      continue;
+    }
+    if (line.startsWith('\\ No newline')) {
+      out.push({ cls: 'meta', text: line, file: currentFile, line: null, commentable: false });
+      continue;
+    }
+    const ln = inHunk ? newLine : null;
+    if (inHunk) {
+      oldLine += 1;
+      newLine += 1;
+    }
+    out.push({ cls: 'ctx', text: line, file: currentFile, line: ln, commentable: Boolean(ln && ln > 0) });
+  }
+  return out;
+}
+
+function removeDiffPopovers(scope) {
+  if (!scope || typeof scope.querySelectorAll !== 'function') return;
+  scope.querySelectorAll('[data-diff-popover]').forEach((el) => el.remove());
+}
+
+function openDiffCommentPopover(lineEl) {
+  const box = lineEl.closest('.kitchen-diff-box');
+  if (!box || typeof document === 'undefined') return;
+
+  const existing = lineEl.nextElementSibling;
+  if (existing && existing.matches('[data-diff-popover]')) {
+    existing.remove();
+    return;
+  }
+  removeDiffPopovers(box);
+
+  const file = String(lineEl.dataset.diffFile || 'diff');
+  const line = Number(lineEl.dataset.diffLine || 0);
+  const lineText = String(lineEl.dataset.diffText || '');
+  if (!(line > 0)) return;
+
+  const form = document.createElement('form');
+  form.className = 'diff-comment-popover';
+  form.dataset.diffPopover = '1';
+  form.dataset.diffFile = file;
+  form.dataset.diffLine = String(line);
+  form.dataset.diffText = lineText;
+
+  const head = document.createElement('div');
+  head.className = 'diff-comment-popover-head';
+  const refCode = document.createElement('code');
+  refCode.className = 'diff-comment-ref';
+  refCode.textContent = `${file}:L${line}`;
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'ghost-icon-btn diff-comment-cancel';
+  closeBtn.dataset.diffPopoverCancel = '1';
+  closeBtn.setAttribute('aria-label', 'Cancel diff comment');
+  closeBtn.textContent = '×';
+  head.append(refCode, closeBtn);
+
+  const row = document.createElement('div');
+  row.className = 'diff-comment-popover-row';
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.name = 'comment';
+  input.className = 'field-input compact diff-comment-input flex-1';
+  input.maxLength = 400;
+  input.autocomplete = 'off';
+  input.placeholder = 'Review comment (optional — Enter to attach chip)…';
+  input.setAttribute('aria-label', `Review comment for ${file} line ${line}`);
+  const submitBtn = document.createElement('button');
+  submitBtn.type = 'submit';
+  submitBtn.className = 'btn-primary btn-xs';
+  submitBtn.textContent = 'Attach chip';
+  row.append(input, submitBtn);
+
+  form.append(head, row);
+  lineEl.insertAdjacentElement('afterend', form);
+  input.focus();
+}
+
+function ensureDiffCommentDelegation() {
+  if (diffEventsBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  diffEventsBound = true;
+
+  const activateLine = (lineEl, instant) => {
+    if (typeof diffCommentHandler !== 'function') return;
+    const file = String(lineEl.dataset.diffFile || 'diff');
+    const line = Number(lineEl.dataset.diffLine || 0);
+    const lineText = String(lineEl.dataset.diffText || '');
+    if (!(line > 0)) return;
+    if (instant) {
+      lineEl.classList.add('is-commented');
+      diffCommentHandler({ file, line, lineText, comment: '' });
+      return;
+    }
+    openDiffCommentPopover(lineEl);
+  };
+
+  document.addEventListener('click', (e) => {
+    const target = e.target;
+    if (!target || typeof target.closest !== 'function') return;
+
+    const cancelBtn = target.closest('[data-diff-popover-cancel]');
+    if (cancelBtn) {
+      const pop = cancelBtn.closest('[data-diff-popover]');
+      if (pop) pop.remove();
+      return;
+    }
+
+    const lineEl = target.closest('.diff-line.is-commentable');
+    if (lineEl && lineEl.closest('.kitchen-diff-box')) {
+      activateLine(lineEl, Boolean(e.shiftKey));
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    const target = e.target;
+    if (!target || typeof target.closest !== 'function') return;
+
+    if (e.key === 'Escape') {
+      const pop = target.closest('[data-diff-popover]');
+      if (pop) {
+        e.preventDefault();
+        const prevLine = pop.previousElementSibling;
+        pop.remove();
+        if (prevLine && typeof prevLine.focus === 'function') prevLine.focus();
+        return;
+      }
+    }
+
+    if (e.key === 'Enter' || e.key === ' ') {
+      const lineEl = target.closest('.diff-line.is-commentable');
+      if (lineEl && lineEl === target && lineEl.closest('.kitchen-diff-box')) {
+        e.preventDefault();
+        activateLine(lineEl, Boolean(e.shiftKey));
+      }
+    }
+  });
+
+  document.addEventListener('submit', (e) => {
+    const form = e.target?.closest?.('[data-diff-popover]');
+    if (!form) return;
+    e.preventDefault();
+    const file = String(form.dataset.diffFile || 'diff');
+    const line = Number(form.dataset.diffLine || 0);
+    const lineText = String(form.dataset.diffText || '');
+    const input = form.querySelector('input[name="comment"]');
+    const comment = String(input?.value || '').trim();
+    const prevLine = form.previousElementSibling;
+    form.remove();
+    if (prevLine && prevLine.classList) prevLine.classList.add('is-commented');
+    if (typeof diffCommentHandler === 'function' && line > 0) {
+      diffCommentHandler({ file, line, lineText, comment });
+    }
+  });
+}
+
+/**
+ * Register a callback invoked when a user comments on or clicks a diff line.
+ * Callback receives `{ file, line, lineText, comment }`.
+ */
+export function setDiffCommentHandler(fn) {
+  diffCommentHandler = typeof fn === 'function' ? fn : null;
+  if (diffCommentHandler) ensureDiffCommentDelegation();
+}
+
+/** Render a compact, CSP-safe unified diff preview for a managed agent run (with line review chips & safe Revert). */
 export function renderRunDiff(diff, { runId = '' } = {}) {
   if (!diff || (!diff.patch && !(diff.files || []).length)) {
     return `<div class="kitchen-diff-box"><span class="mono-meta">No file changes captured for this run.</span></div>`;
   }
-  const filesHtml = (diff.files || [])
+  const files = Array.isArray(diff.files) ? diff.files : [];
+  const filesHtml = files
     .slice(0, 20)
     .map((f) => {
       const stats = f.untracked ? 'new' : `+${Number(f.added || 0)} -${Number(f.deleted || 0)}`;
-      return `<span class="diff-file-pill"><span>${escHtml(f.path)}</span><span class="mono-meta">${escHtml(stats)}</span></span>`;
+      return `<button type="button" class="diff-file-pill" data-open-file="${escHtml(f.path)}" data-copy-text="${escHtml(f.path)}" title="Open ${escHtml(f.path)} in editor or copy path"><span>${escHtml(f.path)}</span><span class="mono-meta">${escHtml(stats)}</span></button>`;
     })
     .join('');
-  const lines = String(diff.patch || '')
-    .split('\n')
-    .slice(0, 160)
-    .map((line) => {
-      const cls = line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ')
-        ? 'meta'
-        : line.startsWith('@@')
-          ? 'hunk'
-          : line.startsWith('+')
-            ? 'add'
-            : line.startsWith('-')
-              ? 'del'
-              : 'ctx';
-      return `<div class="diff-line ${cls}">${escHtml(line || ' ')}</div>`;
+
+  const fallbackFile = files[0]?.path || 'diff';
+  const parsed = diff.patch ? parseDiffLines(diff.patch, fallbackFile, 160) : [];
+  const lines = parsed
+    .map((entry) => {
+      if (entry.commentable && entry.line) {
+        const ref = `${entry.file}:L${entry.line}`;
+        return `<div class="diff-line ${entry.cls} is-commentable" data-diff-file="${escHtml(entry.file)}" data-diff-line="${entry.line}" data-diff-text="${escHtml(entry.text)}" role="button" tabindex="0" title="Click to add review comment chip for ${escHtml(ref)} (Shift+click for instant chip)"><span class="diff-lineno">${entry.line}</span><span class="diff-code">${escHtml(entry.text || ' ')}</span><span class="diff-comment-hint" aria-hidden="true">+</span></div>`;
+      }
+      return `<div class="diff-line ${entry.cls}"><span class="diff-lineno"></span><span class="diff-code">${escHtml(entry.text || ' ')}</span></div>`;
     })
     .join('');
+
   const revertControl = diff.reverted_at
     ? `<span class="tag-pill">Reverted</span>`
     : runId && diff.patch && !diff.truncated
@@ -250,11 +477,12 @@ export function renderRunDiff(diff, { runId = '' } = {}) {
       : '';
   return `<div class="kitchen-diff-box">
     <div class="kitchen-diff-head">
-      <span class="mono-meta">${escHtml(`${(diff.files || []).length} file${(diff.files || []).length === 1 ? '' : 's'} · +${Number(diff.added || 0)} -${Number(diff.deleted || 0)}${diff.truncated ? ' (truncated)' : ''}`)}</span>
+      <span class="mono-meta">${escHtml(`${files.length} file${files.length === 1 ? '' : 's'} · +${Number(diff.added || 0)} -${Number(diff.deleted || 0)}${diff.truncated ? ' (truncated)' : ''}`)}</span>
+      <span class="diff-review-tip mono-meta">Click any line to attach review chip</span>
       ${revertControl}
     </div>
     ${filesHtml ? `<div class="kitchen-diff-files">${filesHtml}</div>` : ''}
-    ${lines ? `<pre class="kitchen-diff-code">${lines}</pre>` : ''}
+    ${lines ? `<div class="kitchen-diff-code" role="region" aria-label="Unified diff">${lines}</div>` : ''}
   </div>`;
 }
 

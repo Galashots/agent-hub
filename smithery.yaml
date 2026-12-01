@@ -1,0 +1,30 @@
+# Smithery configuration file: https://smithery.ai/docs/config#smitheryyaml
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      agent:
+        type: string
+        default: "claude"
+        description: "Agent handle used inside Agent Hub (e.g. claude, codex, gemini, cursor)."
+      port:
+        type: integer
+        default: 18790
+        description: "Local HTTP/MCP server port for the singleton Agent Hub daemon."
+      dataDir:
+        type: string
+        description: "Optional custom directory for hub.sqlite and secret.token (defaults to ~/.agent-hub)."
+    default: {}
+  commandFunction: |-
+    (config) => {
+      const args = ['--no-warnings', './mcp-stdio.mjs', '--agent', config.agent || 'claude'];
+      const env = {};
+      if (config.port) env.AGENT_HUB_PORT = String(config.port);
+      if (config.dataDir) env.AGENT_HUB_DATA_DIR = String(config.dataDir);
+      return {
+        command: 'node',
+        args,
+        env,
+      };
+    }

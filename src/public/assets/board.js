@@ -397,7 +397,7 @@ export function renderBoardView(model, { defaultHuman = 'human', runnersEnabled 
       }`
     : `<div class="empty-state compact"><h3>No active chefs yet</h3><p>Add a managed agent or connect Claude Code, Codex, or Antigravity over MCP.</p></div>`;
 
-  // Column 1: Needs Kurt
+  // Column 1: Needs Attention
   const needsItems = [
     ...model.pendingApprovals.map((ap) => `<article class="board-card board-card-amber">
       <div class="board-card-head">

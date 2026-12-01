@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getPreset } from './presets.mjs';
@@ -7,7 +8,20 @@ import { getPreset } from './presets.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..');
 export const PUBLIC_DIR = path.join(__dirname, 'public');
-export const VERSION = '1.5.1';
+export const VERSION = '2.0.0';
+
+/**
+ * Resolve default data directory when AGENT_HUB_DATA_DIR / options.dataDir is unset.
+ * Preserves ./data inside git checkouts or when ./data already exists; defaults to
+ * ~/.agent-hub for npx / global npm installs so data persists cleanly across runs.
+ */
+export function resolveDefaultDataDir(rootDir = ROOT_DIR) {
+  const repoDataDir = path.join(rootDir, 'data');
+  if (fs.existsSync(path.join(rootDir, '.git')) || fs.existsSync(repoDataDir)) {
+    return repoDataDir;
+  }
+  return path.join(os.homedir(), '.agent-hub');
+}
 
 export const DEFAULT_ALIASES = {
   claude: 'claude',
@@ -92,7 +106,7 @@ export function loadConfig(options = {}) {
   const dataDir = path.resolve(
     options.dataDir ||
       process.env.AGENT_HUB_DATA_DIR ||
-      path.join(ROOT_DIR, 'data'),
+      resolveDefaultDataDir(),
   );
 
   const explicitConfigPath = options.configPath || process.env.AGENT_HUB_CONFIG || '';
@@ -121,12 +135,13 @@ export function loadConfig(options = {}) {
   const preset = getPreset(presetName);
 
   const host = options.host || process.env.AGENT_HUB_HOST || fileConfig.host || '127.0.0.1';
+  const envPortRaw = process.env.AGENT_HUB_PORT !== undefined ? String(process.env.AGENT_HUB_PORT).trim() : '';
   const port =
-    options.port !== undefined
+    options.port !== undefined && options.port !== ''
       ? Number(options.port)
-      : process.env.AGENT_HUB_PORT !== undefined
-        ? Number(process.env.AGENT_HUB_PORT)
-        : fileConfig.port !== undefined
+      : envPortRaw !== ''
+        ? Number(envPortRaw)
+        : fileConfig.port !== undefined && fileConfig.port !== ''
           ? Number(fileConfig.port)
           : 18790;
 

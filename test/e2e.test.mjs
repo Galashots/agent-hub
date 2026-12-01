@@ -551,7 +551,7 @@ test('Phase 4B: Per-participant scoped MCP/API tokens bind identity, prevent spo
     port: 0,
     dataDir,
     token: masterToken,
-    defaultHuman: 'kurt',
+    defaultHuman: 'owner',
     seed: false,
     bridgeEnabled: false,
     runnersEnabled: false,
@@ -826,7 +826,7 @@ test('Phase 5C: Mobile PWA manifest, Service Worker (/sw.js) security contract, 
     port: 0,
     dataDir,
     token,
-    defaultHuman: 'kurt',
+    defaultHuman: 'owner',
     seed: false,
     bridgeEnabled: false,
     runnersEnabled: false,
@@ -891,7 +891,7 @@ test('Phase 5E: Opt-in allowedOrigins enables private Tailscale HTTPS proxy with
     port: 0,
     dataDir,
     token,
-    defaultHuman: 'kurt',
+    defaultHuman: 'owner',
     allowedOrigins: [
       'https://my-pc.tailnet.ts.net',
       'http://192.168.1.50:18790',
@@ -998,7 +998,7 @@ test('Phase 8: Multi-session project workspaces strictly isolate channels, FTS5 
     port: 0,
     dataDir,
     token,
-    defaultHuman: 'kurt',
+    defaultHuman: 'owner',
     seed: false,
     bridgeEnabled: false,
     runnersEnabled: true,
@@ -1078,7 +1078,7 @@ test('Phase 8: Multi-session project workspaces strictly isolate channels, FTS5 
       headers: { ...ownerHeaders, 'X-Hub-Screenshot': '1' },
       body: JSON.stringify({
         channel: 'general',
-        sender: 'kurt',
+        sender: 'owner',
         body: 'Default room note ALPHA_DEFAULT_SECRET',
         screenshot: TINY_PNG_B64,
         wake: false,
@@ -1092,7 +1092,7 @@ test('Phase 8: Multi-session project workspaces strictly isolate channels, FTS5 
       headers: { ...ownerHeaders, 'X-Hub-Screenshot': '1' },
       body: JSON.stringify({
         channel: 'svarog__general',
-        sender: 'kurt',
+        sender: 'owner',
         body: 'Svarog room note BETA_SVAROG_SECRET',
         screenshot: TINY_PNG_B64,
         wake: false,
@@ -1106,7 +1106,7 @@ test('Phase 8: Multi-session project workspaces strictly isolate channels, FTS5 
       headers: ownerHeaders,
       body: JSON.stringify({
         channel: 'svarog__mobile-login',
-        sender: 'kurt',
+        sender: 'owner',
         body: 'Mobile redirect trace GAMMA_SVAROG_TRACE',
         wake: false,
       }),
@@ -1144,12 +1144,12 @@ test('Phase 8: Multi-session project workspaces strictly isolate channels, FTS5 
     await fetch(`${url}/api/claims`, {
       method: 'POST',
       headers: ownerHeaders,
-      body: JSON.stringify({ scope_key: 'def:scope', target: 'default.mjs', owner: 'kurt', workspace_id: 'default' }),
+      body: JSON.stringify({ scope_key: 'def:scope', target: 'default.mjs', owner: 'owner', workspace_id: 'default' }),
     });
     await fetch(`${url}/api/claims`, {
       method: 'POST',
       headers: ownerHeaders,
-      body: JSON.stringify({ scope_key: 'sv:scope', target: 'svarog.tsx', owner: 'kurt', workspace_id: 'svarog' }),
+      body: JSON.stringify({ scope_key: 'sv:scope', target: 'svarog.tsx', owner: 'owner', workspace_id: 'svarog' }),
     });
     const svClaims = await (await fetch(`${url}/api/claims?workspace_id=svarog`, { headers: ownerHeaders })).json();
     assert.deepEqual(svClaims.claims.map((c) => c.scope_key), ['sv:scope']);
@@ -1230,7 +1230,7 @@ test('Phase 9: Owner-only /api/settings persistence, online VACUUM INTO /api/bac
     dataDir,
     token,
     hubName: 'Initial Hub',
-    defaultHuman: 'kurt',
+    defaultHuman: 'owner',
     seed: false,
     bridgeEnabled: false,
     runnersEnabled: true,
@@ -1264,7 +1264,7 @@ test('Phase 9: Owner-only /api/settings persistence, online VACUUM INTO /api/bac
       method: 'PATCH',
       headers: ownerHeaders,
       body: JSON.stringify({
-        hubName: 'Kurt Command Center',
+        hubName: 'Team Command Center',
         defaultApprovalMode: 'auto-edits',
         maxHops: 7,
         autoUpdateClis: true,
@@ -1274,13 +1274,13 @@ test('Phase 9: Owner-only /api/settings persistence, online VACUUM INTO /api/bac
     });
     assert.equal(patchRes.status, 200);
     const patched = await patchRes.json();
-    assert.equal(patched.effective.hubName, 'Kurt Command Center');
+    assert.equal(patched.effective.hubName, 'Team Command Center');
     assert.equal(patched.effective.maxHops, 7);
     assert.equal(patched.settings.autoUpdateClis, true);
     assert.equal(patched.settings.autoUpdateIntervalHours, 12);
 
     const pubCfg = await (await fetch(`${url}/api/config/public`, { headers: ownerHeaders })).json();
-    assert.equal(pubCfg.hubName, 'Kurt Command Center');
+    assert.equal(pubCfg.hubName, 'Team Command Center');
     assert.equal(pubCfg.defaultApprovalMode, 'auto-edits');
     assert.equal(pubCfg.autoUpdateClis, true);
 
@@ -1313,14 +1313,14 @@ test('Phase 9: Owner-only /api/settings persistence, online VACUUM INTO /api/bac
       dataDir,
       token,
       hubName: 'Initial Hub',
-      defaultHuman: 'kurt',
+      defaultHuman: 'owner',
       seed: false,
       bridgeEnabled: false,
       runnersEnabled: true,
     });
     const { url: url2 } = await hub.listen();
     const pubAfter = await (await fetch(`${url2}/api/config/public`, { headers: { Authorization: `Bearer ${token}` } })).json();
-    assert.equal(pubAfter.hubName, 'Kurt Command Center');
+    assert.equal(pubAfter.hubName, 'Team Command Center');
     assert.equal(pubAfter.autoUpdateClis, true);
     const login2 = await fetch(`${url2}/api/auth/login`, {
       method: 'POST',
@@ -1345,7 +1345,7 @@ test('E2E: owner-only per-channel & Hub-wide external participant removal and re
     dataDir,
     token,
     hubName: 'Removal Room',
-    defaultHuman: 'kurt',
+    defaultHuman: 'owner',
     seed: false,
     bridgeEnabled: false,
     runnersEnabled: false,
@@ -1402,7 +1402,7 @@ test('E2E: owner-only per-channel & Hub-wide external participant removal and re
     assert.equal((await fetch(`${url}/api/agents/v2astra/restore`, { method: 'POST', headers: bearerHeaders, body: '{}' })).status, 403);
 
     // Reserved handles cannot be removed (409)
-    assert.equal((await fetch(`${url}/api/agents/kurt`, { method: 'DELETE', headers: ownerHeaders })).status, 409);
+    assert.equal((await fetch(`${url}/api/agents/owner`, { method: 'DELETE', headers: ownerHeaders })).status, 409);
     assert.equal((await fetch(`${url}/api/agents/system`, { method: 'DELETE', headers: ownerHeaders })).status, 409);
 
     // 2. Per-channel removal: remove @v2astra from #general ONLY
@@ -1439,14 +1439,14 @@ test('E2E: owner-only per-channel & Hub-wide external participant removal and re
     assert.equal(postWorkStillOk.body.result.isError, false);
 
     // Mentioning @v2astra in #general does NOT create a delivery for v2astra, and hub_read(channel="all") filters #general out
-    const kurtGenPost = await fetch(`${url}/api/messages`, {
+    const ownerGenPost = await fetch(`${url}/api/messages`, {
       method: 'POST',
       headers: ownerHeaders,
-      body: JSON.stringify({ channel: 'general', sender: 'kurt', body: 'ping @v2astra in general' }),
+      body: JSON.stringify({ channel: 'general', sender: 'owner', body: 'ping @v2astra in general' }),
     });
-    assert.equal(kurtGenPost.status, 201);
-    const kurtGenMsg = await kurtGenPost.json();
-    assert.equal((kurtGenMsg.message.delivered_to || []).some((d) => d.agent === 'v2astra'), false);
+    assert.equal(ownerGenPost.status, 201);
+    const ownerGenMsg = await ownerGenPost.json();
+    assert.equal((ownerGenMsg.message.delivered_to || []).some((d) => d.agent === 'v2astra'), false);
 
     const readAllFiltered = await mcpCall(scopedHeaders, 'hub_read', { channel: 'all', limit: 20 });
     assert.equal(readAllFiltered.body.result.isError, false);
