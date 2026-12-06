@@ -5,6 +5,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { nowIso } from '../config.mjs';
+import { resolveCommand } from './env.mjs';
 import { protectedReason } from './protected.mjs';
 import { looksLikeSecret, redactSecrets } from './schema.mjs';
 
@@ -40,7 +41,7 @@ export function normalizeJobConfig(input = {}, { defaultCwd = '' } = {}) {
   const fullCmd = [command, ...args].join(' ');
   const blocked = protectedReason('Bash', { command: fullCmd });
   if (blocked) {
-    throw new Error(`job command refused (${blocked.label}): protected actions cannot run unattended`);
+    throw new Error(`job command refused (${blocked}): protected actions cannot run unattended`);
   }
 
   const cwd = String(input.cwd ?? '').trim().slice(0, 500) || defaultCwd;
@@ -255,7 +256,10 @@ export class JobSupervisor {
     if (this.closed || rt.stopping) return;
     let child;
     try {
-      child = spawn(job.command, job.args || [], {
+      const resolved = resolveCommand(job.command, { env: this.baseEnv });
+      const file = resolved ? resolved.file : job.command;
+      const spawnArgs = resolved ? [...resolved.prefixArgs, ...(job.args || [])] : job.args || [];
+      child = spawn(file, spawnArgs, {
         cwd: job.cwd || this.defaultCwd || process.cwd(),
         env: { ...this.baseEnv },
         shell: false,

@@ -4,11 +4,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /**
- * Kill a child and everything it started. On Windows, `child.kill()` ends only the one process (and
- * libuv lets grandchildren break away), so use `taskkill /T /F` for the tree. Errors are ignored
- * (the process may already be gone).
+ * Kill a child and everything it started.
+ * - Windows: `child.kill()` ends only the one process (and libuv lets grandchildren break away),
+ *   so use `taskkill /T /F` for the tree.
+ * - Unix: when spawned with `detached: true`, kill the whole process group (`-pid`) with SIGTERM,
+ *   escalating to SIGKILL after `graceMs` if the process is still alive.
+ * Errors are ignored (the process may already be gone).
  */
-export function killTree(child) {
+export function killTree(child, { graceMs = 1500 } = {}) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
   if (process.platform === 'win32' && child.pid) {
     try {
@@ -25,10 +28,32 @@ export function killTree(child) {
       /* fall through */
     }
   }
-  try {
-    child.kill('SIGTERM');
-  } catch {
-    /* ignore */
+  const signalUnix = (sig) => {
+    if (child.pid) {
+      try {
+        process.kill(-child.pid, sig);
+        return;
+      } catch {
+        /* child may not be a process group leader; fall back to direct kill */
+      }
+    }
+    try {
+      child.kill(sig);
+    } catch {
+      /* ignore */
+    }
+  };
+  signalUnix('SIGTERM');
+  if (process.platform !== 'win32' && graceMs > 0) {
+    const timer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        signalUnix('SIGKILL');
+      }
+    }, graceMs);
+    timer.unref?.();
+    const clear = () => clearTimeout(timer);
+    child.once('exit', clear);
+    child.once('close', clear);
   }
 }
 
@@ -96,18 +121,32 @@ export function resolveCommand(name, { env = process.env, platform = process.pla
 
 function resolveWindowsShim(file, platform) {
   if (platform !== 'win32' || !/\.cmd$/i.test(file)) return { file, prefixArgs: [] };
-  // npm shim: ...node_modules\<pkg>\<entry>.js referenced as "%dp0%\node_modules\..." (or native .exe wrapper).
+  // Supports both npm-style "%dp0%\node_modules\..." AND standard batch "%~dp0\..." / "%~dp0..."
+  // (pnpm, yarn, custom shims) for both JS scripts and native .exe wrappers.
   try {
     const text = fs.readFileSync(file, 'utf8');
-    const m = /"%(?:~?dp0|dp0)%\\([^"]+?\.(?:m?js|cjs))"/i.exec(text);
-    if (m) {
-      const script = path.join(path.dirname(file), m[1]);
-      if (fs.existsSync(script)) return { file: process.execPath, prefixArgs: [script] };
+    const dir = path.dirname(file);
+    const jsPatterns = [
+      /"%(?:~dp0%?|dp0%)[\\/]?([^"]+?\.(?:m?js|cjs))"/i,
+      /(?:^|\s)%(?:~dp0%?|dp0%)[\\/]?([^\s"]+?\.(?:m?js|cjs))(?:\s|$)/i,
+    ];
+    for (const re of jsPatterns) {
+      const m = re.exec(text);
+      if (m) {
+        const script = path.resolve(dir, m[1]);
+        if (fs.existsSync(script)) return { file: process.execPath, prefixArgs: [script] };
+      }
     }
-    const mExe = /"%(?:~?dp0|dp0)%\\([^"]+?\.exe)"/i.exec(text);
-    if (mExe) {
-      const exe = path.join(path.dirname(file), mExe[1]);
-      if (fs.existsSync(exe)) return { file: exe, prefixArgs: [] };
+    const exePatterns = [
+      /"%(?:~dp0%?|dp0%)[\\/]?([^"]+?\.exe)"/i,
+      /(?:^|\s)%(?:~dp0%?|dp0%)[\\/]?([^\s"]+?\.exe)(?:\s|$)/i,
+    ];
+    for (const re of exePatterns) {
+      const mExe = re.exec(text);
+      if (mExe) {
+        const exe = path.resolve(dir, mExe[1]);
+        if (fs.existsSync(exe)) return { file: exe, prefixArgs: [] };
+      }
     }
   } catch {
     /* fall through */

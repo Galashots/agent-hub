@@ -70,18 +70,36 @@ export function renderChannelList(state) {
     </button>
   `;
 
+  const attnMap = state.channelAttention || {};
+  const wtMap = state.channelWorktrees || {};
+  const attnTitle = {
+    approval: 'Needs approval or input',
+    running: 'Agent running',
+    done: 'Completed reply unread',
+    error: 'Error or budget cap reached',
+  };
   const row = (c) => {
     const isActive = state.view === 'chat' && state.channel === c.name;
     const unread = state.unreadByChannel[c.name] || 0;
     const hasDraft = Boolean(getChannelDraft(state.drafts, c.name, wsId).trim());
     const isMuted = isChannelMuted(mutedSet, c.name, wsId);
     const label = c.display_name || c.name;
+    const attn = attnMap instanceof Map ? attnMap.get(c.name) : attnMap[c.name];
+    const attnDot = attn && attnTitle[attn]
+      ? `<span class="attn-ring attn-${escHtml(attn)}" title="${escHtml(attnTitle[attn])}" aria-label="${escHtml(attnTitle[attn])}"></span>`
+      : '';
+    const chWt = wtMap instanceof Map ? wtMap.get(c.name) : wtMap[c.name];
+    const wtBadge = chWt?.branch
+      ? `<span class="channel-wt-tag mono-meta" data-dev-only="1" title="Bound worktree: ${escHtml(chWt.branch)}">${iconSvg('gitBranch')}<span>${escHtml(chWt.branch)}</span></span>`
+      : '';
     return `
-      <div class="channel-row${c.archived ? ' archived' : ''}${isMuted ? ' is-muted' : ''}">
+      <div class="channel-row${c.archived ? ' archived' : ''}${isMuted ? ' is-muted' : ''}${attn ? ` has-attn-${escHtml(attn)}` : ''}">
         <button type="button" class="channel-btn ${isActive ? 'active' : ''}" data-ch="${escHtml(c.name)}" title="${escHtml(c.topic || label)}${isMuted ? ' (muted)' : ''}">
           <span class="channel-name-wrap">
+            ${attnDot}
             <span class="channel-prefix">#</span>
             <span class="channel-label">${escHtml(label)}</span>
+            ${wtBadge}
             ${hasDraft ? '<span class="channel-draft-dot" title="Unsent draft" aria-label="Unsent draft"></span>' : ''}
             ${isMuted ? '<span class="channel-muted-tag" title="Channel muted (direct @mentions still notify)" aria-label="Muted">muted</span>' : ''}
           </span>
@@ -363,6 +381,19 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
         )
         .join('')}</div>`
     : '';
+  const attachments = Array.isArray(m.meta?.attachments) ? m.meta.attachments : [];
+  const attachmentsHtml = attachments.length
+    ? `<div class="msg-files msg-attachments">${attachments
+        .map((att) => {
+          const fname = String(att.filename || att.name || 'attachment');
+          const sizeStr = att.size ? ` (${att.size >= 1024 ? `${(att.size / 1024).toFixed(1)} KB` : `${att.size} B`})` : '';
+          const href = att.id ? `/api/attachments/${encodeURIComponent(att.id)}` : '';
+          return href
+            ? `<a class="file-chip" href="${escHtml(href)}" target="_blank" rel="noopener noreferrer" download="${escHtml(fname)}">${iconSvg('paperclip')}<span>${escHtml(fname)}${escHtml(sizeStr)}</span></a>`
+            : `<span class="file-chip">${iconSvg('paperclip')}<span>${escHtml(fname)}${escHtml(sizeStr)}</span></span>`;
+        })
+        .join('')}</div>`
+    : '';
   let screenshotHtml = '';
   if (m.meta?.screenshot && !m.deleted_at) {
     const count = Math.min(MAX_SCREENSHOTS, Math.max(1, Number(m.meta.screenshot_count) || 1));
@@ -398,7 +429,15 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
 
   const footerHtml =
     reactionsHtml || threadPill ? `<div class="msg-footer">${threadPill}${card && !m.reactions?.ack?.length ? `<button type="button" class="reaction-pill" data-react-seq="${m.seq}" data-reaction="ack" title="Acknowledge this message">Ack</button>` : ''}${reactionsHtml}</div>` : '';
-  const runMetaHtml = m.meta?.managed && m.meta?.run_id ? renderRunMeta(m.meta) : '';
+  const hasRunMeta = Boolean(
+    m.meta &&
+      ((m.meta.managed && m.meta.run_id) ||
+        (Array.isArray(m.meta.timeline) && m.meta.timeline.length > 0) ||
+        m.meta.thinking ||
+        m.meta.thinking_summary),
+  );
+  const runMetaHtml = hasRunMeta ? renderRunMeta(m.meta, { uiMode: state.uiMode || 'full', seq: m.seq }) : '';
+  const turnActionsHtml = !inThread && !m.deleted_at ? renderTurnActionsBar(m) : '';
 
   const isEditing = state.editingSeq === m.seq;
   const bodyBlock = isEditing
@@ -468,7 +507,8 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
         ${bodyBlock}
         ${proposalHtml}${ackHtml}
         ${runMetaHtml}
-        ${screenshotHtml}${filesHtml}
+        ${screenshotHtml}${attachmentsHtml}${filesHtml}
+        ${turnActionsHtml}
         ${footerHtml}
       </div>
 
@@ -483,6 +523,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
         <button type="button" class="msg-act-btn" data-open-thread="${m.seq}" title="Open thread">Thread</button>
         <button type="button" class="msg-act-btn" data-copy-msg="${m.seq}" title="Copy message text">${iconSvg('copy')}</button>
         <button type="button" class="msg-act-btn" data-remember-seq="${m.seq}" title="Remember: save as a memory note">Remember</button>
+        <button type="button" class="msg-act-btn" data-save-skill-seq="${m.seq}" data-dev-only="1" title="Save as reusable /skill">${iconSvg('bookmark')}</button>
         <button type="button" class="msg-act-btn" data-pin-seq="${m.seq}" data-pinned="${m.pinned ? 'true' : 'false'}" title="${m.pinned ? 'Unpin' : 'Pin'}">${iconSvg('pin')}</button>
         <button type="button" class="msg-act-btn" data-start-edit="${m.seq}" title="Edit">${iconSvg('edit')}</button>
         <button type="button" class="msg-act-btn danger" data-delete-seq="${m.seq}" title="Delete">${iconSvg('trash')}</button>
@@ -631,7 +672,14 @@ export function renderCompareGrid(root, replies = [], state = {}) {
           <div class="compare-col-body compare-pending">Waiting for @${escHtml(key)} to reply…</div>
         </article>`;
       }
-      const meta = rep.meta?.managed && rep.meta?.run_id ? renderRunMeta(rep.meta) : '';
+      const hasRepMeta = Boolean(
+        rep.meta &&
+          ((rep.meta.managed && rep.meta.run_id) ||
+            (Array.isArray(rep.meta.timeline) && rep.meta.timeline.length > 0) ||
+            rep.meta.thinking ||
+            rep.meta.thinking_summary),
+      );
+      const meta = hasRepMeta ? renderRunMeta(rep.meta) : '';
       return `<article class="compare-col ${hue}" data-seq="${Number(rep.seq)}">
         <div class="compare-col-head">
           <span class="compare-col-agent"><span class="compare-dot" aria-hidden="true"></span><strong>@${escHtml(key)}</strong></span>
@@ -645,19 +693,130 @@ export function renderCompareGrid(root, replies = [], state = {}) {
   return `<div class="compare-grid" role="region" aria-label="Side-by-side agent comparison">${cols}</div>`;
 }
 
-function renderRunMeta(meta) {
+function renderTurnActionsBar(m) {
+  const meta = m.meta || {};
+  const hasDiff = Number(meta.diff_files || 0) > 0 || Boolean(meta.checkpoint_after);
+  const cpRef = String(meta.checkpoint_before || meta.checkpoint_after || '');
+  const btns = [];
+  if (hasDiff) {
+    const label = meta.diff_files ? `Diff (${meta.diff_files})` : 'Diff';
+    btns.push(
+      `<button type="button" class="turn-act-btn" data-open-turn-diff="${escHtml(meta.run_id || '')}" data-checkpoint-from="${escHtml(meta.checkpoint_before || '')}" data-checkpoint-to="${escHtml(meta.checkpoint_after || '')}" title="Inspect files edited in this turn">${iconSvg('gitDiff')}<span>${escHtml(label)}</span></button>`,
+    );
+  }
+  if (cpRef || meta.managed) {
+    btns.push(
+      `<button type="button" class="turn-act-btn" data-rewind-seq="${Number(m.seq)}" data-checkpoint-ref="${escHtml(cpRef)}" title="Rewind chat or files to this turn">${iconSvg('rewind')}<span>Rewind</span></button>`,
+    );
+  }
+  if (meta.managed || m.sender !== 'system') {
+    btns.push(
+      `<button type="button" class="turn-act-btn" data-fork-seq="${Number(m.seq)}" title="Fork a new room from #${Number(m.seq)}">${iconSvg('gitFork')}<span>Fork</span></button>`,
+    );
+  }
+  if (meta.managed) {
+    btns.push(
+      `<button type="button" class="turn-act-btn" data-save-skill-seq="${Number(m.seq)}" title="Save this turn as a reusable /skill">${iconSvg('bookmark')}<span>Save Skill</span></button>`,
+    );
+  }
+  if (!btns.length) return '';
+  return `<div class="turn-actions-bar" data-dev-only="1" role="toolbar" aria-label="Turn actions">${btns.join('')}</div>`;
+}
+
+export function renderStructuredToolCards(items = [], { uiMode = 'full', open = false } = {}) {
+  if (!Array.isArray(items) || !items.length) return '';
+  const summaryLabel = uiMode === 'simple'
+    ? `Show steps (${items.length})`
+    : `${items.length} ${items.length === 1 ? 'tool call' : 'tool calls'}`;
+  const cards = items.slice(-40).map((t) => {
+    const status = String(t.status || (t.ok === false ? 'error' : 'done')).toLowerCase();
+    const statusCls = status === 'error' || status === 'failed' ? 'tool-st-err' : status === 'running' ? 'tool-st-run' : 'tool-st-ok';
+    const statusText = status === 'error' || status === 'failed' ? 'fail' : status === 'running' ? 'running' : 'ok';
+    const dur = Number(t.durationMs ?? t.duration_ms ?? 0);
+    const durStr = dur > 0 ? (dur >= 1000 ? `${(dur / 1000).toFixed(1)}s` : `${Math.round(dur)}ms`) : '';
+    const target = String(t.summary || t.target || t.path || t.command || '');
+    const inputRaw = t.input != null ? (typeof t.input === 'string' ? t.input : JSON.stringify(t.input, null, 2)) : '';
+    const outputRaw = t.output != null ? (typeof t.output === 'string' ? t.output : JSON.stringify(t.output, null, 2)) : '';
+    const hasDetails = Boolean(inputRaw || outputRaw);
+    const headHtml = `<span class="turn-tool-badge ${statusCls}">${escHtml(statusText)}</span>
+      <strong class="turn-tool-name">${escHtml(t.name || t.tool || 'tool')}</strong>
+      ${target ? `<code class="turn-tool-target">${escHtml(target.slice(0, 120))}</code>` : ''}
+      ${durStr ? `<span class="turn-tool-dur mono-meta">${escHtml(durStr)}</span>` : ''}`;
+    if (!hasDetails) {
+      return `<div class="turn-tool-card">${headHtml}</div>`;
+    }
+    return `<details class="turn-tool-card">
+      <summary class="turn-tool-summary">${headHtml}</summary>
+      <div class="turn-tool-io">
+        ${inputRaw ? `<div class="turn-tool-io-block"><span class="mono-meta">Input</span><pre>${escHtml(inputRaw.slice(0, 2000))}</pre></div>` : ''}
+        ${outputRaw ? `<div class="turn-tool-io-block"><span class="mono-meta">Output</span><pre>${escHtml(outputRaw.slice(0, 3000))}</pre></div>` : ''}
+      </div>
+    </details>`;
+  }).join('');
+  return `<details class="turn-tools"${open ? ' open' : ''}><summary>${iconSvg('wrench')}<span>${escHtml(summaryLabel)}</span></summary><div class="turn-tools-list">${cards}</div></details>`;
+}
+
+function renderRunMeta(meta, { uiMode = 'full' } = {}) {
   const parts = [meta.provider, meta.model || 'default model'];
   if (meta.fallback_from) parts.push(`fallback from ${meta.fallback_from}`);
   const tools = Array.isArray(meta.tools) ? meta.tools : [];
+  const timelineArr = Array.isArray(meta.timeline) ? meta.timeline : [];
+  const NON_TOOL_TIMELINE_TYPES = new Set(['thinking', 'thinking_delta', 'plan', 'usage_live', 'checkpoint', 'file_edit', 'status', 'text']);
+  const timelineTools = timelineArr.filter(
+    (e) =>
+      e &&
+      (e.type === 'tool' ||
+        e.type === 'tool_start' ||
+        e.type === 'tool_end' ||
+        (Boolean(e.name) && (!e.type || !NON_TOOL_TIMELINE_TYPES.has(String(e.type).toLowerCase())))),
+  );
+  const structuredTools = timelineTools.length ? timelineTools : tools;
   if (tools.length) parts.push(`${tools.length} ${tools.length === 1 ? 'tool' : 'tools'}`);
   if (meta.approvals) parts.push(`${meta.approvals} ${meta.approvals === 1 ? 'approval' : 'approvals'}`);
   if (meta.taint_guarded) parts.push('taint-guarded (ask)');
-  if (meta.diff_files) parts.push(`${meta.diff_files} ${meta.diff_files === 1 ? 'file' : 'files'} (+${Number(meta.diff_added || 0)} -${Number(meta.diff_deleted || 0)})`);
+  const diffLabel = meta.diff_files
+    ? `${meta.diff_files} ${meta.diff_files === 1 ? 'file' : 'files'} (+${Number(meta.diff_added || 0)} -${Number(meta.diff_deleted || 0)})`
+    : '';
+  if (diffLabel) parts.push(diffLabel);
   if (meta.duration_ms) parts.push(`${(meta.duration_ms / 1000).toFixed(1)}s`);
   if (meta.cost_usd >= 0.0001) parts.push(`$${Number(meta.cost_usd).toFixed(meta.cost_usd < 0.01 ? 4 : 2)}`);
+  const ctxPct = meta.usage_live?.pct ?? (meta.context_window > 0 && meta.context_used > 0 ? Math.round((meta.context_used / meta.context_window) * 100) : null);
+  if (ctxPct != null && Number.isFinite(Number(ctxPct))) parts.push(`ctx ${Math.min(100, Math.max(0, Number(ctxPct)))}%`);
   if (meta.memory_used) parts.push(`${meta.memory_used} memory ${meta.memory_used === 1 ? 'note' : 'notes'}`);
   const title = tools.map((t) => `${t.status === 'error' ? 'x' : 'ok'} ${t.name} ${t.summary || ''}`).join('\n');
-  return `<div class="run-meta mono-meta" title="${escHtml(title)}">${escHtml(parts.filter(Boolean).join(' · '))}</div>`;
+
+  const timelineThinking = timelineArr
+    .filter((e) => e && (e.type === 'thinking' || e.type === 'thinking_delta'))
+    .map((e) => String(e.text || e.summary || e.content || '').trim())
+    .filter(Boolean)
+    .join('\n');
+  const thinkingText = String(meta.thinking || meta.thinking_summary || timelineThinking || '').trim();
+  const thinkingHtml = thinkingText
+    ? `<details class="turn-thinking"><summary>${iconSvg('brain')}<span>${uiMode === 'simple' ? 'Show thinking' : 'Thinking'}</span></summary><div class="turn-thinking-body">${escHtml(thinkingText.slice(0, 8000))}</div></details>`
+    : '';
+
+  const toolsHtml = structuredTools.length ? renderStructuredToolCards(structuredTools, { uiMode }) : '';
+
+  const diffFiles = Array.isArray(meta.diff_file_list) ? meta.diff_file_list : [];
+  const diffChipsHtml = diffFiles.length
+    ? `<div class="turn-diff-chips" data-dev-only="1">${diffFiles
+        .slice(0, 12)
+        .map((f) => {
+          const fp = typeof f === 'string' ? f : f.path || '';
+          if (!fp) return '';
+          const stats = typeof f === 'object' && (f.added || f.deleted || f.additions || f.deletions)
+            ? ` +${Number(f.added ?? f.additions ?? 0)} -${Number(f.deleted ?? f.deletions ?? 0)}`
+            : '';
+          return `<button type="button" class="diff-file-pill" data-open-diff-file="${escHtml(fp)}" title="Inspect ${escHtml(fp)} in Diff Drawer">${iconSvg('gitDiff')}<span>${escHtml(fp)}</span>${stats ? `<span class="mono-meta">${escHtml(stats)}</span>` : ''}</button>`;
+        })
+        .join('')}</div>`
+    : '';
+
+  const clickableDiffLink = diffLabel
+    ? ` <button type="button" class="run-meta-diff-link" data-open-turn-diff="${escHtml(meta.run_id || '')}" data-checkpoint-from="${escHtml(meta.checkpoint_before || '')}" data-checkpoint-to="${escHtml(meta.checkpoint_after || '')}" data-dev-only="1" title="Inspect diff in drawer">View diff →</button>`
+    : '';
+
+  return `<div class="turn-timeline-block">${thinkingHtml}${toolsHtml}${diffChipsHtml}<div class="run-meta mono-meta" title="${escHtml(title)}">${escHtml(parts.filter(Boolean).join(' · '))}${clickableDiffLink}</div></div>`;
 }
 
 /**
@@ -1143,7 +1302,7 @@ export function renderMissionCard({ runnersEnabled = true, playbooksOpen = false
         <span class="mission-action-icon">${iconSvg('plug')}</span>
         <span class="mission-action-copy">
           <strong>Connect an AI app</strong>
-          <span>Link Claude Desktop, Claude Code, Cursor, Gemini, or 34+ local AI apps in one click</span>
+          <span>Link Claude Desktop, Claude Code, Cursor, Hermes, Gemini, or 35 local AI apps in one click</span>
         </span>
         <span class="mission-action-cue mono-meta">Connect →</span>
       </button>
@@ -1786,6 +1945,7 @@ export const CONNECT_APPS = [
   { id: 'windsurf', label: 'Windsurf', shortLabel: 'Windsurf', vendor: 'Codeium', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'codeium windsurf cascade ide' },
   { id: 'lmstudio', label: 'LM Studio', shortLabel: 'LM Studio', vendor: 'LM Studio', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'lm studio local llama deepseek qwen gguf mlx' },
   { id: 'opencode', label: 'OpenCode', shortLabel: 'OpenCode', vendor: 'OpenCode', categories: ['popular', 'cli'], format: 'JSON', cliClient: true, keywords: 'opencode cli acp tui' },
+  { id: 'hermes', label: 'Hermes Agent', shortLabel: 'Hermes', vendor: 'Nous Research', categories: ['popular', 'cli'], format: 'YAML', cliClient: true, keywords: 'nous research hermes agent yaml mcp_servers skills memory' },
   { id: 'grok', label: 'xAI Grok CLI', shortLabel: 'Grok CLI', vendor: 'xAI', categories: ['popular', 'cli'], format: 'TOML', cliClient: true, keywords: 'xai grok build cli toml acp grok-4.7' },
   // Chinese AI Coding Ecosystem
   { id: 'qwen', label: 'Qwen Code', shortLabel: 'Qwen Code', vendor: 'Alibaba', categories: ['popular', 'china', 'cli'], format: 'JSON', cliClient: true, keywords: 'alibaba qwen qwen3 coder dashscope china cli httpUrl' },
@@ -1828,6 +1988,7 @@ const DEFAULT_HANDLE_BY_CLIENT = {
   'roo-code': 'roo',
   'kilo-code': 'kilo',
   'trae-cn': 'trae',
+  hermes: 'hermes',
   http: 'agent',
   cli: 'claude',
   'agents-md': 'claude',
@@ -1848,6 +2009,7 @@ const CONNECT_RESTART_HINTS = {
   zed: 'Restart Zed',
   trae: 'Reload Trae IDE',
   'trae-cn': 'Reload Trae CN',
+  hermes: 'Restart Hermes or open a new hermes chat session',
 };
 
 export function defaultConnectHandle(clientId = 'claude-desktop') {
@@ -2500,6 +2662,19 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
       code: `extensions:\n  agent-hub:\n    name: "Agent Hub"\n    type: stdio\n    enabled: true\n    cmd: "node"\n    args:\n      - "--no-warnings"\n      - "${escapedPath}"\n      - "--agent"\n      - "${cleanAgent}"${envsYaml}`,
     });
   }
+  if (client === 'hermes') {
+    const envYaml = tok ? `\n    env:\n      AGENT_HUB_TOKEN: "${tok}"` : '';
+    return buildResult({
+      meta: '~/.hermes/config.yaml -> mcp_servers (YAML)',
+      paths: {
+        win: '%USERPROFILE%\\.hermes\\config.yaml',
+        mac: '~/.hermes/config.yaml',
+        linux: '~/.hermes/config.yaml',
+      },
+      specialNote: 'Plug Hermes right into your Agent Hub room alongside Claude Code, Codex, and Cursor. Also supports `hermes mcp add` and automatic read-only discovery of ~/.hermes/skills/.',
+      code: `mcp_servers:\n  agent_hub:\n    command: "node"\n    args:\n      - "--no-warnings"\n      - "${escapedPath}"\n      - "--agent"\n      - "${cleanAgent}"${envYaml}\n    enabled: true\n    timeout: 300\n    connect_timeout: 60`,
+    });
+  }
   if (client === 'droid') {
     return buildResult({
       meta: '~/.factory/mcp.json -> mcpServers',
@@ -2607,8 +2782,8 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
     vendor: 'Agent Hub',
     format: 'CLI',
     setupCmd: '',
-    meta: 'Zero-dependency CLI & 34+ app auto-setup wizard',
-    specialNote: 'Use `--list` to inspect all 34 supported apps and `--dry-run` before writing configs (automatic .bak backups included).',
-    code: `# List all 34 supported apps & detected install status:\nnode "${cliPath}" setup --list\n\n# Auto-detect and configure installed AI clients (with .bak backups):\nnode "${cliPath}" setup --dry-run\n\n# Post to #general and wake @codex:\n${envPrefix}node "${cliPath}" post general --from ${cleanAgent} "@codex ready for review"\n\n# Block until mentioned (zero polling):\n${envPrefix}node "${cliPath}" wait ${cleanAgent} --timeout 60\n\n# Claim a glob-leased scope:\n${envPrefix}node "${cliPath}" claim auth-rotation --paths "src/auth/**" --owner ${cleanAgent} --project app\n\n# Export an interactive shareable HTML replay:\n${envPrefix}node "${cliPath}" export --format replay --out replay.html`,
+    meta: 'Zero-dependency CLI & 35 app auto-setup wizard',
+    specialNote: 'Use `--list` to inspect all 35 supported apps and `--dry-run` before writing configs (automatic .bak backups included).',
+    code: `# List all 35 supported apps & detected install status:\nnode "${cliPath}" setup --list\n\n# Auto-detect and configure installed AI clients (with .bak backups):\nnode "${cliPath}" setup --dry-run\n\n# Post to #general and wake @codex:\n${envPrefix}node "${cliPath}" post general --from ${cleanAgent} "@codex ready for review"\n\n# Block until mentioned (zero polling):\n${envPrefix}node "${cliPath}" wait ${cleanAgent} --timeout 60\n\n# Claim a glob-leased scope:\n${envPrefix}node "${cliPath}" claim auth-rotation --paths "src/auth/**" --owner ${cleanAgent} --project app\n\n# Export an interactive shareable HTML replay:\n${envPrefix}node "${cliPath}" export --format replay --out replay.html`,
   });
 }

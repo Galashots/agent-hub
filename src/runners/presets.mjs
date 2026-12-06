@@ -776,3 +776,211 @@ export function acpPresetById(id) {
 export function cliPresetById(id) {
   return CLI_PRESETS.find((p) => p.id === id) || null;
 }
+
+// ---------------- Local Model Pricing & Context Window Table ----------------
+// Rates are USD per 1,000,000 tokens (input / output / cachedInput).
+// Used to estimate turn cost for non-Claude providers so maxBudgetUsd / dailyBudgetUsd caps
+// and live context-window % meters work accurately across all providers with zero external API calls.
+
+export const MODEL_PRICING = Object.freeze([
+  // Anthropic Claude
+  { match: /^(?:anthropic\/)?(?:claude-)?(?:opus|fable)/i, input: 15.0, output: 75.0, cachedInput: 1.5, contextWindow: 200_000 },
+  { match: /^(?:anthropic\/)?(?:claude-)?sonnet/i, input: 3.0, output: 15.0, cachedInput: 0.3, contextWindow: 200_000 },
+  { match: /^(?:anthropic\/)?(?:claude-)?haiku/i, input: 0.8, output: 4.0, cachedInput: 0.08, contextWindow: 200_000 },
+
+  // OpenAI GPT / Codex / o-series
+  { match: /^(?:openai\/)?gpt-6/i, input: 2.5, output: 15.0, cachedInput: 0.25, contextWindow: 400_000 },
+  { match: /^(?:openai\/)?gpt-5(?:\.\d+)?-(?:mini|nano)/i, input: 0.4, output: 1.6, cachedInput: 0.1, contextWindow: 400_000 },
+  { match: /^(?:openai\/)?(?:gpt-5|codex)/i, input: 1.25, output: 10.0, cachedInput: 0.125, contextWindow: 400_000 },
+  { match: /^(?:openai\/)?gpt-4\.1-(?:mini|nano)/i, input: 0.4, output: 1.6, cachedInput: 0.1, contextWindow: 1_047_576 },
+  { match: /^(?:openai\/)?gpt-4\.1/i, input: 2.0, output: 8.0, cachedInput: 0.5, contextWindow: 1_047_576 },
+  { match: /^(?:openai\/)?gpt-4o-mini/i, input: 0.15, output: 0.6, cachedInput: 0.075, contextWindow: 128_000 },
+  { match: /^(?:openai\/)?gpt-4o/i, input: 2.5, output: 10.0, cachedInput: 1.25, contextWindow: 128_000 },
+  { match: /^(?:openai\/)?o[13]-pro/i, input: 20.0, output: 80.0, cachedInput: 5.0, contextWindow: 200_000 },
+  { match: /^(?:openai\/)?o[134]-mini/i, input: 1.1, output: 4.4, cachedInput: 0.275, contextWindow: 200_000 },
+  { match: /^(?:openai\/)?o[134]\b/i, input: 2.0, output: 8.0, cachedInput: 0.5, contextWindow: 200_000 },
+  { match: /^(?:openai\/)?gpt-oss-120b/i, input: 0.15, output: 0.6, cachedInput: 0.04, contextWindow: 131_072 },
+  { match: /^(?:openai\/)?gpt-oss-20b/i, input: 0.075, output: 0.3, cachedInput: 0.02, contextWindow: 131_072 },
+
+  // Google Gemini
+  { match: /^(?:google\/)?gemini-4/i, input: 1.25, output: 10.0, cachedInput: 0.31, contextWindow: 1_048_576 },
+  { match: /^(?:google\/)?gemini-(?:3(?:\.\d+)?|2\.5)-pro/i, input: 1.25, output: 10.0, cachedInput: 0.31, contextWindow: 1_048_576 },
+  { match: /^(?:google\/)?gemini-(?:3(?:\.\d+)?|2\.[05])-flash/i, input: 0.15, output: 0.6, cachedInput: 0.0375, contextWindow: 1_048_576 },
+  { match: /^(?:google\/)?gemini/i, input: 0.5, output: 2.0, cachedInput: 0.125, contextWindow: 1_048_576 },
+
+  // xAI Grok
+  { match: /^(?:x-?ai\/)?grok-4/i, input: 3.0, output: 15.0, cachedInput: 0.75, contextWindow: 256_000 },
+  { match: /^(?:x-?ai\/)?grok-3-mini/i, input: 0.3, output: 0.5, cachedInput: 0.075, contextWindow: 131_072 },
+  { match: /^(?:x-?ai\/)?grok/i, input: 3.0, output: 15.0, cachedInput: 0.75, contextWindow: 131_072 },
+
+  // DeepSeek
+  { match: /(?:^|\/)deepseek-v4-pro/i, input: 0.55, output: 2.19, cachedInput: 0.14, contextWindow: 1_000_000 },
+  { match: /(?:^|\/)deepseek-(?:reasoner|r1)/i, input: 0.55, output: 2.19, cachedInput: 0.14, contextWindow: 128_000 },
+  { match: /(?:^|\/)deepseek-(?:v4(?:\.1|p1)?-)?flash/i, input: 0.14, output: 0.55, cachedInput: 0.035, contextWindow: 1_000_000 },
+  { match: /(?:^|\/)deepseek/i, input: 0.27, output: 1.1, cachedInput: 0.07, contextWindow: 128_000 },
+
+  // Alibaba Qwen
+  { match: /(?:^|\/)qwen(?:4|3\.7)?-max/i, input: 1.6, output: 6.4, cachedInput: 0.4, contextWindow: 262_144 },
+  { match: /(?:^|\/)qwen3-coder-flash|qwen-(?:turbo|flash)/i, input: 0.05, output: 0.2, cachedInput: 0.01, contextWindow: 1_000_000 },
+  { match: /(?:^|\/)qwen3(?:-coder|\.6)?/i, input: 0.4, output: 1.2, cachedInput: 0.1, contextWindow: 1_000_000 },
+  { match: /(?:^|\/)qwen/i, input: 0.4, output: 1.2, cachedInput: 0.1, contextWindow: 262_144 },
+
+  // Moonshot Kimi
+  { match: /(?:^|\/)(?:kimi|moonshot)/i, input: 0.6, output: 2.5, cachedInput: 0.15, contextWindow: 262_144 },
+
+  // Zhipu GLM
+  { match: /(?:^|\/)glm-[45](?:\.\d+)?-flash/i, input: 0.1, output: 0.4, cachedInput: 0.025, contextWindow: 200_000 },
+  { match: /(?:^|\/)glm/i, input: 0.6, output: 2.2, cachedInput: 0.15, contextWindow: 200_000 },
+
+  // MiniMax
+  { match: /(?:^|\/)minimax-m\d(?:\.\d+)?-flash/i, input: 0.15, output: 0.6, cachedInput: 0.03, contextWindow: 200_000 },
+  { match: /(?:^|\/)minimax/i, input: 0.3, output: 1.2, cachedInput: 0.06, contextWindow: 200_000 },
+
+  // Mistral
+  { match: /(?:^|\/)mistral-large/i, input: 2.0, output: 6.0, cachedInput: 0.5, contextWindow: 128_000 },
+  { match: /(?:^|\/)mistral-medium/i, input: 0.4, output: 2.0, cachedInput: 0.1, contextWindow: 128_000 },
+  { match: /(?:^|\/)(?:mistral-small|codestral|devstral)/i, input: 0.2, output: 0.6, cachedInput: 0.05, contextWindow: 256_000 },
+  { match: /(?:^|\/)mistral/i, input: 0.4, output: 1.5, cachedInput: 0.1, contextWindow: 128_000 },
+
+  // Meta Llama, ByteDance Doubao/Seed, StepFun, Cohere
+  { match: /(?:^|\/)llama-4-scout/i, input: 0.15, output: 0.6, cachedInput: 0.04, contextWindow: 10_000_000 },
+  { match: /(?:^|\/)llama-4-maverick|llama4-maverick/i, input: 0.2, output: 0.8, cachedInput: 0.05, contextWindow: 1_000_000 },
+  { match: /(?:^|\/)llama/i, input: 0.2, output: 0.6, cachedInput: 0.05, contextWindow: 128_000 },
+  { match: /(?:^|\/)(?:doubao|seed-2|dola-seed)/i, input: 0.3, output: 1.2, cachedInput: 0.08, contextWindow: 256_000 },
+  { match: /(?:^|\/)step-/i, input: 0.3, output: 1.2, cachedInput: 0.08, contextWindow: 128_000 },
+  { match: /(?:^|\/)command-a/i, input: 2.5, output: 10.0, cachedInput: 0.6, contextWindow: 256_000 },
+]);
+
+const PROVIDER_DEFAULT_MODELS = Object.freeze({
+  claude: 'claude-sonnet',
+  codex: 'gpt-5-codex',
+  antigravity: 'gemini-3.8-flash',
+  qwen: 'qwen3-coder-plus',
+  kimi: 'kimi-k3.1-pro',
+  codebuddy: 'deepseek-v4-pro',
+  qoder: 'qwen3-coder-plus',
+  omp: 'gpt-5',
+  acp: 'gpt-5',
+});
+
+const LOCAL_PRESET_IDS = new Set(['ollama', 'lmstudio', 'llamacpp']);
+const LOCAL_URL_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/|$)/i;
+
+function isLocalModelOpts({ preset = '', baseUrl = '', isLocal = false } = {}) {
+  if (isLocal) return true;
+  const p = String(preset || '').toLowerCase();
+  if (p && LOCAL_PRESET_IDS.has(p)) return true;
+  // An explicit non-local cloud preset (e.g. 'deepseek', 'openai') routed via a local proxy stays priced.
+  if (p && p !== 'custom') return false;
+  if (baseUrl && LOCAL_URL_RE.test(String(baseUrl).trim())) return true;
+  return false;
+}
+
+/**
+ * Look up per-1M-token USD pricing and context window for `model`.
+ * Local runtimes (Ollama / LM Studio / llama.cpp / localhost) always price at $0 while keeping
+ * accurate context-window estimates (default 128k).
+ */
+export function getModelPricing(model, opts = {}) {
+  const raw = String(model || '').trim();
+  const has1mSuffix = /\[1m\]$/i.test(raw) || opts.context === '1m';
+  const clean = raw.replace(/\[1m\]$/i, '').trim();
+  const lookup = clean || PROVIDER_DEFAULT_MODELS[String(opts.provider || '').toLowerCase()] || '';
+  const local = isLocalModelOpts(opts);
+
+  let found = null;
+  if (lookup) {
+    found = MODEL_PRICING.find((entry) => entry.match.test(lookup)) || null;
+    if (!found && lookup.includes('/')) {
+      const tail = lookup.split('/').pop();
+      found = MODEL_PRICING.find((entry) => entry.match.test(tail)) || null;
+    }
+  }
+
+  const baseCtx = found?.contextWindow || (local ? 32_768 : 128_000);
+  const contextWindow = has1mSuffix ? Math.max(baseCtx, 1_000_000) : baseCtx;
+  if (local) {
+    return { input: 0, output: 0, cachedInput: 0, contextWindow, isLocal: true, matched: Boolean(found) };
+  }
+  if (found) {
+    return {
+      input: found.input,
+      output: found.output,
+      cachedInput: found.cachedInput,
+      contextWindow,
+      isLocal: false,
+      matched: true,
+    };
+  }
+  return { input: 1.0, output: 4.0, cachedInput: 0.25, contextWindow, isLocal: false, matched: false };
+}
+
+/** Return the estimated context window size (in tokens) for `model`. */
+export function getContextWindow(model, opts = {}) {
+  return getModelPricing(model, opts).contextWindow;
+}
+
+/**
+ * Estimate turn cost in USD from normalized or provider-native usage objects
+ * (OpenAI, Anthropic/Claude, Codex app-server, ACP, OpenRouter, etc.).
+ */
+export function estimateTurnCost(model, usage, opts = {}) {
+  if (!usage || typeof usage !== 'object') return 0;
+  const reported = Number(usage.total_cost_usd ?? usage.cost_usd ?? usage.costUsd ?? 0);
+  if (Number.isFinite(reported) && reported > 0) return Number(reported.toFixed(6));
+
+  const pricing = getModelPricing(model, opts);
+  if (pricing.isLocal) return 0;
+
+  let uncachedIn = 0;
+  let cachedIn = 0;
+  let cacheWriteIn = 0;
+
+  // Anthropic/Claude separates cache_read_input_tokens & cache_creation_input_tokens from input_tokens.
+  if (usage.cache_read_input_tokens !== undefined || usage.cache_creation_input_tokens !== undefined) {
+    uncachedIn = Math.max(0, Number(usage.input_tokens ?? usage.inputTokens ?? 0) || 0);
+    cachedIn = Math.max(0, Number(usage.cache_read_input_tokens ?? 0) || 0);
+    cacheWriteIn = Math.max(0, Number(usage.cache_creation_input_tokens ?? 0) || 0);
+  } else {
+    // OpenAI / Codex / Gemini-compat: prompt_tokens / inputTokens includes cached tokens.
+    const totalIn = Math.max(
+      0,
+      Number(usage.input_tokens ?? usage.inputTokens ?? usage.prompt_tokens ?? usage.promptTokens ?? 0) || 0,
+    );
+    cachedIn = Math.max(
+      0,
+      Number(
+        usage.prompt_tokens_details?.cached_tokens ??
+          usage.cachedInputTokens ??
+          usage.cached_tokens ??
+          usage.cachedTokens ??
+          0,
+      ) || 0,
+    );
+    uncachedIn = Math.max(0, totalIn - cachedIn);
+  }
+
+  let outTokens = Math.max(
+    0,
+    Number(usage.output_tokens ?? usage.outputTokens ?? usage.completion_tokens ?? usage.completionTokens ?? 0) || 0,
+  );
+  const reasoningTokens = Math.max(0, Number(usage.reasoningOutputTokens ?? usage.reasoning_tokens ?? 0) || 0);
+  const totalTokens = Number(usage.total_tokens ?? usage.totalTokens ?? 0) || 0;
+  // Add separate reasoning tokens only if not already counted inside outputTokens/totalTokens.
+  if (reasoningTokens > 0) {
+    const sumIn = uncachedIn + cachedIn + cacheWriteIn;
+    if (!totalTokens || sumIn + outTokens < totalTokens) {
+      outTokens += reasoningTokens;
+    }
+  }
+
+  if (uncachedIn === 0 && cachedIn === 0 && cacheWriteIn === 0 && outTokens === 0) return 0;
+
+  const usd =
+    (uncachedIn * pricing.input +
+      cachedIn * pricing.cachedInput +
+      cacheWriteIn * (pricing.input * 1.25) +
+      outTokens * pricing.output) /
+    1_000_000;
+  return Number.isFinite(usd) && usd > 0 ? Number(usd.toFixed(6)) : 0;
+}

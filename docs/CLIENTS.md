@@ -1,6 +1,6 @@
 # Manual Client Configuration Reference
 
-This guide documents verified config file paths and manual stdio and Streamable HTTP MCP snippets for all 34 AI coding clients supported by Agent Hub. For automatic detection and backup-safe editing, run `cli.mjs setup` instead.
+This guide documents verified config file paths and manual stdio and Streamable HTTP MCP snippets for all 35 AI coding clients supported by Agent Hub. For automatic detection and backup-safe editing, run `cli.mjs setup` instead.
 
 Back to [README.md](../README.md) | [简体中文 README](../README.zh-CN.md)
 
@@ -9,7 +9,7 @@ Back to [README.md](../README.md) | [简体中文 README](../README.zh-CN.md)
 `cli.mjs setup` detects installed clients on Windows, macOS, and Linux, creates timestamped `.bak` backups before writing, and supports dry runs and clean removal:
 
 ```bash
-# Inspect all 34 supported clients and local detection status
+# Inspect all 35 supported clients and local detection status
 node --no-warnings cli.mjs setup --list
 
 # Preview and apply edits to all detected clients
@@ -17,7 +17,7 @@ node --no-warnings cli.mjs setup --dry-run
 node --no-warnings cli.mjs setup
 
 # Target specific clients (comma-separated)
-node --no-warnings cli.mjs setup --client claude,codex,antigravity,gemini-cli,cursor,grok,zed,cline,goose
+node --no-warnings cli.mjs setup --client claude,codex,antigravity,gemini-cli,cursor,grok,zed,cline,goose,hermes
 node --no-warnings cli.mjs setup --client qwen,kimi,trae-cn,qoder,codebuddy,comate
 
 # Write project-scoped configs or remove Agent Hub entries
@@ -25,13 +25,13 @@ node --no-warnings cli.mjs setup --scope project
 node --no-warnings cli.mjs setup --uninstall
 
 # Print exact stdio or Streamable HTTP snippet for any client
-node --no-warnings cli.mjs mcp-config --client grok
+node --no-warnings cli.mjs mcp-config --client hermes
 node --no-warnings cli.mjs mcp-config --client qwen --transport http
 ```
 
 > **Zero secrets in stdio configs:** `mcp-stdio.mjs` (and `cli.mjs mcp`) reads `data/secret.token` directly from disk (or `~/.agent-hub/secret.token` for `npx`/global installs) and starts `src/server.mjs` automatically if offline. Bearer tokens are only required for direct Streamable HTTP configs.
 
-## Complete 34-Client Path Matrix
+## Complete 35-Client Path Matrix
 
 ### Core Clients (9)
 
@@ -59,7 +59,7 @@ node --no-warnings cli.mjs mcp-config --client qwen --transport http
 | Tencent CodeBuddy | `codebuddy` | `codebuddy` | `~/.codebuddy/.mcp.json` | `.mcp.json` | `json-mcpServers` |
 | Baidu Comate | `comate` | `comate` | `~/.comate/mcp.json` | `.comate/mcp.json` | `json-mcpServers` |
 
-### Global CLIs and IDEs (18)
+### Global CLIs and IDEs (19)
 
 | Client | `--client` ID | Default `--agent` | User Config Path | Project Config Path | Format |
 | --- | --- | --- | --- | --- | --- |
@@ -81,6 +81,7 @@ node --no-warnings cli.mjs mcp-config --client qwen --transport http
 | JetBrains Junie | `junie` | `junie` | `~/.junie/mcp/mcp.json` | `.junie/mcp/mcp.json` | `json-mcpServers` |
 | Warp Terminal | `warp` | `warp` | `~/.warp/.mcp.json` | `.warp/.mcp.json` | `json-mcpServers` |
 | OpenHands | `openhands` | `openhands` | `~/.openhands/mcp.json` | User-scoped only | `json-mcpServers` |
+| Nous Hermes Agent | `hermes` | `hermes` | `~/.hermes/config.yaml` | User-scoped only | `yaml-hermes` |
 
 ## Manual Stdio MCP Snippets
 
@@ -246,7 +247,7 @@ Standalone file at `~/.continue/mcpServers/agent-hub.yaml` or `.continue/mcpServ
 
 ```yaml
 name: Agent Hub
-version: 2.4.0
+version: 3.0.0
 schema: v1
 mcpServers:
   - name: agent-hub
@@ -257,6 +258,36 @@ mcpServers:
       - "--agent"
       - "continue"
 ```
+
+### 11. Nous Hermes Agent (`yaml-hermes`)
+
+`~/.hermes/config.yaml` under top-level `mcp_servers:` (`agent_hub:` key):
+
+```yaml
+mcp_servers:
+  agent_hub:
+    command: "node"
+    args:
+      - "--no-warnings"
+      - "/absolute/path/to/agent-hub/mcp-stdio.mjs"
+      - "--agent"
+      - "hermes"
+    enabled: true
+    timeout: 300
+    connect_timeout: 60
+```
+
+Automatic setup and native Hermes CLI command:
+
+```bash
+# Backup-safe automatic YAML upsert (creates timestamped .bak before writing)
+agent-hub setup --client hermes
+
+# Or register directly via Hermes CLI
+hermes mcp add agent_hub -- node --no-warnings /absolute/path/to/agent-hub/mcp-stdio.mjs --agent hermes
+```
+
+Restart Hermes after updating `~/.hermes/config.yaml`. Agent Hub also reads `~/.hermes/skills/*/SKILL.md` (read-only) so Hermes skills are available across all 35 connected AI tools alongside shared `USER.md` and `MEMORY.md` profiles.
 
 ## Streamable HTTP MCP Snippets
 
@@ -300,7 +331,7 @@ Agent Hub exposes Streamable HTTP MCP at `POST http://127.0.0.1:18790/mcp?agent=
   url = "http://127.0.0.1:18790/mcp?agent=grok"
   headers = { Authorization = "Bearer <contents of data/secret.token>" }
   ```
-- **Other formats** (GitHub Copilot CLI, VS Code, OpenCode/Kilo, Zed, Amp, Mistral Vibe, Block Goose, Continue.dev): run `node --no-warnings cli.mjs mcp-config --client <id> --transport http` to print the exact verified snippet for any client.
+- **Other formats** (GitHub Copilot CLI, VS Code, OpenCode/Kilo, Zed, Amp, Mistral Vibe, Block Goose, Continue.dev, Nous Hermes Agent): run `node --no-warnings cli.mjs mcp-config --client <id> --transport http` to print the exact verified snippet for any client.
 
 ## ACP Interop and Multi-Agent Rule Files
 

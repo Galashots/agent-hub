@@ -16,6 +16,7 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
 import { killTree } from '../env.mjs';
+import { estimateTurnCost, getContextWindow } from '../presets.mjs';
 import { isInsideDir } from '../workspace.mjs';
 import { summarizeToolInput } from './summaries.mjs';
 
@@ -27,15 +28,15 @@ function tomlString(s) {
 export function codexApprovalPolicy(approvalMode) {
   if (approvalMode === 'read-only') return 'never';
   if (approvalMode === 'auto-edits') return 'on-request';
-  return 'untrusted'; // 'ask': prompt on untrusted commands / mutations
+  return 'untrusted'; // 'ask', 'auto_safe', 'plan', 'yolo': prompt so Agent Hub enforces policy
 }
 
 export function codexSandboxMode(approvalMode) {
-  return approvalMode === 'read-only' ? 'read-only' : 'workspace-write';
+  return approvalMode === 'read-only' || approvalMode === 'plan' ? 'read-only' : 'workspace-write';
 }
 
 export function codexSandboxPolicy(approvalMode, cwd, addDirs = [], readOnlyDirs = []) {
-  if (approvalMode === 'read-only') {
+  if (approvalMode === 'read-only' || approvalMode === 'plan') {
     return { type: 'readOnly', networkAccess: false };
   }
   const ro = (readOnlyDirs || []).filter(Boolean);
@@ -92,8 +93,12 @@ export class CodexAppServerSession extends EventEmitter {
     this.streamedItems = new Set();
     this.streamedOutputItems = new Set();
     this.itemFiles = new Map(); // itemId -> changes[]
+    this.itemStartedAt = new Map(); // itemId -> ms timestamp
     this.lastTurnDiff = '';
     this.lastUsage = null;
+    this.modelContextWindow = 0;
+    this.activeModel = config.model || '';
+    this.turnThinking = '';
     this.emittedText = false;
     this.lastEmittedTool = false;
     this.turnText = '';
@@ -103,6 +108,10 @@ export class CodexAppServerSession extends EventEmitter {
 
   get alive() {
     return Boolean(this.child) && !this.exited;
+  }
+
+  supportsLiveOverride(changedKeys = []) {
+    return Array.isArray(changedKeys) && changedKeys.every((k) => ['model', 'effort', 'approvalMode', 'planMode', 'cwd', 'worktreeCwd'].includes(k));
   }
 
   start() {
@@ -119,6 +128,7 @@ export class CodexAppServerSession extends EventEmitter {
       env: this.env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      detached: process.platform !== 'win32',
     });
     this.child = child;
     child.stdin.on('error', () => {});
@@ -136,35 +146,52 @@ export class CodexAppServerSession extends EventEmitter {
     });
   }
 
-  async sendTurn(text) {
+  async sendTurn(text, turnOpts = {}) {
     if (!this.alive) this.start();
     this.busy = true;
     this.activeTurnId = null;
     this.streamedItems.clear();
     this.streamedOutputItems.clear();
     this.itemFiles.clear();
+    this.itemStartedAt.clear();
     this.lastTurnDiff = '';
     this.lastUsage = null;
+    this.turnThinking = '';
     this.emittedText = false;
     this.lastEmittedTool = false;
     this.turnText = '';
 
+    const overrides = turnOpts?.overrides && typeof turnOpts.overrides === 'object' ? turnOpts.overrides : {};
+    const effectiveMode = overrides.planMode === true ? 'plan' : overrides.approvalMode || this.config.approvalMode;
+    const effectiveModel = overrides.model !== undefined ? overrides.model : this.config.model;
+    const effectiveEffort = overrides.effort !== undefined ? overrides.effort : this.config.effort;
+    const effectiveCwd = overrides.worktreeCwd || overrides.cwd || this.cwd;
+    if (effectiveModel) this.activeModel = effectiveModel;
+
     try {
       await this.#ensureThread();
-      const approvalPolicy = codexApprovalPolicy(this.config.approvalMode);
-      const sandboxPolicy = codexSandboxPolicy(this.config.approvalMode, this.cwd, this.config.addDirs, this.readOnlyDirs);
+      const approvalPolicy = codexApprovalPolicy(effectiveMode);
+      const sandboxPolicy = codexSandboxPolicy(effectiveMode, effectiveCwd, this.config.addDirs, this.readOnlyDirs);
       const serviceTier =
         this.config.speed === 'fast'
           ? 'priority'
           : this.config.speed === 'ultrafast'
             ? 'ultrafast'
             : null;
+      const input = [{ type: 'text', text }];
+      for (const img of Array.isArray(turnOpts?.images) ? turnOpts.images : []) {
+        if (img?.path) {
+          input.push({ type: 'localImage', path: img.path });
+        } else if (img?.base64 && img?.mime) {
+          input.push({ type: 'image', url: `data:${img.mime};base64,${img.base64}` });
+        }
+      }
       const turnRes = await this.#request('turn/start', {
         threadId: this.sessionId,
-        input: [{ type: 'text', text }],
-        cwd: this.cwd,
-        model: this.config.model || null,
-        effort: this.config.effort || null,
+        input,
+        cwd: effectiveCwd,
+        model: effectiveModel || null,
+        effort: effectiveEffort || null,
         ...(serviceTier ? { serviceTier } : {}),
         approvalPolicy,
         sandboxPolicy,
@@ -177,11 +204,16 @@ export class CodexAppServerSession extends EventEmitter {
     } catch (err) {
       if (this.busy) {
         this.busy = false;
+        const model = this.activeModel || this.config.model || '';
+        const costUsd = estimateTurnCost(model, this.lastUsage, { provider: 'codex' });
         this.emit('turn_end', {
           ok: false,
           resultText: this.turnText,
-          costUsd: 0,
+          costUsd,
           usage: this.lastUsage,
+          lastStepUsage: this.lastUsage,
+          contextWindow: this.modelContextWindow || getContextWindow(model, { provider: 'codex' }),
+          model,
           sessionId: this.sessionId,
           diff: this.lastTurnDiff,
           error: err.message || 'codex app-server turn failed',
@@ -231,6 +263,7 @@ export class CodexAppServerSession extends EventEmitter {
           });
         }
         this.sessionId = res?.thread?.id || this.sessionId;
+        if (res?.model) this.activeModel = res.model;
         this.threadReady = true;
         this.emit('session', {
           sessionId: this.sessionId,
@@ -275,8 +308,10 @@ export class CodexAppServerSession extends EventEmitter {
         scope: decision.always ? 'session' : 'turn',
       };
     } else if (rec.kind === 'user_input') {
-      const answers = decision.updatedInput?.answers || {};
-      result = { answers };
+      const rawAnswers =
+        decision.updatedInput?.answers ??
+        (decision.updatedInput && typeof decision.updatedInput === 'object' ? decision.updatedInput : {});
+      result = { answers: rawAnswers };
     } else {
       result = { decision: decision.behavior === 'allow' ? 'accept' : 'decline' };
     }
@@ -481,6 +516,30 @@ export class CodexAppServerSession extends EventEmitter {
         if (params.itemId) this.streamedItems.add(params.itemId);
         if (params.delta) this.#emitText(params.delta);
         return;
+      case 'item/reasoning/summaryTextDelta':
+      case 'item/reasoning/textDelta':
+      case 'item/reasoning/delta': {
+        const delta = String(params.delta ?? params.text ?? '');
+        if (delta) {
+          this.turnThinking += delta;
+          this.emit('thinking_delta', { delta });
+        }
+        return;
+      }
+      case 'turn/plan/updated':
+      case 'item/plan/updated': {
+        const raw = Array.isArray(params.plan) ? params.plan : Array.isArray(params.steps) ? params.steps : Array.isArray(params.items) ? params.items : [];
+        if (raw.length) {
+          this.emit('plan', {
+            items: raw.map((it) => ({
+              content: String(it?.step || it?.content || it?.title || it || ''),
+              status: String(it?.status || 'pending'),
+              priority: String(it?.priority || ''),
+            })),
+          });
+        }
+        return;
+      }
       case 'item/commandExecution/outputDelta': {
         const text = String(params.delta || '');
         if (text) {
@@ -496,6 +555,7 @@ export class CodexAppServerSession extends EventEmitter {
       }
       case 'item/started': {
         const item = params.item || {};
+        if (item.id) this.itemStartedAt.set(item.id, Date.now());
         if (item.type === 'commandExecution') {
           this.lastEmittedTool = true;
           this.emit('tool', {
@@ -536,35 +596,65 @@ export class CodexAppServerSession extends EventEmitter {
       }
       case 'item/completed': {
         const item = params.item || {};
+        const startedAt = item.id ? this.itemStartedAt.get(item.id) : null;
+        const durationMs = startedAt ? Math.max(0, Date.now() - startedAt) : undefined;
         if (item.type === 'agentMessage') {
           if (!this.streamedItems.has(item.id) && item.text) this.#emitText(item.text);
+        } else if (item.type === 'reasoning') {
+          const text = Array.isArray(item.summary)
+            ? item.summary.map((s) => (typeof s === 'string' ? s : s?.text || '')).join('\n')
+            : String(item.summary || item.text || this.turnThinking || '');
+          if (text.trim()) {
+            this.emit('thinking', { text: text.trim() });
+          }
         } else if (item.type === 'commandExecution') {
-          const ok = item.exitCode === 0 || item.status === 'completed';
-          if (item.aggregatedOutput && !this.streamedOutputItems.has(item.id)) {
+          // Strict exit-code check: Codex sets status='completed' even on non-zero exit codes.
+          const hasExitCode = typeof item.exitCode === 'number' && Number.isFinite(item.exitCode);
+          const ok = hasExitCode ? item.exitCode === 0 : item.status === 'completed';
+          const outText = String(item.aggregatedOutput || '');
+          if (outText && !this.streamedOutputItems.has(item.id)) {
             this.emit('output', {
               id: item.id || '',
               tool: 'exec_command',
               stream: ok ? 'stdout' : 'stderr',
-              text: String(item.aggregatedOutput),
+              text: outText,
             });
           }
           this.emit('tool_result', {
             id: item.id,
             ok,
-            summary: String(item.aggregatedOutput || '').slice(0, 300),
+            exitCode: hasExitCode ? item.exitCode : null,
+            summary: outText.slice(0, 300),
+            output: outText.slice(0, 2000),
+            durationMs,
           });
         } else if (item.type === 'fileChange') {
           if (Array.isArray(item.changes)) this.itemFiles.set(item.id, item.changes);
+          const paths = (item.changes || []).map((c) => c.path).filter(Boolean);
           this.emit('tool_result', {
             id: item.id,
             ok: item.status === 'completed',
-            summary: (item.changes || []).map((c) => c.path).join(', ').slice(0, 300),
+            summary: paths.join(', ').slice(0, 300),
+            output: paths.join('\n').slice(0, 2000),
+            durationMs,
+            ...(paths.length ? { fileEdit: { path: paths[0], paths } } : {}),
           });
         } else if (item.type === 'mcpToolCall') {
+          const errMsg = String(item.error?.message || '');
+          const resText = errMsg || (typeof item.result === 'string' ? item.result : item.result ? JSON.stringify(item.result) : '');
           this.emit('tool_result', {
             id: item.id,
             ok: !item.error && item.status === 'completed',
-            summary: String(item.error?.message || '').slice(0, 300),
+            summary: resText.slice(0, 300),
+            output: resText.slice(0, 2000),
+            durationMs,
+          });
+        } else if (item.type === 'webSearch') {
+          this.emit('tool_result', {
+            id: item.id,
+            ok: item.status === 'completed',
+            summary: String(item.query || '').slice(0, 300),
+            durationMs,
           });
         }
         return;
@@ -573,9 +663,32 @@ export class CodexAppServerSession extends EventEmitter {
         this.lastTurnDiff = String(params.diff || '');
         if (this.lastTurnDiff) this.emit('diff', { diff: this.lastTurnDiff, source: 'codex-app-server' });
         return;
-      case 'thread/tokenUsage/updated':
-        this.lastUsage = params.tokenUsage?.last || params.tokenUsage?.total || this.lastUsage;
+      case 'thread/tokenUsage/updated': {
+        const last = params.tokenUsage?.last || params.tokenUsage?.total || null;
+        if (last) this.lastUsage = last;
+        const ctxWin = Number(params.tokenUsage?.modelContextWindow || params.modelContextWindow || 0);
+        if (ctxWin > 0) this.modelContextWindow = ctxWin;
+        if (this.lastUsage) {
+          const model = this.activeModel || this.config.model || '';
+          const inputTokens = Number(this.lastUsage.inputTokens ?? this.lastUsage.input_tokens ?? 0);
+          const cachedTokens = Number(this.lastUsage.cachedInputTokens ?? this.lastUsage.cached_tokens ?? 0);
+          const outputTokens =
+            Number(this.lastUsage.outputTokens ?? this.lastUsage.output_tokens ?? 0) +
+            Number(this.lastUsage.reasoningOutputTokens ?? 0);
+          const contextWindow = this.modelContextWindow || getContextWindow(model, { provider: 'codex' });
+          const costUsd = estimateTurnCost(model, this.lastUsage, { provider: 'codex' });
+          this.emit('usage', {
+            inputTokens,
+            cachedTokens,
+            outputTokens,
+            contextUsed: inputTokens,
+            contextWindow,
+            costUsd,
+            model,
+          });
+        }
         return;
+      }
       case 'turn/completed':
         this.#finishTurn(params.turn || {});
         return;
@@ -598,11 +711,17 @@ export class CodexAppServerSession extends EventEmitter {
     const errText = !ok
       ? turn.error?.message || (status === 'interrupted' ? 'Interrupted by the human.' : `turn ${status}`)
       : null;
+    const model = this.activeModel || this.config.model || '';
+    const costUsd = estimateTurnCost(model, this.lastUsage, { provider: 'codex' });
+    const contextWindow = this.modelContextWindow || getContextWindow(model, { provider: 'codex' });
     this.emit('turn_end', {
       ok,
       resultText: this.turnText,
-      costUsd: 0,
+      costUsd,
       usage: this.lastUsage,
+      lastStepUsage: this.lastUsage,
+      contextWindow,
+      model,
       sessionId: this.sessionId,
       diff: this.lastTurnDiff,
       error: errText,

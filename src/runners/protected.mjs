@@ -41,13 +41,48 @@ const PROTECTED_COMMAND_RES = [
 ];
 
 // Shell-like tools across adapters (Claude Bash/PowerShell, Codex app-server exec_command, …).
-const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'shell', 'local_shell', 'exec_command', 'shell_command', 'run_command']);
+export const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'shell', 'local_shell', 'exec_command', 'shell_command', 'run_command']);
 
 // File-editing tools across adapters (Claude Edit/Write/MultiEdit, Codex file_change, ACP file_change, …).
-const FILE_WRITE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'file_change', 'apply_patch', 'Replace', 'CreateFile', 'DeleteFile']);
+export const FILE_WRITE_TOOLS = new Set([
+  'Edit',
+  'Write',
+  'MultiEdit',
+  'NotebookEdit',
+  'file_change',
+  'apply_patch',
+  'Replace',
+  'CreateFile',
+  'DeleteFile',
+  'edit_file',
+  'write_file',
+]);
+
+// Routine read-only workspace inspection tools across adapters.
+export const READ_ONLY_TOOLS = new Set([
+  'Read',
+  'Glob',
+  'Grep',
+  'LS',
+  'ListDir',
+  'FindFiles',
+  'View',
+  'WebSearch',
+  'WebFetch',
+  'read_file',
+  'list_dir',
+  'grep_search',
+  'find_by_name',
+]);
 
 // Shell constructs that mutate files/working trees (read-only commands like git status/log/rg stay allowed).
-const MUTATING_SHELL_RE = /(?:^|[\s;&|(`'"])(?:rm|del|erase|rmdir|rd|mv|move|cp|copy|touch|truncate|chmod|chown|tee|dd|patch|mkdir|Remove-Item|Set-Content|Add-Content|Clear-Content|Out-File|New-Item|Move-Item|Copy-Item|Rename-Item)\b|(?:^|[\s;&|])(?:sed|perl)\s+[^\n]*-i\b|\bgit(?:\.exe)?\s+(?:checkout|reset|clean|apply|am|cherry-pick|revert|commit|add|rm|mv|merge|rebase|stash)\b|(?<![12&])>>?(?![&])|(?:\bnode|\bpython3?|\bpowershell|\bpwsh)\b[^\n]*(?:writeFile|unlink|rmSync|rmdirSync|open\([^)]*['"][wa])/i;
+export const MUTATING_SHELL_RE = /(?:^|[\s;&|(`'"])(?:rm|del|erase|rmdir|rd|mv|move|cp|copy|touch|truncate|chmod|chown|tee|dd|patch|mkdir|Remove-Item|Set-Content|Add-Content|Clear-Content|Out-File|New-Item|Move-Item|Copy-Item|Rename-Item)\b|(?:^|[\s;&|])(?:sed|perl)\s+[^\n]*-i\b|\bgit(?:\.exe)?\s+(?:checkout|reset|clean|apply|am|cherry-pick|revert|commit|add|rm|mv|merge|rebase|stash|push|pull)\b|(?<![12&])>>?(?![&])|(?:\bnode|\bpython3?|\bpowershell|\bpwsh)\b[^\n]*(?:writeFile|unlink|rmSync|rmdirSync|open\([^)]*['"][wa])/i;
+
+// Destructive or high-blast-radius shell patterns that must always require human approval in auto_safe mode.
+const DESTRUCTIVE_SHELL_RE = /\b(?:rm\s+-[a-z]*[rf]|del\s+\/[a-z]*[sqf]|rmdir\s+\/s|remove-item\b[^\n]*-recurse|git(?:\.exe)?\s+(?:reset\s+--hard|clean\s+-[a-z]*f|branch\s+-D|push\b)|mkfs\b|format\s+[a-z]:|dd\s+if=|shutdown\b|reboot\b|chmod\s+-R|chown\s+-R|invoke-expression\b|\biex\b)|\b(?:curl|wget)\b[^\n]*\|\s*(?:sh|bash|zsh|pwsh|powershell)\b/i;
+
+// Strictly read-only shell command prefixes safe for auto_safe inspection (only when unchained and non-mutating).
+const SAFE_READ_ONLY_SHELL_RE = /^\s*(?:git(?:\.exe)?\s+(?:status|diff|log|show|branch(?:\s+(?:--list|-a|-v|-vv|--show-current))?|rev-parse|ls-files)\b|(?:ls|dir|pwd|cat|head|tail|wc|rg|grep|which|where|type)\b)/i;
 
 // MCP / custom tool names that act on the outside world.
 const PROTECTED_TOOL_RE = /(submit|publish|send_?(message|mail|email|transaction|tx)|transfer|purchase|checkout|payment|pay_|create_pull_request|merge_pull_request|create_release)/i;
@@ -77,7 +112,7 @@ export function protectedReason(toolName, input = {}) {
   return '';
 }
 
-function collectInputPaths(input = {}) {
+export function collectInputPaths(input = {}) {
   const out = [];
   for (const k of ['file_path', 'path', 'target_file', 'notebook_path', 'grantRoot', 'destination', 'dest']) {
     if (typeof input[k] === 'string' && input[k].trim()) out.push(input[k].trim());
@@ -86,9 +121,12 @@ function collectInputPaths(input = {}) {
     for (const p of input.paths) if (typeof p === 'string' && p.trim()) out.push(p.trim());
   }
   if (Array.isArray(input.edits)) {
-    for (const e of input.edits) if (typeof e?.file_path === 'string' && e.file_path.trim()) out.push(e.file_path.trim());
+    for (const e of input.edits) {
+      const ep = e?.file_path || e?.path;
+      if (typeof ep === 'string' && ep.trim()) out.push(ep.trim());
+    }
   }
-  return out;
+  return [...new Set(out)];
 }
 
 function extractCommandPathTokens(cmd) {
@@ -205,4 +243,84 @@ export function matchesApprovalRule(rule, { agentId = '', toolName = '', summary
   }
 
   return globToRegex(rule.pattern).test(target);
+}
+
+/**
+ * Returns a non-empty reason string when a tool call must be blocked in `plan` (read-only) mode.
+ */
+export function planModeBlockReason(toolName, input = {}) {
+  const name = String(toolName || '');
+  if (FILE_WRITE_TOOLS.has(name)) {
+    return `plan mode is read-only; file mutation tool '${name}' is blocked`;
+  }
+  const guard = protectedReason(name, input);
+  if (guard) return `plan mode is read-only; protected action (${guard}) is blocked`;
+  if (SHELL_TOOLS.has(name)) {
+    const cmd = commandText(input);
+    if (MUTATING_SHELL_RE.test(cmd) || DESTRUCTIVE_SHELL_RE.test(cmd)) {
+      return 'plan mode is read-only; mutating or destructive shell command is blocked';
+    }
+  }
+  return '';
+}
+
+/**
+ * Smart `auto_safe` permission evaluator:
+ * - Auto-approves routine reads and file edits strictly inside `allowedRoots` (leased paths / worktree).
+ * - Always requires human approval for `readOnlyDirs`, `protectedReason`, destructive/mutating shell commands,
+ *   writes outside `allowedRoots`, `ExitPlanMode`, and `AskUserQuestion`.
+ */
+export function evaluateAutoSafe(toolName, input = {}, { allowedRoots = [], readOnlyDirs = [], cwd = '' } = {}) {
+  const name = String(toolName || '');
+  if (name === 'ExitPlanMode' || name === 'AskUserQuestion') {
+    return { allow: false, reason: 'interactive prompt requires human decision' };
+  }
+  const guard = protectedReason(name, input);
+  if (guard) return { allow: false, reason: `protected action (${guard})` };
+  const ro = readOnlyDirReason(name, input, readOnlyDirs, cwd);
+  if (ro) return { allow: false, reason: ro };
+
+  const baseCwd = String(input?.cwd || cwd || '');
+  const roots = (allowedRoots || []).map((r) => String(r || '').trim()).filter(Boolean);
+  const roList = (readOnlyDirs || []).map((r) => String(r || '').trim()).filter(Boolean);
+
+  if (READ_ONLY_TOOLS.has(name)) {
+    const targets = collectInputPaths(input);
+    if (!targets.length) return { allow: true, reason: 'read-only inspection tool' };
+    const readableRoots = [...roots, ...roList];
+    if (!readableRoots.length) return { allow: false, reason: 'no allowed workspace root' };
+    const allInside = targets.every((p) => readableRoots.some((r) => isInsideDir(p, r, baseCwd)));
+    return allInside
+      ? { allow: true, reason: 'read inside workspace/worktree' }
+      : { allow: false, reason: 'read targets path outside workspace/worktree' };
+  }
+
+  if (FILE_WRITE_TOOLS.has(name)) {
+    const targets = collectInputPaths(input);
+    if (!targets.length) return { allow: false, reason: 'write tool has no inspectable target path' };
+    if (!roots.length) return { allow: false, reason: 'no leased or worktree directory configured' };
+    const allInside = targets.every((p) => roots.some((r) => isInsideDir(p, r, baseCwd)));
+    if (!allInside) return { allow: false, reason: 'write path is outside leased/worktree directory' };
+    return { allow: true, reason: 'file edit inside leased/worktree directory' };
+  }
+
+  if (SHELL_TOOLS.has(name)) {
+    const cmd = commandText(input).trim();
+    if (!cmd) return { allow: false, reason: 'empty shell command' };
+    if (DESTRUCTIVE_SHELL_RE.test(cmd) || MUTATING_SHELL_RE.test(cmd) || SHELL_CHAIN_RE.test(cmd)) {
+      return { allow: false, reason: 'mutating, destructive, or chained shell command requires approval' };
+    }
+    if (!SAFE_READ_ONLY_SHELL_RE.test(cmd)) {
+      return { allow: false, reason: 'shell command requires approval in auto_safe mode' };
+    }
+    const tokens = extractCommandPathTokens(cmd);
+    if (tokens.length && roots.length) {
+      const readableRoots = [...roots, ...roList];
+      const allInside = tokens.every((t) => readableRoots.some((r) => isInsideDir(t, r, baseCwd)));
+      if (!allInside) return { allow: false, reason: 'shell command references path outside workspace/worktree' };
+    }
+    return { allow: true, reason: 'read-only shell inspection' };
+  }
+
+  return { allow: false, reason: `tool '${name}' requires human approval` };
 }

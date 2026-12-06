@@ -8,7 +8,7 @@ import { getPreset } from './presets.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..');
 export const PUBLIC_DIR = path.join(__dirname, 'public');
-export const VERSION = '2.5.0';
+export const VERSION = '3.0.0';
 
 export const SUPPORTED_SETUP_CLIENTS = [
   // Core (9)
@@ -29,7 +29,7 @@ export const SUPPORTED_SETUP_CLIENTS = [
   'qoder',
   'codebuddy',
   'comate',
-  // Global CLIs & IDEs (18)
+  // Global CLIs & IDEs (19)
   'grok',
   'vibe',
   'lmstudio',
@@ -48,6 +48,7 @@ export const SUPPORTED_SETUP_CLIENTS = [
   'junie',
   'warp',
   'openhands',
+  'hermes',
 ];
 
 function parseSemverParts(input) {
@@ -132,6 +133,8 @@ export const DEFAULT_ALIASES = {
   grok: 'grok',
   xai: 'grok',
   opencode: 'opencode',
+  hermes: 'hermes',
+  'hermes-agent': 'hermes',
   aider: 'aider',
   human: 'human',
   user: 'human',

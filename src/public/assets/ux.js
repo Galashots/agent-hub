@@ -6,6 +6,9 @@ export const LAST_READ_STORAGE_KEY = 'ahub_last_read_v1';
 export const MUTED_STORAGE_KEY = 'ahub_muted_v1';
 export const ACTIVE_WORKSPACE_STORAGE_KEY = 'ahub_workspace_v1';
 export const WORKSPACE_MODE_STORAGE_KEY = 'ahub_workspace_mode_v1';
+export const RIGHT_PANEL_WIDTH_STORAGE_KEY = 'ahub_right_panel_w_v1';
+export const SPLIT_MODE_STORAGE_KEY = 'ahub_split_mode_v1';
+export const DESKTOP_SHELL_SESSION_KEY = 'ahub_desktop_shell_v1';
 const MAX_SAVED_CHANNELS = 80;
 const MAX_DRAFT_LENGTH = 12000;
 const MAX_TRACKED_READ_CHANNELS = 160;
@@ -364,4 +367,91 @@ export function countUnmutedUnread(unreadByChannel = {}, mutedChannels = new Set
     total += Math.max(0, Number(count) || 0);
   }
   return total;
+}
+
+/**
+ * Load/save drag-resized right panel width (`260..820px`) cleanly.
+ */
+export function loadRightPanelWidth(storage, fallback = 296) {
+  if (!storage || typeof storage.getItem !== 'function') return fallback;
+  try {
+    const n = Number(storage.getItem(RIGHT_PANEL_WIDTH_STORAGE_KEY));
+    if (Number.isFinite(n) && n >= 260 && n <= 820) return Math.round(n);
+  } catch {
+    /* ignore */
+  }
+  return fallback;
+}
+
+export function saveRightPanelWidth(storage, widthPx) {
+  const clamped = Math.max(260, Math.min(820, Math.round(Number(widthPx) || 296)));
+  if (storage && typeof storage.setItem === 'function') {
+    try {
+      storage.setItem(RIGHT_PANEL_WIDTH_STORAGE_KEY, String(clamped));
+    } catch {
+      /* ignore */
+    }
+  }
+  return clamped;
+}
+
+/**
+ * Load/save 2-pane Split View mode (`off` | `diff` | `terminal` | `room`).
+ */
+export function loadSplitMode(storage) {
+  if (!storage || typeof storage.getItem !== 'function') return 'off';
+  try {
+    const v = String(storage.getItem(SPLIT_MODE_STORAGE_KEY) || '').trim();
+    if (['off', 'diff', 'terminal', 'room'].includes(v)) return v;
+  } catch {
+    /* ignore */
+  }
+  return 'off';
+}
+
+export function saveSplitMode(storage, mode) {
+  const next = ['off', 'diff', 'terminal', 'room'].includes(mode) ? mode : 'off';
+  if (storage && typeof storage.setItem === 'function') {
+    try {
+      storage.setItem(SPLIT_MODE_STORAGE_KEY, next);
+    } catch {
+      /* ignore */
+    }
+  }
+  return next;
+}
+
+/**
+ * Detect Tauri / WebView2 Desktop shell reliably across reloads and redirects.
+ * Persists `?desktop=1` or `AgentHubDesktop` UA into sessionStorage so reloads never register `/sw.js`.
+ */
+export function isDesktopShell(win = typeof window !== 'undefined' ? window : null) {
+  if (!win) return false;
+  let detected = Boolean(win.__TAURI_INTERNALS__ || win.__TAURI__);
+  try {
+    if (!detected && typeof win.navigator?.userAgent === 'string' && win.navigator.userAgent.includes('AgentHubDesktop')) {
+      detected = true;
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    if (!detected && typeof win.location?.search === 'string') {
+      const params = new URLSearchParams(win.location.search);
+      if (params.get('desktop') === '1') detected = true;
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    const ss = win.sessionStorage;
+    if (detected && ss && typeof ss.setItem === 'function') {
+      ss.setItem(DESKTOP_SHELL_SESSION_KEY, '1');
+    } else if (!detected && ss && typeof ss.getItem === 'function') {
+      if (ss.getItem(DESKTOP_SHELL_SESSION_KEY) === '1') detected = true;
+    }
+  } catch {
+    /* ignore */
+  }
+  return detected;
 }

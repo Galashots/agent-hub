@@ -1,7 +1,14 @@
 import { api, copyToClipboard, setUnauthorizedHandler, showToast } from './api.js';
+import {
+  USER_PROFILE_LIMIT,
+  WORKSPACE_MEMORY_LIMIT,
+  renderAutomationsView,
+  renderMemoryProfileEditor,
+} from './automations-ui.js';
 import { MAX_SCREENSHOTS, MAX_SCREENSHOT_BYTES, MAX_GALLERY_BYTES } from './chat-images.js';
 import { buildBoardModel, renderBoardView } from './board.js';
 import { bindChannelMenu } from './channel-menu.js';
+import { renderDiffDrawer } from './diff-drawer.js';
 import { bindSwarmGraphEvents, renderSwarmGraph } from './graph.js';
 import { hydrateIcons, iconSvg } from './icons.js';
 import { renderAttentionStrip, renderMcpInspector } from './inspector.js';
@@ -33,6 +40,13 @@ import {
 import { matchSlashCommands, parseSlashCommand } from './slash.js';
 import { isSoundEnabled, playCue, setSoundEnabled } from './sound.js';
 import {
+  buildSendOutputPrompt,
+  loadTerminalHistory,
+  pushTerminalHistory,
+  renderAnsiChunks,
+  renderTerminalDrawer,
+} from './terminal-drawer.js';
+import {
   CONNECT_APPS,
   EVERYDAY_STARTERS,
   PLAYBOOK_TEMPLATES,
@@ -63,17 +77,24 @@ import {
 } from './views.js';
 import {
   attachRunnerSSE,
+  compactAgentSession,
+  fetchAgentQueue,
+  getNextBlockedTarget,
   initRunners,
   interruptManagedAgent,
   jumpToApprovalById,
   managedAgentStates,
   openAgentsModal,
   patchManagedAgent,
+  removeQueuedTurn,
   renderLiveRuns,
   renderRoomIndicators,
+  reorderAgentQueue,
   resetManagedAgent,
   runnerSnapshot,
+  setChannelOverrides,
   togglePauseRunners,
+  updateQueuedTurn,
 } from './runners.js';
 import { describeParticipant, renderNotifyBar, resolveRecipients } from './recipients.js';
 import {
@@ -85,16 +106,21 @@ import {
   getChannelDraft,
   getLastRead,
   isChannelMuted,
+  isDesktopShell,
   loadActiveWorkspace,
   loadDrafts,
   loadLastRead,
   loadMutedChannels,
+  loadRightPanelWidth,
+  loadSplitMode,
   loadWorkspaceMode,
   messageMentionsActor,
   parseSeqJumpQuery,
   saveActiveWorkspace,
   saveChannelDraft,
   saveLastRead,
+  saveRightPanelWidth,
+  saveSplitMode,
   saveWorkspaceMode,
   toggleMutedChannel,
 } from './ux.js';
@@ -205,6 +231,58 @@ const state = {
   searchDebounce: null,
   aboutInfo: null,
   checkingUpdates: false,
+  // v3.0 Harness state
+  rightPanelWidth: loadRightPanelWidth(window.localStorage, 296),
+  splitMode: 'off',
+  splitChannel: '',
+  splitMessages: [],
+  channelAttention: {},
+  channelWorktrees: {},
+  planModeByChannel: {},
+  gitStatus: null,
+  gitDiff: null,
+  gitBranches: null,
+  gitCheckpoints: [],
+  gitPr: null,
+  diffOpen: false,
+  diffScope: 'unstaged',
+  diffViewMode: 'unified',
+  diffSelectedFile: '',
+  diffFileFilter: '',
+  diffSelectedCheckpoint: '',
+  diffCommitMsg: '',
+  diffPrFormOpen: false,
+  diffLoading: false,
+  diffBusy: '',
+  diffError: '',
+  terminalOpen: false,
+  terminalPresets: [],
+  terminalRuns: [],
+  terminalActiveRunId: null,
+  terminalHistory: loadTerminalHistory(window.localStorage),
+  terminalHistIdx: -1,
+  fileAttachments: [],
+  fileMentionMatches: [],
+  skills: [],
+  memoryTab: 'notes',
+  memoryProfiles: {
+    user: { content: '', updatedAt: '', diskPath: '' },
+    workspace: { content: '', updatedAt: '', diskPath: '' },
+  },
+  memoryProfileSaving: false,
+  automationsTab: 'routines',
+  automations: [],
+  automationRuns: [],
+  automationsShowForm: false,
+  skillsShowForm: false,
+  automationsLoading: false,
+  settingsTelegramBridge: null,
+  telegramTestResult: null,
+  telegramSaving: false,
+  telegramTesting: false,
+  editingQueueKey: null,
+  lastBlockedId: null,
+  offlineGraceTimer: null,
 };
 
 // ---------------- Theme Management ----------------
@@ -299,22 +377,27 @@ function applyWorkspaceMode(mode, { persist = true, silent = false } = {}) {
   }
 
   if (isSimple) {
-    if (['board', 'claims', 'radar'].includes(state.view)) {
+    if (['board', 'claims', 'radar', 'automations'].includes(state.view)) {
       switchView('chat');
     } else if (state.view === 'findings' && ['handoffs', 'secrets'].includes(state.ledgerTab)) {
       setLedgerTab('findings');
     }
     if (state.inspectedAgentId) closeKitchenInspector();
+    if (state.diffOpen) closeDiffDrawer();
+    if (state.terminalOpen) closeTerminalDrawer();
+    if (state.splitMode !== 'off') setSplitMode('off', { persist: false });
     $('agentForm')?.classList.add('hidden');
     $('filesRow')?.classList.add('hidden');
   }
 
   renderWorkspaceBar();
+  renderWorkspaceGitBar();
   updateHeader();
   renderPlaybookStrip();
   if (state.agents.length || $('rosterList')?.innerHTML) renderRoster();
   lastKitchenBarHtml = null;
   renderKitchenBarUI();
+  renderPromptQueueUI();
   if (state.view === 'findings') renderFindings();
   if ($('connectDialog')?.open) {
     renderConnectBrowser();
@@ -354,6 +437,17 @@ function openRightDrawer() {
 
 function showAuthDialog() {
   const dlg = $('authDialog');
+  const desc = $('authOsDesc');
+  if (desc) {
+    const ua = String(navigator.userAgent || '').toLowerCase();
+    const isWin = ua.includes('windows');
+    const isMac = ua.includes('mac os') || ua.includes('macintosh');
+    desc.innerHTML = isWin
+      ? 'Open the <strong>Agent Hub</strong> desktop app to sign in automatically, or sign in to this browser session using your local token file.'
+      : isMac
+        ? 'Open <strong>Agent Hub.app</strong> to sign in automatically, or sign in to this browser session using your local token file.'
+        : 'Open the <strong>Agent Hub</strong> desktop app or run <code>agent-hub start --open</code> to sign in automatically, or choose your local token file below.';
+  }
   if (!dlg.open) {
     dlg.showModal();
     $('authChooseFile').focus();
@@ -739,6 +833,11 @@ function updateHeader() {
     $('topTopic').textContent = state.workspaceId !== 'default'
       ? `${ws.name} · ${ledgerSub}`
       : ledgerSub;
+  } else if (state.view === 'automations') {
+    $('topTitle').textContent = 'Routines & Skills';
+    $('topTopic').textContent = state.workspaceId !== 'default'
+      ? `${ws.name} · Scheduled Cron jobs, hooks, Cron Inbox, and reusable /skills`
+      : 'Scheduled Cron jobs, hooks, Cron Inbox, and reusable /skills';
   } else if (state.channel === 'all') {
     $('topTitle').textContent = '* all channels';
     $('topTopic').textContent = state.workspaceId !== 'default'
@@ -917,7 +1016,7 @@ function bindChannelDialog() {
 }
 
 // ---------- Memory drawer and "Remember" ----------
-async function openMemoryDialog(prefill = null) {
+async function openMemoryDialog(prefill = null, initialTab = 'notes') {
   const agents = [...new Set([...Object.keys(managedAgentStates()), ...state.agents.map((a) => a.id)])]
     .filter((id) => id && id !== 'system' && id !== state.publicConfig.defaultHuman)
     .sort();
@@ -933,9 +1032,78 @@ async function openMemoryDialog(prefill = null) {
   rememberSeq = prefill?.seq || null;
   $('memErr').textContent = '';
   $('memSearch').value = '';
+  state.memoryTab = initialTab || 'notes';
+  syncMemoryDrawerTabs();
   if (!$('memoryDialog').open) $('memoryDialog').showModal();
-  $('memContent').focus();
-  await loadMemoryList();
+  if (state.memoryTab === 'notes') {
+    $('memContent').focus();
+    await loadMemoryList();
+  } else {
+    await loadMemoryProfiles();
+  }
+}
+
+function syncMemoryDrawerTabs() {
+  const tab = state.memoryTab || 'notes';
+  const tabsEl = $('memoryDrawerTabs');
+  if (tabsEl) {
+    tabsEl.querySelectorAll('[data-mem-tab]').forEach((btn) => {
+      const active = btn.dataset.memTab === tab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+      if (btn.dataset.memTab === 'workspace') {
+        btn.textContent = state.uiMode === 'simple' ? 'Project Memory' : 'Workspace Memory (MEMORY.md)';
+      }
+    });
+  }
+  $('memoryNotesPane')?.classList.toggle('hidden', tab !== 'notes');
+  $('memoryProfilePane')?.classList.toggle('hidden', tab === 'notes');
+  if (tab !== 'notes') renderMemoryProfilePane();
+}
+
+function renderMemoryProfilePane() {
+  const pane = $('memoryProfilePane');
+  if (!pane) return;
+  const scope = state.memoryTab === 'workspace' ? 'workspace' : 'user';
+  const prof = state.memoryProfiles?.[scope] || { content: '', updatedAt: '', diskPath: '' };
+  pane.innerHTML = renderMemoryProfileEditor({
+    scope,
+    content: prof.content || '',
+    updatedAt: prof.updatedAt || '',
+    diskPath: prof.diskPath || '',
+    syncDisk: prof.syncDisk !== false,
+    saving: Boolean(state.memoryProfileSaving),
+    uiMode: state.uiMode,
+  });
+}
+
+async function loadMemoryProfiles() {
+  try {
+    const wsQs = encodeURIComponent(state.workspaceId || 'default');
+    const res = await api(`/api/memory/profiles?workspace=${wsQs}`);
+    const profiles = res?.profiles || res || {};
+    const u = profiles.user || res?.user || {};
+    const w = profiles.workspace || res?.workspace || {};
+    state.memoryProfiles = {
+      user: {
+        content: typeof u === 'string' ? u : String(u.content || ''),
+        updatedAt: u.updated_at || u.updatedAt || '',
+        diskPath: u.disk_path || u.diskPath || '',
+      },
+      workspace: {
+        content: typeof w === 'string' ? w : String(w.content || ''),
+        updatedAt: w.updated_at || w.updatedAt || '',
+        diskPath: w.disk_path || w.diskPath || '',
+      },
+    };
+  } catch {
+    /* keep cached profiles */
+  }
+  const pane = $('memoryProfilePane');
+  const activeEl = document.activeElement;
+  const userTypingInPane =
+    pane && activeEl && pane.contains(activeEl) && (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT');
+  if (state.memoryTab !== 'notes' && !userTypingInPane) renderMemoryProfilePane();
 }
 
 let rememberSeq = null;
@@ -996,6 +1164,66 @@ async function loadMemoryList() {
 }
 
 function bindMemoryDialog() {
+  $('memoryDrawerTabs')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-mem-tab]');
+    if (!btn) return;
+    state.memoryTab = btn.dataset.memTab;
+    syncMemoryDrawerTabs();
+    if (state.memoryTab === 'notes') loadMemoryList();
+    else loadMemoryProfiles();
+  });
+  $('memoryProfilePane')?.addEventListener('input', (e) => {
+    const ta = e.target.closest('textarea[name="content"]');
+    if (!ta) return;
+    const form = ta.closest('[data-memory-profile-form]');
+    const scope = form?.dataset.memoryProfileForm || 'user';
+    const limit = scope === 'user' ? USER_PROFILE_LIMIT : WORKSPACE_MEMORY_LIMIT;
+    const len = ta.value.length;
+    const pct = Math.min(100, Math.round((len / limit) * 100));
+    const countEl = form?.querySelector('[data-profile-count]');
+    if (countEl) countEl.textContent = `${len} / ${limit} chars`;
+    const meter = form?.querySelector('[data-profile-meter]');
+    if (meter) {
+      meter.value = pct;
+      meter.classList.toggle('is-exceeded', len > limit);
+      meter.classList.toggle('is-warn', len <= limit && pct >= 85);
+    }
+  });
+  $('memoryProfilePane')?.addEventListener('submit', async (e) => {
+    const form = e.target.closest('[data-memory-profile-form]');
+    if (!form) return;
+    e.preventDefault();
+    const scope = form.dataset.memoryProfileForm || 'user';
+    const content = form.querySelector('textarea[name="content"]')?.value || '';
+    const syncDisk = form.querySelector('input[name="syncDisk"]')?.checked !== false;
+    state.memoryProfileSaving = true;
+    renderMemoryProfilePane();
+    try {
+      const res = await api('/api/memory/profiles', {
+        method: 'PUT',
+        body: JSON.stringify({
+          scope,
+          workspace_id: state.workspaceId || 'default',
+          workspace: state.workspaceId || 'default',
+          content,
+          syncDisk,
+        }),
+      });
+      const updated = res?.profile || res || {};
+      state.memoryProfiles[scope] = {
+        content,
+        updatedAt: updated.updated_at || new Date().toISOString(),
+        diskPath: updated.disk_path || state.memoryProfiles[scope]?.diskPath || '',
+        syncDisk,
+      };
+      showToast(scope === 'user' ? 'Saved About Me (USER.md)' : 'Saved Workspace Memory (MEMORY.md)', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      state.memoryProfileSaving = false;
+      renderMemoryProfilePane();
+    }
+  });
   $('memFilters').addEventListener('change', loadMemoryList);
   $('memoryBtn').addEventListener('click', () => openMemoryDialog());
   $('closeMemoryBtn').addEventListener('click', () => $('memoryDialog').close());
@@ -1155,6 +1383,9 @@ function selectChannel(nextChannel, { resetPinned = true } = {}) {
   renderKitchenInspectorUI();
   restoreChannelDraft(composerChannel());
   loadMessages();
+  loadGitStatus().catch(() => {});
+  if (state.diffOpen || state.splitMode === 'diff') refreshDiffDrawer().catch(() => {});
+  if (state.terminalOpen || state.splitMode === 'terminal') loadTerminalData().catch(() => {});
 }
 
 function markAllChannelsRead() {
@@ -1481,6 +1712,7 @@ function openEditFindingForm(findingId) {
 }
 
 function renderChannels() {
+  recomputeChannelAttention();
   $('channelList').innerHTML = renderChannelList(state);
   syncMarkAllReadBtn();
   updateDocumentTitle();
@@ -1828,6 +2060,7 @@ function openInspectorDialog() {
 }
 
 function toggleInspectorDialog() {
+  if (state.uiMode === 'simple') return;
   const dlg = $('inspectorDialog');
   if (!dlg) return;
   if (dlg.open) dlg.close();
@@ -2093,6 +2326,1466 @@ function renderFindings() {
   $('findingsList').innerHTML = renderFindingsList(state.findings, state.publicConfig.labels, { uiMode: state.uiMode });
 }
 
+// ---------- v3.0 Resizable Panel, Split View, Git Diff, Terminal, Prompt Queue, Automations & Turn Actions ----------
+
+function isCompareThreadWide() {
+  if (!state.threadData) return false;
+  const agents = state.threadData.root?.meta?.compare?.agents;
+  return Array.isArray(agents) && agents.length >= 2 && state.threadCompareMode !== 'linear';
+}
+
+function applyRightPanelWidth({ expand = false, customWidth = null } = {}) {
+  const shell = $('appShell');
+  if (!shell) return;
+  const isWide = Boolean(expand || state.diffOpen || isCompareThreadWide());
+  shell.classList.toggle('right-is-wide', isWide);
+  if (window.innerWidth <= 1120) {
+    document.documentElement.style.removeProperty('--right-w');
+    return;
+  }
+  const maxAllowed = Math.max(360, Math.min(820, window.innerWidth - 480));
+  if (customWidth != null) {
+    const px = Math.max(260, Math.min(maxAllowed, Math.round(customWidth)));
+    document.documentElement.style.setProperty('--right-w', `${px}px`);
+    return;
+  }
+  if (isWide) {
+    const target = Math.max(state.rightPanelWidth, Math.min(680, maxAllowed));
+    document.documentElement.style.setProperty('--right-w', `${target}px`);
+  } else {
+    document.documentElement.style.setProperty('--right-w', `${Math.max(260, Math.min(maxAllowed, state.rightPanelWidth))}px`);
+  }
+}
+
+function initRightPanelSplitter() {
+  const handle = $('rightSplitter');
+  if (!handle) return;
+  applyRightPanelWidth();
+  let dragging = false;
+  let startX = 0;
+  let startW = 296;
+
+  handle.addEventListener('pointerdown', (e) => {
+    if (window.innerWidth <= 1120) return;
+    dragging = true;
+    startX = e.clientX;
+    startW = $('rightPanel')?.getBoundingClientRect().width || state.rightPanelWidth || 296;
+    handle.setPointerCapture?.(e.pointerId);
+    handle.classList.add('is-dragging');
+    document.body.classList.add('is-resizing-panel');
+    e.preventDefault();
+  });
+
+  handle.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const dx = startX - e.clientX;
+    applyRightPanelWidth({ customWidth: startW + dx });
+  });
+
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    handle.classList.remove('is-dragging');
+    document.body.classList.remove('is-resizing-panel');
+    try {
+      handle.releasePointerCapture?.(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    const w = $('rightPanel')?.getBoundingClientRect().width;
+    if (w && !state.diffOpen && !isCompareThreadWide()) {
+      state.rightPanelWidth = saveRightPanelWidth(window.localStorage, w);
+    }
+  };
+  handle.addEventListener('pointerup', endDrag);
+  handle.addEventListener('pointercancel', endDrag);
+  handle.addEventListener('dblclick', () => {
+    state.rightPanelWidth = saveRightPanelWidth(window.localStorage, 296);
+    applyRightPanelWidth();
+  });
+  handle.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      const delta = e.key === 'ArrowLeft' ? 24 : -24;
+      state.rightPanelWidth = saveRightPanelWidth(window.localStorage, state.rightPanelWidth + delta);
+      applyRightPanelWidth({ customWidth: state.rightPanelWidth });
+    }
+  });
+}
+
+function recomputeChannelAttention() {
+  const next = Object.create(null);
+  const rank = { approval: 4, error: 3, running: 2, done: 1 };
+  const setStatus = (ch, st) => {
+    if (!ch || ch === 'all') return;
+    if (!next[ch] || rank[st] > rank[next[ch]]) next[ch] = st;
+  };
+  const snap = runnerSnapshot();
+  for (const ap of snap.approvals || []) {
+    const run = (snap.live || []).find((r) => r.run_id === ap.run_id);
+    setStatus(run?.channel || ap.channel, 'approval');
+  }
+  for (const r of snap.live || []) {
+    setStatus(r.channel, r.status === 'awaiting_approval' ? 'approval' : 'running');
+  }
+  for (const prop of state.attention?.proposals || []) {
+    setStatus(prop.channel, 'approval');
+  }
+  for (const a of snap.agents || []) {
+    if (a.state?.budget_paused || a.state?.status === 'budget_paused' || a.state?.status === 'error') {
+      const ch = composerChannel();
+      if (ch) setStatus(ch, 'error');
+    }
+  }
+  for (const [ch, count] of Object.entries(state.unreadByChannel || {})) {
+    if (Number(count) > 0 && ch !== state.channel) setStatus(ch, 'done');
+  }
+  state.channelAttention = next;
+}
+
+function jumpToNextBlocked() {
+  const target = getNextBlockedTarget(state.lastBlockedId);
+  if (target) {
+    state.lastBlockedId = target.id;
+    if (target.kind === 'approval') {
+      jumpToApprovalById(target.id);
+      return true;
+    }
+    if (target.channel) {
+      selectChannel(target.channel);
+      switchView('chat');
+      return true;
+    }
+  }
+  const props = Array.isArray(state.attention?.proposals) ? state.attention.proposals : [];
+  if (props.length) {
+    const p = props[0];
+    state.lastBlockedId = `prop:${p.seq}`;
+    jumpToMessageInChannel(Number(p.seq), p.channel || null);
+    return true;
+  }
+  showToast('No waiting approvals or blocked agents right now.', 'info', 2200);
+  return false;
+}
+
+function activeGitQueryParams(extra = {}) {
+  const qs = new URLSearchParams();
+  const ch = composerChannel();
+  if (ch && ch !== 'all') qs.set('channel', ch);
+  if (state.workspaceId) qs.set('workspace', state.workspaceId);
+  for (const [k, v] of Object.entries(extra)) {
+    if (v != null && v !== '') qs.set(k, String(v));
+  }
+  return qs;
+}
+
+function renderWorkspaceGitBar() {
+  const bar = $('workspaceGitBar');
+  const diffBtn = $('diffToggleBtn');
+  const diffPill = $('diffCountPill');
+  const st = state.gitStatus;
+  const isGit = Boolean(st?.isGit);
+  const isSimple = state.uiMode === 'simple';
+
+  if (bar) {
+    if (!isGit || isSimple) {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+    } else {
+      const dirty = Number(st.totals?.files ?? (st.files || []).length ?? 0);
+      const branch = st.branch || 'HEAD';
+      const dirtyHtml = dirty > 0
+        ? `<span class="ws-git-dirty" title="${dirty} changed ${dirty === 1 ? 'file' : 'files'}"><span class="ws-git-dot" aria-hidden="true"></span>${dirty}</span>`
+        : '<span class="ws-git-clean mono-meta">clean</span>';
+      bar.innerHTML = `<button type="button" class="ws-git-pill" data-open-diff-drawer="1" title="Open Git Diff &amp; PR drawer (Ctrl+Shift+D)">
+        ${iconSvg('gitBranch')}
+        <span class="ws-git-branch">${escHtml(branch)}</span>
+        ${dirtyHtml}
+      </button>`;
+      bar.classList.remove('hidden');
+    }
+  }
+
+  if (diffBtn) {
+    diffBtn.classList.toggle('hidden', !isGit || isSimple);
+    diffBtn.classList.toggle('active-toggle', state.diffOpen || state.splitMode === 'diff');
+  }
+  if (diffPill) {
+    const dirty = Number(st?.totals?.files ?? (st?.files || []).length ?? 0);
+    diffPill.textContent = dirty > 0 ? String(dirty) : '';
+    diffPill.classList.toggle('hidden', !isGit || dirty === 0);
+  }
+}
+
+async function loadGitStatus() {
+  if (state.uiMode === 'simple') {
+    state.gitStatus = null;
+    renderWorkspaceGitBar();
+    return null;
+  }
+  try {
+    const res = await api(`/api/git/status?${activeGitQueryParams().toString()}`);
+    state.gitStatus = res;
+    const wt = res?.channel_worktree || res?.worktree || null;
+    if (composerChannel()) {
+      if (wt) state.channelWorktrees[composerChannel()] = wt;
+      else delete state.channelWorktrees[composerChannel()];
+    }
+  } catch {
+    state.gitStatus = { isGit: false };
+  }
+  renderWorkspaceGitBar();
+  lastKitchenBarHtml = null;
+  renderKitchenBarUI();
+  return state.gitStatus;
+}
+
+function renderDiffDrawerUI() {
+  const html = renderDiffDrawer({
+    status: state.gitStatus,
+    diffData: state.gitDiff,
+    branches: state.gitBranches,
+    checkpoints: state.gitCheckpoints,
+    prStatus: state.gitPr,
+    scope: state.diffScope,
+    viewMode: state.diffViewMode,
+    selectedFile: state.diffSelectedFile,
+    fileFilter: state.diffFileFilter,
+    selectedCheckpoint: state.diffSelectedCheckpoint,
+    commitMessage: state.diffCommitMsg,
+    prFormOpen: state.diffPrFormOpen,
+    loading: state.diffLoading,
+    busyAction: state.diffBusy,
+    error: state.diffError,
+    diffChips: state.diffChips,
+  });
+  const targets = [];
+  if (state.diffOpen && $('diffBody')) targets.push($('diffBody'));
+  if (state.splitMode === 'diff' && $('splitPaneBody')) targets.push($('splitPaneBody'));
+  for (const el of targets) {
+    const hadFilterFocus = document.activeElement?.matches?.('[data-diff-filter]') && el.contains(document.activeElement);
+    const filterPos = hadFilterFocus ? document.activeElement.selectionStart : null;
+    el.innerHTML = html;
+    if (hadFilterFocus) {
+      const inp = el.querySelector('[data-diff-filter]');
+      if (inp) {
+        inp.focus();
+        if (filterPos != null) inp.setSelectionRange(filterPos, filterPos);
+      }
+    }
+  }
+  if ($('diffSub') && state.gitStatus?.isGit) {
+    const total = Number(state.gitStatus.totals?.files ?? (state.gitStatus.files || []).length ?? 0);
+    $('diffSub').textContent = `${state.gitStatus.branch || 'HEAD'} · ${total} changed ${total === 1 ? 'file' : 'files'}`;
+  }
+}
+
+async function refreshDiffDrawer({ loadAux = false } = {}) {
+  state.diffLoading = true;
+  state.diffError = '';
+  renderDiffDrawerUI();
+  try {
+    const jobs = [
+      api(`/api/git/status?${activeGitQueryParams().toString()}`)
+        .then((r) => {
+          state.gitStatus = r;
+          const wt = r?.channel_worktree || r?.worktree || null;
+          if (composerChannel()) {
+            if (wt) state.channelWorktrees[composerChannel()] = wt;
+            else delete state.channelWorktrees[composerChannel()];
+          }
+        })
+        .catch(() => {}),
+    ];
+    if (loadAux || !state.gitBranches) {
+      jobs.push(api(`/api/git/branches?${activeGitQueryParams().toString()}`).then((r) => { state.gitBranches = r; }).catch(() => {}));
+      jobs.push(api(`/api/git/pr?${activeGitQueryParams().toString()}`).then((r) => { state.gitPr = r; }).catch(() => {}));
+    }
+    if (state.diffScope === 'checkpoint') {
+      const cpRes = await api(`/api/git/checkpoints?${activeGitQueryParams().toString()}`).catch(() => null);
+      state.gitCheckpoints = Array.isArray(cpRes?.checkpoints) ? cpRes.checkpoints : [];
+      if (
+        !state.diffSelectedCheckpoint ||
+        (state.gitCheckpoints.length && !state.gitCheckpoints.some((c) => c.ref === state.diffSelectedCheckpoint))
+      ) {
+        state.diffSelectedCheckpoint = state.gitCheckpoints[0]?.ref || '';
+      }
+      if (state.diffSelectedCheckpoint) {
+        const diffParams = activeGitQueryParams({
+          scope: 'checkpoint',
+          file: state.diffSelectedFile || undefined,
+          from: state.diffSelectedCheckpoint,
+        });
+        jobs.push(api(`/api/git/diff?${diffParams.toString()}`).then((r) => { state.gitDiff = r; }));
+      } else {
+        state.gitDiff = { ok: true, scope: 'checkpoint', files: [], diff: '' };
+      }
+    } else {
+      const diffParams = activeGitQueryParams({
+        scope: state.diffScope,
+        file: state.diffSelectedFile || undefined,
+      });
+      jobs.push(api(`/api/git/diff?${diffParams.toString()}`).then((r) => { state.gitDiff = r; }));
+      if (loadAux) {
+        jobs.push(
+          api(`/api/git/checkpoints?${activeGitQueryParams().toString()}`)
+            .then((r) => {
+              state.gitCheckpoints = Array.isArray(r?.checkpoints) ? r.checkpoints : [];
+              if (!state.diffSelectedCheckpoint && state.gitCheckpoints.length) {
+                state.diffSelectedCheckpoint = state.gitCheckpoints[0].ref || '';
+              }
+            })
+            .catch(() => {}),
+        );
+      }
+    }
+    await Promise.all(jobs);
+    renderWorkspaceGitBar();
+  } catch (err) {
+    state.diffError = err.message || 'Could not load git diff';
+  } finally {
+    state.diffLoading = false;
+    renderDiffDrawerUI();
+  }
+}
+
+async function openDiffDrawer({ scope = null, file = '', fromRef = '' } = {}) {
+  if (state.uiMode === 'simple') return;
+  if (scope) state.diffScope = scope;
+  if (file) state.diffSelectedFile = file;
+  if (fromRef) {
+    state.diffScope = 'checkpoint';
+    state.diffSelectedCheckpoint = fromRef;
+  }
+  if (state.splitMode === 'diff') {
+    await refreshDiffDrawer({ loadAux: true });
+    return;
+  }
+  state.diffOpen = true;
+  state.inspectedAgentId = null;
+  if (state.threadData) closeThread();
+  setDesktopRosterVisible(true);
+  $('rosterMode')?.classList.add('hidden');
+  $('threadMode')?.classList.add('hidden');
+  $('kitchenMode')?.classList.add('hidden');
+  $('diffMode')?.classList.remove('hidden');
+  applyRightPanelWidth({ expand: true });
+  renderWorkspaceGitBar();
+  if (window.innerWidth <= 1120) openRightDrawer();
+  await refreshDiffDrawer({ loadAux: true });
+}
+
+function closeDiffDrawer() {
+  state.diffOpen = false;
+  $('diffMode')?.classList.add('hidden');
+  if (!state.threadData && !state.inspectedAgentId) $('rosterMode')?.classList.remove('hidden');
+  applyRightPanelWidth();
+  renderWorkspaceGitBar();
+}
+
+function bindDiffContainerEvents(container) {
+  if (!container) return;
+  container.addEventListener('input', (e) => {
+    const filter = e.target.closest('[data-diff-filter]');
+    if (filter) {
+      state.diffFileFilter = filter.value;
+      renderDiffDrawerUI();
+      return;
+    }
+    const msgInp = e.target.closest('[data-diff-commit-form] input[name="message"]');
+    if (msgInp) state.diffCommitMsg = msgInp.value;
+  });
+  container.addEventListener('change', async (e) => {
+    const brSel = e.target.closest('[data-diff-branch-select]');
+    if (brSel) {
+      try {
+        await api('/api/git/checkout', {
+          method: 'POST',
+          body: JSON.stringify({ channel: composerChannel(), workspace: state.workspaceId, branch: brSel.value }),
+        });
+        showToast(`Switched branch to ${brSel.value}`, 'success');
+        await refreshDiffDrawer({ loadAux: true });
+      } catch (err) {
+        showToast(err.message, 'error');
+        await refreshDiffDrawer({ loadAux: true });
+      }
+      return;
+    }
+    const cpSel = e.target.closest('[data-diff-checkpoint-select]');
+    if (cpSel) {
+      state.diffSelectedCheckpoint = cpSel.value;
+      await refreshDiffDrawer();
+    }
+  });
+  container.addEventListener('submit', async (e) => {
+    const commitForm = e.target.closest('[data-diff-commit-form]');
+    if (commitForm) {
+      e.preventDefault();
+      const message = commitForm.querySelector('input[name="message"]')?.value?.trim() || '';
+      if (!message) return showToast('Enter a commit message first.', 'info');
+      const hasStaged = (state.gitStatus?.files || []).some((f) => f.staged);
+      state.diffBusy = 'commit';
+      renderDiffDrawerUI();
+      try {
+        await api('/api/git/commit', {
+          method: 'POST',
+          body: JSON.stringify({ channel: composerChannel(), workspace: state.workspaceId, message, stageAll: !hasStaged }),
+        });
+        state.diffCommitMsg = '';
+        showToast('Committed changes', 'success');
+        await refreshDiffDrawer({ loadAux: true });
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        state.diffBusy = '';
+        renderDiffDrawerUI();
+      }
+      return;
+    }
+    const prForm = e.target.closest('[data-diff-pr-form]');
+    if (prForm) {
+      e.preventDefault();
+      const title = prForm.querySelector('input[name="title"]')?.value?.trim() || '';
+      const body = prForm.querySelector('textarea[name="body"]')?.value?.trim() || '';
+      const draft = prForm.querySelector('input[name="draft"]')?.checked === true;
+      if (!title) return showToast('Enter a PR title.', 'info');
+      state.diffBusy = 'pr';
+      renderDiffDrawerUI();
+      try {
+        const res = await api('/api/git/pr', {
+          method: 'POST',
+          body: JSON.stringify({ channel: composerChannel(), workspace: state.workspaceId, title, body, draft }),
+        });
+        state.diffPrFormOpen = false;
+        showToast(res?.pr?.url ? `Opened PR #${res.pr.number || ''}` : 'Pull request created', 'success');
+        await refreshDiffDrawer({ loadAux: true });
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        state.diffBusy = '';
+        renderDiffDrawerUI();
+      }
+    }
+  });
+  container.addEventListener('click', async (e) => {
+    const scopeBtn = e.target.closest('[data-diff-scope]');
+    if (scopeBtn) {
+      state.diffScope = scopeBtn.dataset.diffScope;
+      state.diffSelectedFile = '';
+      await refreshDiffDrawer({ loadAux: state.diffScope === 'checkpoint' });
+      return;
+    }
+    const viewBtn = e.target.closest('[data-diff-view]');
+    if (viewBtn) {
+      state.diffViewMode = viewBtn.dataset.diffView;
+      renderDiffDrawerUI();
+      return;
+    }
+    const selFile = e.target.closest('[data-diff-select-file]');
+    if (selFile) {
+      state.diffSelectedFile = selFile.dataset.diffSelectFile;
+      await refreshDiffDrawer();
+      return;
+    }
+    if (e.target.closest('[data-diff-refresh]')) {
+      await refreshDiffDrawer({ loadAux: true });
+      return;
+    }
+    const openFile = e.target.closest('[data-open-file]');
+    if (openFile) {
+      await openFileInEditor(openFile.dataset.openFile);
+      return;
+    }
+    const stageBtn = e.target.closest('[data-diff-stage]');
+    if (stageBtn) {
+      try {
+        await api('/api/git/stage', {
+          method: 'POST',
+          body: JSON.stringify({ channel: composerChannel(), workspace: state.workspaceId, files: [stageBtn.dataset.diffStage] }),
+        });
+        await refreshDiffDrawer();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    if (e.target.closest('[data-diff-stage-all]')) {
+      try {
+        await api('/api/git/stage', {
+          method: 'POST',
+          body: JSON.stringify({ channel: composerChannel(), workspace: state.workspaceId, files: [] }),
+        });
+        await refreshDiffDrawer();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const unstageBtn = e.target.closest('[data-diff-unstage]');
+    if (unstageBtn) {
+      try {
+        await api('/api/git/unstage', {
+          method: 'POST',
+          body: JSON.stringify({ channel: composerChannel(), workspace: state.workspaceId, files: [unstageBtn.dataset.diffUnstage] }),
+        });
+        await refreshDiffDrawer();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    if (e.target.closest('[data-diff-unstage-all]')) {
+      try {
+        await api('/api/git/unstage', {
+          method: 'POST',
+          body: JSON.stringify({ channel: composerChannel(), workspace: state.workspaceId, files: [] }),
+        });
+        await refreshDiffDrawer();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const discardBtn = e.target.closest('[data-diff-discard]');
+    if (discardBtn) {
+      const fp = discardBtn.dataset.diffDiscard;
+      const includeUntracked = discardBtn.dataset.untracked === '1';
+      if (!window.confirm(`Discard local changes to ${fp}? This cannot be undone.`)) return;
+      try {
+        await api('/api/git/discard', {
+          method: 'POST',
+          body: JSON.stringify({ channel: composerChannel(), workspace: state.workspaceId, files: [fp], includeUntracked }),
+        });
+        showToast(`Discarded ${fp}`, 'info');
+        await refreshDiffDrawer();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    if (e.target.closest('[data-diff-push]')) {
+      state.diffBusy = 'push';
+      renderDiffDrawerUI();
+      try {
+        await api('/api/git/push', {
+          method: 'POST',
+          body: JSON.stringify({ channel: composerChannel(), workspace: state.workspaceId, setUpstream: true }),
+        });
+        showToast('Pushed branch to remote', 'success');
+        await refreshDiffDrawer({ loadAux: true });
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        state.diffBusy = '';
+        renderDiffDrawerUI();
+      }
+      return;
+    }
+    if (e.target.closest('[data-diff-pull]')) {
+      state.diffBusy = 'pull';
+      renderDiffDrawerUI();
+      try {
+        await api('/api/git/pull', {
+          method: 'POST',
+          body: JSON.stringify({ channel: composerChannel(), workspace: state.workspaceId }),
+        });
+        showToast('Pulled latest changes', 'success');
+        await refreshDiffDrawer({ loadAux: true });
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        state.diffBusy = '';
+        renderDiffDrawerUI();
+      }
+      return;
+    }
+    const togglePr = e.target.closest('[data-diff-toggle-pr]');
+    if (togglePr) {
+      state.diffPrFormOpen = togglePr.dataset.diffTogglePr === '1';
+      renderDiffDrawerUI();
+    }
+  });
+}
+
+// ---------- Worktree Terminal Drawer ----------
+
+function activeTerminalAgent() {
+  const snap = runnerSnapshot();
+  const chef = resolveActiveChef($('msgInput')?.value || '', {
+    selectedChefId: state.selectedChefId,
+    managedAgents: snap.agents,
+  });
+  return chef?.config?.id || '';
+}
+
+function renderTerminalDrawerUI() {
+  const activeWs = currentWorkspace();
+  const chWt = state.channelWorktrees[composerChannel()];
+  const html = renderTerminalDrawer({
+    cwd: chWt?.worktree_path || activeWs?.cwd || state.publicConfig.rootDir || '',
+    branch: chWt?.branch || state.gitStatus?.branch || '',
+    presets: state.terminalPresets,
+    runs: state.terminalRuns,
+    activeRunId: state.terminalActiveRunId,
+    activeAgent: activeTerminalAgent(),
+  });
+  const drawer = $('terminalDrawer');
+  if (drawer) {
+    const showBottom = state.terminalOpen && state.uiMode !== 'simple' && state.view === 'chat' && state.splitMode !== 'terminal';
+    drawer.classList.toggle('hidden', !showBottom);
+    if (showBottom) {
+      const prevCmd = drawer.querySelector('#termCmdInput')?.value || '';
+      const hadFocus = document.activeElement?.id === 'termCmdInput';
+      drawer.innerHTML = html;
+      const inp = drawer.querySelector('#termCmdInput');
+      if (inp && prevCmd) inp.value = prevCmd;
+      if (inp && hadFocus) inp.focus();
+      const out = drawer.querySelector('#termDrawerOutput');
+      if (out) out.scrollTop = out.scrollHeight;
+    }
+  }
+  if (state.splitMode === 'terminal' && $('splitPaneBody')) {
+    const prevCmd = $('splitPaneBody').querySelector('#termCmdInput')?.value || '';
+    const hadFocus = document.activeElement?.id === 'termCmdInput';
+    $('splitPaneBody').innerHTML = html;
+    const inp = $('splitPaneBody').querySelector('#termCmdInput');
+    if (inp && prevCmd) inp.value = prevCmd;
+    if (inp && hadFocus) inp.focus();
+    const out = $('splitPaneBody').querySelector('#termDrawerOutput');
+    if (out) out.scrollTop = out.scrollHeight;
+  }
+  $('terminalToggleBtn')?.classList.toggle('active-toggle', state.terminalOpen || state.splitMode === 'terminal');
+  $('terminalToggleBtn')?.setAttribute('aria-pressed', String(state.terminalOpen || state.splitMode === 'terminal'));
+}
+
+async function loadTerminalData() {
+  if (state.uiMode === 'simple') return;
+  const qs = activeGitQueryParams();
+  const [presetsRes, runsRes] = await Promise.all([
+    api(`/api/terminal/presets?${qs.toString()}`).catch(() => null),
+    api(`/api/terminal/runs?workspace=${encodeURIComponent(state.workspaceId || 'default')}`).catch(() => null),
+  ]);
+  if (Array.isArray(presetsRes?.presets)) state.terminalPresets = presetsRes.presets;
+  if (Array.isArray(runsRes?.runs)) {
+    // Preserve live streamed chunks if already cached
+    const byId = new Map(state.terminalRuns.map((r) => [r.id, r]));
+    state.terminalRuns = runsRes.runs.map((r) => {
+      const existing = byId.get(r.id);
+      return existing && (existing.chunks?.length || 0) > (r.chunks?.length || 0)
+        ? { ...r, chunks: existing.chunks }
+        : r;
+    });
+    if (!state.terminalActiveRunId && state.terminalRuns.length) {
+      state.terminalActiveRunId = state.terminalRuns[0].id;
+    }
+  }
+  renderTerminalDrawerUI();
+}
+
+async function openTerminalDrawer() {
+  if (state.uiMode === 'simple') return;
+  if (state.view !== 'chat') switchView('chat');
+  state.terminalOpen = true;
+  renderTerminalDrawerUI();
+  await loadTerminalData();
+  $('terminalDrawer')?.querySelector('#termCmdInput')?.focus();
+}
+
+function closeTerminalDrawer() {
+  state.terminalOpen = false;
+  renderTerminalDrawerUI();
+}
+
+function toggleTerminalDrawer() {
+  if (state.uiMode === 'simple') return;
+  if (state.terminalOpen) closeTerminalDrawer();
+  else openTerminalDrawer();
+}
+
+async function runTerminalCommand(command, label = '') {
+  const cmd = String(command || '').trim();
+  if (!cmd) return;
+  state.terminalHistory = pushTerminalHistory(window.localStorage, cmd);
+  state.terminalHistIdx = -1;
+  try {
+    const res = await api('/api/terminal/run', {
+      method: 'POST',
+      body: JSON.stringify({
+        channel: composerChannel(),
+        workspace: state.workspaceId,
+        command: cmd,
+        label: label || cmd.slice(0, 40),
+      }),
+    });
+    const run = res?.run || res;
+    if (run?.id) {
+      const normalized = { ...run, chunks: Array.isArray(run.chunks) ? run.chunks : [] };
+      state.terminalRuns = [normalized, ...state.terminalRuns.filter((r) => r.id !== run.id)].slice(0, 30);
+      state.terminalActiveRunId = run.id;
+    }
+    renderTerminalDrawerUI();
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+function bindTerminalContainerEvents(container) {
+  if (!container) return;
+  container.addEventListener('click', async (e) => {
+    const preset = e.target.closest('[data-term-preset]');
+    if (preset) {
+      await runTerminalCommand(preset.dataset.termPreset, preset.dataset.termLabel || '');
+      return;
+    }
+    const stopBtn = e.target.closest('[data-term-stop]');
+    if (stopBtn) {
+      try {
+        await api(`/api/terminal/runs/${encodeURIComponent(stopBtn.dataset.termStop)}/stop`, { method: 'POST', body: '{}' });
+        showToast('Stopping terminal command…', 'info', 1800);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    if (e.target.closest('[data-term-clear]')) {
+      const run = state.terminalRuns.find((r) => r.id === state.terminalActiveRunId);
+      if (run) run.chunks = [];
+      renderTerminalDrawerUI();
+      return;
+    }
+    if (e.target.closest('[data-term-send-agent]')) {
+      const run = state.terminalRuns.find((r) => r.id === state.terminalActiveRunId) || state.terminalRuns[0];
+      if (!run) return;
+      const snippet = buildSendOutputPrompt(run, activeTerminalAgent());
+      const box = $('msgInput');
+      box.value = box.value.trim() ? `${box.value.trim()}\n\n${snippet}` : snippet;
+      syncComposerRows(box, 2, 8);
+      persistCurrentDraft();
+      updateNotifyBar();
+      box.focus();
+      showToast('Inserted terminal output into composer', 'success', 2200);
+      return;
+    }
+    if (e.target.closest('[data-term-close]')) {
+      if (state.splitMode === 'terminal') setSplitMode('off');
+      else closeTerminalDrawer();
+    }
+  });
+  container.addEventListener('change', (e) => {
+    const sel = e.target.closest('[data-term-select-run]');
+    if (sel) {
+      state.terminalActiveRunId = sel.value;
+      renderTerminalDrawerUI();
+    }
+  });
+  container.addEventListener('submit', async (e) => {
+    const form = e.target.closest('[data-term-form]');
+    if (!form) return;
+    e.preventDefault();
+    const inp = form.querySelector('input[name="command"]');
+    const cmd = inp?.value?.trim() || '';
+    if (!cmd) return;
+    inp.value = '';
+    await runTerminalCommand(cmd);
+  });
+  container.addEventListener('keydown', (e) => {
+    const inp = e.target.closest('#termCmdInput');
+    if (!inp) return;
+    if (e.key === 'ArrowUp' && state.terminalHistory.length) {
+      e.preventDefault();
+      state.terminalHistIdx = state.terminalHistIdx < 0
+        ? state.terminalHistory.length - 1
+        : Math.max(0, state.terminalHistIdx - 1);
+      inp.value = state.terminalHistory[state.terminalHistIdx] || '';
+      inp.setSelectionRange(inp.value.length, inp.value.length);
+    } else if (e.key === 'ArrowDown' && state.terminalHistory.length) {
+      e.preventDefault();
+      if (state.terminalHistIdx < 0) return;
+      state.terminalHistIdx += 1;
+      if (state.terminalHistIdx >= state.terminalHistory.length) {
+        state.terminalHistIdx = -1;
+        inp.value = '';
+      } else {
+        inp.value = state.terminalHistory[state.terminalHistIdx] || '';
+      }
+    }
+  });
+}
+
+// ---------- 2-Pane Split View (Mod+\) ----------
+
+async function loadSplitRoomMessages() {
+  const ch = state.splitChannel || workspaceChannels().find((c) => !c.archived && c.name !== state.channel)?.name || state.channel;
+  state.splitChannel = ch;
+  try {
+    const qs = new URLSearchParams({ channel: ch, limit: '50', mark_read: 'false', workspace_id: state.workspaceId || 'default' });
+    const res = await api(`/api/messages?${qs.toString()}`);
+    state.splitMessages = Array.isArray(res?.messages) ? res.messages : [];
+  } catch {
+    state.splitMessages = [];
+  }
+  renderSplitPane();
+}
+
+function renderSplitPane() {
+  const grid = $('chatStageGrid');
+  const pane = $('splitPane');
+  const body = $('splitPaneBody');
+  const chSel = $('splitChannelSelect');
+  if (!grid || !pane || !body) return;
+  const active = state.splitMode !== 'off' && state.uiMode !== 'simple' && state.view === 'chat';
+  grid.classList.toggle('is-split', active);
+  pane.classList.toggle('hidden', !active);
+  $('splitViewBtn')?.classList.toggle('active-toggle', active);
+  $('splitViewBtn')?.setAttribute('aria-pressed', String(active));
+  if (!active) return;
+
+  pane.querySelectorAll('[data-split-tab]').forEach((btn) => {
+    const isCur = btn.dataset.splitTab === state.splitMode;
+    btn.classList.toggle('active', isCur);
+    btn.setAttribute('aria-pressed', String(isCur));
+  });
+  if (chSel) {
+    chSel.classList.toggle('hidden', state.splitMode !== 'room');
+    if (state.splitMode === 'room') {
+      const chs = workspaceChannels().filter((c) => !c.archived);
+      chSel.innerHTML = chs
+        .map((c) => `<option value="${escHtml(c.name)}"${c.name === state.splitChannel ? ' selected' : ''}>#${escHtml(c.display_name || c.name)}</option>`)
+        .join('');
+    }
+  }
+  if (state.splitMode === 'room') {
+    body.innerHTML = `<div class="split-room-feed">${renderMessageFeed(state.splitMessages, { ...state, channel: state.splitChannel })}</div>`;
+    body.scrollTop = body.scrollHeight;
+  } else if (state.splitMode === 'diff') {
+    renderDiffDrawerUI();
+  } else if (state.splitMode === 'terminal') {
+    renderTerminalDrawerUI();
+  }
+}
+
+async function setSplitMode(mode, { persist = true } = {}) {
+  const next = state.uiMode === 'simple' ? 'off' : ['off', 'room', 'diff', 'terminal'].includes(mode) ? mode : 'off';
+  state.splitMode = persist ? saveSplitMode(window.localStorage, next) : next;
+  if (next === 'diff' && state.diffOpen) closeDiffDrawer();
+  renderSplitPane();
+  renderTerminalDrawerUI();
+  renderWorkspaceGitBar();
+  if (next === 'room') await loadSplitRoomMessages();
+  else if (next === 'diff') await refreshDiffDrawer({ loadAux: true });
+  else if (next === 'terminal') await loadTerminalData();
+}
+
+function toggleSplitView() {
+  if (state.uiMode === 'simple') return;
+  if (state.view !== 'chat') switchView('chat');
+  if (state.splitMode !== 'off') setSplitMode('off');
+  else setSplitMode(state.gitStatus?.isGit ? 'diff' : 'room');
+}
+
+// ---------- Visible Editable Prompt Queue Strip ----------
+
+function renderPromptQueueUI() {
+  const el = $('promptQueueStrip');
+  if (!el) return;
+  if (state.uiMode === 'simple' || state.view !== 'chat') {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    return;
+  }
+  const snap = runnerSnapshot();
+  const entries = [];
+  for (const [agentId, items] of Object.entries(snap.queues || {})) {
+    if (!Array.isArray(items) || !items.length) continue;
+    items.forEach((item, idx) => entries.push({ agentId, item, idx, total: items.length }));
+  }
+  if (!entries.length) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    return;
+  }
+  const rowsHtml = entries
+    .map(({ agentId, item, idx, total }) => {
+      const id = String(item.id || idx);
+      const key = `${agentId}:${id}`;
+      const isEditing = state.editingQueueKey === key;
+      const mode = item.mode === 'steer' ? 'steer' : 'queue';
+      const bodyPart = isEditing
+        ? `<form class="queue-edit-form" data-queue-edit-form="${escHtml(agentId)}" data-queue-item="${escHtml(id)}">
+             <input type="text" name="text" class="field-input compact flex-1" value="${escHtml(item.text || '')}" maxlength="2000" />
+             <button type="submit" class="btn-primary btn-xs">Save</button>
+             <button type="button" class="btn-secondary btn-xs" data-queue-cancel-edit="1">Cancel</button>
+           </form>`
+        : `<span class="queue-item-text" title="${escHtml(item.text || '')}">${escHtml(String(item.text || '').slice(0, 140))}${String(item.text || '').length > 140 ? '…' : ''}</span>`;
+      return `<div class="queue-strip-row">
+        <span class="tag-pill">@${escHtml(agentId)}</span>
+        <button type="button" class="tag-pill clickable" data-queue-toggle-mode="${escHtml(agentId)}" data-queue-item="${escHtml(id)}" data-mode="${mode}" title="Click to toggle Steer vs Queue">${mode}</button>
+        ${bodyPart}
+        ${!isEditing ? `<div class="queue-item-actions">
+          <button type="button" class="ghost-icon-btn" data-queue-edit="${escHtml(key)}" title="Edit queued prompt" aria-label="Edit queued prompt">${iconSvg('edit')}</button>
+          <button type="button" class="ghost-icon-btn" data-queue-move="${escHtml(agentId)}" data-queue-item="${escHtml(id)}" data-dir="-1" title="Move up" aria-label="Move up"${idx === 0 ? ' disabled' : ''}>${iconSvg('chevronUp')}</button>
+          <button type="button" class="ghost-icon-btn" data-queue-move="${escHtml(agentId)}" data-queue-item="${escHtml(id)}" data-dir="1" title="Move down" aria-label="Move down"${idx === total - 1 ? ' disabled' : ''}>${iconSvg('chevronDown')}</button>
+          <button type="button" class="ghost-icon-btn" data-queue-remove="${escHtml(agentId)}" data-queue-item="${escHtml(id)}" title="Remove from queue" aria-label="Remove from queue">${iconSvg('close')}</button>
+        </div>` : ''}
+      </div>`;
+    })
+    .join('');
+  el.innerHTML = `<div class="queue-strip-head"><span class="mono-meta">Prompt Queue (${entries.length})</span></div><div class="queue-strip-list">${rowsHtml}</div>`;
+  el.classList.remove('hidden');
+}
+
+function bindPromptQueueEvents() {
+  const el = $('promptQueueStrip');
+  if (!el) return;
+  el.addEventListener('click', async (e) => {
+    const editBtn = e.target.closest('[data-queue-edit]');
+    if (editBtn) {
+      state.editingQueueKey = editBtn.dataset.queueEdit;
+      renderPromptQueueUI();
+      el.querySelector('.queue-edit-form input')?.focus();
+      return;
+    }
+    if (e.target.closest('[data-queue-cancel-edit]')) {
+      state.editingQueueKey = null;
+      renderPromptQueueUI();
+      return;
+    }
+    const modeBtn = e.target.closest('[data-queue-toggle-mode]');
+    if (modeBtn) {
+      const nextMode = modeBtn.dataset.mode === 'steer' ? 'queue' : 'steer';
+      try {
+        await updateQueuedTurn(modeBtn.dataset.queueToggleMode, modeBtn.dataset.queueItem, { mode: nextMode });
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const moveBtn = e.target.closest('[data-queue-move]');
+    if (moveBtn) {
+      const aid = moveBtn.dataset.queueMove;
+      const itemId = moveBtn.dataset.queueItem;
+      const dir = Number(moveBtn.dataset.dir || 0);
+      const list = (runnerSnapshot().queues?.[aid] || []).slice();
+      const idx = list.findIndex((x) => String(x.id) === String(itemId));
+      const targetIdx = idx + dir;
+      if (idx < 0 || targetIdx < 0 || targetIdx >= list.length) return;
+      const [moved] = list.splice(idx, 1);
+      list.splice(targetIdx, 0, moved);
+      try {
+        await reorderAgentQueue(aid, list.map((x) => x.id));
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const rmBtn = e.target.closest('[data-queue-remove]');
+    if (rmBtn) {
+      try {
+        await removeQueuedTurn(rmBtn.dataset.queueRemove, rmBtn.dataset.queueItem);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+  });
+  el.addEventListener('submit', async (e) => {
+    const form = e.target.closest('[data-queue-edit-form]');
+    if (!form) return;
+    e.preventDefault();
+    const text = form.querySelector('input[name="text"]')?.value?.trim() || '';
+    if (!text) return;
+    try {
+      await updateQueuedTurn(form.dataset.queueEditForm, form.dataset.queueItem, { text });
+      state.editingQueueKey = null;
+      renderPromptQueueUI();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+}
+
+// ---------- Any-File Attachments & Workspace Skills ----------
+
+function renderFileAttachmentsDraft() {
+  const el = $('fileAttachDraft');
+  if (!el) return;
+  if (!state.fileAttachments.length) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    return;
+  }
+  const chips = state.fileAttachments
+    .map(
+      (f, idx) => `<span class="diff-chip file-attach-chip">
+        ${iconSvg('paperclip')}
+        <span>${escHtml(f.filename)}</span>
+        <span class="mono-meta">${f.uploading ? 'uploading…' : f.size >= 1024 ? `${(f.size / 1024).toFixed(1)} KB` : `${f.size} B`}</span>
+        <button type="button" class="diff-chip-remove" data-remove-file-attach="${idx}" aria-label="Remove ${escHtml(f.filename)}">&times;</button>
+      </span>`,
+    )
+    .join('');
+  el.innerHTML = `<div class="diff-chips-list">${chips}</div>`;
+  el.classList.remove('hidden');
+}
+
+function clearFileAttachments() {
+  state.fileAttachments = [];
+  renderFileAttachmentsDraft();
+}
+
+async function attachAnyFiles(fileList, target = 'room') {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const images = files.filter((f) => ALLOWED_IMAGE_TYPES.has(f.type));
+  const others = files.filter((f) => !ALLOWED_IMAGE_TYPES.has(f.type));
+  if (images.length) attachImageFiles(images, target);
+  if (!others.length || target !== 'room') return;
+
+  for (const file of others.slice(0, 6)) {
+    if (file.size > 5 * 1024 * 1024) {
+      showToast(`${file.name} exceeds the 5 MB attachment limit.`, 'error');
+      continue;
+    }
+    const entry = { id: null, filename: file.name, mime: file.type || 'application/octet-stream', size: file.size, uploading: true };
+    state.fileAttachments.push(entry);
+    renderFileAttachmentsDraft();
+    try {
+      const b64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || '').split(',')[1] || '');
+        reader.onerror = () => reject(new Error('Could not read file'));
+        reader.readAsDataURL(file);
+      });
+      const res = await api('/api/attachments', {
+        method: 'POST',
+        body: JSON.stringify({
+          workspace_id: state.workspaceId || 'default',
+          filename: file.name,
+          mime: file.type || 'text/plain',
+          data: b64,
+          content_base64: b64,
+        }),
+      });
+      const att = res?.attachment || res;
+      entry.id = att.id;
+      entry.text_preview = att.text_preview || '';
+      entry.uploading = false;
+      renderFileAttachmentsDraft();
+    } catch (err) {
+      state.fileAttachments = state.fileAttachments.filter((x) => x !== entry);
+      renderFileAttachmentsDraft();
+      showToast(`Upload failed (${file.name}): ${err.message}`, 'error');
+    }
+  }
+}
+
+async function loadWorkspaceSkills() {
+  try {
+    const res = await api(`/api/skills?workspace=${encodeURIComponent(state.workspaceId || 'default')}`);
+    state.skills = Array.isArray(res?.skills) ? res.skills : [];
+  } catch {
+    state.skills = [];
+  }
+}
+
+// ---------- Automations / Routines / Cron Inbox / Skills View ----------
+
+function renderAutomationsUI() {
+  const el = $('viewAutomations');
+  if (!el || state.view !== 'automations') return;
+  el.innerHTML = renderAutomationsView({
+    activeTab: state.automationsTab,
+    automations: state.automations,
+    runs: state.automationRuns,
+    skills: state.skills,
+    channels: workspaceChannels(),
+    agents: runnerSnapshot().agents || [],
+    showCreateForm: state.automationsShowForm,
+    showSkillForm: state.skillsShowForm,
+    loading: state.automationsLoading,
+  });
+}
+
+async function loadAutomationsData() {
+  state.automationsLoading = true;
+  renderAutomationsUI();
+  const wsQs = encodeURIComponent(state.workspaceId || 'default');
+  try {
+    const [autoRes, runsRes, skillsRes] = await Promise.all([
+      api(`/api/automations?workspace=${wsQs}`).catch(() => null),
+      api('/api/automations/runs?limit=50').catch(() => null),
+      api(`/api/skills?workspace=${wsQs}`).catch(() => null),
+    ]);
+    if (Array.isArray(autoRes?.automations)) state.automations = autoRes.automations;
+    if (Array.isArray(runsRes?.runs)) state.automationRuns = runsRes.runs;
+    if (Array.isArray(skillsRes?.skills)) state.skills = skillsRes.skills;
+  } finally {
+    state.automationsLoading = false;
+    renderAutomationsUI();
+  }
+}
+
+function bindAutomationsEvents() {
+  const el = $('viewAutomations');
+  if (!el) return;
+  el.addEventListener('change', (e) => {
+    const trig = e.target.closest('[data-auto-trigger-type]');
+    if (trig) {
+      const form = trig.closest('form');
+      form?.querySelector('[data-auto-field-cron]')?.classList.toggle('hidden', trig.value !== 'cron');
+      form?.querySelector('[data-auto-field-watch]')?.classList.toggle('hidden', trig.value !== 'file_watch');
+      form?.querySelector('[data-auto-field-hook]')?.classList.toggle('hidden', trig.value !== 'hook');
+      return;
+    }
+    const act = e.target.closest('[data-auto-action-type]');
+    if (act) {
+      const form = act.closest('form');
+      const isCmd = act.value === 'command';
+      form?.querySelector('[data-auto-field-agent]')?.classList.toggle('hidden', isCmd);
+      form?.querySelector('[data-auto-field-prompt]')?.classList.toggle('hidden', isCmd);
+      form?.querySelector('[data-auto-field-command]')?.classList.toggle('hidden', !isCmd);
+    }
+  });
+  el.addEventListener('click', async (e) => {
+    const tab = e.target.closest('[data-auto-tab]');
+    if (tab) {
+      state.automationsTab = tab.dataset.autoTab;
+      renderAutomationsUI();
+      return;
+    }
+    if (e.target.closest('[data-auto-refresh]')) {
+      await loadAutomationsData();
+      return;
+    }
+    const toggleAuto = e.target.closest('[data-auto-toggle-form]');
+    if (toggleAuto) {
+      state.automationsShowForm = toggleAuto.dataset.autoToggleForm === '1';
+      renderAutomationsUI();
+      return;
+    }
+    const toggleSkill = e.target.closest('[data-skill-toggle-form]');
+    if (toggleSkill) {
+      state.skillsShowForm = toggleSkill.dataset.skillToggleForm === '1';
+      renderAutomationsUI();
+      return;
+    }
+    const runBtn = e.target.closest('[data-auto-run]');
+    if (runBtn) {
+      runBtn.disabled = true;
+      try {
+        await api(`/api/automations/${encodeURIComponent(runBtn.dataset.autoRun)}/run`, { method: 'POST', body: '{}' });
+        showToast('Routine triggered', 'success');
+        await loadAutomationsData();
+      } catch (err) {
+        showToast(err.message, 'error');
+        if (runBtn.isConnected) runBtn.disabled = false;
+      }
+      return;
+    }
+    const enBtn = e.target.closest('[data-auto-toggle-enabled]');
+    if (enBtn) {
+      const next = enBtn.dataset.enabled !== '1';
+      try {
+        await api(`/api/automations/${encodeURIComponent(enBtn.dataset.autoToggleEnabled)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ enabled: next }),
+        });
+        await loadAutomationsData();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const delAuto = e.target.closest('[data-auto-delete]');
+    if (delAuto) {
+      if (!armDestructiveButton(delAuto)) return;
+      try {
+        await api(`/api/automations/${encodeURIComponent(delAuto.dataset.autoDelete)}`, { method: 'DELETE' });
+        showToast('Routine deleted', 'info');
+        await loadAutomationsData();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const useSkill = e.target.closest('[data-skill-use]');
+    if (useSkill) {
+      switchView('chat');
+      const box = $('msgInput');
+      box.value = `/${useSkill.dataset.skillUse} `;
+      box.focus();
+      box.setSelectionRange(box.value.length, box.value.length);
+      return;
+    }
+    const delSkill = e.target.closest('[data-skill-delete]');
+    if (delSkill) {
+      if (!armDestructiveButton(delSkill)) return;
+      try {
+        await api(`/api/skills/${encodeURIComponent(delSkill.dataset.skillDelete)}`, { method: 'DELETE' });
+        showToast('Skill removed', 'info');
+        await loadAutomationsData();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const jumpSeq = e.target.closest('[data-jump-seq]');
+    if (jumpSeq) {
+      switchView('chat');
+      jumpToMessage(Number(jumpSeq.dataset.jumpSeq));
+    }
+  });
+  el.addEventListener('submit', async (e) => {
+    const autoForm = e.target.closest('[data-auto-create-form]');
+    if (autoForm) {
+      e.preventDefault();
+      const fd = new FormData(autoForm);
+      const payload = {
+        workspace_id: state.workspaceId || 'default',
+        name: String(fd.get('name') || '').trim(),
+        trigger_type: String(fd.get('trigger_type') || 'cron'),
+        cron_expr: String(fd.get('cron_expr') || '').trim(),
+        watch_glob: String(fd.get('watch_glob') || '').trim(),
+        hook_event: String(fd.get('hook_event') || '').trim(),
+        action_type: String(fd.get('action_type') || 'agent'),
+        channel: String(fd.get('channel') || composerChannel() || 'general'),
+        agent_id: String(fd.get('agent_id') || '').trim(),
+        prompt: String(fd.get('prompt') || '').trim(),
+        command: String(fd.get('command') || '').trim(),
+        worktree: autoForm.querySelector('input[name="worktree"]')?.checked === true,
+      };
+      try {
+        await api('/api/automations', { method: 'POST', body: JSON.stringify(payload) });
+        state.automationsShowForm = false;
+        showToast(`Created routine "${payload.name}"`, 'success');
+        await loadAutomationsData();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const skillForm = e.target.closest('[data-skill-create-form]');
+    if (skillForm) {
+      e.preventDefault();
+      const fd = new FormData(skillForm);
+      const payload = {
+        workspace_id: state.workspaceId || 'default',
+        name: String(fd.get('name') || '').trim(),
+        description: String(fd.get('description') || '').trim(),
+        prompt: String(fd.get('prompt') || '').trim(),
+        kind: 'skill',
+      };
+      try {
+        await api('/api/skills', { method: 'POST', body: JSON.stringify(payload) });
+        state.skillsShowForm = false;
+        showToast(`Saved skill /${payload.name}`, 'success');
+        await loadAutomationsData();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+  });
+}
+
+// ---------- Turn Actions Dialog (Rewind, Fork, Save Skill, New Worktree) ----------
+
+function openTurnActionDialog({ title, desc, bodyHtml, onSubmit }) {
+  const dlg = $('turnActionDialog');
+  if (!dlg) return;
+  $('turnActionTitle').textContent = title;
+  $('turnActionDesc').textContent = desc || '';
+  const body = $('turnActionBody');
+  body.innerHTML = bodyHtml;
+  const form = body.querySelector('form');
+  if (form && typeof onSubmit === 'function') {
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const ok = await onSubmit(form);
+      if (ok !== false) dlg.close();
+    });
+  }
+  body.querySelector('[data-cancel-turn-action]')?.addEventListener('click', () => dlg.close());
+  if (!dlg.open) dlg.showModal();
+  body.querySelector('input, select, textarea, button')?.focus();
+}
+
+function openRewindDialog(seq, checkpointRef = '') {
+  const ch = composerChannel();
+  const inWorktree = Boolean(state.channelWorktrees[ch]?.worktree_path);
+  openTurnActionDialog({
+    title: `Rewind to #${seq}`,
+    desc: 'Roll back the conversation history to this turn and pre-fill your composer with the prompt.',
+    bodyHtml: `<form class="turn-action-form">
+      <label class="check-row"><input type="radio" name="mode" value="chat" checked /><span><strong>Rewind chat only</strong> (keep current files on disk)</span></label>
+      <label class="check-row"><input type="radio" name="mode" value="files_and_chat"${checkpointRef ? '' : ' disabled'} /><span><strong>Rewind files + chat</strong>${checkpointRef ? (inWorktree ? ' (isolated worktree checkpoint)' : ' (requires isolated worktree or confirmation)') : ' (no git checkpoint on this turn)'}</span></label>
+      <div class="form-actions">
+        <button type="button" class="btn-secondary btn-sm" data-cancel-turn-action="1">Cancel</button>
+        <button type="submit" class="btn-primary btn-sm">Rewind</button>
+      </div>
+    </form>`,
+    async onSubmit(form) {
+      const mode = form.querySelector('input[name="mode"]:checked')?.value || 'chat';
+      try {
+        const res = await api('/api/git/checkpoints/rewind', {
+          method: 'POST',
+          body: JSON.stringify({
+            channel: ch,
+            workspace: state.workspaceId,
+            ref: checkpointRef || undefined,
+            mode,
+            up_to_seq: seq,
+          }),
+        });
+        await loadMessages();
+        const revertedPrompt = res?.reverted_prompt || res?.prompt || '';
+        if (revertedPrompt) {
+          const box = $('msgInput');
+          box.value = revertedPrompt;
+          syncComposerRows(box, 2, 8);
+          persistCurrentDraft(ch);
+          box.focus();
+        }
+        showToast(mode === 'files_and_chat' ? `Rewound files and chat to #${seq}` : `Rewound chat to #${seq}`, 'success');
+        if (state.diffOpen) refreshDiffDrawer();
+      } catch (err) {
+        showToast(err.message, 'error');
+        return false;
+      }
+    },
+  });
+}
+
+function openForkDialog(seq) {
+  const ch = composerChannel();
+  const suggested = `${channelLabel(ch)}-fork-${seq}`;
+  openTurnActionDialog({
+    title: `Fork room from #${seq}`,
+    desc: 'Branch this conversation up to this turn into a new room to try another model or approach.',
+    bodyHtml: `<form class="turn-action-form">
+      <label class="field-label">
+        <span>New room name</span>
+        <input class="field-input mono-input" name="name" type="text" required maxlength="64" value="${escHtml(suggested)}" />
+      </label>
+      ${state.gitStatus?.isGit ? '<label class="check-row"><input type="checkbox" name="worktree" /><span>Also create an isolated Git worktree for the forked room</span></label>' : ''}
+      <div class="form-actions">
+        <button type="button" class="btn-secondary btn-sm" data-cancel-turn-action="1">Cancel</button>
+        <button type="submit" class="btn-primary btn-sm">Fork room</button>
+      </div>
+    </form>`,
+    async onSubmit(form) {
+      const name = form.querySelector('input[name="name"]')?.value?.trim() || suggested;
+      const worktree = form.querySelector('input[name="worktree"]')?.checked === true;
+      try {
+        const res = await api(`/api/channels/${encodeURIComponent(ch)}/fork`, {
+          method: 'POST',
+          body: JSON.stringify({ up_to_seq: seq, name, worktree, workspace_id: state.workspaceId }),
+        });
+        await refreshChannels();
+        const target = res?.channel?.name || res?.channel || name;
+        if (target) selectChannel(target);
+        showToast(`Forked #${channelLabel(ch)} into #${channelLabel(target)}`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+        return false;
+      }
+    },
+  });
+}
+
+function openSaveSkillDialog(seq) {
+  const m = state.messages.find((x) => Number(x.seq) === Number(seq));
+  const defaultName = (m?.subject || `turn-${seq}`).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || `skill-${seq}`;
+  openTurnActionDialog({
+    title: `Save #${seq} as Skill`,
+    desc: 'Create an agentskills.io-compatible SKILL.md reusable via /slash commands and MCP across all 35 connected AI apps.',
+    bodyHtml: `<form class="turn-action-form">
+      <label class="field-label">
+        <span>Skill name (slash slug)</span>
+        <input class="field-input mono-input" name="name" type="text" required maxlength="64" value="${escHtml(defaultName)}" />
+      </label>
+      <label class="field-label">
+        <span>Short description</span>
+        <input class="field-input" name="description" type="text" maxlength="160" placeholder="When should agents invoke this skill?" />
+      </label>
+      <div class="form-actions">
+        <button type="button" class="btn-secondary btn-sm" data-cancel-turn-action="1">Cancel</button>
+        <button type="submit" class="btn-primary btn-sm">Save Skill</button>
+      </div>
+    </form>`,
+    async onSubmit(form) {
+      const name = form.querySelector('input[name="name"]')?.value?.trim() || defaultName;
+      const description = form.querySelector('input[name="description"]')?.value?.trim() || '';
+      try {
+        await api(`/api/messages/${encodeURIComponent(seq)}/save-skill`, {
+          method: 'POST',
+          body: JSON.stringify({ name, description, kind: 'skill', workspace_id: state.workspaceId }),
+        });
+        await loadWorkspaceSkills();
+        showToast(`Saved skill /${name}`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+        return false;
+      }
+    },
+  });
+}
+
+function openNewWorktreeQuickDialog() {
+  const ch = composerChannel();
+  const slugDefault = channelLabel(ch).replace(/[^a-z0-9_-]/gi, '-').slice(0, 32) || 'feature';
+  openTurnActionDialog({
+    title: 'New isolated worktree',
+    desc: `Create an isolated Git branch and bind #${channelLabel(ch)} to it so agents work without disturbing your main tree.`,
+    bodyHtml: `<form class="turn-action-form">
+      <label class="field-label">
+        <span>Worktree slug</span>
+        <input class="field-input mono-input" name="slug" type="text" required maxlength="48" value="${escHtml(slugDefault)}" />
+      </label>
+      <label class="field-label">
+        <span>Base branch (optional)</span>
+        <input class="field-input mono-input" name="base" type="text" maxlength="64" placeholder="${escHtml(state.gitStatus?.branch || 'current HEAD')}" />
+      </label>
+      <div class="form-actions">
+        <button type="button" class="btn-secondary btn-sm" data-cancel-turn-action="1">Cancel</button>
+        <button type="submit" class="btn-primary btn-sm">Create &amp; Bind</button>
+      </div>
+    </form>`,
+    async onSubmit(form) {
+      const slug = form.querySelector('input[name="slug"]')?.value?.trim() || slugDefault;
+      const base = form.querySelector('input[name="base"]')?.value?.trim() || '';
+      try {
+        const created = await api('/api/worktrees', {
+          method: 'POST',
+          body: JSON.stringify({
+            agent: activeTerminalAgent() || state.currentSender || 'room',
+            slug,
+            base_branch: base || undefined,
+            workspace_id: state.workspaceId,
+          }),
+        });
+        const wt = created?.worktree || created;
+        if (wt && ch && ch !== 'all') {
+          await api(`/api/channels/${encodeURIComponent(ch)}/worktree`, {
+            method: 'PUT',
+            body: JSON.stringify({
+              workspace_id: state.workspaceId,
+              worktree_id: wt.id || slug,
+              worktree_path: wt.path || '',
+              branch: wt.branch || '',
+            }),
+          });
+          state.channelWorktrees[ch] = { worktree_id: wt.id || slug, worktree_path: wt.path || '', branch: wt.branch || '' };
+        }
+        await Promise.all([loadWorktrees(), loadGitStatus()]);
+        renderChannels();
+        showToast(`Bound #${channelLabel(ch)} to worktree ${wt?.branch || slug}`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+        return false;
+      }
+    },
+  });
+}
+
 // ---------- Inline Composer Kitchen Bar, Kitchen Inspector & Command Board ----------
 
 let lastKitchenBarHtml = null;
@@ -2130,6 +3823,13 @@ function renderKitchenBarUI() {
     managedAgents: snap.agents,
   });
   const liveRun = chef ? snap.live.find((r) => r.agent === chef.config.id) || null : null;
+  const ch = composerChannel();
+  const lastCtxMsg = [...state.messages].reverse().find((m) => m.sender === chef?.config?.id && (m.meta?.usage_live?.pct != null || (m.meta?.context_window > 0 && m.meta?.context_used > 0)));
+  const contextPct =
+    liveRun?.usage_live?.pct ??
+    lastCtxMsg?.meta?.usage_live?.pct ??
+    (lastCtxMsg?.meta?.context_window > 0 ? Math.round((lastCtxMsg.meta.context_used / lastCtxMsg.meta.context_window) * 100) : null);
+
   const html = renderKitchenBar({
     chef,
     managedAgents: snap.agents,
@@ -2137,6 +3837,12 @@ function renderKitchenBarUI() {
     liveRun,
     runnersEnabled: snap.enabled,
     usage: state.usageData,
+    uiMode: state.uiMode,
+    gitStatus: state.gitStatus,
+    channelWorktree: state.channelWorktrees[ch] || null,
+    worktrees: state.worktrees,
+    planMode: Boolean(state.planModeByChannel[ch]),
+    contextPct,
   });
   if (!html) {
     wrap.classList.add('hidden');
@@ -2219,9 +3925,11 @@ async function openKitchenInspector(agentId) {
   }
   state.inspectedAgentId = agentId;
   closeThread();
+  if (state.diffOpen) closeDiffDrawer();
   state.inspectedData = { runs: [], memory: [] };
   $('rosterMode').classList.add('hidden');
   $('threadMode').classList.add('hidden');
+  $('diffMode')?.classList.add('hidden');
   $('kitchenMode').classList.remove('hidden');
   renderKitchenInspectorUI();
   if (window.innerWidth <= 1120) openRightDrawer();
@@ -2629,10 +4337,14 @@ async function openThread(seq, { refresh = false } = {}) {
     selectThreadDraft(data.root.seq);
     state.threadData = data;
     state.inspectedAgentId = null;
+    if (state.diffOpen) closeDiffDrawer();
+    setDesktopRosterVisible(true);
     $('rosterMode').classList.add('hidden');
     $('kitchenMode').classList.add('hidden');
+    $('diffMode')?.classList.add('hidden');
     $('threadMode').classList.remove('hidden');
     renderThreadDrawer();
+    applyRightPanelWidth({ expand: isCompareThreadWide() });
     if (window.innerWidth <= 1120) openRightDrawer();
   } catch (err) {
     if (request !== threadRequest) return;
@@ -2647,7 +4359,8 @@ function closeThread() {
   selectThreadDraft(null);
   state.threadData = null;
   $('threadMode').classList.add('hidden');
-  if (!state.inspectedAgentId) $('rosterMode').classList.remove('hidden');
+  if (!state.inspectedAgentId && !state.diffOpen) $('rosterMode').classList.remove('hidden');
+  applyRightPanelWidth();
 }
 
 function jumpToMessage(seq) {
@@ -2667,12 +4380,17 @@ function switchView(view) {
   if (state.view === 'findings' && view !== 'findings') clearRevealedSecrets();
   state.view = view;
   document.querySelectorAll('.view-tab').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
+  $('chatStageGrid')?.classList.toggle('hidden', view !== 'chat');
   $('viewChat').classList.toggle('hidden', view !== 'chat');
   $('composerWrap').classList.toggle('hidden', view !== 'chat');
   $('viewBoard').classList.toggle('hidden', view !== 'board');
   $('viewRadar')?.classList.toggle('hidden', view !== 'radar');
+  $('viewAutomations')?.classList.toggle('hidden', view !== 'automations');
   renderLiveRuns();
   renderKitchenBarUI();
+  renderPromptQueueUI();
+  renderTerminalDrawerUI();
+  renderSplitPane();
   $('viewClaims').classList.toggle('hidden', view !== 'claims');
   $('viewFindings').classList.toggle('hidden', view !== 'findings');
   $('jumpBottomBtn').classList.add('hidden');
@@ -2682,6 +4400,7 @@ function switchView(view) {
   if (view === 'chat') renderPlaybookStrip();
   if (view === 'board') loadBoardData();
   if (view === 'radar') loadRadarData();
+  if (view === 'automations') loadAutomationsData();
   if (view === 'claims') {
     if (state.claimsViewMode === 'worktrees') loadWorktrees();
     else loadClaims();
@@ -2727,6 +4446,9 @@ function connectSSE() {
   attachRunnerSSE(es);
 
   es.addEventListener('ready', (ev) => {
+    clearTimeout(state.offlineGraceTimer);
+    state.offlineGraceTimer = null;
+    $('reconnectBanner')?.classList.add('hidden');
     state.reconnectDelay = 1200;
     setConnectionState('live', 'Connected');
     try {
@@ -3068,10 +4790,68 @@ function connectSSE() {
     }
   });
 
+  es.addEventListener('term_start', (ev) => {
+    try {
+      const run = JSON.parse(ev.data);
+      if (!run?.id) return;
+      const entry = { ...run, status: 'running', chunks: Array.isArray(run.chunks) ? run.chunks : [] };
+      state.terminalRuns = [entry, ...state.terminalRuns.filter((r) => r.id !== run.id)].slice(0, 30);
+      state.terminalActiveRunId = run.id;
+      if (state.terminalOpen || state.splitMode === 'terminal') renderTerminalDrawerUI();
+    } catch {
+      /* ignore */
+    }
+  });
+
+  es.addEventListener('term_chunk', (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      const id = d.id || d.run_id;
+      if (!id) return;
+      let run = state.terminalRuns.find((r) => r.id === id);
+      if (!run) {
+        run = { id, command: d.command || '', status: 'running', chunks: [] };
+        state.terminalRuns.unshift(run);
+      }
+      const chunk = { stream: d.stream || 'stdout', text: d.text || '', segments: d.segments };
+      run.chunks = [...(run.chunks || []), chunk].slice(-300);
+      if ((state.terminalOpen || state.splitMode === 'terminal') && state.terminalActiveRunId === id) {
+        const out = document.querySelector('#termDrawerOutput');
+        if (out) {
+          out.innerHTML = renderAnsiChunks(run.chunks);
+          out.scrollTop = out.scrollHeight;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  });
+
+  es.addEventListener('term_exit', (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      const id = d.id || d.run_id;
+      const run = state.terminalRuns.find((r) => r.id === id);
+      if (run) {
+        run.status = d.status || (d.signal ? 'killed' : 'exited');
+        run.exitCode = d.exitCode ?? d.code ?? 0;
+      }
+      if (state.terminalOpen || state.splitMode === 'terminal') renderTerminalDrawerUI();
+    } catch {
+      /* ignore */
+    }
+  });
+
   es.onerror = () => {
     es.close();
     state.es = null;
-    setConnectionState('offline', 'Reconnecting…');
+    clearTimeout(state.offlineGraceTimer);
+    // 2s grace timer before flashing Offline during fast restarts or WebView2 reconnects
+    state.offlineGraceTimer = setTimeout(() => {
+      if (!state.es || state.es.readyState !== EventSource.OPEN) {
+        setConnectionState('offline', 'Reconnecting…');
+      }
+    }, 2000);
     state.reconnectTimer = setTimeout(() => {
       state.reconnectDelay = Math.min(15000, Math.round(state.reconnectDelay * 1.6));
       connectSSE();
@@ -3184,10 +4964,18 @@ function attachImageFiles(files, target) {
 }
 
 function pasteScreenshot(event, target = 'room') {
-  const images = extractClipboardImages(event.clipboardData);
-  if (!images.length) return;
-  event.preventDefault();
-  attachImageFiles(images, target);
+  const dt = event.clipboardData;
+  const images = extractClipboardImages(dt);
+  if (images.length) {
+    event.preventDefault();
+    attachImageFiles(images, target);
+    return;
+  }
+  const otherFiles = Array.from(dt?.files || []).filter((f) => !f.type?.startsWith('image/'));
+  if (otherFiles.length && target === 'room') {
+    event.preventDefault();
+    attachAnyFiles(otherFiles, target);
+  }
 }
 
 function screenshotPayload(draft) {
@@ -3202,7 +4990,49 @@ async function executeSlashCommand(parsed) {
     return false;
   }
   if (parsed.command === 'help') {
-    showToast('Commands: /model, /effort, /speed, /context, /mode, /compare, /new, /stop, /inspect, /board, /secrets, /worktrees, /usage, /claim, /memory, /keys, /about, /version', 'info', 6000);
+    showToast('Commands: /model, /effort, /speed, /context, /mode, /compare, /diff, /terminal, /compact, /rewind, /fork, /automations, /skills, /new, /stop, /inspect, /board, /secrets, /worktrees, /usage, /claim, /memory, /keys, /about', 'info', 6500);
+    return true;
+  }
+  if (parsed.command === 'diff') {
+    if (state.uiMode === 'simple') return showToast('Switch to Full mode to inspect Git diffs.', 'info'), true;
+    await openDiffDrawer();
+    return true;
+  }
+  if (parsed.command === 'terminal') {
+    if (state.uiMode === 'simple') return showToast('Switch to Full mode to open the terminal.', 'info'), true;
+    toggleTerminalDrawer();
+    return true;
+  }
+  if (parsed.command === 'automations' || parsed.command === 'skills') {
+    if (state.uiMode === 'simple') return showToast('Switch to Full mode to manage Routines & Skills.', 'info'), true;
+    state.automationsTab = parsed.command === 'skills' ? 'skills' : 'routines';
+    switchView('automations');
+    return true;
+  }
+  if (parsed.command === 'compact') {
+    const ch = composerChannel();
+    if (parsed.agentId) {
+      await compactAgentSession(parsed.agentId, ch);
+      showToast(`Compacted session context for @${parsed.agentId}`, 'success');
+    } else {
+      await api(`/api/channels/${encodeURIComponent(ch)}/compact`, {
+        method: 'POST',
+        body: JSON.stringify({ summary: parsed.value || undefined, workspace_id: state.workspaceId }),
+      });
+      showToast(`Compacted context for #${channelLabel(ch)}`, 'success');
+    }
+    return true;
+  }
+  if (parsed.command === 'rewind') {
+    const lastMsg = [...state.messages].reverse().find((m) => !m.deleted_at);
+    if (!lastMsg) return showToast('No turn to rewind in this room.', 'info'), true;
+    openRewindDialog(lastMsg.seq, lastMsg.meta?.checkpoint_before || lastMsg.meta?.checkpoint_after || '');
+    return true;
+  }
+  if (parsed.command === 'fork') {
+    const lastMsg = [...state.messages].reverse().find((m) => !m.deleted_at);
+    if (!lastMsg) return showToast('No messages to fork yet.', 'info'), true;
+    openForkDialog(lastMsg.seq);
     return true;
   }
   if (parsed.command === 'secrets') {
@@ -3302,9 +5132,11 @@ async function sendCurrentMessage() {
   clearScreenshotForOtherChannel();
   const draft = screenshotDrafts.room;
   if (draft?.items.some((item) => !item.url)) return showToast('Wait for the image previews before sending.', 'info');
-  const rawBody = $('msgInput').value.trim();
+  if (state.fileAttachments.some((f) => f.uploading)) return showToast('Wait for file uploads to finish before sending.', 'info');
+  let rawBody = $('msgInput').value.trim();
   const chips = state.diffChips.slice();
-  if (!rawBody && !draft && !chips.length) return;
+  const attachedFiles = state.fileAttachments.filter((f) => f.id);
+  if (!rawBody && !draft && !chips.length && !attachedFiles.length) return;
 
   if (!draft && !chips.length && rawBody.startsWith('/')) {
     const snap = runnerSnapshot();
@@ -3329,6 +5161,21 @@ async function sendCurrentMessage() {
       }
       return;
     }
+    // Expand workspace custom /skills
+    const skillMatch = /^\/([a-z0-9_-]+)(?:\s+([\s\S]*))?$/i.exec(rawBody);
+    if (skillMatch) {
+      const slug = skillMatch[1].toLowerCase();
+      const argsText = (skillMatch[2] || '').trim();
+      const skill = (state.skills || []).find((s) => String(s.id || s.slug || s.name || '').toLowerCase() === slug);
+      if (skill?.prompt) {
+        const tpl = String(skill.prompt);
+        rawBody = tpl.includes('$ARGUMENTS')
+          ? tpl.replace(/\$ARGUMENTS/g, argsText)
+          : argsText
+            ? `${tpl}\n\n${argsText}`
+            : tpl;
+      }
+    }
   }
 
   const channel = state.channel === 'all' ? $('postChannelSelect').value || defaultChannelForWorkspace() : state.channel;
@@ -3352,6 +5199,11 @@ async function sendCurrentMessage() {
 
   const ackRequired = Boolean($('reqAckToggle')?.checked);
   const deliveryMode = $('deliveryModeSelect')?.value === 'queue' ? 'queue' : 'steer';
+  const isPlanOn = Boolean(state.planModeByChannel[channel]);
+  const chWt = state.channelWorktrees[channel];
+  const overrides = isPlanOn || chWt?.worktree_path
+    ? { ...(isPlanOn ? { planMode: true, approvalMode: 'plan' } : {}), ...(chWt?.worktree_path ? { worktreeCwd: chWt.worktree_path } : {}) }
+    : undefined;
 
   sendingMessage = true;
   $('sendBtn').disabled = true;
@@ -3369,11 +5221,14 @@ async function sendCurrentMessage() {
         body,
         ack_required: ackRequired,
         delivery_mode: deliveryMode,
+        ...(attachedFiles.length ? { attachments: attachedFiles.map((a) => ({ id: a.id, filename: a.filename, mime: a.mime, size: a.size })) } : {}),
+        ...(overrides ? { overrides } : {}),
         ...screenshotPayload(draft),
         wake: true,
       }),
     });
     if (draft && screenshotDrafts.room === draft) clearScreenshot('room');
+    if (attachedFiles.length) clearFileAttachments();
     if (chips.length) {
       state.diffChips = [];
       renderDiffChipsBar();
@@ -3443,12 +5298,62 @@ function isSendKey(e) {
   return e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229;
 }
 
+let fileSearchTimer = null;
+let fileSearchSeq = 0;
+
 function hideMentionPopup() {
   $('mentionPopup').classList.add('hidden');
   state.mentionMatches = [];
+  state.fileMentionMatches = [];
   state.slashMatches = [];
   state.popupMode = null;
   state.mentionIdx = 0;
+}
+
+function renderMentionAndFilePopup() {
+  const agents = state.mentionMatches || [];
+  const files = state.fileMentionMatches || [];
+  const combined = [
+    ...agents.map((a) => ({ kind: 'agent', item: a })),
+    ...files.map((f) => ({ kind: 'file', item: f })),
+  ];
+  if (!combined.length) {
+    hideMentionPopup();
+    return;
+  }
+  state.popupMode = 'mention';
+  state.mentionIdx = Math.max(0, Math.min(state.mentionIdx, combined.length - 1));
+  let idx = 0;
+  let html = '';
+  if (agents.length) {
+    if (files.length) html += '<div class="mention-group-label mono-meta">@Agents</div>';
+    html += agents
+      .map((c) => {
+        const cur = idx++;
+        return `<button type="button" class="mention-option ${cur === state.mentionIdx ? 'selected' : ''}" data-pick-mention="${escHtml(c.id)}">
+          <span class="mention-who">${c.label && c.label !== 'role' ? `<strong>${escHtml(c.label)}</strong> ` : ''}@${escHtml(c.id)}</span>
+          <span class="mono-meta">${escHtml(c.status)}</span>
+        </button>`;
+      })
+      .join('');
+  }
+  if (files.length) {
+    html += '<div class="mention-group-label mono-meta">@Files</div>';
+    html += files
+      .map((f) => {
+        const cur = idx++;
+        const fp = typeof f === 'string' ? f : f.path || '';
+        const name = typeof f === 'object' && f.name ? f.name : fp.split('/').pop();
+        const dir = typeof f === 'object' && f.dir ? f.dir : '';
+        return `<button type="button" class="mention-option ${cur === state.mentionIdx ? 'selected' : ''}" data-pick-file="${escHtml(fp)}">
+          <span class="mention-who">${iconSvg('file')} <strong>${escHtml(name)}</strong></span>
+          <span class="mono-meta">${escHtml(dir || fp)}</span>
+        </button>`;
+      })
+      .join('');
+  }
+  $('mentionPopup').innerHTML = html;
+  $('mentionPopup').classList.remove('hidden');
 }
 
 function updateMentionAutocomplete() {
@@ -3456,19 +5361,23 @@ function updateMentionAutocomplete() {
   const pos = box.selectionStart;
   const before = box.value.slice(0, pos);
 
-  // Slash command completion when the draft starts with `/`
+  // Slash command & custom /skills completion when the draft starts with `/`
   if (before.startsWith('/')) {
-    const slashHits = matchSlashCommands(before);
+    const slashHits = matchSlashCommands(before, {
+      skills: state.skills,
+      simpleMode: state.uiMode === 'simple',
+    });
     if (slashHits.length) {
       state.popupMode = 'slash';
-      state.slashMatches = slashHits.slice(0, 7);
+      state.slashMatches = slashHits.slice(0, 8);
       state.mentionMatches = [];
+      state.fileMentionMatches = [];
       state.mentionIdx = Math.min(state.mentionIdx, state.slashMatches.length - 1);
       $('mentionPopup').innerHTML = state.slashMatches
         .map(
           (c, i) =>
             `<button type="button" class="mention-option ${i === state.mentionIdx ? 'selected' : ''}" data-pick-slash="${escHtml(c.insert)}" data-zero-arg="${c.zeroArg ? '1' : '0'}">
-               <span class="mention-who"><strong>${escHtml(c.title)}</strong></span>
+               <span class="mention-who"><strong>${escHtml(c.title)}</strong>${c.isSkill ? ' <span class="tag-pill">skill</span>' : ''}</span>
                <span class="mono-meta">${escHtml(c.hint)}</span>
              </button>`,
         )
@@ -3478,7 +5387,7 @@ function updateMentionAutocomplete() {
     }
   }
 
-  const match = /(?:^|[\s(])@([a-zA-Z0-9_-]*)$/.exec(before);
+  const match = /(?:^|[\s(])@([a-zA-Z0-9_./-]*)$/.exec(before);
   if (!match) {
     hideMentionPopup();
     return;
@@ -3507,31 +5416,58 @@ function updateMentionAutocomplete() {
       { id: `${r}*`, label: 'role', status: 'role · all instances' },
     ]),
     { id: 'all', label: 'Notify all connected agents', status: 'broadcast' },
-  ].filter((c) => c.id !== 'system' && c.id.toLowerCase().startsWith(query));
+  ].filter((c) => c.id !== 'system' && !query.includes('/') && !query.includes('.') && c.id.toLowerCase().startsWith(query));
 
-  if (!candidates.length) {
-    hideMentionPopup();
-    return;
-  }
   const exactIndex = candidates.findIndex((candidate) => candidate.id.toLowerCase() === query);
   if (exactIndex > 0) {
     const [exact] = candidates.splice(exactIndex, 1);
     candidates.unshift(exact);
   }
-  state.popupMode = 'mention';
   state.slashMatches = [];
   state.mentionMatches = candidates.slice(0, 6);
-  state.mentionIdx = Math.min(state.mentionIdx, state.mentionMatches.length - 1);
-  $('mentionPopup').innerHTML = state.mentionMatches
-    .map(
-      (c, i) =>
-        `<button type="button" class="mention-option ${i === state.mentionIdx ? 'selected' : ''}" data-pick-mention="${escHtml(c.id)}">
-           <span class="mention-who">${c.label && c.label !== 'role' ? `<strong>${escHtml(c.label)}</strong> ` : ''}@${escHtml(c.id)}</span>
-           <span class="mono-meta">${escHtml(c.status)}</span>
-         </button>`,
-    )
-    .join('');
-  $('mentionPopup').classList.remove('hidden');
+
+  if (state.uiMode !== 'simple') {
+    clearTimeout(fileSearchTimer);
+    const reqId = ++fileSearchSeq;
+    const wsId = state.workspaceId || 'default';
+    if (query.length >= 1 || query.includes('/') || query.includes('.')) {
+      fileSearchTimer = setTimeout(async () => {
+        try {
+          const res = await api(`/api/workspaces/${encodeURIComponent(wsId)}/files?q=${encodeURIComponent(query)}&limit=8`);
+          if (reqId !== fileSearchSeq) return;
+          state.fileMentionMatches = Array.isArray(res?.files) ? res.files.slice(0, 8) : [];
+          renderMentionAndFilePopup();
+        } catch {
+          /* ignore */
+        }
+      }, 90);
+    } else {
+      state.fileMentionMatches = [];
+    }
+  } else {
+    state.fileMentionMatches = [];
+  }
+
+  renderMentionAndFilePopup();
+}
+
+function insertFileCompletion(filePath) {
+  const box = $('msgInput');
+  const pos = box.selectionStart;
+  const before = box.value.slice(0, pos);
+  const after = box.value.slice(pos);
+  const replaced = before.replace(/@[a-zA-Z0-9_./-]*$/, `\`${filePath}\` `);
+  box.value = replaced + after;
+  box.focus();
+  box.setSelectionRange(replaced.length, replaced.length);
+  const curFiles = $('filesInput').value.split(',').map((s) => s.trim()).filter(Boolean);
+  if (!curFiles.includes(filePath)) {
+    $('filesInput').value = [...curFiles, filePath].join(', ');
+  }
+  hideMentionPopup();
+  syncComposerRows(box, 2, 8);
+  persistCurrentDraft();
+  updateNotifyBar();
 }
 
 function insertSlashCompletion(insertText) {
@@ -3952,17 +5888,27 @@ function highlightFuzzy(text, indices) {
 
 function buildPaletteItems(query) {
   const q = query.trim();
+  const isSimple = state.uiMode === 'simple';
   const seqJump = parseSeqJumpQuery(query);
   const rawItems = [
     ...(seqJump != null
       ? [{ group: 'Jump', icon: 'arrowDown', label: `Jump to message #${seqJump}`, meta: 'seq', run: () => { switchView('chat'); jumpToMessage(seqJump); } }]
       : []),
     // Navigation
-    { group: 'Navigation', icon: 'chat', label: 'Rooms (All channels)', shortcut: formatKeyCombo('mod+1'), keywords: 'view rooms chat stream', run: () => selectChannel('all') },
-    { group: 'Navigation', icon: 'grid', label: 'Command Board (Active Runners & Approvals)', shortcut: formatKeyCombo('mod+2'), keywords: 'view board approvals runners kitchen', run: () => switchView('board') },
-    { group: 'Navigation', icon: 'lock', label: 'Work Scopes & Claims', shortcut: formatKeyCombo('mod+3'), keywords: 'view scopes claims kanban leases', run: () => switchView('claims') },
-    { group: 'Navigation', icon: 'book', label: 'Ledger (Findings, Memory & Handoffs)', shortcut: formatKeyCombo('mod+4'), keywords: 'view ledger findings memory handoffs', run: () => switchView('findings') },
-    { group: 'Navigation', icon: 'radar', label: 'Swarm Radar (Live Agent Graph & Swimlane)', shortcut: formatKeyCombo('mod+5'), keywords: 'view radar graph topology', run: () => switchView('radar') },
+    { group: 'Navigation', icon: 'chat', label: 'Rooms (All channels)', shortcut: isSimple ? '' : formatKeyCombo('mod+1'), keywords: 'view rooms chat stream', run: () => selectChannel('all') },
+    ...(!isSimple
+      ? [
+          { group: 'Navigation', icon: 'grid', label: 'Command Board (Active Runners & Approvals)', shortcut: formatKeyCombo('mod+2'), keywords: 'view board approvals runners kitchen', run: () => switchView('board') },
+          { group: 'Navigation', icon: 'lock', label: 'Work Scopes & Claims', shortcut: formatKeyCombo('mod+3'), keywords: 'view scopes claims kanban leases', run: () => switchView('claims') },
+        ]
+      : []),
+    { group: 'Navigation', icon: 'book', label: isSimple ? 'Notes & AI Memory' : 'Ledger (Findings, Memory & Handoffs)', shortcut: isSimple ? '' : formatKeyCombo('mod+4'), keywords: 'view ledger notes findings memory handoffs', run: () => switchView('findings') },
+    ...(!isSimple
+      ? [
+          { group: 'Navigation', icon: 'radar', label: 'Swarm Radar (Live Agent Graph & Swimlane)', shortcut: formatKeyCombo('mod+5'), keywords: 'view radar graph topology', run: () => switchView('radar') },
+          { group: 'Navigation', icon: 'clock', label: 'Routines, Cron Inbox & Skills', shortcut: formatKeyCombo('mod+6'), keywords: 'view automations routines cron inbox hooks skills', run: () => switchView('automations') },
+        ]
+      : []),
     // Channels
     ...workspaceChannels().map((c) => ({
       group: 'Channels',
@@ -3977,8 +5923,8 @@ function buildPaletteItems(query) {
       ? [{ group: 'Channels', icon: 'sliders', label: `Manage #${channelLabel(state.channel)} (rename / archive / delete)`, keywords: 'channel settings rename archive', run: () => openChannelDialog(state.channel) }]
       : []),
     // Playbooks
-    { group: 'Playbooks', icon: 'sparkles', label: 'Open Starter Prompts & Playbooks Launcher', meta: '8 templates', keywords: 'playbooks starters prompts templates workflow', run: () => openPlaybooksDialog() },
-    ...[...EVERYDAY_STARTERS, ...PLAYBOOK_TEMPLATES].map((pb) => ({
+    { group: 'Playbooks', icon: 'sparkles', label: isSimple ? 'Open Starter Prompts' : 'Open Starter Prompts & Playbooks Launcher', meta: isSimple ? '4 starters' : '8 templates', keywords: 'playbooks starters prompts templates workflow', run: () => openPlaybooksDialog() },
+    ...(isSimple ? EVERYDAY_STARTERS : [...EVERYDAY_STARTERS, ...PLAYBOOK_TEMPLATES]).map((pb) => ({
       group: 'Playbooks',
       icon: 'sparkles',
       label: pb.title,
@@ -3988,71 +5934,83 @@ function buildPaletteItems(query) {
     })),
     // Agents
     ...(state.publicConfig.runnersEnabled
-      ? [{ group: 'Agents', icon: 'bot', label: 'Add / Configure Built-in Agents', meta: 'runners', keywords: 'agents runners cli acp models', run: () => openAgentsModal() }]
+      ? [{ group: 'Agents', icon: 'bot', label: isSimple ? 'Add / Configure Built-in AIs' : 'Add / Configure Built-in Agents', meta: 'runners', keywords: 'agents runners cli acp models', run: () => openAgentsModal() }]
       : []),
-    { group: 'Agents', icon: 'plug', label: 'Connect AI Apps (34+ MCP / CLI snippets)', meta: 'setup', keywords: 'connect apps mcp claude codex cursor antigravity', run: () => openConnectDialog() },
-    ...state.agents
-      .filter((a) => a && a.id && a.id !== 'system' && a.id !== state.publicConfig.defaultHuman && !a.metadata?.removed_at && !a.metadata?.retired_at)
-      .slice(0, 10)
-      .map((a) => ({
-        group: 'Agents',
-        icon: a.metadata?.managed ? 'bot' : 'plug',
-        label: `Inspect @${a.id}${a.display_name && a.display_name !== a.id ? ` (${a.display_name})` : ''}`,
-        meta: a.status || 'agent',
-        keywords: `agent inspect kitchen ${a.client || ''} ${a.model || ''}`,
-        run: () => openKitchenInspector(a.id),
-      })),
+    { group: 'Agents', icon: 'plug', label: 'Connect AI Apps (35 MCP / CLI apps)', meta: 'setup', keywords: 'connect apps mcp claude codex cursor hermes antigravity', run: () => openConnectDialog() },
+    ...(!isSimple
+      ? state.agents
+          .filter((a) => a && a.id && a.id !== 'system' && a.id !== state.publicConfig.defaultHuman && !a.metadata?.removed_at && !a.metadata?.retired_at)
+          .slice(0, 10)
+          .map((a) => ({
+            group: 'Agents',
+            icon: a.metadata?.managed ? 'bot' : 'plug',
+            label: `Inspect @${a.id}${a.display_name && a.display_name !== a.id ? ` (${a.display_name})` : ''}`,
+            meta: a.status || 'agent',
+            keywords: `agent inspect kitchen ${a.client || ''} ${a.model || ''}`,
+            run: () => openKitchenInspector(a.id),
+          }))
+      : []),
     // Tools
-    {
-      group: 'Tools',
-      icon: 'key',
-      label: 'Open Secrets Vault',
-      meta: 'keychain',
-      keywords: 'secrets vault api keys keychain credentials acl',
-      run: () => {
-        switchView('findings');
-        setLedgerTab('secrets');
-      },
-    },
-    {
-      group: 'Tools',
-      icon: 'gitBranch',
-      label: 'Open Git Worktrees',
-      meta: 'git',
-      keywords: 'git worktrees branch diff merge isolation',
-      run: () => {
-        switchView('claims');
-        setClaimsViewMode('worktrees');
-      },
-    },
-    {
-      group: 'Tools',
-      icon: 'dollar',
-      label: 'View Spend & Usage',
-      meta: formatCompactSpend(state.usageData),
-      keywords: 'usage spend tokens budget cost dollar telemetry',
-      run: () => openUsageDialog(),
-    },
-    {
-      group: 'Tools',
-      icon: 'download',
-      label: 'Create Workspace Backup',
-      meta: 'snapshot',
-      keywords: 'backup snapshot sqlite vacuum download',
-      run: () => {
-        openSettingsDialog('data').then(() => createWorkspaceSnapshot());
-      },
-    },
-    { group: 'Tools', icon: 'activity', label: 'MCP Protocol Trace Inspector', shortcut: formatKeyCombo('mod+shift+i'), keywords: 'tool mcp trace inspector latency', run: () => openInspectorDialog() },
-    { group: 'Tools', icon: 'book', label: 'Add Memory Note', meta: 'memory', keywords: 'tool memory remember note', run: () => openMemoryDialog() },
-    {
-      group: 'Tools',
-      icon: isSoundEnabled() ? 'volumeOff' : 'volume',
-      label: isSoundEnabled() ? 'Mute Audio Cues' : 'Enable Audio Cues',
-      shortcut: formatKeyCombo('mod+shift+m'),
-      keywords: 'sound audio chime mute',
-      run: () => toggleSoundCues(),
-    },
+    ...(!isSimple
+      ? [
+          { group: 'Tools', icon: 'gitDiff', label: 'Toggle Git Diff, Inline Review & PR Drawer', shortcut: formatKeyCombo('mod+shift+d'), keywords: 'git diff review commit push pr ci', run: () => (state.diffOpen ? closeDiffDrawer() : openDiffDrawer()) },
+          { group: 'Tools', icon: 'terminal', label: 'Toggle Worktree Terminal Drawer', shortcut: formatKeyCombo('mod+j'), keywords: 'terminal shell command test lint', run: () => toggleTerminalDrawer() },
+          { group: 'Tools', icon: 'columns', label: 'Toggle 2-Pane Split View', shortcut: formatKeyCombo('mod+\\'), keywords: 'split view dual pane diff terminal room', run: () => toggleSplitView() },
+          { group: 'Tools', icon: 'shield', label: 'Jump to Next Blocked / Waiting Agent', shortcut: formatKeyCombo('mod+shift+u'), keywords: 'next blocked approval waiting attention', run: () => jumpToNextBlocked() },
+          {
+            group: 'Tools',
+            icon: 'key',
+            label: 'Open Secrets Vault',
+            meta: 'keychain',
+            keywords: 'secrets vault api keys keychain credentials acl',
+            run: () => {
+              switchView('findings');
+              setLedgerTab('secrets');
+            },
+          },
+          {
+            group: 'Tools',
+            icon: 'gitBranch',
+            label: 'Open Git Worktrees',
+            meta: 'git',
+            keywords: 'git worktrees branch diff merge isolation',
+            run: () => {
+              switchView('claims');
+              setClaimsViewMode('worktrees');
+            },
+          },
+          {
+            group: 'Tools',
+            icon: 'dollar',
+            label: 'View Spend & Usage',
+            meta: formatCompactSpend(state.usageData),
+            keywords: 'usage spend tokens budget cost dollar telemetry',
+            run: () => openUsageDialog(),
+          },
+          {
+            group: 'Tools',
+            icon: 'download',
+            label: 'Create Workspace Backup',
+            meta: 'snapshot',
+            keywords: 'backup snapshot sqlite vacuum download',
+            run: () => {
+              openSettingsDialog('data').then(() => createWorkspaceSnapshot());
+            },
+          },
+          { group: 'Tools', icon: 'activity', label: 'MCP Protocol Trace Inspector', shortcut: formatKeyCombo('mod+shift+l'), keywords: 'tool mcp trace inspector latency', run: () => openInspectorDialog() },
+          {
+            group: 'Tools',
+            icon: isSoundEnabled() ? 'volumeOff' : 'volume',
+            label: isSoundEnabled() ? 'Mute Audio Cues' : 'Enable Audio Cues',
+            shortcut: formatKeyCombo('mod+alt+m'),
+            keywords: 'sound audio chime mute',
+            run: () => toggleSoundCues(),
+          },
+          { group: 'Tools', icon: 'play', label: 'Export Interactive Replay (.html)', meta: 'replay', keywords: 'export html replay share', run: () => triggerExport('replay') },
+        ]
+      : []),
+    { group: 'Tools', icon: 'book', label: 'Edit About Me Profile (USER.md)', meta: 'profile', keywords: 'memory user profile preferences about me', run: () => openMemoryDialog(null, 'user') },
+    { group: 'Tools', icon: 'book', label: 'Add Memory Note', meta: 'memory', keywords: 'tool memory remember note', run: () => openMemoryDialog(null, 'notes') },
     {
       group: 'Tools',
       icon: 'search',
@@ -4067,7 +6025,6 @@ function buildPaletteItems(query) {
       },
     },
     { group: 'Tools', icon: 'check', label: 'Mark All Channels Read', meta: 'unread', keywords: 'mark read clear unread', run: () => markAllChannelsRead() },
-    { group: 'Tools', icon: 'play', label: 'Export Interactive Replay (.html)', meta: 'replay', keywords: 'export html replay share', run: () => triggerExport('replay') },
     { group: 'Tools', icon: 'download', label: 'Export Current View as Markdown (.md)', meta: 'export', keywords: 'export markdown transcript', run: () => triggerExport('md') },
     { group: 'Tools', icon: 'download', label: 'Export Workspace as JSON', meta: 'export', keywords: 'export json backup', run: () => triggerExport('json') },
     ...state.workspaces
@@ -4083,8 +6040,12 @@ function buildPaletteItems(query) {
     { group: 'Tools', icon: 'folder', label: 'New Project Session', meta: 'session', keywords: 'workspace create session', run: () => openWorkspaceDialog('create') },
     // Settings
     { group: 'Settings', icon: 'settings', label: 'Open Agent Hub Settings', shortcut: formatKeyCombo('mod+,'), keywords: 'settings preferences tools updates backups', run: () => openSettingsDialog('general') },
-    { group: 'Settings', icon: 'sliders', label: 'AI Tools, Live Models & CLI Auto-Updates', meta: 'tools', keywords: 'settings cli update models', run: () => openSettingsDialog('tools') },
-    { group: 'Settings', icon: 'shield', label: 'Create Online SQLite Backup', meta: 'backup', keywords: 'settings data backup sqlite', run: () => openSettingsDialog('data') },
+    ...(!isSimple
+      ? [
+          { group: 'Settings', icon: 'sliders', label: 'AI Tools, Live Models & CLI Auto-Updates', meta: 'tools', keywords: 'settings cli update models', run: () => openSettingsDialog('tools') },
+          { group: 'Settings', icon: 'shield', label: 'Create Online SQLite Backup', meta: 'backup', keywords: 'settings data backup sqlite', run: () => openSettingsDialog('data') },
+        ]
+      : []),
     {
       group: 'Settings',
       icon: 'sliders',
@@ -4266,6 +6227,11 @@ function renderSettingsModal() {
       testResult: state.webhookTestResult || null,
       saving: Boolean(state.webhookSaving),
       testing: Boolean(state.webhookTesting),
+      telegramBridge: state.settingsTelegramBridge || {},
+      telegramTestResult: state.telegramTestResult || null,
+      telegramSaving: Boolean(state.telegramSaving),
+      telegramTesting: Boolean(state.telegramTesting),
+      channels: workspaceChannels(),
     });
   } else if (tab === 'data') {
     dynPane.innerHTML = renderDataSettingsTab({
@@ -4280,13 +6246,14 @@ function renderSettingsModal() {
 
 async function loadSettingsData({ refreshProviders = false } = {}) {
   const runnersOn = Boolean(state.publicConfig.runnersEnabled);
-  const [settingsRes, provRes, rulesRes, sysRes, webhooksRes, backupsRes] = await Promise.all([
+  const [settingsRes, provRes, rulesRes, sysRes, webhooksRes, backupsRes, tgRes] = await Promise.all([
     api('/api/settings').catch(() => null),
     runnersOn ? api(`/api/runner/providers${refreshProviders ? '?refresh=true' : ''}`).catch(() => null) : Promise.resolve(null),
     runnersOn ? api('/api/runner/rules').catch(() => null) : Promise.resolve(null),
     runnersOn ? api('/api/runner/system').catch(() => null) : Promise.resolve(null),
     api('/api/webhooks').catch(() => null),
     api('/api/backups').catch(() => null),
+    api('/api/bridges/telegram').catch(() => null),
   ]);
   if (settingsRes) state.settingsData = settingsRes;
   if (provRes?.providers) state.settingsProviders = provRes.providers;
@@ -4294,6 +6261,7 @@ async function loadSettingsData({ refreshProviders = false } = {}) {
   if (sysRes) state.settingsSystem = sysRes;
   if (webhooksRes) state.settingsWebhook = webhooksRes.webhook || webhooksRes.config || webhooksRes;
   if (backupsRes && Array.isArray(backupsRes.backups)) state.settingsBackups = backupsRes.backups;
+  if (tgRes) state.settingsTelegramBridge = tgRes.bridge || tgRes.config || tgRes;
   if ($('settingsDialog')?.open) renderSettingsModal();
 }
 
@@ -4457,6 +6425,32 @@ function bindSettingsDialog() {
         state.webhookSaving = false;
         renderSettingsModal();
       }
+      return;
+    }
+    const tgForm = e.target.closest('[data-settings-telegram-form]');
+    if (tgForm) {
+      e.preventDefault();
+      const enabled = tgForm.querySelector('[name="enabled"]')?.checked === true;
+      const token = tgForm.querySelector('[name="token"]')?.value?.trim() || '';
+      const rawIds = tgForm.querySelector('[name="allowedChatIds"]')?.value || '';
+      const allowedChatIds = rawIds.split(',').map((s) => s.trim()).filter(Boolean);
+      const channel = tgForm.querySelector('[name="channel"]')?.value || 'general';
+      const payload = { enabled, allowedChatIds, channel };
+      if (token) payload.token = token;
+      state.telegramSaving = true;
+      state.telegramTestResult = null;
+      renderSettingsModal();
+      try {
+        const res = await api('/api/bridges/telegram', { method: 'PUT', body: JSON.stringify(payload) });
+        state.settingsTelegramBridge = res.bridge || res.config || res;
+        showToast(enabled ? 'Telegram bridge saved and enabled' : 'Telegram bridge saved (OFF)', 'success');
+      } catch (err) {
+        state.telegramTestResult = { ok: false, message: err.message };
+        showToast(err.message, 'error');
+      } finally {
+        state.telegramSaving = false;
+        renderSettingsModal();
+      }
     }
   });
   $('settingsTabDynamic')?.addEventListener('click', async (e) => {
@@ -4539,6 +6533,28 @@ function bindSettingsDialog() {
       $('settingsDialog').close();
       if (openOther.dataset.settingsOpen === 'connect') openConnectDialog();
       else if (openOther.dataset.settingsOpen === 'agents') openAgentsModal();
+      return;
+    }
+    const testTgBtn = e.target.closest('[data-settings-test-telegram]');
+    if (testTgBtn) {
+      state.telegramTesting = true;
+      state.telegramTestResult = null;
+      renderSettingsModal();
+      try {
+        const res = await api('/api/bridges/telegram/test', { method: 'POST', body: '{}' });
+        const ok = res?.ok !== false;
+        state.telegramTestResult = {
+          ok,
+          message: res?.message || (ok ? `Connected to Telegram bot${res?.bot?.username ? ` @${res.bot.username}` : ''}.` : res?.error || 'Telegram test failed.'),
+        };
+        showToast(state.telegramTestResult.message, ok ? 'success' : 'error', 3500);
+      } catch (err) {
+        state.telegramTestResult = { ok: false, message: err.message };
+        showToast(err.message, 'error', 4000);
+      } finally {
+        state.telegramTesting = false;
+        renderSettingsModal();
+      }
       return;
     }
     const testWebhookBtn = e.target.closest('[data-settings-test-webhook]');
@@ -5137,6 +7153,32 @@ function bindEvents() {
       if (m) openMemoryDialog({ content: m.body.slice(0, 1500), seq: m.seq, channel: m.channel });
       return;
     }
+    const turnDiffBtn = e.target.closest('[data-open-turn-diff]');
+    if (turnDiffBtn) {
+      const fromRef = turnDiffBtn.dataset.checkpointFrom || turnDiffBtn.dataset.checkpointTo || '';
+      openDiffDrawer(fromRef ? { scope: 'checkpoint', fromRef } : { scope: 'all' });
+      return;
+    }
+    const diffFileBtn = e.target.closest('[data-open-diff-file]');
+    if (diffFileBtn) {
+      openDiffDrawer({ file: diffFileBtn.dataset.openDiffFile });
+      return;
+    }
+    const rewindBtn = e.target.closest('[data-rewind-seq]');
+    if (rewindBtn) {
+      openRewindDialog(Number(rewindBtn.dataset.rewindSeq), rewindBtn.dataset.checkpointRef || '');
+      return;
+    }
+    const forkBtn = e.target.closest('[data-fork-seq]');
+    if (forkBtn) {
+      openForkDialog(Number(forkBtn.dataset.forkSeq));
+      return;
+    }
+    const saveSkillBtn = e.target.closest('[data-save-skill-seq]');
+    if (saveSkillBtn) {
+      openSaveSkillDialog(Number(saveSkillBtn.dataset.saveSkillSeq));
+      return;
+    }
     const pinBtn = e.target.closest('[data-pin-seq]');
     if (pinBtn) {
       const nextPin = pinBtn.dataset.pinned !== 'true';
@@ -5237,6 +7279,7 @@ function bindEvents() {
     if (modeBtn) {
       state.threadCompareMode = modeBtn.dataset.compareMode;
       renderThreadDrawer();
+      applyRightPanelWidth({ expand: isCompareThreadWide() });
       return;
     }
     const copyCodeBtn = e.target.closest('[data-copy-code]');
@@ -5392,12 +7435,21 @@ function bindEvents() {
       }
       return insertSlashCompletion(slashOpt.dataset.pickSlash);
     }
+    const fileOpt = e.target.closest('[data-pick-file]');
+    if (fileOpt) return insertFileCompletion(fileOpt.dataset.pickFile);
     const opt = e.target.closest('[data-pick-mention]');
     if (opt) insertMentionCompletion(opt.dataset.pickMention);
   });
 
   $('sendBtn').addEventListener('click', sendCurrentMessage);
   $('msgInput').addEventListener('paste', (e) => pasteScreenshot(e, 'room'));
+  $('fileAttachDraft')?.addEventListener('click', (e) => {
+    const rm = e.target.closest('[data-remove-file-attach]');
+    if (!rm) return;
+    const idx = Number(rm.dataset.removeFileAttach);
+    state.fileAttachments.splice(idx, 1);
+    renderFileAttachmentsDraft();
+  });
   for (const [target, buttonId, inputId] of [
     ['room', 'attachImageBtn', 'screenshotFileInput'],
     ['thread', 'attachThreadImageBtn', 'threadImageInput'],
@@ -5405,7 +7457,7 @@ function bindEvents() {
     const input = $(inputId);
     $(buttonId).addEventListener('click', () => input.click());
     input.addEventListener('change', () => {
-      attachImageFiles(Array.from(input.files || []), target);
+      attachAnyFiles(Array.from(input.files || []), target);
       input.value = '';
     });
   }
@@ -5432,10 +7484,10 @@ function bindEvents() {
     dropZone.addEventListener('drop', (e) => {
       dragDepth = 0;
       highlight.classList.remove('is-drop-target');
-      const images = Array.from(e.dataTransfer?.files || []).filter((f) => f.type?.startsWith('image/'));
-      if (!images.length) return;
+      const dropped = Array.from(e.dataTransfer?.files || []);
+      if (!dropped.length) return;
       e.preventDefault();
-      attachImageFiles(images, target);
+      attachAnyFiles(dropped, target);
     });
   }
 
@@ -5473,6 +7525,45 @@ function bindEvents() {
 
   // Inline Composer Kitchen Bar interactions
   $('kitchenBar').addEventListener('change', async (e) => {
+    const wtSel = e.target.closest('[data-channel-worktree-select]');
+    if (wtSel) {
+      const val = wtSel.value;
+      const ch = composerChannel();
+      if (val === '__new__') {
+        lastKitchenBarHtml = null;
+        renderKitchenBarUI();
+        openNewWorktreeQuickDialog();
+        return;
+      }
+      try {
+        if (!val) {
+          await api(`/api/channels/${encodeURIComponent(ch)}/worktree`, { method: 'DELETE' });
+          delete state.channelWorktrees[ch];
+          showToast(`#${channelLabel(ch)} switched to main workspace`, 'info', 2200);
+        } else {
+          const wt = (state.worktrees || []).find((w) => String(w.id || w.slug || w.branch) === val);
+          await api(`/api/channels/${encodeURIComponent(ch)}/worktree`, {
+            method: 'PUT',
+            body: JSON.stringify({
+              workspace_id: state.workspaceId,
+              worktree_id: val,
+              worktree_path: wt?.path || '',
+              branch: wt?.branch || '',
+            }),
+          });
+          state.channelWorktrees[ch] = { worktree_id: val, worktree_path: wt?.path || '', branch: wt?.branch || val };
+          showToast(`Bound #${channelLabel(ch)} to worktree ${wt?.branch || val}`, 'success', 2200);
+        }
+        await loadGitStatus();
+        renderChannels();
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        lastKitchenBarHtml = null;
+        renderKitchenBarUI();
+      }
+      return;
+    }
     const selChef = e.target.closest('[data-kitchen-select]');
     if (selChef) {
       state.selectedChefId = selChef.value;
@@ -5523,6 +7614,29 @@ function bindEvents() {
     if (quickAdd) return openAgentsModal(null, quickAdd.dataset.quickAddProvider);
     const inspectBtn = e.target.closest('[data-inspect-agent]');
     if (inspectBtn) return openKitchenInspector(inspectBtn.dataset.inspectAgent);
+    const planBtn = e.target.closest('[data-toggle-plan-mode]');
+    if (planBtn) {
+      const ch = composerChannel();
+      const next = !state.planModeByChannel[ch];
+      state.planModeByChannel[ch] = next;
+      const chefId = planBtn.dataset.togglePlanMode;
+      setChannelOverrides(chefId, ch, { planMode: next, approvalMode: next ? 'plan' : 'ask' }).catch(() => {});
+      showToast(next ? 'Plan mode (read-only) enabled for this room' : 'Build mode enabled for this room', 'info', 2000);
+      lastKitchenBarHtml = null;
+      renderKitchenBarUI();
+      return;
+    }
+    const compactBtn = e.target.closest('[data-compact-agent]');
+    if (compactBtn) {
+      const aid = compactBtn.dataset.compactAgent;
+      try {
+        await compactAgentSession(aid, composerChannel());
+        showToast(`Compacted context for @${aid}`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
     const resetBtn = e.target.closest('[data-kitchen-reset]');
     if (resetBtn) {
       try {
@@ -5989,18 +8103,24 @@ function bindEvents() {
   $('roomParticipants').addEventListener('click', mentionParticipant);
   $('msgInput').addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return; // IME composition owns these keys
-    const activeList = state.popupMode === 'slash' ? state.slashMatches : state.mentionMatches;
+    const combinedMentions = [
+      ...(state.mentionMatches || []).map((m) => ({ kind: 'agent', value: m.id })),
+      ...(state.fileMentionMatches || []).map((f) => ({ kind: 'file', value: typeof f === 'string' ? f : f.path })),
+    ];
+    const activeList = state.popupMode === 'slash' ? state.slashMatches : combinedMentions;
     if (!$('mentionPopup').classList.contains('hidden') && activeList.length) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         state.mentionIdx = (state.mentionIdx + 1) % activeList.length;
-        updateMentionAutocomplete();
+        if (state.popupMode === 'slash') updateMentionAutocomplete();
+        else renderMentionAndFilePopup();
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
         state.mentionIdx = (state.mentionIdx - 1 + activeList.length) % activeList.length;
-        updateMentionAutocomplete();
+        if (state.popupMode === 'slash') updateMentionAutocomplete();
+        else renderMentionAndFilePopup();
         return;
       }
       if (e.key === 'Enter' || e.key === 'Tab') {
@@ -6015,12 +8135,38 @@ function bindEvents() {
           }
           insertSlashCompletion(picked.insert);
         } else {
-          insertMentionCompletion(state.mentionMatches[state.mentionIdx].id);
+          const picked = combinedMentions[state.mentionIdx];
+          if (picked?.kind === 'file') insertFileCompletion(picked.value);
+          else if (picked) insertMentionCompletion(picked.value);
         }
         return;
       }
       if (e.key === 'Escape') {
         hideMentionPopup();
+        return;
+      }
+    }
+    // Tab on empty composer toggles Plan ↔ Build in Full mode
+    if (
+      e.key === 'Tab' &&
+      !e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      state.uiMode !== 'simple' &&
+      !$('msgInput').value.trim() &&
+      $('mentionPopup').classList.contains('hidden')
+    ) {
+      const ch = composerChannel();
+      const chef = resolveActiveChef('', { selectedChefId: state.selectedChefId, managedAgents: runnerSnapshot().agents });
+      if (chef) {
+        e.preventDefault();
+        const next = !state.planModeByChannel[ch];
+        state.planModeByChannel[ch] = next;
+        setChannelOverrides(chef.config.id, ch, { planMode: next, approvalMode: next ? 'plan' : 'ask' }).catch(() => {});
+        showToast(next ? 'Plan mode (read-only)' : 'Build mode', 'info', 1600);
+        lastKitchenBarHtml = null;
+        renderKitchenBarUI();
         return;
       }
     }
@@ -6901,6 +9047,69 @@ function bindEvents() {
     signIn($('tokenInput').value.trim());
   });
 
+  // v3.0 Harness UI controls (Diff Drawer, Terminal Drawer, Split View, Prompt Queue, Automations, Turn Action Dialog)
+  initRightPanelSplitter();
+  bindDiffContainerEvents($('diffBody'));
+  bindDiffContainerEvents($('splitPaneBody'));
+  bindTerminalContainerEvents($('terminalDrawer'));
+  bindTerminalContainerEvents($('splitPaneBody'));
+  bindPromptQueueEvents();
+  bindAutomationsEvents();
+  $('workspaceGitBar')?.addEventListener('click', (e) => {
+    if (e.target.closest('[data-open-diff-drawer]')) openDiffDrawer();
+  });
+  $('diffToggleBtn')?.addEventListener('click', () => {
+    if (state.diffOpen) closeDiffDrawer();
+    else openDiffDrawer();
+  });
+  $('closeDiffBtn')?.addEventListener('click', closeDiffDrawer);
+  $('terminalToggleBtn')?.addEventListener('click', toggleTerminalDrawer);
+  $('splitViewBtn')?.addEventListener('click', toggleSplitView);
+  $('closeSplitBtn')?.addEventListener('click', () => setSplitMode('off'));
+  $('splitPane')?.addEventListener('click', (e) => {
+    const tab = e.target.closest('[data-split-tab]');
+    if (tab) setSplitMode(tab.dataset.splitTab);
+  });
+  $('splitChannelSelect')?.addEventListener('change', (e) => {
+    state.splitChannel = e.target.value;
+    loadSplitRoomMessages();
+  });
+  $('closeTurnActionBtn')?.addEventListener('click', () => $('turnActionDialog')?.close());
+  $('turnActionDialog')?.addEventListener('click', (e) => {
+    if (e.target === $('turnActionDialog')) $('turnActionDialog').close();
+  });
+  $('reconnectNowBtn')?.addEventListener('click', () => bootstrap());
+  window.addEventListener('resize', () => applyRightPanelWidth());
+
+  async function cycleActiveRunnerSetting(field) {
+    if (state.uiMode === 'simple') return;
+    const snap = runnerSnapshot();
+    const chef = resolveActiveChef($('msgInput')?.value || '', { selectedChefId: state.selectedChefId, managedAgents: snap.agents });
+    if (!chef) return showToast('No active runner to update.', 'info', 1800);
+    const prov = (snap.info?.providers || []).find((p) => p.id === chef.config.provider);
+    let choices = [];
+    if (field === 'model') {
+      const liveIds = Array.isArray(prov?.liveModels) ? prov.liveModels.map((m) => m.id).filter(Boolean) : [];
+      choices = liveIds.length ? ['', ...liveIds] : prov?.models || [];
+    } else if (field === 'effort') {
+      choices = prov?.efforts || ['', 'low', 'medium', 'high', 'xhigh'];
+    } else if (field === 'approvalMode') {
+      choices = (prov?.approvalModes || ['ask', 'auto_safe', 'auto-edits', 'plan', 'read-only']).filter((m) => m !== 'yolo');
+    }
+    if (choices.length < 2) return;
+    const cur = String(chef.config[field] || '');
+    const idx = choices.indexOf(cur);
+    const next = choices[(idx + 1) % choices.length];
+    try {
+      await patchManagedAgent(chef.config.id, { [field]: next });
+      showToast(`@${chef.config.id} · ${field} → ${next || 'default'}`, 'success', 2000);
+      lastKitchenBarHtml = null;
+      renderKitchenBarUI();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
   // Global keyboard cockpit via keys.js registry
   const noOpenDialog = () => !document.querySelector('dialog[open]');
   const keyRegistry = createKeyRegistry(
@@ -6928,19 +9137,84 @@ function bindEvents() {
         },
       },
       {
+        id: 'diff-drawer',
+        combo: 'mod+shift+d',
+        label: 'Toggle Git Diff & Review Drawer',
+        category: 'Tools',
+        allowInInput: true,
+        when: () => noOpenDialog() && state.uiMode !== 'simple',
+        run: () => (state.diffOpen ? closeDiffDrawer() : openDiffDrawer()),
+      },
+      {
+        id: 'terminal-drawer',
+        combo: ['mod+j', 'ctrl+`'],
+        label: 'Toggle Worktree Terminal Drawer',
+        category: 'Tools',
+        allowInInput: true,
+        when: () => noOpenDialog() && state.uiMode !== 'simple',
+        run: () => toggleTerminalDrawer(),
+      },
+      {
+        id: 'split-view',
+        combo: 'mod+\\',
+        label: 'Toggle 2-Pane Split View',
+        category: 'Navigation',
+        allowInInput: true,
+        when: () => noOpenDialog() && state.uiMode !== 'simple',
+        run: () => toggleSplitView(),
+      },
+      {
+        id: 'next-blocked',
+        combo: 'mod+shift+u',
+        label: 'Jump to Next Blocked / Waiting Agent',
+        category: 'Navigation',
+        allowInInput: true,
+        when: () => noOpenDialog() && state.uiMode !== 'simple',
+        run: () => jumpToNextBlocked(),
+      },
+      {
+        id: 'cycle-model',
+        combo: 'mod+shift+m',
+        label: 'Cycle Active Runner Model',
+        category: 'Composer',
+        allowInInput: true,
+        when: () => noOpenDialog() && state.uiMode !== 'simple',
+        run: () => cycleActiveRunnerSetting('model'),
+      },
+      {
+        id: 'cycle-effort',
+        combo: 'mod+shift+e',
+        label: 'Cycle Reasoning Effort',
+        category: 'Composer',
+        allowInInput: true,
+        when: () => noOpenDialog() && state.uiMode !== 'simple',
+        run: () => cycleActiveRunnerSetting('effort'),
+      },
+      {
+        id: 'cycle-mode',
+        combo: 'mod+shift+a',
+        label: 'Cycle Permission Mode',
+        category: 'Composer',
+        allowInInput: true,
+        when: () => noOpenDialog() && state.uiMode !== 'simple',
+        run: () => cycleActiveRunnerSetting('approvalMode'),
+      },
+      {
         id: 'inspector',
-        combo: 'mod+shift+i',
+        combo: 'mod+shift+l',
         label: 'Toggle MCP Protocol Trace Inspector',
         category: 'Tools',
         allowInInput: true,
+        when: () => state.uiMode !== 'simple',
         run: () => toggleInspectorDialog(),
       },
       {
         id: 'sound',
-        combo: 'mod+shift+m',
+        combo: 'mod+alt+m',
         label: 'Toggle Audio Cues',
         category: 'Tools',
         allowInInput: true,
+        when: () => state.uiMode !== 'simple',
         run: () => toggleSoundCues(),
       },
       {
@@ -6987,6 +9261,15 @@ function bindEvents() {
         allowInInput: true,
         when: () => noOpenDialog() && state.uiMode !== 'simple',
         run: () => switchView('radar'),
+      },
+      {
+        id: 'view-automations',
+        combo: ['mod+6', 'alt+6'],
+        label: 'Switch to Routines & Skills',
+        category: 'Navigation',
+        allowInInput: true,
+        when: () => noOpenDialog() && state.uiMode !== 'simple',
+        run: () => switchView('automations'),
       },
       {
         id: 'shortcuts',
@@ -7061,32 +9344,53 @@ function bindEvents() {
 
 // ---------------- Bootstrap ----------------
 
-async function bootstrap() {
+async function bootstrap(attempt = 1) {
+  const banner = $('reconnectBanner');
+  const bannerText = $('reconnectBannerText');
   try {
     await loadPublicConfig();
     await loadOverview();
     await loadMessages();
+    banner?.classList.add('hidden');
     restoreChannelDraft(composerChannel());
     loadAboutInfo();
     loadAttention();
     loadUsageData();
     loadMcpTraces();
+    loadGitStatus().catch(() => {});
+    loadWorkspaceSkills().catch(() => {});
     connectSSE();
-  } catch {
-    // Unauthorized dialog already shown by api(); still populate version badge from /health
-    fetch('/health', { credentials: 'same-origin' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((h) => {
-        if (h?.version) applyVersionBadge(h.version);
-      })
-      .catch(() => {});
+  } catch (err) {
+    if (err?.status === 401) {
+      banner?.classList.add('hidden');
+      // Unauthorized dialog already shown by api(); still populate version badge from /health
+      fetch('/health', { credentials: 'same-origin' })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((h) => {
+          if (h?.version) applyVersionBadge(h.version);
+        })
+        .catch(() => {});
+      return;
+    }
+    if (attempt < 3) {
+      const delayMs = 400 * Math.pow(2, attempt - 1);
+      if (banner && bannerText) {
+        bannerText.textContent = `Connecting to local Agent Hub (attempt ${attempt + 1}/3)…`;
+        banner.classList.remove('hidden');
+      }
+      setTimeout(() => bootstrap(attempt + 1), delayMs);
+    } else if (banner && bannerText) {
+      bannerText.textContent = 'Could not reach local Agent Hub server. Make sure the server is running and retry.';
+      banner.classList.remove('hidden');
+      setConnectionState('offline', 'Server unreachable');
+    }
   }
 }
 
 function initPwaSupport() {
   const isHttp = window.location.protocol === 'http:' || window.location.protocol === 'https:';
-  const isTauri = Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
-  if (isHttp && !isTauri && 'serviceWorker' in navigator) {
+  const isDesktop = isDesktopShell(window);
+  if (isHttp && !isDesktop && 'serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
       /* optional on non-secure origins or browsers that disallow SW */
     });
@@ -7173,6 +9477,7 @@ initRunners({
   renderRoster,
   jumpToMessage,
   updateDocumentTitle,
+  openDiffDrawer,
   refreshUsageTelemetry() {
     loadUsageData().catch(() => {});
   },
@@ -7201,6 +9506,8 @@ initRunners({
   onRunnerStateChanged() {
     lastKitchenBarHtml = null;
     renderKitchenBarUI();
+    renderPromptQueueUI();
+    renderChannels();
     renderBoard();
     renderRadar();
     renderKitchenInspectorUI();

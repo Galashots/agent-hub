@@ -23,7 +23,30 @@ export class RunnerStore {
     // Pre-release dev databases keyed sessions by handle. Those rows cannot be attributed to an instance
     // safely, so drop them (the feature was never released; provider sessions simply start fresh).
     const cols = this.db.prepare('PRAGMA table_info(runner_sessions)').all();
-    if (cols.length && !cols.some((c) => c.name === 'instance_uid')) this.db.exec('DROP TABLE runner_sessions;');
+    if (cols.length && !cols.some((c) => c.name === 'instance_uid')) {
+      this.db.exec('DROP TABLE runner_sessions;');
+    } else if (cols.length && !cols.some((c) => c.name === 'channel_id')) {
+      // v3.0 migration: scope runner_sessions by (instance_uid, channel_id) while preserving all existing
+      // global rows under channel_id = '' so existing user databases upgrade with zero breakage.
+      this.db.exec(`
+        BEGIN;
+        ALTER TABLE runner_sessions RENAME TO runner_sessions_v2_legacy;
+        CREATE TABLE runner_sessions (
+          instance_uid TEXT NOT NULL,
+          channel_id TEXT NOT NULL DEFAULT '',
+          agent_id TEXT NOT NULL,
+          provider TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          prompt_hash TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (instance_uid, channel_id)
+        );
+        INSERT INTO runner_sessions (instance_uid, channel_id, agent_id, provider, session_id, prompt_hash, updated_at)
+        SELECT instance_uid, '', agent_id, provider, session_id, prompt_hash, updated_at FROM runner_sessions_v2_legacy;
+        DROP TABLE runner_sessions_v2_legacy;
+        COMMIT;
+      `);
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS runner_agents (
         id TEXT PRIMARY KEY,
@@ -32,13 +55,25 @@ export class RunnerStore {
         updated_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS runner_sessions (
-        instance_uid TEXT PRIMARY KEY,
+        instance_uid TEXT NOT NULL,
+        channel_id TEXT NOT NULL DEFAULT '',
         agent_id TEXT NOT NULL,
         provider TEXT NOT NULL,
         session_id TEXT NOT NULL,
         prompt_hash TEXT NOT NULL DEFAULT '',
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (instance_uid, channel_id)
       );
+      CREATE INDEX IF NOT EXISTS idx_runner_sessions_uid ON runner_sessions(instance_uid);
+      CREATE TABLE IF NOT EXISTS runner_turn_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        type TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_runner_turn_events_run ON runner_turn_events(run_id, seq);
       CREATE TABLE IF NOT EXISTS runner_runs (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
@@ -124,6 +159,12 @@ export class RunnerStore {
     this.hub.addColumnIfMissing('runner_runs', 'output_json', "TEXT NOT NULL DEFAULT ''");
     this.hub.addColumnIfMissing('runner_runs', 'input_tokens', 'INTEGER NOT NULL DEFAULT 0');
     this.hub.addColumnIfMissing('runner_runs', 'output_tokens', 'INTEGER NOT NULL DEFAULT 0');
+    this.hub.addColumnIfMissing('runner_runs', 'cached_tokens', 'INTEGER NOT NULL DEFAULT 0');
+    this.hub.addColumnIfMissing('runner_runs', 'context_used', 'INTEGER NOT NULL DEFAULT 0');
+    this.hub.addColumnIfMissing('runner_runs', 'context_window', 'INTEGER NOT NULL DEFAULT 0');
+    this.hub.addColumnIfMissing('runner_runs', 'timeline_json', "TEXT NOT NULL DEFAULT ''");
+    this.hub.addColumnIfMissing('runner_runs', 'checkpoint_before', "TEXT NOT NULL DEFAULT ''");
+    this.hub.addColumnIfMissing('runner_runs', 'checkpoint_after', "TEXT NOT NULL DEFAULT ''");
     this.hub.addColumnIfMissing('runner_approvals', 'instance_uid', "TEXT NOT NULL DEFAULT ''");
     this.hub.addColumnIfMissing('runner_approvals', 'protected', 'INTEGER NOT NULL DEFAULT 0');
     this.hub.addColumnIfMissing('agent_memory', 'owner_uid', "TEXT NOT NULL DEFAULT ''");
@@ -197,24 +238,59 @@ export class RunnerStore {
     return this.db.prepare('DELETE FROM runner_agents WHERE id = ?').run(id).changes > 0;
   }
 
-  // ---------------- Provider sessions (resume ids) ----------------
+  // ---------------- Provider sessions (resume ids, per-channel with legacy global fallback) ----------------
 
-  getSession(uid) {
-    return this.db.prepare('SELECT * FROM runner_sessions WHERE instance_uid = ?').get(uid) || null;
+  getSession(uid, channelId = '') {
+    const ch = String(channelId || '');
+    if (ch) {
+      const exact = this.db.prepare('SELECT * FROM runner_sessions WHERE instance_uid = ? AND channel_id = ?').get(uid, ch);
+      if (exact) return exact;
+      // Preserve seamless resume for pre-v3.0 global rows when returning to #general.
+      if (ch === 'general') {
+        return this.db.prepare("SELECT * FROM runner_sessions WHERE instance_uid = ? AND channel_id = ''").get(uid) || null;
+      }
+      return null;
+    }
+    return this.db.prepare('SELECT * FROM runner_sessions WHERE instance_uid = ? ORDER BY updated_at DESC LIMIT 1').get(uid) || null;
   }
 
-  setSession(uid, agentId, provider, sessionId, promptHash = '') {
+  listSessions(uid) {
+    return this.db.prepare('SELECT * FROM runner_sessions WHERE instance_uid = ? ORDER BY updated_at DESC').all(uid);
+  }
+
+  setSession(uid, agentId, provider, sessionId, promptHash = '', channelId = '') {
+    const ch = String(channelId || '');
     this.db
       .prepare(`
-        INSERT INTO runner_sessions (instance_uid, agent_id, provider, session_id, prompt_hash, updated_at) VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(instance_uid) DO UPDATE SET provider = excluded.provider, session_id = excluded.session_id,
+        INSERT INTO runner_sessions (instance_uid, channel_id, agent_id, provider, session_id, prompt_hash, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(instance_uid, channel_id) DO UPDATE SET provider = excluded.provider, session_id = excluded.session_id,
           prompt_hash = excluded.prompt_hash, updated_at = excluded.updated_at
       `)
-      .run(uid, agentId, provider, sessionId, promptHash, nowIso());
+      .run(uid, ch, agentId, provider, sessionId, promptHash, nowIso());
   }
 
-  clearSession(uid) {
+  clearSession(uid, channelId = null) {
+    if (channelId !== null && channelId !== undefined && String(channelId) !== '') {
+      const ch = String(channelId);
+      this.db.prepare('DELETE FROM runner_sessions WHERE instance_uid = ? AND channel_id = ?').run(uid, ch);
+      if (ch === 'general') {
+        this.db.prepare("DELETE FROM runner_sessions WHERE instance_uid = ? AND channel_id = ''").run(uid);
+      }
+      return;
+    }
     this.db.prepare('DELETE FROM runner_sessions WHERE instance_uid = ?').run(uid);
+  }
+
+  renameSessionChannel(fromChannel, toChannel) {
+    if (!fromChannel || !toChannel || fromChannel === toChannel) return;
+    this.db
+      .prepare('UPDATE OR REPLACE runner_sessions SET channel_id = ?, updated_at = ? WHERE channel_id = ?')
+      .run(String(toChannel), nowIso(), String(fromChannel));
+  }
+
+  deleteSessionChannel(channel) {
+    if (!channel) return;
+    this.db.prepare('DELETE FROM runner_sessions WHERE channel_id = ?').run(String(channel));
   }
 
   // ---------------- Runs ----------------
@@ -228,7 +304,24 @@ export class RunnerStore {
   }
 
   updateRun(id, patch) {
-    const allowed = ['reply_seq', 'status', 'session_id', 'cost_usd', 'error', 'ended_at', 'diff_json', 'output_json', 'input_tokens', 'output_tokens'];
+    const allowed = [
+      'reply_seq',
+      'status',
+      'session_id',
+      'cost_usd',
+      'error',
+      'ended_at',
+      'diff_json',
+      'output_json',
+      'input_tokens',
+      'output_tokens',
+      'cached_tokens',
+      'context_used',
+      'context_window',
+      'timeline_json',
+      'checkpoint_before',
+      'checkpoint_after',
+    ];
     const sets = [];
     const vals = [];
     for (const k of allowed) {
@@ -242,7 +335,13 @@ export class RunnerStore {
   }
 
   getRun(id) {
-    return this.db.prepare("SELECT id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, cost_usd, input_tokens, output_tokens, error, started_at, ended_at, CASE WHEN diff_json != '' THEN 1 ELSE 0 END AS has_diff, CASE WHEN output_json != '' THEN 1 ELSE 0 END AS has_output FROM runner_runs WHERE id = ?").get(id) || null;
+    return (
+      this.db
+        .prepare(
+          "SELECT id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, cost_usd, input_tokens, output_tokens, cached_tokens, context_used, context_window, checkpoint_before, checkpoint_after, error, started_at, ended_at, CASE WHEN diff_json != '' THEN 1 ELSE 0 END AS has_diff, CASE WHEN output_json != '' THEN 1 ELSE 0 END AS has_output, CASE WHEN timeline_json != '' THEN 1 ELSE 0 END AS has_timeline FROM runner_runs WHERE id = ?",
+        )
+        .get(id) || null
+    );
   }
 
   getRunDiff(id) {
@@ -257,9 +356,41 @@ export class RunnerStore {
     return parse(r.output_json, null);
   }
 
+  getRunTimeline(id) {
+    const r = this.db.prepare('SELECT timeline_json FROM runner_runs WHERE id = ?').get(id);
+    if (!r) return undefined;
+    return parse(r.timeline_json, []);
+  }
+
+  appendRunEvent(runId, seq, type, payload = {}) {
+    try {
+      this.db
+        .prepare('INSERT INTO runner_turn_events (run_id, seq, type, payload_json, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(String(runId), Number(seq || 0), String(type || 'event').slice(0, 64), JSON.stringify(payload || {}).slice(0, 16000), nowIso());
+    } catch {
+      /* ignore write errors on closed db */
+    }
+  }
+
+  getRunEvents(runId, { limit = 200 } = {}) {
+    const run = this.getRun(runId);
+    if (!run) return undefined;
+    const lim = Math.max(1, Math.min(Number(limit) || 200, 500));
+    const rows = this.db
+      .prepare('SELECT seq, type, payload_json, created_at FROM runner_turn_events WHERE run_id = ? ORDER BY seq ASC, id ASC LIMIT ?')
+      .all(String(runId), lim);
+    return rows.map((r) => ({
+      seq: Number(r.seq || 0),
+      type: r.type,
+      ...parse(r.payload_json, {}),
+      created_at: r.created_at,
+    }));
+  }
+
   listRuns({ agent = null, limit = 50 } = {}) {
     const lim = Math.max(1, Math.min(Number(limit) || 50, 200));
-    const cols = "id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, cost_usd, input_tokens, output_tokens, error, started_at, ended_at, CASE WHEN diff_json != '' THEN 1 ELSE 0 END AS has_diff, CASE WHEN output_json != '' THEN 1 ELSE 0 END AS has_output";
+    const cols =
+      "id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, cost_usd, input_tokens, output_tokens, cached_tokens, context_used, context_window, checkpoint_before, checkpoint_after, error, started_at, ended_at, CASE WHEN diff_json != '' THEN 1 ELSE 0 END AS has_diff, CASE WHEN output_json != '' THEN 1 ELSE 0 END AS has_output, CASE WHEN timeline_json != '' THEN 1 ELSE 0 END AS has_timeline";
     if (agent) return this.db.prepare(`SELECT ${cols} FROM runner_runs WHERE agent_id = ? ORDER BY started_at DESC LIMIT ?`).all(agent, lim);
     return this.db.prepare(`SELECT ${cols} FROM runner_runs ORDER BY started_at DESC LIMIT ?`).all(lim);
   }

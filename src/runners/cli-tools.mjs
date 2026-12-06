@@ -3,7 +3,7 @@
 // bounded output capture, secret redaction, and safe parsing.
 
 import { spawn } from 'node:child_process';
-import { buildChildEnv, resolveCommand } from './env.mjs';
+import { buildChildEnv, killTree, resolveCommand } from './env.mjs';
 import { PROVIDERS, redactSecrets } from './schema.mjs';
 
 const MODEL_ID_RE = /^[A-Za-z0-9._:/@\-[\]]{1,120}$/;
@@ -185,6 +185,7 @@ export function spawnCapture(file, args, { env = process.env, timeoutMs = 15000,
       child = spawn(file, args, {
         env: buildChildEnv({}, env),
         windowsHide: true,
+        detached: process.platform !== 'win32',
         shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -194,11 +195,7 @@ export function spawnCapture(file, args, { env = process.env, timeoutMs = 15000,
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill();
-      } catch {
-        /* ignore */
-      }
+      killTree(child);
       finish(-1, `Timed out after ${Math.round(timeoutMs / 1000)}s`);
     }, timeoutMs);
     timer.unref?.();
@@ -287,11 +284,7 @@ export function discoverCodexAppServerModels(cmd, { env = process.env, timeoutMs
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try {
-        child?.kill();
-      } catch {
-        /* ignore */
-      }
+      if (child) killTree(child);
       resolve(payload);
     };
     const timer = setTimeout(() => {
@@ -303,6 +296,7 @@ export function discoverCodexAppServerModels(cmd, { env = process.env, timeoutMs
       child = spawn(cmd.file, [...(cmd.prefixArgs || []), 'app-server', '--stdio'], {
         env: buildChildEnv({}, env),
         windowsHide: true,
+        detached: process.platform !== 'win32',
         shell: false,
         stdio: ['pipe', 'pipe', 'pipe'],
       });

@@ -4,6 +4,40 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-06
+
+### Added
+- **Full Engineering Control Plane — Git Diff, Inline Review, PR/CI & Async Checkpoints (`src/git.mjs`, `src/worktrees.mjs`, `src/server.mjs`, `src/public/assets/diff-drawer.js`)**:
+  - Added zero-dependency async Git inspection and write engine (`src/git.mjs`) supporting status, multi-scope diffs (`unstaged`, `staged`, `all`, `branch`, `checkpoint`), stage/unstage/discard, commit, push, pull, branch list/checkout, and `gh` PR creation + live CI status checks (gracefully reporting `ghMissing` when `gh` is absent).
+  - Added async hidden-ref per-turn Git checkpoints (`refs/agent-hub/checkpoints/<channel>/<turn>`) with non-blocking `git write-tree`, surgical `/rewind` (chat-only or worktree-gated files+chat with automatic `pre-rewind` safety snapshot and prompt restore into the composer), and channel/thread forking (`POST /api/channels/:channel/fork`).
+  - Upgraded `src/worktrees.mjs` with unified discovery across hub and runner worktrees, untracked file diffs, conflict-safe `merge`/`ff-only`/`squash`/`rebase` strategies, `pruneCleanWorktrees`, per-channel worktree binding (`channel_worktrees`), and `agent-hub worktree <list|create|diff|merge|remove|prune>` CLI subcommands.
+  - Shipped resizable slide-out Diff Drawer (`Mod+Shift+D`, Full mode on Git workspaces) with file tree `+/-` stats, unified/split view, click-to-comment line review chips feeding straight into `@agent` chat or `hub_decide`, Stage/Commit/Push/PR/CI bar, Open in Editor, 2-pane split view (`Mod+\`), and wide multi-column `/compare` deck.
+- **Integrated Worktree Terminal, Structured Turn Timeline & Power Composer (`src/terminal.mjs`, `src/runners/*`, `src/public/assets/terminal-drawer.js`, `src/public/assets/runners.js`, `src/public/assets/views.js`)**:
+  - Added zero-dependency async worktree command/terminal manager (`src/terminal.mjs`) with strict-CSP `.ansi-*` class parsing, auto-detected project preset chips (`package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `Makefile`, `.git`), SSE `term_start`/`term_chunk`/`term_exit`, destructive-command guards, and 1-click **Send output to `@agent`** (`Mod+J`).
+  - Added canonical structured turn timeline across all 5 runner adapters (`thinking_delta`/`thinking`, collapsible `tool_start`/`tool_end` cards with duration and output, clickable `file_edit` chips, `plan`, `usage_live`, `checkpoint`), incremental block-level streaming markdown patching, interactive `AskUserQuestion` / Codex `requestUserInput` answer forwarding (`updatedInput`), and per-turn inline actions (**Diff**, **Rewind**, **Fork**, **Save as Skill**).
+  - Upgraded the Full-mode composer with `@file` fuzzy workspace search (`src/automations.mjs` `listWorkspaceFiles`), universal file/PDF/code/image upload (`POST /api/attachments`), per-channel model/effort/permission overrides (`Mod+Shift+M/E/A`), `Tab` **Plan (read-only) / Build** toggle, **Auto-Safe** permission policy (`evaluateAutoSafe` + `planModeBlockReason`), visible editable **Prompt Queue** strip (`run_queue` SSE), live context-window `%` + USD spend meter with `/compact`, local cost/context pricing across all 28 model presets, attention status rings, and `Mod+Shift+U` jump to next waiting agent.
+- **Shared Living Memory (`USER.md` / `MEMORY.md`), Closed-Loop Skills, Routines & Hermes Interop (`src/automations.mjs`, `src/mcp-core.mjs`, `src/setup-clients.mjs`, `src/bridge.mjs`, `src/public/assets/automations-ui.js`)**:
+  - Added **Nous Hermes Agent (`hermes`)** as the **35th** supported MCP client (`~/.hermes/config.yaml` zero-dep `mcp_servers: agent_hub:` YAML upsert + restart hint) and read-only `~/.hermes/skills/*/SKILL.md` discovery for instant cross-tool skill portability.
+  - Expanded MCP to **29 tools** by adding `hub_skill_list`, `hub_skill_get`, and `hub_skill_save` (progressive disclosure), plus 1-click **Save as Skill** from room messages/threads (`POST /api/messages/:seq/save-skill`).
+  - Added bounded global **`USER.md`** (1,500 chars) and per-workspace **`MEMORY.md`** (2,500 chars) profiles with optional disk sync, injected as a frozen session-start prompt-cache snapshot in `hub_session_start` across all 35 apps.
+  - Added zero-dependency **Routines / Cron Inbox** (`src/automations.mjs`, `/api/automations/*`) supporting Cron, File-Watch, Webhook, and deterministic Hook (`on_turn_done`, `on_proposal`, `on_lease_conflict`, `on_budget_warn`) triggers across both agentic runs and **No-Agent zero-LLM script runs**.
+  - Added optional zero-dependency **Telegram Bot long-polling bridge** (`src/bridge.mjs`, OFF by default, owner `allowedChatIds` allowlist, keychain token storage) and unified webhook SSRF protection + `redirect: 'error'` + secret redaction.
+- **Native Rust Tauri v2 Desktop & Mobile v3.0.0 (`desktop/*`, `mobile/*`, `src/server.mjs`)**:
+  - Implemented zero-crate RFC 2104 HMAC-SHA256 `/health?nonce=` loopback ownership proof (~5ms verification bypassing slow Windows PowerShell/WMI probing, with backwards-compatible fallback for `<3.0.0` servers) and synchronous pre-listen `hub.pid` write with non-zero exit on `EADDRINUSE`.
+  - Added instant dark-shell startup (`.visible(false)` + `#0d0e11` background color), persisted window position/size/maximized state (`desktop/src/settings.rs`), `close_to_tray`, Win32 `ShellExecuteW` external link routing, dynamic `Agent Hub v3.0.0` tray status menu, and mobile instant auto-connect with saved multi-room list (`mobile/src/lib.rs`, `mobile/welcome/`).
+- **A2A v1.0 Streaming, CLI v3.0 & Fair Positioning (`src/a2a.mjs`, `cli.mjs`, `docs/`, `README.md`, `README.zh-CN.md`)**:
+  - Upgraded A2A v1.0 (`capabilities.streaming: true`, `message/stream` SSE, `tasks/cancel`).
+  - Wired `agent-hub start --open`, added `agent-hub worktree` subcommands, per-client restart hints in `setup`, and `git`/`gh`/connected-client checks in `doctor`.
+  - Added primary-source late-2026 comparison matrix (vs T3 Code, Hermes Agent, Codex App, Conductor, Superset, OpenCode) across `docs/index.html`, `README.md`, and `README.zh-CN.md`, updated `docs/CLIENTS.md` for all 35 clients, refreshed `docs/banner.svg` and `docs/social-preview.svg`, and synced `3.0.0` across all manifests and Docker `:3.0.0`.
+
+### Fixed
+- **Runner & Engine Hardening (`src/runners/*`, `src/server.mjs`, `src/db.mjs`)**:
+  - Fixed Codex numeric exit-code masking, multi-file claim drift inspection (`collectInputPaths`), Windows `%~dp0` `.cmd` shim resolution, Unix process-group `killTree`, non-blocking async `keychain` lookups with inflight dedup, `#broadcast` `ownerOnly` forwarding, `openai-compat` `stream_options.include_usage` retry & EOF SSE flush, unredacted `raw_patch` preservation for `revertRun`, and sync git/worktree stalls on hot paths.
+  - Added `ETag`/`304` async static serving, monotonic SSE `id:` + backpressure, `POST /api/auth/login` rate limiting, restricted `?token=` auth to `GET /` bootstrap, composite DB indexes, workspace-scoped `claims.scope_key`, and `runner_runs` retention pruning.
+- **Simple Mode Isolation, Desktop WebView2 Resilience & Zero-Slop Craft (`src/public/*`, `docs/site.css`)**:
+  - Fixed all 6 `Simple` mode progressive-disclosure leaks (`.nav-shortcut` hiding, compact `#kitchenBar` chip, Simple-filtered `Mod+K` & `?` shortcuts, hidden dev message kinds and advanced token/Tailscale jargon), rebound MCP Trace Inspector off `Ctrl+Shift+I` to `Mod+Shift+L`, aligned `sw.js` theme color to `#0d0e11`, made `#authDialog` OS-aware, and fixed Desktop `AgentHubDesktop` detection + reconnect backoff.
+  - Resolved all 5 `impeccable detect docs` `cramped-padding` findings in `docs/site.css` (`.section`, `.steps-strip li`, `.download-table-wrap`) and `src/public/index.html` `copy-lint` warnings (`0 FAIL / 0 WARN`, `impeccable detect` = `[]`).
+
 ## [2.5.0] - 2026-12-02
 
 ### Added

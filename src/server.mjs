@@ -1,13 +1,23 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { URL, fileURLToPath } from 'node:url';
-import { buildAgentCard, buildAgentsDirectory, handleA2aRpc } from './a2a.mjs';
-import { AgentBusBridge } from './bridge.mjs';
+import { buildAgentCard, buildAgentsDirectory, handleA2aRpc, handleA2aStream } from './a2a.mjs';
+import {
+  createAutomationEngine,
+  deleteWorkspaceSkill,
+  invalidateFileCache,
+  listWorkspaceFiles,
+  loadWorkspaceSkills,
+  saveWorkspaceSkill,
+  validateCron,
+} from './automations.mjs';
+import { AgentBusBridge, TELEGRAM_TOKEN_KEY, TelegramBridge } from './bridge.mjs';
 import {
   SUPPORTED_SETUP_CLIENTS,
   VERSION,
@@ -22,6 +32,25 @@ import {
   timingSafeTokenEqual,
 } from './config.mjs';
 import { HubDB, extractReplayCsp } from './db.mjs';
+import {
+  checkoutBranch,
+  commitChanges,
+  createCheckpoint,
+  createPr,
+  diffCheckpoint,
+  discardFiles,
+  getGitDiff,
+  getGitStatus,
+  getPrStatus,
+  listBranches,
+  listCheckpoints,
+  pullBranch,
+  pushBranch,
+  resolveGitRoot,
+  rewindToCheckpoint,
+  stageFiles,
+  unstageFiles,
+} from './git.mjs';
 import { MAX_SCREENSHOTS, MAX_SCREENSHOT_BYTES, MAX_GALLERY_BYTES } from './public/assets/chat-images.js';
 import { desktopInventoryFile, readDesktopClients } from './desktop-clients.mjs';
 import {
@@ -44,7 +73,15 @@ import { Keychain, KEY_NAME_RE } from './runners/keychain.mjs';
 import { RunnerManager } from './runners/manager.mjs';
 import { ACP_PRESETS, CLI_PRESETS, MODEL_PRESETS } from './runners/presets.mjs';
 import { redactSecrets } from './runners/schema.mjs';
-import { createWorktree, getWorktreeDiff, listWorktrees, mergeWorktree, removeWorktree } from './worktrees.mjs';
+import { createTerminalManager, detectPresets } from './terminal.mjs';
+import {
+  createWorktree,
+  getWorktreeDiff,
+  listWorktrees,
+  mergeWorktree,
+  pruneCleanWorktrees,
+  removeWorktree,
+} from './worktrees.mjs';
 import { WEBHOOK_TOKEN_KEY, sendWebhookNotification, validateWebhookConfigInput } from './notify.mjs';
 
 export { compareSemver };
@@ -352,6 +389,83 @@ function createResilientKeychain(dataDir, token) {
       }
       return removed;
     },
+    async setAsync(name, secret) {
+      if (!KEY_NAME_RE.test(name)) throw new Error('key names use a-z, 0-9, ., - and _ (up to 64)');
+      const value = String(secret ?? '');
+      if (!value.trim()) throw new Error('the key is empty');
+      if (value.length > 8192) throw new Error('the key is too long');
+      try {
+        if (typeof primary.setAsync === 'function') await primary.setAsync(name, value);
+        else primary.set(name, value);
+        missingCache.delete(name);
+        cache.set(name, value);
+        if (fs.existsSync(vaultPath)) {
+          const v = readVault();
+          if (Object.prototype.hasOwnProperty.call(v, name)) {
+            delete v[name];
+            writeVault(v);
+          }
+        }
+        return true;
+      } catch {
+        usingFallback = true;
+        const v = readVault();
+        v[name] = encryptVal(value);
+        writeVault(v);
+        missingCache.delete(name);
+        cache.set(name, value);
+        return true;
+      }
+    },
+    async getAsync(name) {
+      if (!KEY_NAME_RE.test(name)) return null;
+      if (cache.has(name)) return cache.get(name);
+      const missedAt = missingCache.get(name);
+      if (missedAt && Date.now() - missedAt < 30_000) return null;
+      try {
+        const val = typeof primary.getAsync === 'function' ? await primary.getAsync(name) : primary.get(name);
+        if (val != null) {
+          missingCache.delete(name);
+          cache.set(name, val);
+          return val;
+        }
+      } catch {
+        usingFallback = true;
+      }
+      const v = readVault();
+      if (Object.prototype.hasOwnProperty.call(v, name)) {
+        const dec = decryptVal(v[name]);
+        if (dec != null) {
+          usingFallback = true;
+          missingCache.delete(name);
+          cache.set(name, dec);
+          return dec;
+        }
+      }
+      missingCache.set(name, Date.now());
+      return null;
+    },
+    async deleteAsync(name) {
+      cache.delete(name);
+      missingCache.set(name, Date.now());
+      if (!KEY_NAME_RE.test(name)) return false;
+      let removed = false;
+      try {
+        const ok = typeof primary.deleteAsync === 'function' ? await primary.deleteAsync(name) : primary.delete(name);
+        if (ok) removed = true;
+      } catch {
+        /* ignore unavailable OS keyring on delete */
+      }
+      if (fs.existsSync(vaultPath)) {
+        const v = readVault();
+        if (Object.prototype.hasOwnProperty.call(v, name)) {
+          delete v[name];
+          writeVault(v);
+          removed = true;
+        }
+      }
+      return removed;
+    },
   };
 }
 
@@ -600,11 +714,33 @@ export function createHubServer(options = {}) {
     return [];
   }
 
+  let lastSseMsgSeq = db.getLatestSeq();
+  let sseSubSeq = 0;
+  const BACKPRESSURE_DROP_EVENTS = new Set(['run_delta', 'run_event', 'term_chunk', 'mcp_trace']);
+
   function broadcastEvent(event, data, eventId = null, ownerOnly = false) {
-    const idPrefix = eventId != null ? `id: ${eventId}\n` : '';
-    const chunk = `${idPrefix}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    let resolvedId = eventId;
+    if (resolvedId != null && /^\d+$/.test(String(resolvedId))) {
+      const n = Number(resolvedId);
+      if (n > lastSseMsgSeq) {
+        lastSseMsgSeq = n;
+        sseSubSeq = 0;
+      }
+    } else if (resolvedId == null) {
+      sseSubSeq += 1;
+      resolvedId = `${lastSseMsgSeq}:${sseSubSeq}`;
+    }
+    const chunk = `id: ${resolvedId}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    const droppable = BACKPRESSURE_DROP_EVENTS.has(event);
     for (const [res, actor] of sseClients) {
       if (ownerOnly && actor !== 'human') continue;
+      if (res.writableEnded || res.destroyed) {
+        sseClients.delete(res);
+        continue;
+      }
+      if (droppable && res.writableNeedDrain) {
+        continue;
+      }
       try {
         res.write(chunk);
       } catch {
@@ -966,6 +1102,16 @@ export function createHubServer(options = {}) {
     }
   }
 
+  let terminalManager = null;
+  let automationEngine = null;
+  let telegramBridge = null;
+  let runnerTurnCounter = 0;
+
+  function fireAutomationHook(eventName, payload = {}) {
+    if (!automationEngine) return;
+    void automationEngine.fireHook(eventName, payload).catch(() => {});
+  }
+
   function postAndBroadcast({ wake = true, forceWake = false, ...msgParams }) {
     const message = db.postMessage(msgParams);
     let bus_delivered = [];
@@ -997,6 +1143,24 @@ export function createHubServer(options = {}) {
         channel: message.channel,
         seq: message.seq,
       });
+      const chRow = db.getChannel(message.channel);
+      fireAutomationHook('on_proposal', {
+        seq: message.seq,
+        channel: message.channel,
+        workspaceId: chRow?.workspace_id || 'default',
+        sender: message.sender,
+        subject: message.subject,
+      });
+    } else if (message.meta?.budget_exceeded) {
+      const chRow = db.getChannel(message.channel);
+      fireAutomationHook('on_budget_warn', {
+        seq: message.seq,
+        channel: message.channel,
+        workspaceId: chRow?.workspace_id || 'default',
+        agent_id: message.meta?.agent_id || '',
+        spent_usd: message.meta?.spent_usd ?? 0,
+        max_budget_usd: message.meta?.max_budget_usd ?? 0,
+      });
     } else if (mentionsHuman && !message.meta?.budget_exceeded) {
       dispatchWebhookNotification('mention', {
         title: `@${message.sender} mentioned @${config.defaultHuman} in #${message.channel}`,
@@ -1005,6 +1169,9 @@ export function createHubServer(options = {}) {
         channel: message.channel,
         seq: message.seq,
       });
+    }
+    if (telegramBridge) {
+      void telegramBridge.notifyMessage(message).catch(() => {});
     }
     notifyWaiters(message);
     routeToRunners(message);
@@ -1030,20 +1197,152 @@ export function createHubServer(options = {}) {
       wakeableAgents: config.bridge.wakeableAgents,
       cliCommand: config.bridge.cliCommand,
       webhook: config.webhook,
+      fetchImpl: options.webhookFetchImpl || null,
       getActiveWaiters,
     },
   );
+
+  terminalManager = createTerminalManager({
+    onEvent: (eventName, payload) => {
+      broadcastEvent(eventName, payload, null, true);
+    },
+    baseEnv: options.runnerEnv || process.env,
+  });
+
+  telegramBridge = new TelegramBridge({
+    db,
+    secretKeychain,
+    postAndBroadcast,
+    defaultHuman: config.defaultHuman,
+    hubName: config.hubName,
+    apiBaseUrl: options.telegramApiBaseUrl || undefined,
+    fetchImpl: options.telegramFetchImpl || null,
+  });
+
+  automationEngine = createAutomationEngine({
+    listAutomations: () => db.listAutomations(),
+    recordRun: (entry) => db.recordAutomationRun(entry),
+    broadcast: (eventName, payload) => broadcastEvent(eventName, payload, null, true),
+    runCommand: async (command, { cwd, timeoutMs, automation, context } = {}) => {
+      const auto = automation || {};
+      const wsId = auto.workspace_id || 'default';
+      const channel = auto.channel || (wsId === 'default' ? 'general' : `${wsId}__general`);
+      const ws = db.getWorkspace(wsId);
+      const effectiveCwd = cwd || ws?.cwd || config.rootDir || process.cwd();
+      const started = await terminalManager.run({
+        cwd: effectiveCwd,
+        command,
+        channel,
+        workspaceId: wsId,
+        label: `Routine: ${auto.name || 'script'}`,
+        timeoutMs: timeoutMs || 60_000,
+      });
+      const finished = await terminalManager.wait(started.id);
+      const outText = String(finished?.output || '').trim();
+      const ok = finished?.exitCode === 0;
+      const bodyLines = [
+        outText ? `\`\`\`\n${outText.slice(0, 8000)}\n\`\`\`` : '_(no output)_',
+      ];
+      if (!ok) {
+        bodyLines.push(`\nExit code: ${finished?.exitCode ?? 'unknown'}`);
+      }
+      const posted = postAndBroadcast({
+        channel,
+        sender: 'system',
+        kind: ok ? 'status' : 'alert',
+        subject: `Routine: ${auto.name || auto.id} (No-Agent script)`,
+        body: bodyLines.join('\n'),
+        meta: {
+          automation_id: auto.id || '',
+          automation_name: auto.name || '',
+          trigger: context?.trigger || 'manual',
+          no_agent: true,
+          exit_code: finished?.exitCode ?? null,
+        },
+        wake: false,
+        client: 'automation',
+      });
+      return {
+        ok,
+        exitCode: finished?.exitCode ?? 1,
+        output: outText,
+        error: ok ? '' : `Exited with code ${finished?.exitCode ?? 1}`,
+        message_seq: posted?.message?.seq ?? null,
+      };
+    },
+    onDispatch: async (auto, context = {}) => {
+      const wsId = auto.workspace_id || 'default';
+      const channel = auto.channel || (wsId === 'default' ? 'general' : `${wsId}__general`);
+      const agentId = auto.agent_id || auto.agent || '';
+      let worktreeCwd = '';
+      if (auto.worktree) {
+        const ws = db.getWorkspace(wsId);
+        const repoHint = ws?.cwd || config.rootDir || process.cwd();
+        try {
+          const wt = await createWorktree(
+            repoHint,
+            { agent: agentId || 'automation', slug: `auto-${Date.now().toString(36)}` },
+            { env: options.runnerEnv || process.env },
+          );
+          worktreeCwd = wt?.worktree?.path || '';
+        } catch {
+          worktreeCwd = '';
+        }
+      }
+      const promptBody =
+        agentId && !new RegExp(`(?:^|\\s)@${agentId}\\b`, 'i').test(auto.prompt || '')
+          ? `@${agentId} ${auto.prompt || ''}`
+          : String(auto.prompt || '');
+      const overrides = {};
+      if (auto.model) overrides.model = auto.model;
+      if (worktreeCwd) overrides.worktreeCwd = worktreeCwd;
+      const posted = postAndBroadcast({
+        channel,
+        sender: config.defaultHuman,
+        to: agentId ? [agentId] : [],
+        kind: 'chat',
+        subject: `Routine: ${auto.name || auto.id}`,
+        body: promptBody.trim() || `Routine ${auto.name || auto.id} triggered`,
+        meta: {
+          actor: 'human',
+          automation_id: auto.id,
+          automation_name: auto.name || '',
+          trigger: context?.trigger || 'manual',
+          ...(Object.keys(overrides).length ? { overrides } : {}),
+        },
+        wake: true,
+        client: 'automation',
+      });
+      return {
+        ok: true,
+        message_seq: posted?.message?.seq ?? null,
+        output: `Dispatched to #${channel} (#${posted?.message?.seq})`,
+      };
+    },
+    autoStart: options.automationsAutoStart !== false,
+  });
 
   const runtime = {
     db,
     config,
     bridge,
+    terminalManager,
+    automationEngine,
+    telegramBridge,
+    skillsHomeDir: options.skillsHomeDir,
+    includeExternalSkills: options.includeExternalSkills !== false,
     postAndBroadcast,
     waitForMessages,
     waitForProposalDecision,
     decideProposalAndNotify,
     broadcastAttention,
     dispatchWebhookNotification,
+    onLeaseConflict: (payload) => {
+      fireAutomationHook('on_lease_conflict', {
+        ...payload,
+        workspaceId: payload?.workspace_id || payload?.workspaceId || 'default',
+      });
+    },
     subscribeResource,
     unsubscribeResource,
     mcpTraces,
@@ -1055,13 +1354,81 @@ export function createHubServer(options = {}) {
   };
 
   if (config.runners.enabled) {
+    const runnerEnv = options.runnerEnv || process.env;
     runner = new RunnerManager(runtime, {
       token,
       getBaseUrl: () => `http://${host}:${serverPort}`,
       maxHops: config.runners.maxHops,
       sessionFactory: options.runnerSessionFactory || null,
-      env: options.runnerEnv || process.env,
+      env: runnerEnv,
       keychain: secretKeychain, // shared OS keychain (or test in-memory keychain)
+      resolveWorktreeCwd: async ({ channel }) => {
+        if (!channel) return null;
+        const binding = db.getChannelWorktree(channel);
+        if (!binding?.worktree_path) return null;
+        try {
+          const st = await fsp.stat(binding.worktree_path);
+          return st.isDirectory() ? binding.worktree_path : null;
+        } catch {
+          return null;
+        }
+      },
+      onBeforeTurn: async ({ agentId, runId, channel, cwd }) => {
+        if (!cwd) return null;
+        try {
+          const gitRoot = await resolveGitRoot(cwd, { env: runnerEnv });
+          if (!gitRoot?.isGit || (!gitRoot.isWorktree && options.checkpointMainRepo !== true)) return null;
+          const cp = await createCheckpoint(cwd, {
+            channel: channel || 'general',
+            runId: `${runId}-before`,
+            label: `Before @${agentId} turn`,
+            meta: { agentId, runId, phase: 'before' },
+            env: runnerEnv,
+          });
+          return cp?.ref ? { checkpointBefore: cp.ref, ref: cp.ref } : null;
+        } catch {
+          return null;
+        }
+      },
+      onAfterTurn: async ({ agentId, runId, channel, cwd, status, ok, costUsd, checkpointBefore }) => {
+        if (cwd) invalidateFileCache(cwd);
+        let checkpointAfter = '';
+        if (cwd) {
+          try {
+            const gitRoot = await resolveGitRoot(cwd, { env: runnerEnv });
+            if (gitRoot?.isGit && (gitRoot.isWorktree || options.checkpointMainRepo === true)) {
+              const cp = await createCheckpoint(cwd, {
+                channel: channel || 'general',
+                runId: `${runId}-after`,
+                label: `After @${agentId} turn`,
+                meta: { agentId, runId, phase: 'after', status, ok: Boolean(ok) },
+                env: runnerEnv,
+              });
+              checkpointAfter = cp?.ref || '';
+            }
+          } catch {
+            checkpointAfter = '';
+          }
+        }
+        const chRow = channel ? db.getChannel(channel) : null;
+        fireAutomationHook('on_turn_done', {
+          agentId,
+          runId,
+          channel: channel || 'general',
+          workspaceId: chRow?.workspace_id || 'default',
+          cwd: cwd || '',
+          status,
+          ok: Boolean(ok),
+          costUsd: Number(costUsd || 0),
+          checkpointBefore: checkpointBefore || '',
+          checkpointAfter,
+        });
+        runnerTurnCounter += 1;
+        if (runnerTurnCounter % 25 === 0) {
+          db.pruneRunnerRuns();
+        }
+        return checkpointAfter ? { checkpointAfter, ref: checkpointAfter } : null;
+      },
     });
     runtime.runner = runner;
   }
@@ -1168,9 +1535,11 @@ export function createHubServer(options = {}) {
 
   /**
    * Authenticate an incoming request via master token, per-participant scoped token, or owner session cookie.
+   * Query-string `?token=` is strictly restricted to `GET /` bootstrap (redirect + HttpOnly cookie) and
+   * never accepted on `/api/*` or other endpoints so tokens do not leak in URLs/logs/referrers.
    * Returns { method, actor, boundAgent, tokenId } or null.
    */
-  function authenticateRequest(req, urlObj) {
+  function authenticateRequest(req, _urlObj) {
     const checkCandidate = (raw, method) => {
       if (!raw) return null;
       const candidate = String(raw).trim();
@@ -1195,11 +1564,6 @@ export function createHubServer(options = {}) {
       const matched = checkCandidate(headerTok, 'header');
       if (matched) return matched;
     }
-    const queryTok = urlObj.searchParams.get('token');
-    if (queryTok) {
-      const matched = checkCandidate(queryTok, 'query');
-      if (matched) return matched;
-    }
     const cookies = parseCookies(req.headers.cookie || '');
     const sessionCookie = cookies.get(cookieName);
     if (sessionCookie && timingSafeTokenEqual(sessionCookie, sessionSecret)) {
@@ -1208,7 +1572,7 @@ export function createHubServer(options = {}) {
     return null;
   }
 
-  function serveStaticAsset(res, relPath, extraHeaders = {}) {
+  async function serveStaticAsset(req, res, relPath, extraHeaders = {}) {
     let decoded;
     try {
       decoded = decodeURIComponent(relPath);
@@ -1224,33 +1588,75 @@ export function createHubServer(options = {}) {
     if (!fullPath.startsWith(`${publicRoot}${path.sep}`)) {
       return sendJson(res, 403, { error: 'Forbidden path' });
     }
-    let content;
-    let fd;
+    let st;
     try {
-      fd = fs.openSync(fullPath, 'r');
-      const st = fs.fstatSync(fd);
+      st = await fsp.stat(fullPath);
       if (!st.isFile()) return sendJson(res, 404, { error: 'Asset not found' });
-      content = fs.readFileSync(fd);
     } catch {
       return sendJson(res, 404, { error: 'Asset not found' });
-    } finally {
-      if (fd !== undefined) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          /* ignore */
-        }
-      }
+    }
+    const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+    const inm = String(req.headers['if-none-match'] || '').trim();
+    if (inm && (inm === etag || inm === `W/${etag}` || inm.split(',').map((s) => s.trim()).includes(etag))) {
+      res.writeHead(304, {
+        ...BASE_SECURITY_HEADERS,
+        ETag: etag,
+        'Cache-Control': 'no-cache',
+        ...extraHeaders,
+      });
+      return res.end();
+    }
+    let content;
+    try {
+      content = await fsp.readFile(fullPath);
+    } catch {
+      return sendJson(res, 404, { error: 'Asset not found' });
     }
     const ext = path.extname(fullPath).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
     res.writeHead(200, {
       ...BASE_SECURITY_HEADERS,
       'Content-Type': contentType,
+      ETag: etag,
       'Cache-Control': 'no-cache',
       ...extraHeaders,
     });
     res.end(content);
+  }
+
+  // Per-IP rate limiter for POST /api/auth/login (strict 10/min non-loopback; generous 120/min loopback)
+  const loginRateBuckets = new Map();
+  const LOGIN_WINDOW_MS = 60_000;
+  const LOGIN_LIMIT_LOOPBACK = Math.max(1, Number(options.loginRateLimitLoopback) || 120);
+  const LOGIN_LIMIT_REMOTE = Math.max(1, Number(options.loginRateLimitNonLoopback) || 10);
+
+  function checkLoginRateLimit(req) {
+    const directLoopback = isDirectLoopbackRequest(req);
+    const limit = directLoopback ? LOGIN_LIMIT_LOOPBACK : LOGIN_LIMIT_REMOTE;
+    const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    const ipKey = directLoopback
+      ? `loopback:${req.socket?.remoteAddress || '127.0.0.1'}`
+      : `remote:${xff || req.socket?.remoteAddress || 'unknown'}`;
+    const nowMs = Date.now();
+    let bucket = loginRateBuckets.get(ipKey);
+    if (!bucket || nowMs >= bucket.resetAt) {
+      bucket = { count: 0, resetAt: nowMs + LOGIN_WINDOW_MS };
+      loginRateBuckets.set(ipKey, bucket);
+      if (loginRateBuckets.size > 1000) {
+        for (const [k, b] of loginRateBuckets) {
+          if (nowMs >= b.resetAt) loginRateBuckets.delete(k);
+        }
+      }
+    }
+    bucket.count += 1;
+    const remaining = Math.max(0, limit - bucket.count);
+    const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - nowMs) / 1000));
+    return {
+      allowed: bucket.count <= limit,
+      limit,
+      remaining,
+      retryAfterSec,
+    };
   }
 
   function pruneMcpSessions() {
@@ -1275,9 +1681,10 @@ export function createHubServer(options = {}) {
       const urlObj = new URL(req.url || '/', `http://${req.headers.host || `${host}:${serverPort}`}`);
       const pathname = urlObj.pathname;
 
-      // Health endpoint (minimal, unauthenticated for local probes)
+      // Health endpoint (minimal, unauthenticated for local probes; optional 5ms Desktop HMAC proof)
       if (req.method === 'GET' && pathname === '/health') {
-        return sendJson(res, 200, {
+        const rawNonce = urlObj.searchParams.get('nonce') || '';
+        const healthPayload = {
           ok: true,
           service: 'agent-hub',
           version: VERSION,
@@ -1286,7 +1693,16 @@ export function createHubServer(options = {}) {
           started_at: startedAt,
           latest_seq: db.getLatestSeq(),
           fts: db.ftsAvailable,
-        });
+          pid: process.pid,
+          instance_id: instance,
+        };
+        if (/^[0-9a-f]{16,64}$/i.test(rawNonce)) {
+          healthPayload.proof = crypto
+            .createHmac('sha256', String(token || '').trim())
+            .update(rawNonce)
+            .digest('hex');
+        }
+        return sendJson(res, 200, healthPayload);
       }
 
       // A2A v1.0 Agent Card discovery (public metadata only, zero secrets)
@@ -1301,16 +1717,20 @@ export function createHubServer(options = {}) {
         const qTok = urlObj.searchParams.get('token');
         if (qTok !== null) {
           const valid = qTok && timingSafeTokenEqual(qTok.trim(), token);
+          const nextParams = new URLSearchParams(urlObj.searchParams);
+          nextParams.delete('token');
+          const nextQs = nextParams.toString();
+          const location = nextQs ? `/?${nextQs}` : '/';
           res.writeHead(302, {
             ...BASE_SECURITY_HEADERS,
-            Location: '/',
+            Location: location,
             ...(valid ? { 'Set-Cookie': sessionCookieHeader(req, sessionSecret) } : {}),
             'Cache-Control': 'no-store',
           });
           return res.end();
         }
         const indexPath = path.join(config.publicDir, 'index.html');
-        const html = fs.readFileSync(indexPath, 'utf8');
+        const html = await fsp.readFile(indexPath, 'utf8');
         res.writeHead(200, {
           ...BASE_SECURITY_HEADERS,
           'Content-Type': 'text/html; charset=utf-8',
@@ -1321,23 +1741,32 @@ export function createHubServer(options = {}) {
       }
 
       if (req.method === 'GET' && (pathname === '/favicon.svg' || pathname === '/favicon.ico')) {
-        return serveStaticAsset(res, 'favicon.svg');
+        return serveStaticAsset(req, res, 'favicon.svg');
       }
 
       if (req.method === 'GET' && pathname === '/manifest.webmanifest') {
-        return serveStaticAsset(res, 'manifest.webmanifest');
+        return serveStaticAsset(req, res, 'manifest.webmanifest');
       }
 
       if (req.method === 'GET' && pathname === '/sw.js') {
-        return serveStaticAsset(res, 'sw.js', { 'Service-Worker-Allowed': '/' });
+        return serveStaticAsset(req, res, 'sw.js', { 'Service-Worker-Allowed': '/' });
       }
 
       if (req.method === 'GET' && pathname.startsWith('/assets/')) {
-        return serveStaticAsset(res, pathname);
+        return serveStaticAsset(req, res, pathname);
       }
 
       // Auth endpoints
       if (req.method === 'POST' && pathname === '/api/auth/login') {
+        const rl = checkLoginRateLimit(req);
+        if (!rl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { error: 'Too many login attempts — please wait a minute and try again.' },
+            { 'Retry-After': String(rl.retryAfterSec) },
+          );
+        }
         const body = await readJsonBody(req);
         if (!timingSafeTokenEqual(String(body.token || '').trim(), token)) {
           return sendJson(res, 401, { error: 'Invalid access token' });
@@ -1411,6 +1840,25 @@ export function createHubServer(options = {}) {
         const agentParam = boundAgent || explicitAgent || '';
         const t0 = performance.now();
         const reqBytes = Buffer.byteLength(JSON.stringify(payload || {}));
+
+        if (payload?.method === 'message/stream' || payload?.method === 'SendStreamingMessage') {
+          const streamRes = await handleA2aStream(runtime, payload, req, res, agentParam, authCtx);
+          const trace = mcpTraces.record({
+            agent: agentParam || payload?.params?.metadata?.sender || 'a2a',
+            transport: 'a2a',
+            protocol_version: '1.0',
+            method: payload.method,
+            tool: 'hub_post',
+            latency_ms: performance.now() - t0,
+            ok: Boolean(streamRes?.ok),
+            error: streamRes?.error || '',
+            request_bytes: reqBytes,
+            response_bytes: 0,
+          });
+          broadcastEvent('mcp_trace', trace);
+          return;
+        }
+
         const response = await handleA2aRpc(runtime, payload, agentParam, authCtx);
         const resBytes = response ? Buffer.byteLength(JSON.stringify(response)) : 0;
         const trace = mcpTraces.record({
@@ -1418,7 +1866,14 @@ export function createHubServer(options = {}) {
           transport: 'a2a',
           protocol_version: '1.0',
           method: payload?.method || 'a2a',
-          tool: payload?.method === 'message/send' ? 'hub_post' : payload?.method === 'tasks/get' ? 'hub_read' : '',
+          tool:
+            payload?.method === 'message/send'
+              ? 'hub_post'
+              : payload?.method === 'tasks/get'
+                ? 'hub_read'
+                : payload?.method === 'tasks/cancel'
+                  ? 'tasks/cancel'
+                  : '',
           latency_ms: performance.now() - t0,
           ok: !response?.error,
           error: response?.error?.message || '',
@@ -1653,18 +2108,45 @@ export function createHubServer(options = {}) {
 
         const lastEventHeader = req.headers['last-event-id'];
         const sinceRaw = urlObj.searchParams.get('since_seq') ?? lastEventHeader;
-        const sinceSeq = sinceRaw != null && /^\d+$/.test(String(sinceRaw).trim()) ? Number(sinceRaw) : null;
-
-        res.write(`retry: 3000\nevent: ready\ndata: ${JSON.stringify({ latest_seq: db.getLatestSeq(), version: VERSION, ui_hash: uiBuildHash, ts: nowIso() })}\n\n`);
-
-        if (sinceSeq != null && sinceSeq < db.getLatestSeq()) {
-          const missed = db.readMessages({ since_seq: sinceSeq, limit: 200 });
-          for (const msg of missed) {
-            res.write(`id: ${msg.seq}\nevent: message\ndata: ${JSON.stringify(msg)}\n\n`);
+        const sinceMatch = /^(\d+)(?::\d+)?$/.exec(String(sinceRaw ?? '').trim());
+        const sinceSeq = sinceMatch ? Number(sinceMatch[1]) : null;
+        const latestSeq = db.getLatestSeq();
+        let missed = [];
+        let truncated = false;
+        if (sinceSeq != null && sinceSeq < latestSeq) {
+          const probe = db.readMessages({ since_seq: sinceSeq, limit: 201 });
+          if (probe.length > 200) {
+            truncated = true;
+            missed = probe.slice(0, 200);
+          } else {
+            missed = probe;
+            if (missed.length === 200 && missed[missed.length - 1].seq < latestSeq) {
+              truncated = true;
+            }
           }
         }
 
+        sseSubSeq += 1;
+        res.write(
+          `retry: 3000\nid: ${lastSseMsgSeq}:${sseSubSeq}\nevent: ready\ndata: ${JSON.stringify({ latest_seq: latestSeq, version: VERSION, ui_hash: uiBuildHash, ts: nowIso(), truncated })}\n\n`,
+        );
+
+        for (const msg of missed) {
+          res.write(`id: ${msg.seq}\nevent: message\ndata: ${JSON.stringify(msg)}\n\n`);
+        }
+        if (truncated) {
+          sseSubSeq += 1;
+          res.write(
+            `id: ${lastSseMsgSeq}:${sseSubSeq}\nevent: replay_truncated\ndata: ${JSON.stringify({ truncated: true, replayed: missed.length, latest_seq: latestSeq })}\n\n`,
+          );
+        }
+
         const ka = setInterval(() => {
+          if (res.writableEnded || res.destroyed) {
+            clearInterval(ka);
+            sseClients.delete(res);
+            return;
+          }
           try {
             res.write(': keepalive\n\n');
           } catch {
@@ -1739,6 +2221,8 @@ export function createHubServer(options = {}) {
             findings: stats.findings,
             memories: stats.memories,
             secrets: stats.secrets,
+            skills: db.listSkills({}).length,
+            automations: db.listAutomations({}).length,
           },
           links: ABOUT_LINKS,
         });
@@ -2112,18 +2596,34 @@ export function createHubServer(options = {}) {
         return;
       }
 
-      // ---------------- Shared Secrets Vault (OS Keychain-backed, never plaintext in logs/traces) ----------------
+      // ---------------- Shared Secrets Vault (OS Keychain-backed, async lookups, never plaintext in logs/traces) ----------------
+      const keychainGet = async (k) => {
+        if (!secretKeychain) return null;
+        return typeof secretKeychain.getAsync === 'function' ? await secretKeychain.getAsync(k) : secretKeychain.get(k);
+      };
+      const keychainSet = async (k, v) => {
+        if (!secretKeychain) return false;
+        return typeof secretKeychain.setAsync === 'function' ? await secretKeychain.setAsync(k, v) : secretKeychain.set(k, v);
+      };
+      const keychainDelete = async (k) => {
+        if (!secretKeychain) return false;
+        return typeof secretKeychain.deleteAsync === 'function' ? await secretKeychain.deleteAsync(k) : secretKeychain.delete(k);
+      };
+
       if (pathname === '/api/secrets' && req.method === 'GET') {
         const agentFilter = boundAgent || (urlObj.searchParams.get('agent') ? normalizeAgent(urlObj.searchParams.get('agent'), config.aliases) : null);
-        const secrets = db.listSecrets({ agent: agentFilter }).map((s) => {
-          let hasValue = false;
-          try {
-            hasValue = secretKeychain.get(`secret.${s.name}`) != null;
-          } catch {
-            hasValue = false;
-          }
-          return { ...s, has_value: hasValue };
-        });
+        const rawSecrets = db.listSecrets({ agent: agentFilter });
+        const secrets = await Promise.all(
+          rawSecrets.map(async (s) => {
+            let hasValue = false;
+            try {
+              hasValue = (await keychainGet(`secret.${s.name}`)) != null;
+            } catch {
+              hasValue = false;
+            }
+            return { ...s, has_value: hasValue };
+          }),
+        );
         return sendJson(
           res,
           200,
@@ -2146,7 +2646,7 @@ export function createHubServer(options = {}) {
           throw new HttpError(400, 'Secret value is required');
         }
         if (hasNewValue) {
-          secretKeychain.set(`secret.${normName}`, String(body.value));
+          await keychainSet(`secret.${normName}`, String(body.value));
         }
         const createdBy = normalizeAgent(body.sender || body.created_by || config.defaultHuman, config.aliases) || config.defaultHuman;
         const allowedAgents =
@@ -2161,7 +2661,7 @@ export function createHubServer(options = {}) {
         });
         const enrichedSecret = {
           ...secret,
-          has_value: secretKeychain.get(`secret.${normName}`) != null,
+          has_value: (await keychainGet(`secret.${normName}`)) != null,
         };
         broadcastEvent('secrets_updated', { name: normName, rotated });
 
@@ -2209,7 +2709,7 @@ export function createHubServer(options = {}) {
         const normName = db.normalizeSecretName(decodedName);
         const meta = db.getSecretMeta(normName);
         if (!meta) throw new HttpError(404, `Secret "${normName}" not found`);
-        const value = secretKeychain.get(`secret.${normName}`);
+        const value = await keychainGet(`secret.${normName}`);
         if (value == null) throw new HttpError(404, `Secret "${normName}" is missing from OS Keychain`);
         db.recordSecretAccess(normName, config.defaultHuman, 'reveal');
         return sendJson(res, 200, { ok: true, name: normName, value }, { 'Cache-Control': 'no-store' });
@@ -2239,7 +2739,7 @@ export function createHubServer(options = {}) {
         }
         const normName = db.normalizeSecretName(decodedName);
         const deleted = db.deleteSecretMeta(normName, config.defaultHuman);
-        secretKeychain.delete(`secret.${normName}`);
+        await keychainDelete(`secret.${normName}`);
         if (!deleted) throw new HttpError(404, `Secret "${normName}" not found`);
         broadcastEvent('secrets_updated', { name: normName, deleted: true });
         return sendJson(res, 200, { ok: true, deleted: true, name: normName }, { 'Cache-Control': 'no-store' });
@@ -2258,10 +2758,43 @@ export function createHubServer(options = {}) {
         return defWs?.cwd || config.rootDir || process.cwd();
       };
 
+      const resolveTargetCwd = async ({ cwd = '', channel = '', workspace = '', workspace_id = '' } = {}) => {
+        const cleanChannel = channel ? normalizeChannel(channel) : '';
+        const chRow = cleanChannel ? db.getChannel(cleanChannel) : null;
+        const cleanWs = String(workspace || workspace_id || chRow?.workspace_id || 'default').trim().toLowerCase() || 'default';
+        const binding = cleanChannel ? db.getChannelWorktree(cleanChannel, cleanWs) : null;
+
+        let targetCwd = '';
+        if (cwd && String(cwd).trim()) {
+          const raw = String(cwd).trim();
+          if (/[\0\r\n]/.test(raw)) throw new HttpError(400, 'Invalid cwd parameter');
+          targetCwd = path.resolve(raw);
+        } else if (binding?.worktree_path) {
+          const exists = await fsp
+            .stat(binding.worktree_path)
+            .then((s) => s.isDirectory())
+            .catch(() => false);
+          if (exists) targetCwd = binding.worktree_path;
+        }
+        if (!targetCwd) {
+          targetCwd = resolveWorktreeRepoRoot(cleanWs);
+        }
+        const st = await fsp.stat(targetCwd).catch(() => null);
+        if (!st?.isDirectory()) {
+          throw new HttpError(400, `Working directory does not exist: ${targetCwd}`);
+        }
+        return {
+          cwd: targetCwd,
+          channel: cleanChannel || (cleanWs === 'default' ? 'general' : `${cleanWs}__general`),
+          workspaceId: cleanWs,
+          worktreeBinding: binding,
+        };
+      };
+
       if (pathname === '/api/worktrees' && req.method === 'GET') {
         const wsId = urlObj.searchParams.get('workspace_id') || '';
         const repoHint = resolveWorktreeRepoRoot(wsId);
-        const listing = await listWorktrees(repoHint, { env: options.runnerEnv || process.env });
+        const listing = await listWorktrees(repoHint, { env: options.runnerEnv || process.env, dataDir: config.dataDir });
         return sendJson(res, 200, listing);
       }
 
@@ -2278,6 +2811,20 @@ export function createHubServer(options = {}) {
         return sendJson(res, 201, created);
       }
 
+      if (pathname === '/api/worktrees/prune' && req.method === 'POST') {
+        requireOwner('Pruning git worktrees is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const body = await readJsonBody(req).catch(() => ({}));
+        const wsId = body.workspace_id || body.workspace || '';
+        const repoHint = resolveWorktreeRepoRoot(wsId);
+        const result = await pruneCleanWorktrees(repoHint, {
+          env: options.runnerEnv || process.env,
+          dataDir: config.dataDir,
+          maxAgeMs: Number(body.maxAgeMs ?? body.max_age_ms ?? 0) || 0,
+        });
+        broadcastEvent('worktrees_updated', { action: 'pruned', workspace_id: wsId || 'default', pruned: result.pruned?.length || 0 });
+        return sendJson(res, 200, result);
+      }
+
       const wtDiffMatch = /^\/api\/worktrees\/([^/]+)\/diff$/.exec(pathname);
       if (wtDiffMatch && req.method === 'GET') {
         let wtId;
@@ -2289,7 +2836,12 @@ export function createHubServer(options = {}) {
         const wsId = urlObj.searchParams.get('workspace_id') || '';
         const baseBranch = urlObj.searchParams.get('base_branch') || '';
         const repoHint = resolveWorktreeRepoRoot(wsId);
-        const diff = await getWorktreeDiff(repoHint, wtId, { base_branch: baseBranch }, { env: options.runnerEnv || process.env });
+        const diff = await getWorktreeDiff(
+          repoHint,
+          wtId,
+          { base_branch: baseBranch },
+          { env: options.runnerEnv || process.env, dataDir: config.dataDir },
+        );
         return sendJson(res, 200, diff);
       }
 
@@ -2308,7 +2860,7 @@ export function createHubServer(options = {}) {
           repoHint,
           wtId,
           { strategy: body.strategy || 'merge', remove_after: body.remove_after === true },
-          { env: options.runnerEnv || process.env },
+          { env: options.runnerEnv || process.env, dataDir: config.dataDir },
         );
         if (!result.ok && result.conflict) {
           return sendJson(res, 409, {
@@ -2340,9 +2892,671 @@ export function createHubServer(options = {}) {
           urlObj.searchParams.get('force') === '1' ||
           body.force === true;
         const repoHint = resolveWorktreeRepoRoot(wsId);
-        const result = await removeWorktree(repoHint, wtId, { force }, { env: options.runnerEnv || process.env });
+        const result = await removeWorktree(
+          repoHint,
+          wtId,
+          { force },
+          { env: options.runnerEnv || process.env, dataDir: config.dataDir },
+        );
         broadcastEvent('worktrees_updated', { action: 'removed', id: result.id, workspace_id: wsId || 'default' });
         return sendJson(res, 200, result);
+      }
+
+      // ---------------- v3.0 Git Inspector, Write, PR & Checkpoints (/api/git/*, owner-only) ----------------
+      if (pathname.startsWith('/api/git/')) {
+        requireOwner('Git inspector and write operations are limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const gitEnv = options.runnerEnv || process.env;
+
+        if (req.method === 'GET' && pathname === '/api/git/status') {
+          const target = await resolveTargetCwd({
+            cwd: urlObj.searchParams.get('cwd') || '',
+            channel: urlObj.searchParams.get('channel') || '',
+            workspace: urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || '',
+          });
+          const status = await getGitStatus(target.cwd, { env: gitEnv });
+          return sendJson(res, 200, {
+            ...status,
+            worktree: target.worktreeBinding || null,
+            channel_worktree: target.worktreeBinding || null,
+          });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/git/diff') {
+          const target = await resolveTargetCwd({
+            cwd: urlObj.searchParams.get('cwd') || '',
+            channel: urlObj.searchParams.get('channel') || '',
+            workspace: urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || '',
+          });
+          const diff = await getGitDiff(target.cwd, {
+            scope: urlObj.searchParams.get('scope') || 'unstaged',
+            file: urlObj.searchParams.get('file') || '',
+            base: urlObj.searchParams.get('base') || '',
+            fromRef: urlObj.searchParams.get('from') || urlObj.searchParams.get('fromRef') || '',
+            toRef: urlObj.searchParams.get('to') || urlObj.searchParams.get('toRef') || '',
+            env: gitEnv,
+          });
+          return sendJson(res, 200, diff);
+        }
+
+        if (req.method === 'POST' && pathname === '/api/git/stage') {
+          const body = await readJsonBody(req);
+          const target = await resolveTargetCwd(body);
+          const result = await stageFiles(target.cwd, body.files || [], { env: gitEnv });
+          invalidateFileCache(target.cwd);
+          return sendJson(res, 200, result);
+        }
+
+        if (req.method === 'POST' && pathname === '/api/git/unstage') {
+          const body = await readJsonBody(req);
+          const target = await resolveTargetCwd(body);
+          const result = await unstageFiles(target.cwd, body.files || [], { env: gitEnv });
+          return sendJson(res, 200, result);
+        }
+
+        if (req.method === 'POST' && pathname === '/api/git/discard') {
+          const body = await readJsonBody(req);
+          const target = await resolveTargetCwd(body);
+          const result = await discardFiles(target.cwd, body.files || [], {
+            includeUntracked: Boolean(body.includeUntracked ?? body.include_untracked),
+            env: gitEnv,
+          });
+          invalidateFileCache(target.cwd);
+          return sendJson(res, 200, result);
+        }
+
+        if (req.method === 'POST' && pathname === '/api/git/commit') {
+          const body = await readJsonBody(req);
+          const target = await resolveTargetCwd(body);
+          const result = await commitChanges(target.cwd, {
+            message: body.message || '',
+            amend: Boolean(body.amend),
+            stageAll: Boolean(body.stageAll ?? body.stage_all),
+            env: gitEnv,
+          });
+          invalidateFileCache(target.cwd);
+          return sendJson(res, 200, result);
+        }
+
+        if (req.method === 'POST' && pathname === '/api/git/push') {
+          const body = await readJsonBody(req);
+          const target = await resolveTargetCwd(body);
+          const result = await pushBranch(target.cwd, {
+            remote: body.remote || 'origin',
+            setUpstream: body.setUpstream !== false && body.set_upstream !== false,
+            branch: body.branch || '',
+            force: Boolean(body.force),
+            env: gitEnv,
+          });
+          return sendJson(res, 200, result);
+        }
+
+        if (req.method === 'POST' && pathname === '/api/git/pull') {
+          const body = await readJsonBody(req);
+          const target = await resolveTargetCwd(body);
+          const result = await pullBranch(target.cwd, {
+            remote: body.remote || '',
+            rebase: Boolean(body.rebase),
+            env: gitEnv,
+          });
+          invalidateFileCache(target.cwd);
+          return sendJson(res, 200, result);
+        }
+
+        if (req.method === 'GET' && pathname === '/api/git/branches') {
+          const target = await resolveTargetCwd({
+            cwd: urlObj.searchParams.get('cwd') || '',
+            channel: urlObj.searchParams.get('channel') || '',
+            workspace: urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || '',
+          });
+          const result = await listBranches(target.cwd, { env: gitEnv });
+          return sendJson(res, 200, result);
+        }
+
+        if (req.method === 'POST' && pathname === '/api/git/checkout') {
+          const body = await readJsonBody(req);
+          const target = await resolveTargetCwd(body);
+          const result = await checkoutBranch(target.cwd, {
+            branch: body.branch || '',
+            create: Boolean(body.create),
+            base: body.base || '',
+            env: gitEnv,
+          });
+          invalidateFileCache(target.cwd);
+          return sendJson(res, 200, result);
+        }
+
+        if (req.method === 'GET' && pathname === '/api/git/pr') {
+          const target = await resolveTargetCwd({
+            cwd: urlObj.searchParams.get('cwd') || '',
+            channel: urlObj.searchParams.get('channel') || '',
+            workspace: urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || '',
+          });
+          const result = await getPrStatus(target.cwd, { env: gitEnv });
+          return sendJson(res, 200, result);
+        }
+
+        if (req.method === 'POST' && pathname === '/api/git/pr') {
+          const body = await readJsonBody(req);
+          const target = await resolveTargetCwd(body);
+          const result = await createPr(target.cwd, {
+            title: body.title || '',
+            body: body.body || '',
+            base: body.base || '',
+            draft: Boolean(body.draft),
+            env: gitEnv,
+          });
+          return sendJson(res, result.ok ? 201 : result.ghMissing ? 200 : 400, result);
+        }
+
+        if (req.method === 'GET' && pathname === '/api/git/checkpoints') {
+          const target = await resolveTargetCwd({
+            cwd: urlObj.searchParams.get('cwd') || '',
+            channel: urlObj.searchParams.get('channel') || '',
+            workspace: urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || '',
+          });
+          const chFilter = urlObj.searchParams.get('channel') ? target.channel : '';
+          const limit = Number(urlObj.searchParams.get('limit') || 100);
+          const result = await listCheckpoints(target.cwd, chFilter, { limit, env: gitEnv });
+          return sendJson(res, 200, result);
+        }
+
+        if (req.method === 'POST' && pathname === '/api/git/checkpoints') {
+          const body = await readJsonBody(req);
+          const target = await resolveTargetCwd(body);
+          const result = await createCheckpoint(target.cwd, {
+            channel: body.channel ? normalizeChannel(body.channel) : target.channel,
+            runId: body.runId || body.run_id || '',
+            label: body.label || '',
+            meta: body.meta && typeof body.meta === 'object' ? body.meta : {},
+            env: gitEnv,
+          });
+          return sendJson(res, 201, result);
+        }
+
+        if (req.method === 'GET' && pathname === '/api/git/checkpoints/diff') {
+          const target = await resolveTargetCwd({
+            cwd: urlObj.searchParams.get('cwd') || '',
+            channel: urlObj.searchParams.get('channel') || '',
+            workspace: urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || '',
+          });
+          const fromRef = urlObj.searchParams.get('from') || urlObj.searchParams.get('fromRef') || '';
+          const toRef = urlObj.searchParams.get('to') || urlObj.searchParams.get('toRef') || '';
+          const result = await diffCheckpoint(target.cwd, fromRef, toRef, { env: gitEnv });
+          return sendJson(res, 200, result);
+        }
+
+        if (req.method === 'POST' && pathname === '/api/git/checkpoints/rewind') {
+          const body = await readJsonBody(req);
+          const mode = String(body.mode || (body.ref ? 'files_and_chat' : 'chat')).trim().toLowerCase();
+          if (mode !== 'chat' && mode !== 'files_and_chat') {
+            throw new HttpError(400, "mode must be 'chat' or 'files_and_chat'");
+          }
+          const target = await resolveTargetCwd(body);
+          let checkpointRes = null;
+          if (mode === 'files_and_chat') {
+            if (!body.ref) throw new HttpError(400, 'ref is required when mode is files_and_chat');
+            checkpointRes = await rewindToCheckpoint(target.cwd, body.ref, {
+              allowNonWorktree: Boolean(body.allowNonWorktree ?? body.allow_non_worktree),
+              env: gitEnv,
+            });
+            invalidateFileCache(target.cwd);
+          }
+          let chatRes = null;
+          if (body.up_to_seq !== undefined && body.up_to_seq !== null && body.up_to_seq !== '') {
+            chatRes = db.rewindChannelMessages(target.channel, Number(body.up_to_seq));
+          } else if (mode === 'chat') {
+            throw new HttpError(400, 'up_to_seq is required for chat rewind');
+          }
+          broadcastEvent('channel_rewound', {
+            channel: target.channel,
+            mode,
+            ref: body.ref || null,
+            up_to_seq: chatRes?.up_to_seq ?? null,
+            removed_count: chatRes?.removed_count ?? 0,
+          });
+          if (chatRes?.removed_count) {
+            broadcastEvent('channels_updated', { channels: db.listChannels({ includeArchived: true }) });
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            mode,
+            channel: target.channel,
+            checkpoint: checkpointRes,
+            ...(chatRes ? { removed_count: chatRes.removed_count, removed_seqs: chatRes.removed_seqs, up_to_seq: chatRes.up_to_seq } : {}),
+            reverted_prompt: chatRes?.reverted_prompt || '',
+          });
+        }
+      }
+
+      // ---------------- v3.0 Integrated Worktree Terminal (/api/terminal/*, owner-only) ----------------
+      if (pathname.startsWith('/api/terminal/')) {
+        requireOwner('Terminal execution is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+
+        if (req.method === 'GET' && pathname === '/api/terminal/presets') {
+          const target = await resolveTargetCwd({
+            cwd: urlObj.searchParams.get('cwd') || '',
+            channel: urlObj.searchParams.get('channel') || '',
+            workspace: urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || '',
+          });
+          const presets = await detectPresets(target.cwd);
+          return sendJson(res, 200, { ok: true, cwd: target.cwd, presets });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/terminal/runs') {
+          const wsId = urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || '';
+          return sendJson(res, 200, { ok: true, runs: terminalManager.list(wsId) });
+        }
+
+        const termStopMatch = /^\/api\/terminal\/runs\/([^/]+)\/stop$/.exec(pathname);
+        if (req.method === 'POST' && termStopMatch) {
+          const runId = decodeURIComponent(termStopMatch[1]);
+          const stopped = await terminalManager.stop(runId);
+          if (!stopped) throw new HttpError(404, `Terminal run '${runId}' not found`);
+          return sendJson(res, 200, { ok: true, run: stopped });
+        }
+
+        const termGetMatch = /^\/api\/terminal\/runs\/([^/]+)$/.exec(pathname);
+        if (req.method === 'GET' && termGetMatch) {
+          const runId = decodeURIComponent(termGetMatch[1]);
+          const run = terminalManager.get(runId);
+          if (!run) throw new HttpError(404, `Terminal run '${runId}' not found`);
+          return sendJson(res, 200, { ok: true, run });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/terminal/run') {
+          const body = await readJsonBody(req);
+          const target = await resolveTargetCwd(body);
+          const run = await terminalManager.run({
+            cwd: target.cwd,
+            command: body.command,
+            channel: target.channel,
+            workspaceId: target.workspaceId,
+            label: body.label || '',
+            timeoutMs: body.timeoutMs ?? body.timeout_ms,
+          });
+          return sendJson(res, 201, { ok: true, run });
+        }
+      }
+
+      // ---------------- v3.0 Attachments (Bounded 5MB Upload + Safe Retrieval) ----------------
+      const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+      const BLOCKED_ATTACHMENT_EXTS = new Set([
+        '.exe', '.dll', '.msi', '.bat', '.cmd', '.com', '.scr', '.pif', '.vbs', '.vbe', '.hta', '.jar', '.app', '.dmg', '.iso', '.lnk',
+      ]);
+      const ALLOWED_TEXT_EXTS = new Set([
+        '.txt', '.md', '.markdown', '.json', '.jsonc', '.jsonl', '.yaml', '.yml', '.toml', '.csv', '.tsv', '.log',
+        '.xml', '.html', '.htm', '.css', '.scss', '.less', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py',
+        '.rs', '.go', '.java', '.kt', '.c', '.h', '.cpp', '.hpp', '.cs', '.rb', '.php', '.sh', '.bash', '.zsh',
+        '.ps1', '.sql', '.graphql', '.proto', '.sol', '.cairo', '.move', '.diff', '.patch', '.ini', '.cfg', '.conf',
+      ]);
+      const ALLOWED_ATTACHMENT_MIMES = new Set([
+        'application/json',
+        'application/xml',
+        'application/javascript',
+        'application/typescript',
+        'application/x-yaml',
+        'application/yaml',
+        'application/toml',
+        'application/csv',
+        'application/pdf',
+        'image/png',
+        'image/jpeg',
+        'image/gif',
+        'image/webp',
+      ]);
+
+      if (pathname === '/api/attachments' && req.method === 'POST') {
+        const body = await readJsonBody(req, Math.ceil(MAX_ATTACHMENT_BYTES * 1.45) + 128 * 1024);
+        const rawFilename = String(body.filename || body.name || '').trim();
+        if (!rawFilename || rawFilename.includes('\0') || rawFilename.includes('..') || /[\\/]/.test(rawFilename)) {
+          throw new HttpError(400, 'Valid filename (without path separators or "..") is required');
+        }
+        const safeFilename = path.basename(rawFilename).replace(/[\r\n"<>|:*?]/g, '_').slice(0, 180);
+        const ext = path.extname(safeFilename).toLowerCase();
+        if (BLOCKED_ATTACHMENT_EXTS.has(ext)) {
+          throw new HttpError(400, `File extension '${ext}' is not allowed for attachments`);
+        }
+        const rawMime = String(body.mime || body.content_type || '').trim().toLowerCase().split(';')[0];
+        const isTextMime = rawMime.startsWith('text/');
+        const isAllowedMime =
+          isTextMime ||
+          ALLOWED_ATTACHMENT_MIMES.has(rawMime) ||
+          ((!rawMime || rawMime === 'application/octet-stream') && ALLOWED_TEXT_EXTS.has(ext));
+        if (!isAllowedMime) {
+          throw new HttpError(400, `Unsupported attachment MIME type '${rawMime || 'unknown'}'`);
+        }
+        const effectiveMime = rawMime || (ext === '.pdf' ? 'application/pdf' : 'text/plain');
+
+        let buf;
+        const b64Str =
+          typeof body.base64 === 'string' && body.base64.length > 0
+            ? body.base64
+            : typeof body.content_base64 === 'string' && body.content_base64.length > 0
+              ? body.content_base64
+              : typeof body.data === 'string' && body.data.length > 0
+                ? body.data
+                : '';
+        if (b64Str) {
+          buf = Buffer.from(b64Str, 'base64');
+        } else if (typeof body.content === 'string') {
+          buf = Buffer.from(body.content, 'utf8');
+        } else {
+          throw new HttpError(400, 'Attachment requires either content (UTF-8 text) or base64');
+        }
+        if (buf.length === 0) throw new HttpError(400, 'Attachment cannot be empty');
+        if (buf.length > MAX_ATTACHMENT_BYTES) {
+          throw new HttpError(413, 'Attachment exceeds 5 MB limit');
+        }
+
+        const wsId = String(body.workspace_id || body.workspace || 'default').trim().toLowerCase() || 'default';
+        const attId = `att_${crypto.randomBytes(8).toString('hex')}`;
+        const safeExt = /^[.][a-z0-9]{1,12}$/.test(ext) ? ext : '.bin';
+        const attDir = path.join(config.dataDir, 'attachments');
+        await fsp.mkdir(attDir, { recursive: true });
+        const storagePath = path.join(attDir, `${attId}${safeExt}`);
+        await fsp.writeFile(storagePath, buf);
+
+        let textPreview = '';
+        const treatAsText = isTextMime || ALLOWED_TEXT_EXTS.has(ext) || effectiveMime === 'application/json';
+        if (treatAsText && !buf.subarray(0, Math.min(buf.length, 4096)).includes(0)) {
+          textPreview = redactSecrets(buf.subarray(0, Math.min(buf.length, 8192)).toString('utf8')).slice(0, 4000);
+        }
+
+        const record = db.saveAttachment({
+          id: attId,
+          workspace_id: wsId,
+          filename: safeFilename,
+          mime: effectiveMime,
+          size: buf.length,
+          storage_path: storagePath,
+          text_preview: textPreview,
+        });
+        return sendJson(res, 201, {
+          ok: true,
+          id: record.id,
+          filename: record.filename,
+          mime: record.mime,
+          size: record.size,
+          text_preview: record.text_preview,
+          created_at: record.created_at,
+          attachment: record,
+        });
+      }
+
+      const attMatch = /^\/api\/attachments\/([a-zA-Z0-9_-]+)$/.exec(pathname);
+      if (attMatch && req.method === 'GET') {
+        const record = db.getAttachment(attMatch[1]);
+        if (!record) throw new HttpError(404, 'Attachment not found');
+        const attRoot = path.resolve(config.dataDir, 'attachments');
+        const fullPath = path.resolve(record.storage_path || '');
+        if (!fullPath.startsWith(`${attRoot}${path.sep}`)) {
+          throw new HttpError(403, 'Forbidden attachment path');
+        }
+        let data;
+        try {
+          data = await fsp.readFile(fullPath);
+        } catch {
+          throw new HttpError(404, 'Attachment file missing');
+        }
+        const safeDispName = String(record.filename || 'attachment').replace(/["\\\r\n]/g, '_');
+        res.writeHead(200, {
+          ...BASE_SECURITY_HEADERS,
+          'Content-Type': record.mime || 'application/octet-stream',
+          'Content-Disposition': `attachment; filename="${safeDispName}"`,
+          'Content-Length': String(data.length),
+          'Cache-Control': 'private, no-store',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+        });
+        return res.end(data);
+      }
+
+      // ---------------- v3.0 Self-Improving Skills (/api/skills) ----------------
+      if (pathname === '/api/skills' && req.method === 'GET') {
+        const wsId = String(urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || 'default').trim().toLowerCase() || 'default';
+        const cwd = resolveWorktreeRepoRoot(wsId);
+        const dbSkills = db.listSkills({ workspace_id: wsId });
+        const merged = await loadWorkspaceSkills(cwd, dbSkills, {
+          homeDir: options.skillsHomeDir,
+          includeExternalSkills: options.includeExternalSkills !== false,
+        });
+        return sendJson(res, 200, { ok: true, workspace_id: wsId, count: merged.length, skills: merged });
+      }
+
+      if (pathname === '/api/skills' && req.method === 'POST') {
+        requireOwner('Creating skills is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const body = await readJsonBody(req);
+        const wsId = String(body.workspace_id || body.workspace || 'default').trim().toLowerCase() || 'default';
+        const cwd = resolveWorktreeRepoRoot(wsId);
+        const kind = body.kind === 'command' ? 'command' : 'skill';
+        let filePath = null;
+        let source = 'db';
+        if (body.write_disk !== false && cwd) {
+          const savedDisk = await saveWorkspaceSkill(cwd, {
+            id: body.id || '',
+            name: body.name || '',
+            description: body.description || '',
+            prompt: body.prompt || '',
+            agent: body.agent || '',
+            mode: body.mode || '',
+            kind,
+          });
+          filePath = savedDisk.filePath;
+          source = savedDisk.skill.source;
+        }
+        const skill = db.upsertSkill({
+          id: body.id || body.name || '',
+          workspace_id: wsId,
+          name: body.name || body.id || '',
+          description: body.description || '',
+          prompt: body.prompt || '',
+          agent: body.agent || '',
+          mode: body.mode || '',
+          source,
+        });
+        broadcastEvent('skills_updated', { id: skill.id, workspace_id: wsId });
+        return sendJson(res, 201, { ok: true, skill, file_path: filePath });
+      }
+
+      const skillItemMatch = /^\/api\/skills\/([^/]+)$/.exec(pathname);
+      if (skillItemMatch) {
+        const skillId = decodeURIComponent(skillItemMatch[1]);
+        if (req.method === 'PUT') {
+          requireOwner('Updating skills is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+          const body = await readJsonBody(req);
+          const wsId = String(body.workspace_id || body.workspace || 'default').trim().toLowerCase() || 'default';
+          const cwd = resolveWorktreeRepoRoot(wsId);
+          const kind = body.kind === 'command' ? 'command' : 'skill';
+          let filePath = null;
+          let source = body.source || 'db';
+          if (body.write_disk !== false && cwd) {
+            const savedDisk = await saveWorkspaceSkill(cwd, {
+              id: skillId,
+              name: body.name || skillId,
+              description: body.description || '',
+              prompt: body.prompt || '',
+              agent: body.agent || '',
+              mode: body.mode || '',
+              kind,
+            });
+            filePath = savedDisk.filePath;
+            source = savedDisk.skill.source;
+          }
+          const skill = db.upsertSkill({
+            id: skillId,
+            workspace_id: wsId,
+            name: body.name || skillId,
+            description: body.description || '',
+            prompt: body.prompt || '',
+            agent: body.agent || '',
+            mode: body.mode || '',
+            source,
+          });
+          broadcastEvent('skills_updated', { id: skill.id, workspace_id: wsId });
+          return sendJson(res, 200, { ok: true, skill, file_path: filePath });
+        }
+        if (req.method === 'DELETE') {
+          requireOwner('Deleting skills is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+          const wsId = String(urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || 'default').trim().toLowerCase() || 'default';
+          const cwd = resolveWorktreeRepoRoot(wsId);
+          const deletedDb = db.deleteSkill(skillId);
+          let deletedDisk = false;
+          try {
+            const resDel = await deleteWorkspaceSkill(cwd, skillId);
+            deletedDisk = Boolean(resDel?.deleted);
+          } catch {
+            deletedDisk = false;
+          }
+          if (!deletedDb && !deletedDisk) {
+            throw new HttpError(404, `Skill '${skillId}' not found`);
+          }
+          broadcastEvent('skills_updated', { id: skillId, deleted: true, workspace_id: wsId });
+          return sendJson(res, 200, { ok: true, id: skillId, deleted: true });
+        }
+      }
+
+      // ---------------- v3.0 Memory Profiles (USER.md & MEMORY.md) ----------------
+      if (pathname === '/api/memory/profiles' && req.method === 'GET') {
+        const wsId = String(urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || 'default').trim().toLowerCase() || 'default';
+        const cwd = resolveWorktreeRepoRoot(wsId);
+        const profiles = db.getMemoryProfiles(wsId, { dataDir: config.dataDir, workspaceCwd: cwd });
+        return sendJson(res, 200, { ok: true, ...profiles });
+      }
+
+      if (pathname === '/api/memory/profiles' && req.method === 'PUT') {
+        requireOwner('Editing USER.md / MEMORY.md profiles is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const body = await readJsonBody(req);
+        const wsId = String(body.workspace || body.workspace_id || 'default').trim().toLowerCase() || 'default';
+        const cwd = resolveWorktreeRepoRoot(wsId);
+        const profile = db.saveMemoryProfile({
+          scope: body.scope || 'user',
+          workspace_id: wsId,
+          content: body.content ?? '',
+          syncDisk: Boolean(body.syncDisk ?? body.sync_disk),
+          dataDir: config.dataDir,
+          workspaceCwd: cwd,
+        });
+        const profiles = db.getMemoryProfiles(wsId, { dataDir: config.dataDir, workspaceCwd: cwd });
+        broadcastEvent('memory_updated', { profile: profile.scope, workspace_id: wsId });
+        return sendJson(res, 200, { ok: true, profile, profiles });
+      }
+
+      // ---------------- v3.0 Routines / Cron Inbox & Automations (/api/automations*) ----------------
+      if (pathname === '/api/automations/runs' && req.method === 'GET') {
+        requireOwner('Viewing automation runs is limited to the owner in the web UI');
+        const autoId = urlObj.searchParams.get('automation_id') || null;
+        const limit = Number(urlObj.searchParams.get('limit') || 50);
+        return sendJson(res, 200, { ok: true, runs: db.listAutomationRuns({ automation_id: autoId, limit }) });
+      }
+
+      const autoWebhookMatch = /^\/api\/automations\/webhook\/([^/]+)$/.exec(pathname);
+      if (autoWebhookMatch && req.method === 'POST') {
+        const autoId = decodeURIComponent(autoWebhookMatch[1]);
+        const body = await readJsonBody(req).catch(() => ({}));
+        const existing = db.getAutomation(autoId);
+        if (!existing) throw new HttpError(404, `Automation '${autoId}' not found`);
+        const resRun = await automationEngine.triggerManual(autoId, { trigger: 'webhook', webhook: true, payload: body });
+        return sendJson(res, 200, { ok: Boolean(resRun?.ok), skipped: Boolean(resRun?.skipped), run: resRun?.run || null });
+      }
+
+      const autoRunMatch = /^\/api\/automations\/([^/]+)\/run$/.exec(pathname);
+      if (autoRunMatch && req.method === 'POST') {
+        requireOwner('Running automations is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const autoId = decodeURIComponent(autoRunMatch[1]);
+        const body = await readJsonBody(req).catch(() => ({}));
+        const resRun = await automationEngine.triggerManual(autoId, body);
+        if (resRun?.notFound) throw new HttpError(404, resRun.error || `Automation '${autoId}' not found`);
+        return sendJson(res, 200, { ok: Boolean(resRun?.ok), skipped: Boolean(resRun?.skipped), run: resRun?.run || null, reason: resRun?.reason || null });
+      }
+
+      if (pathname === '/api/automations' && req.method === 'GET') {
+        requireOwner('Viewing automations is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const wsId = urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || null;
+        return sendJson(res, 200, {
+          ok: true,
+          automations: db.listAutomations({ workspace_id: wsId }),
+          status: automationEngine.getStatus(),
+        });
+      }
+
+      if (pathname === '/api/automations' && req.method === 'POST') {
+        requireOwner('Creating automations is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const body = await readJsonBody(req);
+        const trig = String(body.trigger_type || body.trigger_kind || 'cron').trim().toLowerCase();
+        if (trig === 'cron') {
+          const check = validateCron(body.cron_expr ?? body.cron ?? body.schedule ?? '');
+          if (!check.ok) throw new HttpError(400, check.error);
+        }
+        const automation = db.createAutomation(body);
+        await automationEngine.reload().catch(() => {});
+        broadcastEvent('automations_updated', { id: automation.id, action: 'created' }, null, true);
+        return sendJson(res, 201, { ok: true, automation });
+      }
+
+      const autoItemMatch = /^\/api\/automations\/([^/]+)$/.exec(pathname);
+      if (autoItemMatch) {
+        const autoId = decodeURIComponent(autoItemMatch[1]);
+        if (req.method === 'PATCH') {
+          requireOwner('Updating automations is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+          const body = await readJsonBody(req);
+          const existing = db.getAutomation(autoId);
+          if (!existing) throw new HttpError(404, `Automation '${autoId}' not found`);
+          const nextTrig = String(body.trigger_type ?? body.trigger_kind ?? existing.trigger_type).trim().toLowerCase();
+          if (nextTrig === 'cron' && (body.cron_expr !== undefined || body.cron !== undefined || body.trigger_type === 'cron')) {
+            const check = validateCron(body.cron_expr ?? body.cron ?? existing.cron_expr);
+            if (!check.ok) throw new HttpError(400, check.error);
+          }
+          const automation = db.updateAutomation(autoId, body);
+          await automationEngine.reload().catch(() => {});
+          broadcastEvent('automations_updated', { id: automation.id, action: 'updated' }, null, true);
+          return sendJson(res, 200, { ok: true, automation });
+        }
+        if (req.method === 'DELETE') {
+          requireOwner('Deleting automations is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+          const deleted = db.deleteAutomation(autoId);
+          if (!deleted) throw new HttpError(404, `Automation '${autoId}' not found`);
+          await automationEngine.reload().catch(() => {});
+          broadcastEvent('automations_updated', { id: autoId, action: 'deleted' }, null, true);
+          return sendJson(res, 200, { ok: true, deleted: true, id: autoId });
+        }
+      }
+
+      // ---------------- v3.0 Opt-In Telegram Bridge (/api/bridges/telegram*, owner-only) ----------------
+      if (pathname === '/api/bridges/telegram' && req.method === 'GET') {
+        requireOwner('Viewing Telegram bridge settings is limited to the owner in the web UI');
+        const st = telegramBridge.getStatus();
+        return sendJson(res, 200, { ok: true, ...st, telegram: st }, { 'Cache-Control': 'no-store' });
+      }
+
+      if (pathname === '/api/bridges/telegram' && req.method === 'PUT') {
+        requireOwner('Configuring Telegram bridge is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const body = await readJsonBody(req);
+        const cur = db.getTelegramConfig();
+        let nextHasToken = Boolean(cur.has_token_hint);
+        if (body.clear_token === true || body.token === null) {
+          await keychainDelete(TELEGRAM_TOKEN_KEY);
+          nextHasToken = false;
+        } else if (typeof body.token === 'string' && body.token.trim()) {
+          await keychainSet(TELEGRAM_TOKEN_KEY, body.token.trim());
+          nextHasToken = true;
+        }
+        if (body.enabled === true && !nextHasToken) {
+          throw new HttpError(400, 'Telegram bot token is required before enabling Telegram bridge');
+        }
+        db.saveTelegramConfig({ ...body, has_token_hint: nextHasToken });
+        telegramBridge.reload();
+        const st = telegramBridge.getStatus();
+        broadcastEvent('telegram_updated', st, null, true);
+        return sendJson(res, 200, { ok: true, ...st, telegram: st }, { 'Cache-Control': 'no-store' });
+      }
+
+      if (pathname === '/api/bridges/telegram/test' && req.method === 'POST') {
+        requireOwner('Testing Telegram bridge is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const body = await readJsonBody(req).catch(() => ({}));
+        const result = await telegramBridge.testConnection({
+          token: typeof body.token === 'string' ? body.token.trim() : '',
+          chatId: body.chat_id || body.chatId || '',
+        });
+        return sendJson(res, result.ok ? 200 : 502, result, { 'Cache-Control': 'no-store' });
       }
 
       // ---------------- Token Usage & Cost Telemetry ----------------
@@ -2485,6 +3699,42 @@ export function createHubServer(options = {}) {
           agent_warnings: agentWarnings,
         });
       }
+      const wsFilesMatch = /^\/api\/workspaces\/([^/]+)\/files$/.exec(pathname);
+      if (wsFilesMatch && req.method === 'GET') {
+        let wsId;
+        try {
+          wsId = decodeURIComponent(wsFilesMatch[1]).toLowerCase();
+        } catch {
+          throw new HttpError(400, 'Malformed workspace id');
+        }
+        const channelParam = urlObj.searchParams.get('channel') || '';
+        let cwd = '';
+        if (channelParam) {
+          const target = await resolveTargetCwd({ channel: channelParam, workspace: wsId });
+          cwd = target.cwd;
+        } else {
+          const ws = db.getWorkspace(wsId);
+          if (!ws && wsId !== 'default') throw new HttpError(404, `Workspace '${wsId}' not found`);
+          cwd = ws?.cwd || config.rootDir || process.cwd();
+        }
+        const query = urlObj.searchParams.get('q') ?? urlObj.searchParams.get('query') ?? '';
+        const limit = Math.max(1, Math.min(Number(urlObj.searchParams.get('limit') || 30) || 30, 200));
+        const resFiles = await listWorkspaceFiles(cwd, query, limit, {
+          env: options.runnerEnv || process.env,
+        });
+        const files = Array.isArray(resFiles?.files) ? resFiles.files : [];
+        return sendJson(res, 200, {
+          ok: Boolean(resFiles?.ok !== false),
+          workspace_id: wsId,
+          cwd,
+          query,
+          total: Number(resFiles?.total ?? files.length),
+          cached: Boolean(resFiles?.cached),
+          count: files.length,
+          files,
+        });
+      }
+
       const wsMatch = /^\/api\/workspaces\/([^/]+)$/.exec(pathname);
       if (wsMatch) {
         const wsId = decodeURIComponent(wsMatch[1]).toLowerCase();
@@ -3028,6 +4278,205 @@ export function createHubServer(options = {}) {
         return sendJson(res, 201, { channel: ch, channels });
       }
 
+      // ---------------- v3.0 Channel Worktree Bind, Fork & Compact ----------------
+      const channelWorktreeMatch = /^\/api\/channels\/([^/]+)\/worktree$/.exec(pathname);
+      if (channelWorktreeMatch) {
+        let chName;
+        try {
+          chName = decodeURIComponent(channelWorktreeMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Malformed channel name');
+        }
+        const ch = db.getChannel(chName);
+        if (!ch) throw new HttpError(404, `Channel '${chName}' not found`);
+        if (req.method === 'GET') {
+          const binding = db.getChannelWorktree(ch.name, ch.workspace_id);
+          return sendJson(res, 200, { ok: true, channel: ch.name, workspace_id: ch.workspace_id, worktree: binding });
+        }
+        if (req.method === 'PUT') {
+          requireOwner('Binding a channel worktree is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+          const body = await readJsonBody(req).catch(() => ({}));
+          const repoHint = resolveWorktreeRepoRoot(ch.workspace_id);
+          let wtId = String(body.worktree_id || body.id || '').trim();
+          let wtPath = String(body.worktree_path || body.path || '').trim();
+          let branch = String(body.branch || '').trim();
+
+          if (body.create === true || (!wtId && !wtPath)) {
+            const safeSlug = String(body.slug || ch.name.replace(/[^a-z0-9._-]/gi, '-').replace(/^-+/, '') || 'room').slice(0, 44);
+            const created = await createWorktree(
+              repoHint,
+              {
+                agent: body.agent || 'hub',
+                slug: safeSlug,
+                base_branch: body.base_branch || '',
+              },
+              { env: options.runnerEnv || process.env },
+            );
+            wtId = created.worktree.id;
+            wtPath = created.worktree.path;
+            branch = created.worktree.branch || '';
+          } else if (wtId && !wtPath) {
+            const listing = await listWorktrees(repoHint, { env: options.runnerEnv || process.env, dataDir: config.dataDir });
+            const found = (listing.worktrees || []).find((w) => w.id === wtId);
+            if (!found) throw new HttpError(404, `Worktree '${wtId}' not found`);
+            wtPath = found.path;
+            branch = branch || found.branch || '';
+          } else if (wtPath) {
+            if (/[\0\r\n]/.test(wtPath)) throw new HttpError(400, 'Invalid worktree_path');
+            wtPath = path.resolve(wtPath);
+            const st = await fsp.stat(wtPath).catch(() => null);
+            if (!st?.isDirectory()) throw new HttpError(400, `Worktree directory does not exist: ${wtPath}`);
+            if (!wtId) wtId = path.basename(wtPath);
+          }
+
+          const binding = db.setChannelWorktree({
+            workspace_id: ch.workspace_id,
+            channel: ch.name,
+            worktree_id: wtId,
+            worktree_path: wtPath,
+            branch,
+          });
+          broadcastEvent('worktrees_updated', { action: 'bound', channel: ch.name, worktree_id: binding.worktree_id, workspace_id: ch.workspace_id });
+          return sendJson(res, 200, { ok: true, channel: ch.name, workspace_id: ch.workspace_id, worktree: binding });
+        }
+        if (req.method === 'DELETE') {
+          requireOwner('Unbinding a channel worktree is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+          const removed = db.deleteChannelWorktree(ch.name, ch.workspace_id);
+          broadcastEvent('worktrees_updated', { action: 'unbound', channel: ch.name, workspace_id: ch.workspace_id });
+          return sendJson(res, 200, { ok: true, channel: ch.name, workspace_id: ch.workspace_id, unbound: removed });
+        }
+      }
+
+      const channelForkMatch = /^\/api\/channels\/([^/]+)\/fork$/.exec(pathname);
+      if (channelForkMatch && req.method === 'POST') {
+        requireOwner('Forking a channel is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        let chName;
+        try {
+          chName = decodeURIComponent(channelForkMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Malformed channel name');
+        }
+        const sourceCh = db.getChannel(chName);
+        if (!sourceCh) throw new HttpError(404, `Channel '${chName}' not found`);
+        const body = await readJsonBody(req).catch(() => ({}));
+        const forked = db.forkChannel(sourceCh.name, {
+          up_to_seq: body.up_to_seq ?? null,
+          name: body.name || '',
+          created_by: config.defaultHuman,
+        });
+        let wtBinding = null;
+        if (body.worktree === true) {
+          const repoHint = resolveWorktreeRepoRoot(forked.channel.workspace_id);
+          const safeSlug = String(body.slug || forked.channel.name.replace(/[^a-z0-9._-]/gi, '-').replace(/^-+/, '') || 'fork').slice(0, 44);
+          const created = await createWorktree(
+            repoHint,
+            {
+              agent: body.agent || 'fork',
+              slug: safeSlug,
+              base_branch: body.base_branch || '',
+            },
+            { env: options.runnerEnv || process.env },
+          );
+          wtBinding = db.setChannelWorktree({
+            workspace_id: forked.channel.workspace_id,
+            channel: forked.channel.name,
+            worktree_id: created.worktree.id,
+            worktree_path: created.worktree.path,
+            branch: created.worktree.branch || '',
+          });
+          broadcastEvent('worktrees_updated', {
+            action: 'bound',
+            channel: forked.channel.name,
+            worktree_id: wtBinding.worktree_id,
+            workspace_id: forked.channel.workspace_id,
+          });
+        }
+        const channels = db.listChannels({ includeArchived: true });
+        broadcastEvent('channels_updated', { channels });
+        return sendJson(res, 201, {
+          ok: true,
+          ...forked,
+          worktree: wtBinding,
+          channels,
+        });
+      }
+
+      const channelCompactMatch = /^\/api\/channels\/([^/]+)\/compact$/.exec(pathname);
+      if (channelCompactMatch && req.method === 'POST') {
+        requireOwner('Compacting channel context is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        let chName;
+        try {
+          chName = decodeURIComponent(channelCompactMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Malformed channel name');
+        }
+        const ch = db.getChannel(chName);
+        if (!ch) throw new HttpError(404, `Channel '${chName}' not found`);
+        const body = await readJsonBody(req).catch(() => ({}));
+        const explicitAgent = body.agent_id || body.agent ? normalizeAgent(body.agent_id || body.agent, config.aliases) : '';
+        const requestedSummary = String(body.summary || '').trim();
+        const compacted = [];
+
+        if (runner) {
+          if (explicitAgent) {
+            const resCompact = await runner.compactSession(explicitAgent, ch.name, {
+              summary: requestedSummary,
+              maxMessages: body.max_messages,
+            });
+            compacted.push(resCompact);
+          } else {
+            const targets = runner.listAgents().filter((a) => {
+              const chs = a.config?.channels || [];
+              return chs.length === 0 || chs.includes(ch.name);
+            });
+            for (const a of targets) {
+              if (a.running) continue;
+              try {
+                const resCompact = await runner.compactSession(a.config.id, ch.name, {
+                  summary: requestedSummary,
+                  maxMessages: body.max_messages,
+                });
+                compacted.push(resCompact);
+              } catch {
+                /* skip busy or incompatible agent */
+              }
+            }
+          }
+        }
+
+        let summaryText = compacted[0]?.summary || requestedSummary;
+        let note = null;
+        if (!compacted.length) {
+          if (!summaryText) {
+            const recent = db.readMessages({ channel: ch.name, limit: 16 });
+            const lines = recent
+              .filter((m) => !m.meta?.managed_notice)
+              .slice(-12)
+              .map((m) => `@${m.sender}: ${String(m.body || '').replace(/\s+/g, ' ').slice(0, 180)}`);
+            summaryText = lines.length
+              ? `Compacted #${ch.name} (${lines.length} recent messages):\n${lines.join('\n')}`
+              : `Compacted #${ch.name} (empty conversation).`;
+          }
+          note = db.saveMemory({
+            agent_id: config.defaultHuman,
+            owner_uid: '',
+            scope: 'room',
+            channel: ch.name,
+            content: redactSecrets(summaryText).slice(0, 2000),
+            tags: ['compaction'],
+            source: `compact:${ch.name}`,
+          });
+        }
+        broadcastEvent('memory_updated', { channel: ch.name, compacted: true });
+        return sendJson(res, 200, {
+          ok: true,
+          channel: ch.name,
+          summary: summaryText,
+          compacted,
+          note,
+        });
+      }
+
       const channelMatch = /^\/api\/channels\/([^/]+)$/.exec(pathname);
       if (channelMatch) {
         const chName = decodeURIComponent(channelMatch[1]);
@@ -3129,6 +4578,70 @@ export function createHubServer(options = {}) {
         const sender = boundAgent
           ? requireBoundMatch(body.sender || body.from, 'sender')
           : normalizeAgent(body.sender || body.from || config.defaultHuman, config.aliases);
+
+        // Optional v3.0 per-turn overrides (owner-only; forwarded into meta.overrides for RunnerManager)
+        let cleanOverrides = null;
+        if (body.overrides && typeof body.overrides === 'object' && !Array.isArray(body.overrides)) {
+          if (!boundAgent && (actor === 'human' || config.runners?.apiAdmin)) {
+            const ov = {};
+            if (typeof body.overrides.model === 'string' && body.overrides.model.trim()) ov.model = body.overrides.model.trim().slice(0, 120);
+            if (typeof body.overrides.effort === 'string' && body.overrides.effort.trim()) ov.effort = body.overrides.effort.trim().slice(0, 32);
+            if (typeof body.overrides.approvalMode === 'string' && body.overrides.approvalMode.trim()) {
+              ov.approvalMode = body.overrides.approvalMode.trim().slice(0, 32);
+            }
+            if (body.overrides.planMode !== undefined) ov.planMode = Boolean(body.overrides.planMode);
+            if (typeof body.overrides.worktreeCwd === 'string' && body.overrides.worktreeCwd.trim()) {
+              ov.worktreeCwd = path.resolve(body.overrides.worktreeCwd.trim());
+            }
+            if (Object.keys(ov).length > 0) cleanOverrides = ov;
+          }
+        }
+
+        // Optional v3.0 stored attachments referenced by id (alongside screenshots)
+        const resolvedAttachments = [];
+        if (Array.isArray(body.attachments) && body.attachments.length > 0) {
+          if (body.attachments.length > 10) throw new HttpError(400, 'Maximum 10 attachments per message');
+          const attRoot = path.resolve(config.dataDir, 'attachments');
+          for (const rawAtt of body.attachments) {
+            const attId = typeof rawAtt === 'string' ? rawAtt.trim() : String(rawAtt?.id || '').trim();
+            if (!attId) continue;
+            const rec = db.getAttachment(attId);
+            if (!rec) throw new HttpError(404, `Attachment '${attId}' not found`);
+            const item = {
+              id: rec.id,
+              filename: rec.filename,
+              name: rec.filename,
+              mime: rec.mime,
+              size: rec.size,
+              text_preview: rec.text_preview || '',
+            };
+            const fullPath = path.resolve(rec.storage_path || '');
+            if (fullPath.startsWith(`${attRoot}${path.sep}`)) {
+              try {
+                if (rec.mime.startsWith('image/') && rec.size <= 4 * 1024 * 1024) {
+                  const buf = await fsp.readFile(fullPath);
+                  item.base64 = buf.toString('base64');
+                } else if (rec.text_preview) {
+                  item.content = rec.text_preview;
+                }
+              } catch {
+                /* keep metadata if file unavailable */
+              }
+            }
+            resolvedAttachments.push(item);
+          }
+        }
+
+        const fallbackBody = screenshots.length > 1
+          ? `${screenshots.length} screenshots`
+          : screenshots.length
+            ? 'Screenshot'
+            : resolvedAttachments.length > 1
+              ? `${resolvedAttachments.length} attachments`
+              : resolvedAttachments.length === 1
+                ? `Attachment: ${resolvedAttachments[0].filename}`
+                : '';
+
         const result = postAndBroadcast({
           channel: normalizeChannel(body.channel || 'general'),
           sender,
@@ -3136,12 +4649,14 @@ export function createHubServer(options = {}) {
           meta: {
             actor: actor === 'human' && sender === config.defaultHuman ? 'human' : actor === 'human' ? 'web' : 'api',
             ...(boundAgent ? { scoped_token: true } : {}),
+            ...(cleanOverrides ? { overrides: cleanOverrides } : {}),
+            ...(resolvedAttachments.length ? { attachments: resolvedAttachments } : {}),
           },
           to: body.to || [],
           reply_to: body.reply_to ?? null,
           kind: body.kind || 'chat',
           subject: body.subject || '',
-          body: String(body.body ?? '').trim() || (screenshots.length > 1 ? `${screenshots.length} screenshots` : screenshots.length ? 'Screenshot' : ''),
+          body: String(body.body ?? '').trim() || fallbackBody,
           screenshots,
           files: body.files || [],
           ack_required: Boolean(body.ack_required),
@@ -3169,6 +4684,63 @@ export function createHubServer(options = {}) {
         });
         if (!result) throw new HttpError(404, `Message #${seq} not found`);
         return sendJson(res, 200, result);
+      }
+
+      const msgSaveSkillMatch = /^\/api\/messages\/(\d+)\/save-skill$/.exec(pathname);
+      if (msgSaveSkillMatch && req.method === 'POST') {
+        requireOwner('Saving a message as a skill is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const seq = Number(msgSaveSkillMatch[1]);
+        const msg = db.getMessage(seq);
+        if (!msg) throw new HttpError(404, `Message #${seq} not found`);
+        const body = await readJsonBody(req).catch(() => ({}));
+        const chRow = db.getChannel(msg.channel);
+        const wsId = String(body.workspace_id || body.workspace || chRow?.workspace_id || 'default').trim().toLowerCase() || 'default';
+        const cwd = resolveWorktreeRepoRoot(wsId);
+        const kind = body.kind === 'command' ? 'command' : 'skill';
+        const name = String(body.name || msg.subject || `skill-${seq}`).trim().slice(0, 120);
+        const description = String(body.description || `Saved from #${seq} in #${msg.channel}`).trim().slice(0, 300);
+
+        let promptText = String(body.prompt || '').trim();
+        if (!promptText) {
+          if (body.include_thread === true) {
+            const thread = db.getThread(seq);
+            const parts = [thread?.root || msg, ...(thread?.replies || [])];
+            promptText = parts
+              .map((m) => `### @${m.sender} (#${m.seq})\n${m.body}`)
+              .join('\n\n')
+              .slice(0, 32000);
+          } else {
+            promptText = String(msg.body || '').trim();
+          }
+        }
+        if (!promptText) throw new HttpError(400, 'Message has no content to save as skill');
+
+        const savedDisk = await saveWorkspaceSkill(cwd, {
+          id: body.id || '',
+          name,
+          description,
+          prompt: promptText,
+          agent: body.agent || '',
+          mode: body.mode || '',
+          kind,
+        });
+        const skill = db.upsertSkill({
+          id: savedDisk.skill.id,
+          workspace_id: wsId,
+          name: savedDisk.skill.name || name,
+          description: savedDisk.skill.description || description,
+          prompt: promptText,
+          agent: body.agent || '',
+          mode: body.mode || '',
+          source: savedDisk.skill.source,
+        });
+        broadcastEvent('skills_updated', { id: skill.id, workspace_id: wsId, from_seq: seq });
+        return sendJson(res, 201, {
+          ok: true,
+          skill,
+          file_path: savedDisk.filePath,
+          from_seq: seq,
+        });
       }
 
       const msgThreadMatch = /^\/api\/messages\/(\d+)\/thread$/.exec(pathname);
@@ -3504,12 +5076,25 @@ export function createHubServer(options = {}) {
     bridge,
     token,
     runtime,
+    terminalManager,
+    automationEngine,
+    telegramBridge,
     listen() {
       return new Promise((resolve, reject) => {
         server.once('error', reject);
         server.listen(port, host, () => {
           serverPort = server.address().port;
+          if (options.writePidFile !== false && config.pidPath) {
+            try {
+              ensureDataDir(path.dirname(config.pidPath));
+              fs.writeFileSync(config.pidPath, `${process.pid}\n`, 'utf8');
+            } catch {
+              /* non-fatal if pidPath is unwritable */
+            }
+          }
           bridge.start();
+          void automationEngine?.reload().catch(() => {});
+          telegramBridge?.start();
           resolve({ host, port: serverPort, url: `http://${host}:${serverPort}` });
         });
       });
@@ -3517,6 +5102,9 @@ export function createHubServer(options = {}) {
     async close() {
       clearInterval(sessionPruneTimer);
       bridge.stop();
+      telegramBridge?.stop();
+      await automationEngine?.shutdown().catch(() => {});
+      await terminalManager?.shutdown().catch(() => {});
       await runner?.close();
       for (const w of [...waiters]) {
         clearTimeout(w.timer);
@@ -3568,7 +5156,6 @@ if (invokedFile && thisFile === invokedFile) {
   hub
     .listen()
     .then(({ url }) => {
-      fs.writeFileSync(hub.config.pidPath, `${process.pid}\n`, 'utf8');
       console.log(
         `[agent-hub] listening on ${url} (pid=${process.pid}, preset=${hub.config.preset}, bridge=${hub.bridge.enabled ? 'on' : 'off'})`,
       );
@@ -3577,7 +5164,7 @@ if (invokedFile && thisFile === invokedFile) {
     .catch((err) => {
       if (err.code === 'EADDRINUSE') {
         console.error(`[agent-hub] port ${config.port} on ${config.host} is already in use (${config.baseUrl}).`);
-        process.exit(0);
+        process.exit(1);
       }
       console.error('[agent-hub] failed to start:', err);
       process.exit(1);

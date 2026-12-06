@@ -1756,7 +1756,11 @@ test('E2E: ACP adapter (omp, agy acp, generic acp) enforces terms, isolates PI_C
 
     // ACP diff block -> persisted & served via /api/runner/runs/:id/diff
     await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@omp1 EDIT_FILE: src/acp-edit.mjs' });
-    const diffEv = await sse.waitFor((e) => e.event === 'run_diff' && e.data.agent === 'omp1', 15000, 'acp diff event');
+    const diffEv = await sse.waitFor(
+      (e) => e.event === 'run_diff' && e.data.agent === 'omp1' && e.data.source !== 'git',
+      15000,
+      'acp diff event',
+    );
     await sse.waitFor((e) => e.event === 'run_finished' && e.data.run_id === diffEv.data.run_id, 15000, 'acp diff run done');
     const acpDiffRes = await call('GET', `/api/runner/runs/${diffEv.data.run_id}/diff`);
     assert.equal(acpDiffRes.status, 200);

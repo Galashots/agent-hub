@@ -1,3 +1,4 @@
+import { expandSkillPrompt, loadWorkspaceSkills, saveWorkspaceSkill } from './automations.mjs';
 import { VERSION, normalizeAgent, normalizeChannel, nowIso } from './config.mjs';
 import { statusError } from './db.mjs';
 import { redactSecrets } from './runners/schema.mjs';
@@ -215,6 +216,9 @@ export const MCP_TOOLS = [
         pending_proposals: { type: 'array' },
         pending_acks: { type: 'array' },
         memory: { type: 'array' },
+        user_profile: { type: 'string' },
+        workspace_memory: { type: 'string' },
+        skills_index: { type: 'array' },
         attention_count: { type: 'integer' },
       },
     },
@@ -1025,6 +1029,106 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: 'hub_skill_list',
+    title: 'List Reusable Skills Index',
+    description:
+      'List available workspace, user, Hermes (~/.hermes/skills), and SQLite skills using progressive disclosure (returns concise id, name, description, source — call hub_skill_get to load the full SKILL.md prompt body on demand).',
+    annotations: {
+      title: 'List Reusable Skills Index',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace_id: { type: 'string', description: 'Optional workspace id (default: default).' },
+        query: { type: 'string', description: 'Optional filter substring matching id, name, or description.' },
+        include_external: { type: 'boolean', description: 'Include ~/.hermes/skills and ~/.agents/skills discovery (default: true).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        workspace_id: { type: 'string' },
+        count: { type: 'integer' },
+        skills: { type: 'array' },
+      },
+    },
+  },
+  {
+    name: 'hub_skill_get',
+    title: 'Get Full Skill Instructions',
+    description:
+      'Load the full prompt/instructions for one skill by id or name (progressive disclosure), optionally expanding $ARGUMENTS / $1..$9 placeholders when `arguments` is provided.',
+    annotations: {
+      title: 'Get Full Skill Instructions',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      required: ['id'],
+      properties: {
+        id: { type: 'string', description: 'Skill id or slug (from hub_skill_list or hub_session_start.skills_index).' },
+        workspace_id: { type: 'string', description: 'Optional workspace id (default: default).' },
+        arguments: { type: 'string', description: 'Optional arguments string to expand $ARGUMENTS and $1..$9 placeholders.' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        description: { type: 'string' },
+        prompt: { type: 'string' },
+        expanded_prompt: { type: 'string' },
+        source: { type: 'string' },
+        agent: { type: 'string' },
+        mode: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'hub_skill_save',
+    title: 'Save or Update Reusable Skill',
+    description:
+      'Save or update a reusable procedural skill in Agent Hub (SQLite + optional agentskills.io-compatible .agent-hub/skills/<slug>/SKILL.md) so all connected AI tools share the improved workflow.',
+    annotations: {
+      title: 'Save or Update Reusable Skill',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      required: ['name', 'prompt'],
+      properties: {
+        id: { type: 'string', description: 'Optional stable skill slug (auto-derived from name if omitted).' },
+        name: { type: 'string', description: 'Short human-readable skill name.' },
+        description: { type: 'string', description: 'Concise 1-line summary shown in skills_index.' },
+        prompt: { type: 'string', description: 'Full markdown procedure/instructions (supports $ARGUMENTS).' },
+        agent: { type: 'string', description: 'Optional default agent handle.' },
+        mode: { type: 'string', description: 'Optional default mode (e.g. plan, build).' },
+        kind: { type: 'string', enum: ['skill', 'command'], description: 'Disk layout when write_disk is true: skill (SKILL.md, default) or command (.md).' },
+        workspace_id: { type: 'string', description: 'Optional workspace id (default: default).' },
+        write_disk: { type: 'boolean', description: 'Also write SKILL.md / command .md into workspace .agent-hub/ (default: true when workspace has cwd).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        saved: { type: 'boolean' },
+        skill: { type: 'object' },
+        file_path: { type: ['string', 'null'] },
+      },
+    },
+  },
 ];
 
 export const MCP_RESOURCE_TEMPLATES = [
@@ -1254,20 +1358,49 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         }
       }
       const managedCfg = me ? runtime.runner?.agents?.get(me)?.config : null;
+      const chRow = args.channel ? db.getChannel(args.channel) : null;
+      const wsId = String(args.workspace_id || chRow?.workspace_id || 'default').trim().toLowerCase() || 'default';
+      const wsRow = db.getWorkspace(wsId);
+      const workspaceCwd = wsRow?.cwd || managedCfg?.cwd || config.rootDir || '';
       const snap = db.sessionBootstrap(me, getActiveWaiters(), {
         channel: args.channel || null,
         recent_limit: args.recent_limit,
         client: args.client || null,
         status: args.status || 'online',
         owner_uid: managedCfg?.uid || (me ? `ext:${me}` : ''),
-        project_dir: managedCfg?.cwd || config.rootDir || '',
+        project_dir: workspaceCwd,
       });
+      const profiles =
+        typeof db.getMemoryProfiles === 'function'
+          ? db.getMemoryProfiles(wsId, { dataDir: config.dataDir, workspaceCwd })
+          : { user_profile: '', workspace_memory: '' };
+      let skillsIndex = [];
+      try {
+        const dbSkills = typeof db.listSkills === 'function' ? db.listSkills({ workspace_id: wsId }) : [];
+        const loadedSkills = await loadWorkspaceSkills(workspaceCwd, dbSkills, {
+          homeDir: runtime.skillsHomeDir,
+          includeExternalSkills: runtime.includeExternalSkills !== false,
+        });
+        skillsIndex = loadedSkills.slice(0, 60).map((s) => ({
+          id: s.id,
+          name: s.name,
+          description: s.description || '',
+          source: s.source || 'db',
+          ...(s.agent ? { agent: s.agent } : {}),
+          ...(s.mode ? { mode: s.mode } : {}),
+        }));
+      } catch {
+        skillsIndex = [];
+      }
       return {
         hub_name: config.hubName,
         version: VERSION,
         preset: config.preset,
         bridge_enabled: Boolean(bridge?.enabled),
         ...snap,
+        user_profile: profiles.user_profile || '',
+        workspace_memory: profiles.workspace_memory || '',
+        skills_index: skillsIndex,
       };
     }
 
@@ -1537,7 +1670,18 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         ttl_minutes: args.ttl_minutes ?? null,
         force: Boolean(args.force),
       });
-      if (res.ok) runtime.broadcastEvent('claims_updated', { claim: res.claim });
+      if (res.ok) {
+        runtime.broadcastEvent('claims_updated', { claim: res.claim });
+      } else if (res.conflict && typeof runtime.onLeaseConflict === 'function') {
+        runtime.onLeaseConflict({
+          scope_key: args.scope_key || res.claim?.scope_key || '',
+          owner,
+          conflict_owner: res.owner || res.claim?.owner || '',
+          overlapping_paths: res.overlapping_paths || [],
+          workspace_id: args.workspace_id || 'default',
+          claim: res.claim || null,
+        });
+      }
       return res;
     }
 
@@ -1757,15 +1901,24 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
       const me = boundAgent || normalizeAgent(args.agent || effectiveDefault || '', aliases);
       if (me) db.assertAgentAllowed(me);
-      const list = db.listSecrets({ agent: me || null }).map((s) => {
-        let hasValue = false;
-        try {
-          hasValue = runtime.secretKeychain ? runtime.secretKeychain.get(`secret.${s.name}`) != null : false;
-        } catch {
-          hasValue = false;
-        }
-        return { ...s, has_value: hasValue };
-      });
+      const rawSecrets = db.listSecrets({ agent: me || null });
+      const list = await Promise.all(
+        rawSecrets.map(async (s) => {
+          let hasValue = false;
+          try {
+            if (runtime.secretKeychain) {
+              const val =
+                typeof runtime.secretKeychain.getAsync === 'function'
+                  ? await runtime.secretKeychain.getAsync(`secret.${s.name}`)
+                  : runtime.secretKeychain.get(`secret.${s.name}`);
+              hasValue = val != null;
+            }
+          } catch {
+            hasValue = false;
+          }
+          return { ...s, has_value: hasValue };
+        }),
+      );
       return {
         store: runtime.secretKeychain?.storeName || 'OS Keychain',
         count: list.length,
@@ -1786,7 +1939,10 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         throw statusError(403, `Agent @${me} is not authorized to read secret "${normName}"`);
       }
       if (!runtime.secretKeychain) throw statusError(503, 'Secret keychain is unavailable');
-      const value = runtime.secretKeychain.get(`secret.${normName}`);
+      const value =
+        typeof runtime.secretKeychain.getAsync === 'function'
+          ? await runtime.secretKeychain.getAsync(`secret.${normName}`)
+          : runtime.secretKeychain.get(`secret.${normName}`);
       if (value == null) throw statusError(404, `Secret "${normName}" is missing from OS Keychain`);
       db.recordSecretAccess(normName, me, 'get');
       return {
@@ -1795,6 +1951,104 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         description: meta.description,
         allowed_agents: meta.allowed_agents,
         updated_at: meta.updated_at,
+      };
+    }
+
+    case 'hub_skill_list': {
+      if (caller && caller !== 'system') db.assertAgentAllowed(caller);
+      const wsId = String(args.workspace_id || 'default').trim().toLowerCase() || 'default';
+      const wsRow = db.getWorkspace(wsId);
+      const workspaceCwd = wsRow?.cwd || config.rootDir || '';
+      const dbSkills = typeof db.listSkills === 'function' ? db.listSkills({ workspace_id: wsId }) : [];
+      const includeExternal = args.include_external !== false && runtime.includeExternalSkills !== false;
+      const all = await loadWorkspaceSkills(workspaceCwd, dbSkills, {
+        homeDir: runtime.skillsHomeDir,
+        includeExternalSkills: includeExternal,
+      });
+      const q = String(args.query || '').trim().toLowerCase();
+      const filtered = q
+        ? all.filter((s) => `${s.id} ${s.name} ${s.description}`.toLowerCase().includes(q))
+        : all;
+      const concise = filtered.map((s) => ({
+        id: s.id,
+        name: s.name,
+        description: s.description || '',
+        source: s.source || 'db',
+        agent: s.agent || '',
+        mode: s.mode || '',
+      }));
+      return { workspace_id: wsId, count: concise.length, skills: concise };
+    }
+
+    case 'hub_skill_get': {
+      if (caller && caller !== 'system') db.assertAgentAllowed(caller);
+      const target = String(args.id || args.name || '').trim().toLowerCase();
+      if (!target) throw statusError(400, 'id is required');
+      const wsId = String(args.workspace_id || 'default').trim().toLowerCase() || 'default';
+      const wsRow = db.getWorkspace(wsId);
+      const workspaceCwd = wsRow?.cwd || config.rootDir || '';
+      const dbSkills = typeof db.listSkills === 'function' ? db.listSkills({ workspace_id: wsId }) : [];
+      const all = await loadWorkspaceSkills(workspaceCwd, dbSkills, {
+        homeDir: runtime.skillsHomeDir,
+        includeExternalSkills: runtime.includeExternalSkills !== false,
+      });
+      const hit = all.find((s) => s.id.toLowerCase() === target || s.name.toLowerCase() === target);
+      if (!hit) throw statusError(404, `Skill '${target}' not found`);
+      const expanded =
+        args.arguments !== undefined
+          ? expandSkillPrompt(hit.prompt, String(args.arguments || ''), { appendUnusedArgs: true })
+          : hit.prompt;
+      return {
+        id: hit.id,
+        name: hit.name,
+        description: hit.description || '',
+        prompt: hit.prompt,
+        expanded_prompt: expanded,
+        source: hit.source || 'db',
+        agent: hit.agent || '',
+        mode: hit.mode || '',
+      };
+    }
+
+    case 'hub_skill_save': {
+      if (caller && caller !== 'system') db.assertAgentAllowed(caller);
+      const wsId = String(args.workspace_id || 'default').trim().toLowerCase() || 'default';
+      const wsRow = db.getWorkspace(wsId);
+      const workspaceCwd = wsRow?.cwd || config.rootDir || '';
+      const cleanName = String(args.name || args.id || '').trim();
+      const cleanPrompt = String(args.prompt || '').trim();
+      if (!cleanName || !cleanPrompt) throw statusError(400, 'name and prompt are required');
+      const kind = args.kind === 'command' ? 'command' : 'skill';
+      let filePath = null;
+      let source = 'db';
+      if (args.write_disk !== false && workspaceCwd) {
+        const diskSaved = await saveWorkspaceSkill(workspaceCwd, {
+          id: args.id || '',
+          name: cleanName,
+          description: args.description || '',
+          prompt: cleanPrompt,
+          agent: args.agent || '',
+          mode: args.mode || '',
+          kind,
+        });
+        filePath = diskSaved.filePath;
+        source = diskSaved.skill.source;
+      }
+      const saved = db.upsertSkill({
+        id: args.id || cleanName,
+        workspace_id: wsId,
+        name: cleanName,
+        description: args.description || '',
+        prompt: cleanPrompt,
+        agent: args.agent || '',
+        mode: args.mode || '',
+        source,
+      });
+      runtime.broadcastEvent('skills_updated', { id: saved.id, workspace_id: wsId });
+      return {
+        saved: true,
+        skill: saved,
+        file_path: filePath,
       };
     }
 

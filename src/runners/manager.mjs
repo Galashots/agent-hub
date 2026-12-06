@@ -24,20 +24,27 @@ import {
   testConnection,
 } from './adapters/openai-compat.mjs';
 import { CHINESE_CLI_PROVIDERS, PerTurnSession } from './adapters/per-turn.mjs';
-import { captureGitDiff, revertUnifiedDiff, summarizeUnifiedDiff } from './diff.mjs';
+import { captureGitDiff, redactDiffForDisplay, revertUnifiedDiff, summarizeUnifiedDiff, truncateUtf8Bytes } from './diff.mjs';
 import { buildChildEnv, killTree, resolveAgentCommand, resolveCommand } from './env.mjs';
 import { handleStatus, newInstanceUid, parseRoleMentions, suggestHandle } from './identity.mjs';
 import { JobSupervisor } from './jobs.mjs';
-import { matchesApprovalRule, normalizeApprovalRule, protectedReason, readOnlyDirReason } from './protected.mjs';
+import {
+  collectInputPaths,
+  evaluateAutoSafe,
+  matchesApprovalRule,
+  normalizeApprovalRule,
+  planModeBlockReason,
+  protectedReason,
+  readOnlyDirReason,
+} from './protected.mjs';
 import { eligibleRecentFolders } from './recent-folders.mjs';
 import { PROVIDERS, describeProviders, normalizeAgentConfig, redactSecrets } from './schema.mjs';
 import { RunnerStore } from './store.mjs';
 import { homeOf, planUserMcp } from './user-mcp.mjs';
 import {
   checkDiskHealth,
-  ensureAgentWorktreeSync,
+  ensureAgentWorktree,
   inspectWorktree,
-  inspectWorktreeSync,
   isInsideDir,
   removeAgentWorktree,
   worktreePathFor,
@@ -53,6 +60,8 @@ import {
   blockedEndpoint,
   blockedKeyKind,
   cliPresetById,
+  estimateTurnCost,
+  getContextWindow,
 } from './presets.mjs';
 import { PROVIDER_TERMS, TERMS_CHECKED, checkTerms, looksLikeClaudeOAuth } from './terms.mjs';
 import { CLI_TOOL_SPECS, detectPresetBinaries, discoverCliModels, readCliVersion, runCliUpdate } from './cli-tools.mjs';
@@ -66,22 +75,70 @@ const MAX_QUEUE = 10;
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_RUNS = 8;
 const MAX_ACTIVITY = 60;
+const MAX_TIMELINE = 60;
+const MAX_EVENTS = 200;
+const MAX_THINKING_CHARS = 16 * 1024;
 const MAX_OUTPUT_BYTES = 32 * 1024;
 const MAX_OUTPUT_CHUNKS = 200;
 const LIVE_OUTPUT_TAIL = 40;
+const WORKTREE_CACHE_TTL_MS = 5000;
+const MAX_ATTACHED_FILES = 6;
+const MAX_ATTACHED_FILE_BYTES = 8 * 1024;
+const MAX_ATTACHED_TOTAL_BYTES = 24 * 1024;
+const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
+const MAX_TOTAL_IMAGE_BYTES = 16 * 1024 * 1024;
+const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const SECRET_FILE_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|.*\.pem|.*\.key|.*\.p12|.*\.pfx|secret\.token|credentials\.json)$/i;
+
+function safePreview(value, maxChars = 1000) {
+  if (value === undefined || value === null) return '';
+  let raw;
+  if (typeof value === 'string') raw = value;
+  else {
+    try {
+      raw = JSON.stringify(value);
+    } catch {
+      raw = String(value);
+    }
+  }
+  const clean = redactSecrets(raw).trim();
+  return clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
+}
 
 function extractTokenCounts(usage) {
-  if (!usage || typeof usage !== 'object') return { input_tokens: 0, output_tokens: 0 };
-  const inRaw =
-    Number(usage.input_tokens ?? usage.inputTokens ?? usage.prompt_tokens ?? usage.promptTokens ?? 0) +
-    Number(usage.cache_read_input_tokens ?? usage.cachedInputTokens ?? 0) +
-    Number(usage.cache_creation_input_tokens ?? 0);
-  const outRaw =
-    Number(usage.output_tokens ?? usage.outputTokens ?? usage.completion_tokens ?? usage.completionTokens ?? 0) +
-    Number(usage.reasoningOutputTokens ?? 0);
+  if (!usage || typeof usage !== 'object') return { input_tokens: 0, output_tokens: 0, cached_tokens: 0 };
+  const isAnthropic =
+    usage.cache_read_input_tokens !== undefined || usage.cache_creation_input_tokens !== undefined;
+  let input_tokens = 0;
+  let cached_tokens = 0;
+  if (isAnthropic) {
+    cached_tokens =
+      Number(usage.cache_read_input_tokens ?? 0) + Number(usage.cache_creation_input_tokens ?? 0);
+    input_tokens = Number(usage.input_tokens ?? usage.inputTokens ?? 0) + cached_tokens;
+  } else {
+    input_tokens = Number(
+      usage.input_tokens ?? usage.inputTokens ?? usage.prompt_tokens ?? usage.promptTokens ?? 0,
+    );
+    cached_tokens = Number(
+      usage.prompt_tokens_details?.cached_tokens ??
+        usage.cachedInputTokens ??
+        usage.cached_tokens ??
+        usage.cachedTokens ??
+        0,
+    );
+  }
+  let output_tokens = Number(
+    usage.output_tokens ?? usage.outputTokens ?? usage.completion_tokens ?? usage.completionTokens ?? 0,
+  );
+  const reasoning = Number(usage.reasoningOutputTokens ?? usage.reasoning_tokens ?? 0);
+  const total = Number(usage.total_tokens ?? usage.totalTokens ?? 0);
+  if (reasoning > 0 && (!total || input_tokens + output_tokens < total)) {
+    output_tokens += reasoning;
+  }
   return {
-    input_tokens: Number.isFinite(inRaw) && inRaw > 0 ? Math.round(inRaw) : 0,
-    output_tokens: Number.isFinite(outRaw) && outRaw > 0 ? Math.round(outRaw) : 0,
+    input_tokens: Number.isFinite(input_tokens) && input_tokens > 0 ? Math.round(input_tokens) : 0,
+    output_tokens: Number.isFinite(output_tokens) && output_tokens > 0 ? Math.round(output_tokens) : 0,
+    cached_tokens: Number.isFinite(cached_tokens) && cached_tokens > 0 ? Math.round(cached_tokens) : 0,
   };
 }
 
@@ -99,7 +156,8 @@ class RunnerHttpError extends Error {
 export class RunnerManager {
   /**
    * @param runtime  { db, config, postAndBroadcast, broadcastEvent, getActiveWaiters }
-   * @param options  { token, getBaseUrl(), maxHops, sessionFactory(kind, opts) for tests, env }
+   * @param options  { token, getBaseUrl(), maxHops, sessionFactory(kind, opts), env, keychain,
+   *                   onBeforeTurn, onAfterTurn, resolveWorktreeCwd }
    */
   constructor(runtime, options = {}) {
     this.runtime = runtime;
@@ -110,6 +168,9 @@ export class RunnerManager {
     const savedSettings = typeof this.db.getHubSettings === 'function' ? this.db.getHubSettings() : {};
     this.maxHops = Math.max(1, Number(options.maxHops || savedSettings.maxHops || this.config.runners?.maxHops || 4));
     this.sessionFactory = options.sessionFactory || null;
+    this.onBeforeTurn = typeof options.onBeforeTurn === 'function' ? options.onBeforeTurn : null;
+    this.onAfterTurn = typeof options.onAfterTurn === 'function' ? options.onAfterTurn : null;
+    this.resolveWorktreeCwd = typeof options.resolveWorktreeCwd === 'function' ? options.resolveWorktreeCwd : null;
     this.baseEnv = options.env || process.env;
     this.store = new RunnerStore(this.db);
     this.jobs = new JobSupervisor(this.store, {
@@ -172,12 +233,16 @@ export class RunnerManager {
       config,
       session: null,
       sessionKey: '',
+      sessionsByChannel: new Map(), // channel -> { session, sessionKey, baseSessionKey, cwd, configSnapshot }
+      channelOverrides: new Map(), // channel -> { model?, effort?, approvalMode?, planMode?, worktreeCwd? }
       queue: [],
       current: null,
+      finalizing: false,
       recentRuns: [],
       logs: [],
       inventory: null,
       worktreePath: '',
+      worktreeCache: { value: null, at: 0, refreshing: false },
       budgetPaused: false,
       budgetPausedReason: '',
     };
@@ -187,8 +252,8 @@ export class RunnerManager {
     return [...new Set([...(this.config.runners?.protectedFolders || []), ...(c?.readOnlyDirs || [])].filter(Boolean))];
   }
 
-  #broadcast(event, data) {
-    this.runtime.broadcastEvent(event, data);
+  #broadcast(event, data, ownerOnly = false) {
+    this.runtime.broadcastEvent(event, data, null, ownerOnly);
   }
 
   #broadcastAgents() {
@@ -312,11 +377,8 @@ export class RunnerManager {
       if (res.ok && res.changed) {
         const stops = [];
         for (const st of this.agents.values()) {
-          if (st.config.provider === pid && !st.current && st.session) {
-            const sess = st.session;
-            st.session = null;
-            st.sessionKey = null;
-            stops.push(Promise.resolve(sess.stop()).catch(() => {}));
+          if (st.config.provider === pid && !st.current) {
+            stops.push(this.#stopAllSessions(st));
           }
         }
         await Promise.all(stops);
@@ -371,12 +433,87 @@ export class RunnerManager {
     return { ran: true, results };
   }
 
+  #stopAllSessions(st) {
+    const seen = new Set();
+    const stops = [];
+    if (st.session) {
+      seen.add(st.session);
+      stops.push(Promise.resolve(st.session.stop?.()).catch(() => {}));
+    }
+    if (st.sessionsByChannel) {
+      for (const entry of st.sessionsByChannel.values()) {
+        if (entry?.session && !seen.has(entry.session)) {
+          seen.add(entry.session);
+          stops.push(Promise.resolve(entry.session.stop?.()).catch(() => {}));
+        }
+      }
+      st.sessionsByChannel.clear();
+    }
+    st.session = null;
+    st.sessionKey = '';
+    return Promise.all(stops);
+  }
+
+  #refreshWorktreeCache(st, { force = false } = {}) {
+    if (this.closed || st.deleted) return;
+    if (!st.config.worktree && !st.worktreePath) {
+      st.worktreeCache = { value: null, at: Date.now(), refreshing: false };
+      return;
+    }
+    const cache = st.worktreeCache || { value: null, at: 0, refreshing: false };
+    st.worktreeCache = cache;
+    if (cache.refreshing) return;
+    if (!force && cache.at && Date.now() - cache.at < WORKTREE_CACHE_TTL_MS) return;
+    cache.refreshing = true;
+    const wtDir = st.worktreePath || worktreePathFor(this.config.dataDir, st.config.id);
+    inspectWorktree(wtDir, this.baseEnv)
+      .then((info) => {
+        if (this.closed || st.deleted) return;
+        const prev = cache.value;
+        cache.value = info;
+        cache.at = Date.now();
+        const changed =
+          !prev ||
+          prev.exists !== info.exists ||
+          prev.branch !== info.branch ||
+          prev.head !== info.head ||
+          prev.dirty !== info.dirty ||
+          prev.files_changed !== info.files_changed;
+        if (changed) {
+          this.#broadcast('runners_updated', { agents: this.listAgents(), paused: this.paused });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        cache.refreshing = false;
+      });
+  }
+
+  #cachedWorktreeView(st) {
+    if (!st.config.worktree && !st.worktreePath) return null;
+    const wtDir = st.worktreePath || worktreePathFor(this.config.dataDir, st.config.id);
+    this.#refreshWorktreeCache(st);
+    if (st.worktreeCache?.value) return st.worktreeCache.value;
+    return {
+      exists: Boolean(st.worktreePath),
+      path: wtDir,
+      branch: '',
+      head: '',
+      dirty: false,
+      files_changed: 0,
+      pending: true,
+    };
+  }
+
   listAgents() {
     return [...this.agents.values()].map((st) => this.#agentView(st));
   }
 
   #agentView(st) {
     const session = this.store.getSession(st.config.uid);
+    const anyAlive =
+      Boolean(st.session && st.session.alive && st.session.persistent) ||
+      [...(st.sessionsByChannel?.values() || [])].some((e) => Boolean(e?.session?.alive && e.session.persistent));
     return {
       config: st.config,
       state: {
@@ -385,17 +522,14 @@ export class RunnerManager {
         budget_paused_reason: st.budgetPausedReason || null,
         queue: st.queue.length,
         run_id: st.current?.run_id || null,
-        process_alive: Boolean(st.session && st.session.alive && st.session.persistent),
+        process_alive: anyAlive,
         session_id: session?.session_id || null,
         recent_logs: st.logs.slice(-8),
         // Harness inventory from the provider's own startup report (Claude: init event), null until first run.
         harness: st.inventory,
         // Accounts & terms: a block (the agent will not start) or warnings, from src/runners/terms.mjs.
         terms: checkTerms(st.config),
-        worktree:
-          st.config.worktree || st.worktreePath
-            ? inspectWorktreeSync(worktreePathFor(this.config.dataDir, st.config.id), this.baseEnv)
-            : null,
+        worktree: this.#cachedWorktreeView(st),
         // Which of the user's own MCP servers this agent loads and which are switched off (set at session start).
         // Names only: the raw entries (agyKeep) can hold the user's own tokens in env or args.
         mcp: st.mcpPlan
@@ -473,7 +607,12 @@ export class RunnerManager {
     this.codexLogin.checking = true;
     // `codex login status` is the CLI's own report ("Logged in using ChatGPT" / "using an API key");
     // Agent Hub never opens the login file Codex keeps.
-    const child = spawn(cmd.file, [...cmd.prefixArgs, 'login', 'status'], { env: buildChildEnv({}, this.baseEnv), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(cmd.file, [...cmd.prefixArgs, 'login', 'status'], {
+      env: buildChildEnv({}, this.baseEnv),
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
     let out = '';
     child.stdout.on('data', (d) => (out += d));
     child.stderr.on('data', (d) => (out += d));
@@ -493,12 +632,27 @@ export class RunnerManager {
 
   /** A channel was renamed: agents that listened in it now listen in the new name. */
   onChannelRenamed(from, to) {
+    this.store.renameSessionChannel(from, to);
     for (const st of this.agents.values()) {
+      if (st.sessionsByChannel?.has(from)) {
+        const entry = st.sessionsByChannel.get(from);
+        st.sessionsByChannel.delete(from);
+        st.sessionsByChannel.set(to, entry);
+      }
       if (!st.config.channels.includes(from)) continue;
       st.config = normalizeAgentConfig({ id: st.config.id, channels: st.config.channels.map((c) => (c === from ? to : c)) }, st.config);
       this.store.saveAgentConfig(st.config);
     }
-    for (const st of this.agents.values()) for (const q of st.queue) if (q.msg.channel === from) q.msg.channel = to;
+    for (const st of this.agents.values()) {
+      let changed = false;
+      for (const q of st.queue) {
+        if (q.msg.channel === from) {
+          q.msg = { ...q.msg, channel: to };
+          changed = true;
+        }
+      }
+      if (changed) this.#broadcastQueue(st);
+    }
     this.#broadcastAgents();
   }
 
@@ -509,7 +663,16 @@ export class RunnerManager {
    */
   onChannelDeleted(name) {
     const stranded = [];
+    this.store.deleteSessionChannel(name);
     for (const st of this.agents.values()) {
+      if (st.sessionsByChannel?.has(name)) {
+        const entry = st.sessionsByChannel.get(name);
+        st.sessionsByChannel.delete(name);
+        if (!st.current && entry?.session) {
+          Promise.resolve(entry.session.stop?.()).catch(() => {});
+          if (st.session === entry.session) st.session = null;
+        }
+      }
       if (!st.config.channels.includes(name)) continue;
       const rest = st.config.channels.filter((c) => c !== name);
       if (!rest.length) stranded.push(st.config.id);
@@ -518,8 +681,10 @@ export class RunnerManager {
     }
     for (const st of this.agents.values()) {
       const kept = st.queue.filter((q) => q.msg.channel !== name);
+      const removed = st.queue.length !== kept.length;
       for (const q of st.queue) if (q.msg.channel === name) this.store.updateRun(q.run.id, { status: 'not_started', error: `#${name} was deleted`, ended_at: nowIso() });
       st.queue = kept;
+      if (removed) this.#broadcastQueue(st);
     }
     this.#broadcastAgents();
     return stranded;
@@ -542,10 +707,9 @@ export class RunnerManager {
       st.budgetPaused = true;
       st.budgetPausedReason = `budget cap reached ($${spent.toFixed(4)} / $${config.maxBudgetUsd.toFixed(2)})`;
     }
-    if (!st.current && st.session) {
-      // Apply new flags on the next turn (the provider session id is kept and resumed).
-      st.session.stop();
-      st.session = null;
+    if (!st.current) {
+      // Apply new flags on the next turn (the provider session ids are kept and resumed per channel).
+      this.#stopAllSessions(st).catch(() => {});
     }
     this.#syncAgentRow(config, st.budgetPaused ? 'offline' : st.current ? 'working' : 'online', st);
     this.#broadcastAgents();
@@ -556,14 +720,16 @@ export class RunnerManager {
     const st = this.agents.get(id);
     if (!st) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
     st.deleted = true;
+    const hadQueued = st.queue.length > 0;
     for (const item of st.queue) this.store.updateRun(item.run.id, { status: 'cancelled', ended_at: nowIso() });
     st.queue = [];
+    if (hadQueued) this.#broadcastQueue(st);
     if (st.current) {
       const ctx = st.current;
       st.current = null;
       this.#closeOutRun(st, ctx, 'agent deleted mid-run; check its work');
     }
-    const stopP = Promise.resolve(st.session?.stop?.()).catch(() => {});
+    const stopP = this.#stopAllSessions(st).catch(() => {});
     this.agents.delete(id);
     // Provider session goes; private notes and runs stay attached to the retired uid (history/provenance)
     // and are never visible to a later agent that reclaims this name.
@@ -594,28 +760,284 @@ export class RunnerManager {
     const dropped = st.queue.length;
     for (const item of st.queue) this.store.updateRun(item.run.id, { status: 'cancelled', ended_at: nowIso() });
     st.queue = [];
+    if (dropped) this.#broadcastQueue(st);
     if (!st.current) return { ok: true, interrupted: false, dropped };
     st.current.interrupted = true;
-    const sent = st.session?.interrupt() || false;
+    const activeSession = st.current.session || st.session;
+    const sent = activeSession?.interrupt() || false;
     const ctx = st.current;
     // If the provider does not unwind promptly, kill it; the adapter then ends the turn.
     setTimeout(() => {
-      if (st.current === ctx && st.session) {
-        st.session.stop();
+      if (st.current === ctx && activeSession) {
+        activeSession.stop();
       }
     }, 6000).unref?.();
     return { ok: true, interrupted: sent, dropped };
   }
 
-  resetSession(id) {
+  resetSession(id, channel = null) {
     const st = this.agents.get(id);
     if (!st) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
     if (st.current) throw new RunnerHttpError(409, 'agent is running; interrupt it first');
-    st.session?.stop();
-    st.session = null;
-    this.store.clearSession(st.config.uid);
+    const ch = channel ? String(channel).trim() : null;
+    if (ch && st.sessionsByChannel?.has(ch)) {
+      const entry = st.sessionsByChannel.get(ch);
+      st.sessionsByChannel.delete(ch);
+      if (entry?.session) {
+        Promise.resolve(entry.session.stop?.()).catch(() => {});
+        if (st.session === entry.session) st.session = null;
+      }
+      this.store.clearSession(st.config.uid, ch);
+    } else if (ch) {
+      this.store.clearSession(st.config.uid, ch);
+    } else {
+      this.#stopAllSessions(st).catch(() => {});
+      this.store.clearSession(st.config.uid);
+    }
     this.#broadcastAgents();
-    return { ok: true };
+    return { ok: true, channel: ch };
+  }
+
+  /**
+   * Compact and reset a long context session cleanly, saving a deterministic summary note
+   * to memory so continuity survives the fresh provider session.
+   */
+  async compactSession(agentId, channel = '', { summary = '', maxMessages = 16 } = {}) {
+    const st = this.agents.get(agentId);
+    if (!st) throw new RunnerHttpError(404, `managed agent '${agentId}' not found`);
+    if (st.current) throw new RunnerHttpError(409, 'agent is running; interrupt it first before compacting');
+    const ch = String(channel || '').trim();
+    let compactSummary = redactSecrets(String(summary || '').trim()).slice(0, 3000);
+    if (!compactSummary) {
+      const recent = ch
+        ? this.db.readMessages({ channel: ch, limit: Math.max(1, Math.min(Number(maxMessages) || 16, 40)) })
+        : [];
+      const lines = recent
+        .filter((m) => !m.meta?.managed_notice)
+        .slice(-12)
+        .map((m) => `- @${m.sender} (#${m.seq}): ${String(m.body || '').replace(/\s+/g, ' ').trim().slice(0, 180)}`);
+      const recentRuns = this.store.listRuns({ agent: agentId, limit: 5 }).filter((r) => !ch || r.channel === ch);
+      const runLine = recentRuns.length
+        ? `Recent runs: ${recentRuns.map((r) => `${r.id} (${r.status}, $${Number(r.cost_usd || 0).toFixed(4)})`).join(', ')}.`
+        : '';
+      compactSummary = redactSecrets(
+        [
+          `Session compacted${ch ? ` in #${ch}` : ''} at ${nowIso()}.`,
+          runLine,
+          ...(lines.length ? ['Key recent context:', ...lines] : []),
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      ).slice(0, 3500);
+    }
+
+    let note = null;
+    if (compactSummary) {
+      try {
+        note = this.store.addMemory({
+          agent_id: agentId,
+          owner_uid: st.config.uid,
+          scope: 'private',
+          content: compactSummary,
+          tags: ['compaction', ...(ch ? [`channel:${ch}`] : [])],
+          source: 'compaction',
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+
+    if (ch && st.sessionsByChannel?.has(ch)) {
+      const entry = st.sessionsByChannel.get(ch);
+      st.sessionsByChannel.delete(ch);
+      if (entry?.session) {
+        await Promise.resolve(entry.session.stop?.()).catch(() => {});
+        if (st.session === entry.session) st.session = null;
+      }
+      this.store.clearSession(st.config.uid, ch);
+    } else if (ch) {
+      this.store.clearSession(st.config.uid, ch);
+    } else {
+      await this.#stopAllSessions(st);
+      this.store.clearSession(st.config.uid);
+    }
+    this.#broadcastAgents();
+    return {
+      ok: true,
+      agent_id: agentId,
+      channel: ch || null,
+      summary: compactSummary,
+      memory_id: note?.id ?? null,
+      compacted_at: nowIso(),
+    };
+  }
+
+  // ---------------- Visible Editable Prompt Queue ----------------
+
+  #serializeQueue(st) {
+    return st.queue.map((q, index) => ({
+      id: q.id,
+      run_id: q.run.id,
+      agent_id: st.config.id,
+      channel: q.msg.channel,
+      trigger_seq: q.msg.seq ?? null,
+      text: q.overrideText ?? q.msg.body ?? '',
+      mode: q.mode || 'queue',
+      overrides: q.overrides || null,
+      position: index,
+      created_at: q.created_at,
+    }));
+  }
+
+  #broadcastQueue(st) {
+    this.#broadcast('run_queue', {
+      agent_id: st.config.id,
+      queue: this.#serializeQueue(st),
+    });
+  }
+
+  listQueue(agentId) {
+    const st = this.agents.get(agentId);
+    if (!st) throw new RunnerHttpError(404, `managed agent '${agentId}' not found`);
+    return this.#serializeQueue(st);
+  }
+
+  updateQueuedTurn(agentId, itemId, { text, mode, overrides } = {}) {
+    const st = this.agents.get(agentId);
+    if (!st) throw new RunnerHttpError(404, `managed agent '${agentId}' not found`);
+    const idx = st.queue.findIndex((q) => q.id === itemId || q.run.id === itemId);
+    if (idx === -1) throw new RunnerHttpError(404, `queued turn '${itemId}' not found`);
+    const item = st.queue[idx];
+    if (text !== undefined) {
+      const clean = String(text ?? '').trim();
+      if (!clean) throw new RunnerHttpError(400, 'queued turn text cannot be empty');
+      if (clean.length > 20000) throw new RunnerHttpError(400, 'queued turn text exceeds 20000 characters');
+      item.overrideText = clean;
+      item.msg = { ...item.msg, body: clean };
+    }
+    if (mode !== undefined) {
+      const m = String(mode).trim().toLowerCase();
+      if (m !== 'queue' && m !== 'steer') throw new RunnerHttpError(400, "queue mode must be 'queue' or 'steer'");
+      item.mode = m;
+      if (m === 'steer' && idx > 0) {
+        st.queue.splice(idx, 1);
+        const firstNonSteer = st.queue.findIndex((q) => q.mode !== 'steer');
+        if (firstNonSteer === -1) st.queue.push(item);
+        else st.queue.splice(firstNonSteer, 0, item);
+      }
+    }
+    if (overrides !== undefined) {
+      item.overrides = overrides && typeof overrides === 'object' ? { ...overrides } : null;
+    }
+    this.#broadcastQueue(st);
+    this.#broadcastAgents();
+    const queue = this.#serializeQueue(st);
+    return { ok: true, item: queue.find((q) => q.id === item.id) || null, queue };
+  }
+
+  reorderQueue(agentId, orderedIds) {
+    const st = this.agents.get(agentId);
+    if (!st) throw new RunnerHttpError(404, `managed agent '${agentId}' not found`);
+    if (!Array.isArray(orderedIds)) throw new RunnerHttpError(400, 'orderedIds must be an array of queue item ids');
+    const byId = new Map();
+    for (const q of st.queue) {
+      byId.set(q.id, q);
+      byId.set(q.run.id, q);
+    }
+    const next = [];
+    const seen = new Set();
+    for (const rawId of orderedIds) {
+      const item = byId.get(String(rawId));
+      if (!item) throw new RunnerHttpError(400, `unknown queued turn id '${rawId}'`);
+      if (seen.has(item)) continue;
+      seen.add(item);
+      next.push(item);
+    }
+    for (const q of st.queue) {
+      if (!seen.has(q)) next.push(q);
+    }
+    st.queue = next;
+    this.#broadcastQueue(st);
+    this.#broadcastAgents();
+    return { ok: true, queue: this.#serializeQueue(st) };
+  }
+
+  removeQueuedTurn(agentId, itemId) {
+    const st = this.agents.get(agentId);
+    if (!st) throw new RunnerHttpError(404, `managed agent '${agentId}' not found`);
+    const idx = st.queue.findIndex((q) => q.id === itemId || q.run.id === itemId);
+    if (idx === -1) throw new RunnerHttpError(404, `queued turn '${itemId}' not found`);
+    const [removed] = st.queue.splice(idx, 1);
+    this.store.updateRun(removed.run.id, { status: 'cancelled', error: 'removed from queue', ended_at: nowIso() });
+    this.#broadcastQueue(st);
+    this.#broadcastAgents();
+    return { ok: true, removed: removed.id, queue: this.#serializeQueue(st) };
+  }
+
+  /** Per-channel live turn overrides (model, effort, approvalMode, planMode, worktreeCwd) without respawning. */
+  setChannelOverrides(agentId, channel, overrides = null) {
+    const st = this.agents.get(agentId);
+    if (!st) throw new RunnerHttpError(404, `managed agent '${agentId}' not found`);
+    const ch = String(channel || 'general').trim() || 'general';
+    if (!overrides || typeof overrides !== 'object' || Object.keys(overrides).length === 0) {
+      st.channelOverrides.delete(ch);
+      this.#broadcastAgents();
+      return { ok: true, agent_id: agentId, channel: ch, overrides: null };
+    }
+    const clean = {};
+    if (overrides.model !== undefined) clean.model = String(overrides.model || '').trim();
+    if (overrides.effort !== undefined) clean.effort = String(overrides.effort || '').trim();
+    if (overrides.approvalMode !== undefined) {
+      const am = String(overrides.approvalMode || '').trim();
+      if (am === 'yolo') throw new RunnerHttpError(400, "cannot enable 'yolo' via channel override; update agent config with confirmYolo: true");
+      if (am && !(PROVIDERS[st.config.provider]?.approvalModes || []).includes(am)) {
+        throw new RunnerHttpError(400, `invalid approvalMode '${am}' for provider '${st.config.provider}'`);
+      }
+      if (am) clean.approvalMode = am;
+    }
+    if (overrides.planMode !== undefined) clean.planMode = Boolean(overrides.planMode);
+    if (overrides.worktreeCwd !== undefined) clean.worktreeCwd = String(overrides.worktreeCwd || '').trim();
+    st.channelOverrides.set(ch, clean);
+    this.#broadcastAgents();
+    return { ok: true, agent_id: agentId, channel: ch, overrides: clean };
+  }
+
+  getChannelOverrides(agentId, channel = 'general') {
+    const st = this.agents.get(agentId);
+    if (!st) throw new RunnerHttpError(404, `managed agent '${agentId}' not found`);
+    const ch = String(channel || 'general').trim() || 'general';
+    return st.channelOverrides.get(ch) || null;
+  }
+
+  /** Return structured turn events & timeline for a live or completed run. */
+  getRunEvents(runId) {
+    const liveAgent = [...this.agents.values()].find((st) => st.current?.run_id === runId);
+    if (liveAgent?.current) {
+      const ctx = liveAgent.current;
+      return {
+        run_id: runId,
+        live: true,
+        events: ctx.events.slice(),
+        timeline: ctx.timeline.slice(),
+        thinking: ctx.thinking ? redactSecrets(ctx.thinking).slice(0, 4000) : '',
+        plan: ctx.plan || [],
+        usage_live: ctx.usageLive || null,
+        checkpoint_before: ctx.checkpointBefore || null,
+        checkpoint_after: ctx.checkpointAfter || null,
+      };
+    }
+    const run = this.store.getRun(runId);
+    if (!run) return null;
+    const events = this.store.getRunEvents(runId) || [];
+    const timeline = this.store.getRunTimeline(runId) || [];
+    return {
+      run_id: runId,
+      live: false,
+      events,
+      timeline,
+      checkpoint_before: run.checkpoint_before || null,
+      checkpoint_after: run.checkpoint_after || null,
+    };
   }
 
   liveRuns() {
@@ -753,19 +1175,35 @@ export class RunnerManager {
     };
   }
 
-  decideApproval(approvalId, { decision, message = '', by = '', saveRule = false, ruleScope = 'agent', rulePattern = '', ruleCwdPrefix = undefined } = {}) {
+  decideApproval(
+    approvalId,
+    {
+      decision,
+      message = '',
+      note = '',
+      by = '',
+      saveRule = false,
+      remember = false,
+      ruleScope = 'agent',
+      rulePattern = '',
+      ruleCwdPrefix = undefined,
+      updatedInput = undefined,
+    } = {},
+  ) {
     const pending = this.pendingApprovals.get(approvalId);
     const record = this.store.getApproval(approvalId);
     if (!record) throw new RunnerHttpError(404, `approval '${approvalId}' not found`);
     if (!pending || record.status !== 'pending') throw new RunnerHttpError(409, `approval '${approvalId}' is already ${record.status}`);
     const allowed = ['allow', 'allow_always', 'deny'];
     if (!allowed.includes(decision)) throw new RunnerHttpError(400, `decision must be one of ${allowed.join(', ')}`);
-    if ((decision === 'allow_always' || saveRule) && record.protected) {
+    const shouldSaveRule = Boolean(saveRule || remember);
+    if ((decision === 'allow_always' || shouldSaveRule) && record.protected) {
       throw new RunnerHttpError(400, 'protected actions can only be allowed once');
     }
+    const effectiveNote = String(message || note || '').trim();
     const st = this.agents.get(pending.agentId);
     let saved_rule = null;
-    if (decision !== 'deny' && saveRule) {
+    if (decision !== 'deny' && shouldSaveRule) {
       const derivedPattern = String(
         rulePattern ||
           (Array.isArray(record.input?.command) ? record.input.command.join(' ') : record.input?.command) ||
@@ -787,11 +1225,14 @@ export class RunnerManager {
     clearTimeout(pending.timer);
     this.pendingApprovals.delete(approvalId);
     const status = decision === 'deny' ? 'denied' : 'allowed';
-    const resolved = this.store.resolveApproval(approvalId, { status, decided_by: by, note: message });
-    const ok = st?.session?.respondPermission(pending.requestId, {
+    const resolved = this.store.resolveApproval(approvalId, { status, decided_by: by, note: effectiveNote });
+    const targetSession = pending.session || st?.current?.session || st?.session;
+    const forwardedUpdatedInput = updatedInput && typeof updatedInput === 'object' ? updatedInput : undefined;
+    const ok = targetSession?.respondPermission(pending.requestId, {
       behavior: decision === 'deny' ? 'deny' : 'allow',
       always: decision === 'allow_always',
-      message: message ? `The human declined and said: ${message}` : undefined,
+      message: effectiveNote ? `The human declined and said: ${effectiveNote}` : undefined,
+      ...(forwardedUpdatedInput ? { updatedInput: forwardedUpdatedInput } : {}),
     });
     this.#afterApproval(st, resolved);
     return { ok: Boolean(ok), approval: resolved, ...(saved_rule ? { saved_rule } : {}) };
@@ -916,7 +1357,25 @@ export class RunnerManager {
     }
     st.recentRuns.push(now);
     const run = this.store.createRun({ agent_id: st.config.id, instance_uid: st.config.uid, channel: msg.channel, trigger_seq: msg.seq, hop });
-    st.queue.push({ msg, hop, run });
+    const mode = String(msg.meta?.delivery_mode || '').toLowerCase() === 'steer' ? 'steer' : 'queue';
+    const rawOverrides = msg.meta?.overrides || msg.meta?.turn_overrides || null;
+    const overrides = rawOverrides && typeof rawOverrides === 'object' ? { ...rawOverrides } : null;
+    const item = {
+      id: `q_${crypto.randomUUID().slice(0, 10)}`,
+      msg,
+      hop,
+      run,
+      mode,
+      overrides,
+      overrideText: null,
+      created_at: nowIso(),
+    };
+    if (msg.meta?.priority === 'front' && st.queue.length > 0) {
+      st.queue.unshift(item);
+    } else {
+      st.queue.push(item);
+    }
+    this.#broadcastQueue(st);
     this.#broadcast('runners_updated', { agents: this.listAgents() });
     setImmediate(() => this.#runNext(st));
   }
@@ -924,67 +1383,170 @@ export class RunnerManager {
   // ---------------- Running a turn ----------------
 
   /**
-   * Prompt-injection taint guard (APP-PLAN §11 #5): a managed agent in yolo/auto triggered by
+   * Prompt-injection taint guard (APP-PLAN §11 #5): a managed agent in yolo/auto/auto_safe triggered by
    * non-owner text (another agent, managed reply, file-bus bridge, or unverified API token when
    * apiAdmin is off) runs capped at 'ask' for that turn so untrusted text never executes silently.
    */
-  #effectiveApprovalMode(c, msg) {
+  #effectiveApprovalMode(c, msg, overrides = null) {
     const untrustedTrigger =
       msg.sender !== this.config.defaultHuman ||
       msg.meta?.managed === true ||
       Boolean(msg.meta?.source) ||
       (msg.meta?.actor !== 'human' && !this.config.runners?.apiAdmin);
-    if ((c.approvalMode === 'yolo' || c.approvalMode === 'auto') && untrustedTrigger) {
-      return { approvalMode: 'ask', taintGuarded: true, untrustedTrigger: true };
+    let requestedMode = c.approvalMode;
+    let planMode = c.approvalMode === 'plan';
+    if (overrides && typeof overrides === 'object') {
+      if (overrides.planMode === true) {
+        requestedMode = 'plan';
+        planMode = true;
+      } else if (overrides.planMode === false && requestedMode === 'plan') {
+        requestedMode = 'ask';
+        planMode = false;
+      }
+      if (typeof overrides.approvalMode === 'string' && overrides.approvalMode.trim()) {
+        const candidate = overrides.approvalMode.trim();
+        const allowedModes = PROVIDERS[c.provider]?.approvalModes || [];
+        // Never allow untrusted triggers to escalate permissions, and never enter yolo via turn override.
+        if (candidate !== 'yolo' && allowedModes.includes(candidate)) {
+          if (!untrustedTrigger || candidate === 'plan' || candidate === 'read-only' || candidate === 'ask') {
+            requestedMode = candidate;
+            planMode = candidate === 'plan';
+          }
+        }
+      }
     }
-    return { approvalMode: c.approvalMode, taintGuarded: false, untrustedTrigger };
+    if ((requestedMode === 'yolo' || requestedMode === 'auto' || requestedMode === 'auto_safe') && untrustedTrigger) {
+      return { approvalMode: 'ask', planMode: false, taintGuarded: true, untrustedTrigger: true };
+    }
+    return { approvalMode: requestedMode, planMode, taintGuarded: false, untrustedTrigger };
   }
 
-  #ensureSession(st, effectiveApprovalMode = st.config.approvalMode) {
-    const c = effectiveApprovalMode === st.config.approvalMode ? st.config : { ...st.config, approvalMode: effectiveApprovalMode };
-    const systemPrompt = this.#systemPrompt(c);
+  async #ensureSession(st, { effectiveApprovalMode = st.config.approvalMode, channel = 'general', overrides = null, resolvedCwd = '' } = {}) {
+    const ch = String(channel || 'general');
+    const effOverrides = overrides && typeof overrides === 'object' ? overrides : {};
+    const effectiveModel = typeof effOverrides.model === 'string' && effOverrides.model.trim() ? effOverrides.model.trim() : st.config.model;
+    const effectiveEffort = typeof effOverrides.effort === 'string' ? effOverrides.effort.trim() : st.config.effort;
+    const explicitWorktreeCwd = resolvedCwd || effOverrides.worktreeCwd || '';
+    const effectiveCwd = explicitWorktreeCwd || effOverrides.cwd || st.config.cwd || '';
+    const c = {
+      ...st.config,
+      approvalMode: effectiveApprovalMode,
+      model: effectiveModel,
+      effort: effectiveEffort,
+      cwd: effectiveCwd || st.config.cwd,
+    };
+    const systemPrompt = this.#systemPrompt(st.config);
     const promptHash = hash(systemPrompt);
-    const key = hash({ ...c, enabled: undefined, display_name: undefined, channels: undefined, trigger: undefined, promptHash });
-    if (st.session && st.sessionKey === key && st.session.alive) return st.session;
-    if (st.session) st.session.stop();
-    const saved = this.store.getSession(c.uid);
+    const baseSessionKey = hash({
+      provider: c.provider,
+      transport: c.transport,
+      command: c.command,
+      worktree: c.worktree,
+      addDirs: c.addDirs,
+      readOnlyDirs: c.readOnlyDirs,
+      speed: c.speed,
+      context: c.context,
+      autocompact: c.autocompact,
+      allowedTools: c.allowedTools,
+      disallowedTools: c.disallowedTools,
+      hubTools: c.hubTools,
+      inheritUserMcp: c.inheritUserMcp,
+      baseUrl: c.baseUrl,
+      apiKeyEnv: c.apiKeyEnv,
+      apiKeyRef: c.apiKeyRef,
+      agyAccount: c.agyAccount,
+      preset: c.preset,
+      env: c.env,
+      promptHash,
+      channel: ch,
+    });
+    const fullKey = hash({ baseSessionKey, model: c.model, effort: c.effort, approvalMode: c.approvalMode, cwd: effectiveCwd });
+    const existing = st.sessionsByChannel.get(ch);
+    if (existing && existing.session && existing.session.alive && existing.baseSessionKey === baseSessionKey) {
+      if (existing.sessionKey === fullKey) {
+        st.session = existing.session;
+        st.sessionKey = fullKey;
+        return existing.session;
+      }
+      const prev = existing.configSnapshot || {};
+      const changedKeys = [];
+      if (prev.model !== c.model) changedKeys.push('model');
+      if (prev.effort !== c.effort) changedKeys.push('effort');
+      if (prev.approvalMode !== c.approvalMode) changedKeys.push('approvalMode');
+      if (prev.cwd !== effectiveCwd) changedKeys.push('cwd');
+      // Security boundary: switching to/from 'yolo' or 'auto' (which alter CLI permission/deny flags
+      // such as Claude's --allow-dangerously-skip-permissions) must always respawn cleanly.
+      const crossesPrivilegeBoundary =
+        prev.approvalMode !== c.approvalMode &&
+        (prev.approvalMode === 'yolo' || c.approvalMode === 'yolo' || prev.approvalMode === 'auto' || c.approvalMode === 'auto');
+      if (!crossesPrivilegeBoundary && changedKeys.length > 0 && existing.session.supportsLiveOverride?.(changedKeys)) {
+        existing.sessionKey = fullKey;
+        existing.configSnapshot = { model: c.model, effort: c.effort, approvalMode: c.approvalMode, cwd: effectiveCwd };
+        st.session = existing.session;
+        st.sessionKey = fullKey;
+        return existing.session;
+      }
+    }
+    if (existing?.session) {
+      await Promise.resolve(existing.session.stop?.()).catch(() => {});
+      st.sessionsByChannel.delete(ch);
+      if (st.session === existing.session) st.session = null;
+    }
+    const saved = this.store.getSession(c.uid, ch);
     // The appended system prompt is frozen into a Claude session at its first request.
     const resumeId = saved && saved.provider === c.provider && saved.prompt_hash === promptHash ? saved.session_id : null;
-    const session = this.#createSession(c, { resumeId, systemPrompt, st });
+    const session = await this.#createSession(c, { resumeId, systemPrompt, st, channel: ch, resolvedCwd: explicitWorktreeCwd });
+    const entry = {
+      session,
+      sessionKey: fullKey,
+      baseSessionKey,
+      cwd: effectiveCwd,
+      configSnapshot: { model: c.model, effort: c.effort, approvalMode: c.approvalMode, cwd: effectiveCwd },
+    };
+    st.sessionsByChannel.set(ch, entry);
     st.session = session;
-    st.sessionKey = key;
+    st.sessionKey = fullKey;
     session.on('session', ({ sessionId, inventory }) => {
       if (inventory) st.inventory = inventory; // what the agent really loaded: tools, MCP servers, skills, plugins
-      if (sessionId) this.store.setSession(c.uid, c.id, c.provider, sessionId, promptHash);
-      if (st.current) st.current.session_id = sessionId;
+      if (sessionId) this.store.setSession(c.uid, c.id, c.provider, sessionId, promptHash, ch);
+      if (st.current && st.current.channel === ch) st.current.session_id = sessionId;
     });
     session.on('text', ({ delta }) => this.#onText(st, delta));
+    session.on('thinking_delta', (t) => this.#onThinkingDelta(st, t));
+    session.on('thinking', (t) => this.#onThinking(st, t));
     session.on('tool', (t) => this.#onTool(st, t));
     session.on('tool_result', (r) => this.#onToolResult(st, r));
+    session.on('plan', (p) => this.#onPlan(st, p));
+    session.on('usage', (u) => this.#onUsage(st, u));
     session.on('output', (o) => this.#onOutput(st, o));
     session.on('diff', (d) => this.#onDiff(st, d));
-    session.on('permission', (p) => this.#onPermission(st, p));
+    session.on('permission', (p) => this.#onPermission(st, p, session));
     session.on('turn_end', (r) => this.#onTurnEnd(st, r));
     session.on('log', ({ stream, text }) => {
       st.logs.push({ at: nowIso(), stream, text: String(text).slice(0, 500) });
       if (st.logs.length > 40) st.logs.splice(0, st.logs.length - 40);
     });
     session.on('exit', () => {
+      if (st.sessionsByChannel.get(ch)?.session === session) st.sessionsByChannel.delete(ch);
       if (st.session === session) st.session = null;
     });
     for (const text of st.mcpPlan?.warnings || []) st.logs.push({ at: nowIso(), stream: 'warning', text });
     return session;
   }
 
-  /** The key an agent uses: its env var, or its keychain entry. Never logged or returned. */
-  #resolveKey(c) {
+  /** The key an agent uses: its env var, or its keychain entry (async, non-blocking). Never logged or returned. */
+  async #resolveKeyAsync(c) {
     if (c.apiKeyEnv) return this.baseEnv[c.apiKeyEnv] || '';
-    if (c.apiKeyRef) return this.keychain.get(c.apiKeyRef.slice('keychain:'.length)) || '';
+    if (c.apiKeyRef) {
+      const name = c.apiKeyRef.slice('keychain:'.length);
+      if (typeof this.keychain.getAsync === 'function') return (await this.keychain.getAsync(name)) || '';
+      return this.keychain.get(name) || '';
+    }
     return '';
   }
 
-  #requireKey(c) {
-    const key = this.#resolveKey(c);
+  async #requireKeyAsync(c, prefetched = undefined) {
+    const key = prefetched !== undefined ? prefetched : await this.#resolveKeyAsync(c);
     if (key) return key;
     if (c.apiKeyEnv) throw new Error(`environment variable ${c.apiKeyEnv} is not set`);
     throw new Error(`key '${c.apiKeyRef.slice('keychain:'.length)}' was not found in ${this.keychain.storeName}; add it again in Agents → Add model`);
@@ -1038,9 +1600,11 @@ export class RunnerManager {
     };
   }
 
-  #createSession(c, { resumeId, systemPrompt, st = null }) {
+  async #createSession(c, { resumeId, systemPrompt, st = null, channel = 'general', resolvedCwd = '' }) {
     // Accounts & terms first: what a provider forbids never starts (src/runners/terms.mjs).
-    const terms = checkTerms(c, { resolveKey: () => this.#resolveKey(c) });
+    // Resolve any OS keychain secret asynchronously first so checkTerms never blocks the event loop.
+    const prefetchedKey = c.apiKeyEnv || c.apiKeyRef ? await this.#resolveKeyAsync(c) : '';
+    const terms = checkTerms(c, { resolveKey: () => prefetchedKey });
     if (st) st.terms = terms;
     if (terms.block) throw new Error(terms.block);
     const dataDir = this.config.dataDir;
@@ -1049,7 +1613,7 @@ export class RunnerManager {
       // BYO Anthropic-compatible endpoint (e.g. a gateway or proxy). The key comes from the named env var
       // or the keychain; a Claude plan login needs neither (the CLI signs itself in).
       if (c.baseUrl) extraEnv.ANTHROPIC_BASE_URL = c.baseUrl;
-      if (c.apiKeyEnv || c.apiKeyRef) extraEnv.ANTHROPIC_API_KEY = this.#requireKey(c);
+      if (c.apiKeyEnv || c.apiKeyRef) extraEnv.ANTHROPIC_API_KEY = await this.#requireKeyAsync(c, prefetchedKey);
     }
     let mcpConfigFile = null;
     // This hub's MCP server, bound to the managed agent's own id. No secrets: mcp-stdio reads the hub
@@ -1063,39 +1627,42 @@ export class RunnerManager {
       fs.mkdirSync(ompDir, { recursive: true });
       extraEnv.PI_CODING_AGENT_DIR = ompDir;
       if (c.apiKeyRef) {
-        const key = this.#requireKey(c);
+        const key = await this.#requireKeyAsync(c, prefetchedKey);
         extraEnv.OPENAI_API_KEY = key;
       } else if (c.apiKeyEnv) {
-        this.#requireKey(c);
+        await this.#requireKeyAsync(c, prefetchedKey);
       }
       if (c.baseUrl) extraEnv.OPENAI_BASE_URL = c.baseUrl;
     } else if (c.provider === 'acp' && (c.apiKeyEnv || c.apiKeyRef)) {
-      const key = this.#requireKey(c);
+      const key = await this.#requireKeyAsync(c, prefetchedKey);
       if (c.apiKeyRef) {
         extraEnv.OPENAI_API_KEY = key;
         const acpPreset = c.preset ? acpPresetById(c.preset) : null;
         if (acpPreset?.envKey) extraEnv[acpPreset.envKey] = key;
       }
     } else if (CHINESE_CLI_PROVIDERS.includes(c.provider) && (c.apiKeyEnv || c.apiKeyRef)) {
-      const key = this.#requireKey(c);
+      const key = await this.#requireKeyAsync(c, prefetchedKey);
       if (c.apiKeyRef) {
         const cliPreset = cliPresetById(c.provider);
         if (cliPreset?.envKey) extraEnv[cliPreset.envKey] = key;
       }
     }
-    const baseCwd = c.cwd || this.config.rootDir;
+    const baseCwd = resolvedCwd || c.cwd || this.config.rootDir;
     const readOnlyDirs = this.#effectiveReadOnlyDirs(c);
     let cwd = baseCwd;
-    if (c.worktree && c.provider !== 'openai-compat') {
-      const wt = ensureAgentWorktreeSync({
+    if (c.worktree && c.provider !== 'openai-compat' && !resolvedCwd) {
+      const wt = await ensureAgentWorktree({
         repoDir: baseCwd,
         worktreeDir: worktreePathFor(dataDir, c.id),
         agentId: c.id,
         env: this.baseEnv,
       });
       cwd = wt.path;
-      if (st) st.worktreePath = wt.path;
-    } else if (st) {
+      if (st) {
+        st.worktreePath = wt.path;
+        st.worktreeCache = { value: wt, at: Date.now(), refreshing: false };
+      }
+    } else if (st && !resolvedCwd) {
       st.worktreePath = '';
     }
     // The user's own MCP servers. Off by default (inheritUserMcp: false). Turned on, every server loads
@@ -1153,7 +1720,7 @@ export class RunnerManager {
     }
     const env = buildChildEnv(extraEnv, this.baseEnv);
     if (this.sessionFactory) {
-      const s = this.sessionFactory(c.provider, { config: c, cwd, env, resumeSessionId: resumeId, systemPrompt, mcpConfigFile });
+      const s = this.sessionFactory(c.provider, { config: c, cwd, env, resumeSessionId: resumeId, systemPrompt, mcpConfigFile, channel });
       if (s) return s;
     }
     if (c.provider === 'openai-compat') {
@@ -1162,7 +1729,7 @@ export class RunnerManager {
         config: c,
         env,
         systemPrompt,
-        apiKey: c.apiKeyEnv || c.apiKeyRef ? this.#requireKey(c) : '',
+        apiKey: c.apiKeyEnv || c.apiKeyRef ? await this.#requireKeyAsync(c, prefetchedKey) : '',
         tools: hubToolsEnabled ? buildOpenAiTools(MCP_TOOLS) : [],
         toolExecutor: hubToolsEnabled ? this.#createInProcessToolExecutor(c) : null,
       });
@@ -1195,7 +1762,10 @@ export class RunnerManager {
         systemPrompt,
       });
     }
-    if (c.provider === 'antigravity' && (c.transport === 'acp' || c.approvalMode === 'ask' || c.approvalMode === 'yolo')) {
+    if (
+      c.provider === 'antigravity' &&
+      (c.transport === 'acp' || c.approvalMode === 'ask' || c.approvalMode === 'yolo' || c.approvalMode === 'auto_safe')
+    ) {
       return new AcpSession({
         provider: 'antigravity',
         config: c,
@@ -1235,9 +1805,112 @@ export class RunnerManager {
     return lines.join('\n');
   }
 
-  #composeTurn(st, msg) {
+  async #collectTurnAttachments(st, msg, cwd) {
+    const images = [];
+    const textExcerpts = [];
+    const tempImageFiles = [];
+    let totalImageBytes = 0;
+
+    // 1. Collect screenshots stored in message_screenshots (or inline meta attachments)
+    const count = Math.min(4, Number(msg.meta?.screenshot_count || (msg.meta?.screenshot ? 1 : 0)) || 0);
+    if (count > 0 && msg.seq != null && typeof this.db.getScreenshot === 'function') {
+      const attachDir =
+        st.config.provider === 'codex'
+          ? path.join(this.config.dataDir, 'runners', st.config.id, 'attachments')
+          : null;
+      for (let i = 0; i < count; i++) {
+        const shot = this.db.getScreenshot(msg.seq, i);
+        if (!shot || !shot.image || !ALLOWED_IMAGE_MIMES.has(shot.mime)) continue;
+        const buf = Buffer.isBuffer(shot.image) ? shot.image : Buffer.from(shot.image);
+        if (!buf.length || buf.length > MAX_IMAGE_BYTES || totalImageBytes + buf.length > MAX_TOTAL_IMAGE_BYTES) continue;
+        totalImageBytes += buf.length;
+        const base64 = buf.toString('base64');
+        let filePath = null;
+        if (attachDir) {
+          try {
+            await fs.promises.mkdir(attachDir, { recursive: true });
+            const ext = shot.mime === 'image/jpeg' ? 'jpg' : shot.mime === 'image/webp' ? 'webp' : shot.mime === 'image/gif' ? 'gif' : 'png';
+            filePath = path.join(attachDir, `msg_${msg.seq}_${i}_${crypto.randomUUID().slice(0, 6)}.${ext}`);
+            await fs.promises.writeFile(filePath, buf);
+            tempImageFiles.push(filePath);
+          } catch {
+            filePath = null;
+          }
+        }
+        images.push({ mime: shot.mime, base64, ...(filePath ? { path: filePath } : {}), name: `screenshot_${i + 1}` });
+      }
+    }
+
+    // 2. Collect inline attachments if passed in msg.meta.attachments
+    const inlineList = Array.isArray(msg.meta?.attachments) ? msg.meta.attachments : [];
+    let totalTextBytes = 0;
+    for (const att of inlineList.slice(0, MAX_ATTACHED_FILES)) {
+      if (!att || typeof att !== 'object') continue;
+      if (att.base64 && ALLOWED_IMAGE_MIMES.has(att.mime) && images.length < 4) {
+        const bytes = Math.floor((String(att.base64).length * 3) / 4);
+        if (bytes > 0 && bytes <= MAX_IMAGE_BYTES && totalImageBytes + bytes <= MAX_TOTAL_IMAGE_BYTES) {
+          totalImageBytes += bytes;
+          images.push({ mime: att.mime, base64: String(att.base64), name: String(att.name || 'image').slice(0, 80) });
+        }
+        continue;
+      }
+      if (typeof att.content === 'string' && att.content.trim() && totalTextBytes < MAX_ATTACHED_TOTAL_BYTES) {
+        const name = String(att.name || att.path || 'attachment.txt').slice(0, 120);
+        if (SECRET_FILE_RE.test(name)) continue;
+        const remain = Math.min(MAX_ATTACHED_FILE_BYTES, MAX_ATTACHED_TOTAL_BYTES - totalTextBytes);
+        const trunc = truncateUtf8Bytes(redactSecrets(att.content), remain);
+        totalTextBytes += Buffer.byteLength(trunc.text, 'utf8');
+        textExcerpts.push({ path: name, content: trunc.text, truncated: trunc.truncated });
+      }
+    }
+
+    // 3. Collect safe bounded UTF-8 excerpts for code/text files listed in msg.files
+    const rootBound = cwd || st.config.cwd || this.config.rootDir || '';
+    const refFiles = Array.isArray(msg.files) ? msg.files.slice(0, MAX_ATTACHED_FILES) : [];
+    if (rootBound && refFiles.length) {
+      for (const rel of refFiles) {
+        if (totalTextBytes >= MAX_ATTACHED_TOTAL_BYTES) break;
+        const rawPath = String(rel || '').trim();
+        if (!rawPath || SECRET_FILE_RE.test(rawPath)) continue;
+        const abs = path.isAbsolute(rawPath) ? rawPath : path.resolve(rootBound, rawPath);
+        if (!isInsideDir(abs, rootBound) && (!this.config.rootDir || !isInsideDir(abs, this.config.rootDir))) continue;
+        try {
+          const stat = await fs.promises.stat(abs);
+          if (!stat.isFile() || stat.size === 0 || stat.size > 512 * 1024) continue;
+          const remain = Math.min(MAX_ATTACHED_FILE_BYTES, MAX_ATTACHED_TOTAL_BYTES - totalTextBytes);
+          const fh = await fs.promises.open(abs, 'r');
+          try {
+            const readLen = Math.min(stat.size, remain + 4);
+            const buf = Buffer.alloc(readLen);
+            const { bytesRead } = await fh.read(buf, 0, readLen, 0);
+            const slice = buf.subarray(0, bytesRead);
+            // Skip binary files containing NUL bytes
+            if (slice.includes(0)) continue;
+            const rawText = slice.toString('utf8');
+            const trunc = truncateUtf8Bytes(redactSecrets(rawText), remain);
+            const truncated = trunc.truncated || stat.size > bytesRead;
+            totalTextBytes += Buffer.byteLength(trunc.text, 'utf8');
+            textExcerpts.push({ path: rawPath, content: trunc.text, truncated });
+          } finally {
+            await fh.close();
+          }
+        } catch {
+          /* ignore unreadable or missing referenced files */
+        }
+      }
+    }
+
+    return { images, textExcerpts, tempImageFiles };
+  }
+
+  #composeTurn(st, msg, { planMode = false, textExcerpts = [] } = {}) {
     const c = st.config;
     const parts = [];
+    if (planMode) {
+      parts.push(
+        '[Mode: PLAN (read-only) — Inspect, analyze, and propose a plan only. Do not modify files or execute mutating commands.]',
+      );
+    }
     const roster = this.db
       .listAgents(this.runtime.getActiveWaiters())
       .filter((a) => a.id !== c.id && a.id !== 'system' && a.status !== 'offline')
@@ -1281,15 +1954,23 @@ export class RunnerManager {
 
     parts.push(`New message for you:\n${fmt(msg, 20000)}`);
     if ((msg.files || []).length) parts.push(`Files referenced: ${msg.files.join(', ')}`);
+    if (textExcerpts.length) {
+      const formatted = textExcerpts.map(
+        (ex) => `<attached_file path="${ex.path}"${ex.truncated ? ' truncated="true"' : ''}>\n${ex.content}\n</attached_file>`,
+      );
+      parts.push(`Attached file excerpts:\n${formatted.join('\n\n')}`);
+    }
     return parts.join('\n\n');
   }
 
-  #runNext(st) {
-    if (this.closed || this.paused || st.deleted || st.current || !st.queue.length) return;
+  async #runNext(st) {
+    if (this.closed || this.paused || st.deleted || st.current || st.finalizing || !st.queue.length) return;
     if (st.config.provider === 'codex' && this.#codexSerial() && [...this.agents.values()].some((o) => o !== st && o.config.provider === 'codex' && o.current)) {
       return; // started when the running Codex turn ends (see #kickCodex)
     }
-    const { msg, hop, run } = st.queue.shift();
+    const qItem = st.queue.shift();
+    const { msg, hop, run, overrides: queuedOverrides } = qItem;
+    this.#broadcastQueue(st);
     if (this.db.getChannel(msg.channel)?.archived) {
       this.store.updateRun(run.id, { status: 'not_started', error: `#${msg.channel} was archived before this run started`, ended_at: nowIso() });
       this.#broadcastAgents();
@@ -1327,42 +2008,69 @@ export class RunnerManager {
     if (st.config.approvalMode === 'yolo' && st.config.yoloExpiresAt && Date.parse(st.config.yoloExpiresAt) <= Date.now()) {
       st.config = normalizeAgentConfig({ approvalMode: 'ask', id: st.config.id }, st.config);
       this.store.saveAgentConfig(st.config);
-      st.session?.stop();
-      st.session = null;
+      this.#stopAllSessions(st).catch(() => {});
       this.#syncAgentRow(st.config, 'online');
       this.#notice(msg, `Yolo mode for \`${st.config.id}\` expired; it is back to asking for approvals.`, `${st.config.id}:yolo`);
     }
     const c = st.config;
-    const { approvalMode: effectiveMode, taintGuarded, untrustedTrigger } = this.#effectiveApprovalMode(c, msg);
+    const chanOv = st.channelOverrides?.get(msg.channel) || null;
+    const msgOv = queuedOverrides || msg.meta?.overrides || msg.meta?.turn_overrides || null;
+    const overrides = chanOv || msgOv ? { ...(chanOv || {}), ...(msgOv || {}) } : null;
+    const { approvalMode: effectiveMode, planMode, taintGuarded, untrustedTrigger } = this.#effectiveApprovalMode(c, msg, overrides);
+    const turnModel = (overrides && typeof overrides.model === 'string' && overrides.model.trim()) || c.model || '';
+    const turnEffort = (overrides && typeof overrides.effort === 'string' && overrides.effort.trim()) || c.effort || '';
     const ctx = {
       run_id: run.id,
       hop,
       msg,
+      channel: msg.channel,
       text: '',
+      thinking: '',
       activity: [],
+      timeline: [],
+      events: [],
+      eventSeq: 0,
+      plan: [],
+      usageLive: null,
       approvals: [],
       output: { chunks: [], bytes: 0, truncated: false },
       status: 'running',
       started: Date.now(),
       session_id: null,
+      session: null,
       interrupted: false,
       taintGuarded,
       untrustedTrigger,
       effectiveMode,
+      planMode,
+      turnModel,
+      turnEffort,
+      overrides: overrides ? { ...overrides, approvalMode: effectiveMode, planMode } : { approvalMode: effectiveMode, planMode },
+      resolvedWorktreeCwd: '',
+      effectiveCwd: c.cwd || this.config.rootDir || '',
+      checkpointBefore: '',
+      checkpointAfter: '',
+      tempImageFiles: [],
     };
     st.current = ctx;
     const view = {
       run_id: run.id,
       agent: c.id,
       provider: c.provider,
-      model: c.model,
+      model: turnModel,
+      effort: turnEffort,
       approvalMode: effectiveMode,
+      planMode,
       taintGuarded,
       channel: msg.channel,
       reply_to: msg.reply_to ?? msg.seq,
       trigger_seq: msg.seq,
       text: '',
+      thinking: '',
       activity: ctx.activity,
+      timeline: ctx.timeline,
+      plan: ctx.plan,
+      usage_live: null,
       approvals: ctx.approvals,
       output_tail: [],
       status: 'running',
@@ -1373,13 +2081,100 @@ export class RunnerManager {
     this.db.touchAgent(c.id, 'working');
     this.#broadcast('run_started', { run: view });
     this.#broadcastAgents();
-    let session;
+
     try {
-      session = this.#ensureSession(st, effectiveMode);
-      session.sendTurn(this.#composeTurn(st, msg));
+      let resolvedCwd = overrides?.worktreeCwd || overrides?.cwd || '';
+      if (!resolvedCwd && this.resolveWorktreeCwd) {
+        try {
+          const customCwd = await this.resolveWorktreeCwd({
+            agentId: c.id,
+            channel: msg.channel,
+            defaultCwd: c.cwd || this.config.rootDir || '',
+            config: c,
+            msg,
+          });
+          if (typeof customCwd === 'string' && customCwd.trim()) resolvedCwd = customCwd.trim();
+        } catch (hookErr) {
+          st.logs.push({ at: nowIso(), stream: 'warning', text: `resolveWorktreeCwd error: ${hookErr.message}` });
+        }
+      }
+      if (resolvedCwd) {
+        ctx.resolvedWorktreeCwd = resolvedCwd;
+        ctx.effectiveCwd = resolvedCwd;
+      }
+
+      const session = await this.#ensureSession(st, {
+        effectiveApprovalMode: effectiveMode,
+        channel: msg.channel,
+        overrides: ctx.overrides,
+        resolvedCwd,
+      });
+      if (st.current !== ctx || this.closed || st.deleted) return;
+      ctx.session = session;
+      ctx.effectiveCwd = resolvedCwd || st.worktreePath || c.cwd || this.config.rootDir || '';
+
+      if (this.onBeforeTurn) {
+        try {
+          const beforeRes = await this.onBeforeTurn({
+            agentId: c.id,
+            runId: ctx.run_id,
+            channel: msg.channel,
+            cwd: ctx.effectiveCwd,
+            msg,
+            overrides: ctx.overrides,
+          });
+          const ref = beforeRes?.checkpointBefore || beforeRes?.ref || '';
+          if (ref) {
+            ctx.checkpointBefore = String(ref);
+            this.store.updateRun(ctx.run_id, { checkpoint_before: ctx.checkpointBefore });
+            this.#recordRunEvent(st, 'checkpoint', { phase: 'before', ref: ctx.checkpointBefore });
+          }
+        } catch (hookErr) {
+          st.logs.push({ at: nowIso(), stream: 'warning', text: `onBeforeTurn error: ${hookErr.message}` });
+        }
+      }
+      if (st.current !== ctx || this.closed || st.deleted) return;
+
+      const { images, textExcerpts, tempImageFiles } = await this.#collectTurnAttachments(st, msg, ctx.effectiveCwd);
+      ctx.tempImageFiles = tempImageFiles;
+      if (st.current !== ctx || this.closed || st.deleted) return;
+
+      const promptText = this.#composeTurn(st, msg, { planMode, textExcerpts });
+      const turnOpts = {
+        images,
+        overrides: {
+          ...(overrides || {}),
+          model: turnModel || undefined,
+          effort: turnEffort || undefined,
+          approvalMode: effectiveMode,
+          planMode,
+          ...(resolvedCwd ? { worktreeCwd: resolvedCwd, cwd: resolvedCwd } : {}),
+        },
+      };
+      session.sendTurn(promptText, turnOpts);
     } catch (err) {
       this.#onTurnEnd(st, { ok: false, resultText: '', costUsd: 0, usage: null, sessionId: null, error: err.message, denials: [] });
     }
+  }
+
+  #recordRunEvent(st, type, payload = {}, { persist = true } = {}) {
+    const ctx = st.current;
+    if (!ctx) return null;
+    ctx.eventSeq += 1;
+    const at = nowIso();
+    const ev = { seq: ctx.eventSeq, type, ...payload, at };
+    if (persist) {
+      if (ctx.events.length >= MAX_EVENTS) ctx.events.shift();
+      ctx.events.push(ev);
+      this.store.appendRunEvent(ctx.run_id, ev.seq, type, payload);
+    }
+    this.#broadcast('run_event', {
+      run_id: ctx.run_id,
+      agent: st.config.id,
+      channel: ctx.channel,
+      ...ev,
+    });
+    return ev;
   }
 
   #onText(st, delta) {
@@ -1391,20 +2186,186 @@ export class RunnerManager {
     this.#broadcast('run_delta', { run_id: ctx.run_id, delta });
   }
 
+  #onThinkingDelta(st, t) {
+    const ctx = st.current;
+    const delta = redactSecrets(String(t?.delta || ''));
+    if (!ctx || !delta) return;
+    if (ctx.thinking.length < MAX_THINKING_CHARS) {
+      ctx.thinking += delta.slice(0, MAX_THINKING_CHARS - ctx.thinking.length);
+    }
+    const view = this.live.get(ctx.run_id);
+    if (view) view.thinking = ctx.thinking;
+    this.#recordRunEvent(st, 'thinking_delta', { delta }, { persist: false });
+  }
+
+  #onThinking(st, t) {
+    const ctx = st.current;
+    const text = redactSecrets(String(t?.text || '')).trim();
+    if (!ctx || !text) return;
+    if (!ctx.thinking) ctx.thinking = text.slice(0, MAX_THINKING_CHARS);
+    const summary = text.replace(/\s+/g, ' ').slice(0, 240);
+    const preview = text.slice(0, 4000);
+    const view = this.live.get(ctx.run_id);
+    if (view) view.thinking = ctx.thinking;
+    const entry = {
+      id: `thk_${crypto.randomUUID().slice(0, 8)}`,
+      type: 'thinking',
+      summary,
+      text: preview,
+      at: nowIso(),
+    };
+    if (ctx.timeline.length >= MAX_TIMELINE) ctx.timeline.shift();
+    ctx.timeline.push(entry);
+    this.#recordRunEvent(st, 'thinking', { id: entry.id, summary, text: preview });
+  }
+
   #onTool(st, t) {
     const ctx = st.current;
     if (!ctx) return;
-    if (ctx.activity.length >= MAX_ACTIVITY) ctx.activity.shift();
-    ctx.activity.push({ id: t.id || crypto.randomUUID().slice(0, 8), name: t.name, summary: t.summary || '', status: 'running' });
+    const id = String(t.id || crypto.randomUUID().slice(0, 8));
+    const name = String(t.name || 'tool');
+    const summary = redactSecrets(String(t.summary || '')).slice(0, 240);
+    const inputPreview = safePreview(t.input, 1000);
+
+    const existingAct = ctx.activity.find((a) => a.id === id);
+    if (t.update && existingAct) {
+      if (summary) existingAct.summary = summary;
+    } else if (!existingAct) {
+      if (ctx.activity.length >= MAX_ACTIVITY) ctx.activity.shift();
+      ctx.activity.push({ id, name, summary, status: 'running' });
+    }
+
+    const existingTl = ctx.timeline.find((e) => e.type === 'tool' && e.id === id);
+    if (existingTl) {
+      if (summary) existingTl.summary = summary;
+      if (inputPreview) existingTl.input = inputPreview;
+    } else {
+      if (ctx.timeline.length >= MAX_TIMELINE) ctx.timeline.shift();
+      ctx.timeline.push({
+        id,
+        type: 'tool',
+        name,
+        summary,
+        input: inputPreview,
+        output: '',
+        status: 'running',
+        ok: null,
+        startedAt: Date.now(),
+        durationMs: null,
+        file_edit: null,
+        at: nowIso(),
+      });
+    }
+
     this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
+    if (!t.update || !existingTl) {
+      this.#recordRunEvent(st, 'tool_start', { id, name, summary, input: inputPreview });
+    }
   }
 
   #onToolResult(st, r) {
     const ctx = st.current;
     if (!ctx) return;
-    const item = ctx.activity.find((a) => a.id === r.id);
-    if (item) item.status = r.ok ? 'ok' : 'error';
+    const id = String(r.id || '');
+    const ok = Boolean(r.ok);
+    const item = ctx.activity.find((a) => a.id === id);
+    if (item) item.status = ok ? 'ok' : 'error';
+
+    const tl = ctx.timeline.find((e) => e.type === 'tool' && e.id === id);
+    const durationMs =
+      typeof r.durationMs === 'number' && Number.isFinite(r.durationMs)
+        ? Math.max(0, Math.round(r.durationMs))
+        : tl?.startedAt
+          ? Math.max(0, Date.now() - tl.startedAt)
+          : 0;
+    const outputPreview = safePreview(r.output ?? r.summary ?? '', 1500);
+    const summary = redactSecrets(String(r.summary || '')).slice(0, 240);
+    const fileEdit = r.fileEdit || null;
+    if (tl) {
+      tl.status = ok ? 'ok' : 'error';
+      tl.ok = ok;
+      tl.durationMs = durationMs;
+      if (outputPreview) tl.output = outputPreview;
+      if (fileEdit) tl.file_edit = fileEdit;
+    }
+
     this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
+    this.#recordRunEvent(st, 'tool_end', {
+      id,
+      name: tl?.name || item?.name || 'tool',
+      summary: tl?.summary || summary,
+      input: tl?.input || '',
+      output: outputPreview,
+      durationMs,
+      ok,
+      ...(fileEdit ? { file_edit: fileEdit } : {}),
+    });
+  }
+
+  #onPlan(st, p) {
+    const ctx = st.current;
+    if (!ctx) return;
+    const items = Array.isArray(p?.items)
+      ? p.items.slice(0, 40).map((it) => ({
+          content: redactSecrets(String(it?.content || '')).slice(0, 300),
+          status: String(it?.status || 'pending').slice(0, 32),
+          ...(it?.priority ? { priority: String(it.priority).slice(0, 24) } : {}),
+        }))
+      : [];
+    ctx.plan = items;
+    const view = this.live.get(ctx.run_id);
+    if (view) view.plan = items;
+    const existing = ctx.timeline.find((e) => e.type === 'plan');
+    if (existing) existing.items = items;
+    else {
+      if (ctx.timeline.length >= MAX_TIMELINE) ctx.timeline.shift();
+      ctx.timeline.push({ id: `plan_${crypto.randomUUID().slice(0, 6)}`, type: 'plan', items, at: nowIso() });
+    }
+    this.#recordRunEvent(st, 'plan', { items });
+  }
+
+  #onUsage(st, u) {
+    const ctx = st.current;
+    if (!ctx || !u) return;
+    const c = st.config;
+    const model = u.model || ctx.turnModel || c.model || '';
+    const inputTokens = Math.max(0, Math.round(Number(u.inputTokens ?? 0)));
+    const cachedTokens = Math.max(0, Math.round(Number(u.cachedTokens ?? 0)));
+    const outputTokens = Math.max(0, Math.round(Number(u.outputTokens ?? 0)));
+    const contextUsed = Math.max(0, Math.round(Number(u.contextUsed ?? inputTokens)));
+    const contextWindow =
+      Math.max(0, Math.round(Number(u.contextWindow || 0))) ||
+      getContextWindow(model, { provider: c.provider, preset: c.preset, baseUrl: c.baseUrl, context: c.context });
+    const contextPct = contextWindow > 0 ? Math.min(100, Number(((contextUsed / contextWindow) * 100).toFixed(1))) : 0;
+    const costUsd =
+      Number(u.costUsd) > 0
+        ? Number(Number(u.costUsd).toFixed(6))
+        : estimateTurnCost(
+            model,
+            { input_tokens: inputTokens, cached_tokens: cachedTokens, output_tokens: outputTokens },
+            { provider: c.provider, preset: c.preset, baseUrl: c.baseUrl, context: c.context },
+          );
+    const now = new Date();
+    const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
+    const priorToday = this.store.agentDailySpend(c.id, since).spent_usd || 0;
+    const dailyCostUsd = Number((priorToday + costUsd).toFixed(6));
+    const budgetUsd = c.maxBudgetUsd ?? c.dailyBudgetUsd ?? null;
+
+    const payload = {
+      contextUsed,
+      contextWindow,
+      contextPct,
+      inputTokens,
+      cachedTokens,
+      outputTokens,
+      costUsd,
+      dailyCostUsd,
+      budgetUsd,
+    };
+    ctx.usageLive = payload;
+    const view = this.live.get(ctx.run_id);
+    if (view) view.usage_live = payload;
+    this.#recordRunEvent(st, 'usage_live', payload);
   }
 
   #onOutput(st, o) {
@@ -1420,7 +2381,7 @@ export class RunnerManager {
     const remaining = MAX_OUTPUT_BYTES - buf.bytes;
     let text = raw.length > 8192 ? raw.slice(0, 8192) : raw;
     if (Buffer.byteLength(text, 'utf8') > remaining) {
-      text = Buffer.from(text, 'utf8').subarray(0, remaining).toString('utf8');
+      text = truncateUtf8Bytes(text, remaining).text;
       buf.truncated = true;
     }
     const chunk = {
@@ -1465,18 +2426,28 @@ export class RunnerManager {
       truncated: summary.truncated,
       source: summary.source,
     });
+    for (const f of summary.files.slice(0, 20)) {
+      this.#recordRunEvent(st, 'file_edit', {
+        path: f.path,
+        additions: f.added || 0,
+        deletions: f.deleted || 0,
+      });
+    }
   }
 
-  #onPermission(st, p) {
+  #onPermission(st, p, sessionRef = null) {
     const ctx = st.current;
     const c = st.config;
+    const targetSession = sessionRef || ctx?.session || st.session;
     if (!ctx) {
-      st.session?.respondPermission(p.requestId, { behavior: 'deny', message: 'No active run.' });
+      targetSession?.respondPermission(p.requestId, { behavior: 'deny', message: 'No active run.' });
       return;
     }
-    const roReason = readOnlyDirReason(p.toolName, p.input, this.#effectiveReadOnlyDirs(c), st.worktreePath || c.cwd || this.config.rootDir);
+    const effectiveCwd = ctx.effectiveCwd || st.worktreePath || c.cwd || this.config.rootDir;
+    const roDirs = this.#effectiveReadOnlyDirs(c);
+    const roReason = readOnlyDirReason(p.toolName, p.input, roDirs, effectiveCwd);
     if (roReason) {
-      st.session?.respondPermission(p.requestId, {
+      targetSession?.respondPermission(p.requestId, {
         behavior: 'deny',
         message: `Blocked by Agent Hub: ${roReason}. Do not modify pinned read-only folders; work in a separate copy or git worktree.`,
       });
@@ -1485,28 +2456,83 @@ export class RunnerManager {
       this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
       return;
     }
-    const editTargetRaw = p.input?.file_path || p.input?.path || p.input?.notebook_path || '';
-    if (editTargetRaw && /^(Edit|Write|MultiEdit|NotebookEdit|file_change|apply_patch|edit_file|write_file)$/i.test(String(p.toolName || ''))) {
-      const editResolved = path.isAbsolute(editTargetRaw) ? editTargetRaw : path.resolve(st.worktreePath || c.cwd || this.config.rootDir, editTargetRaw);
-      const drift = this.db.checkClaimFileDrift(editResolved);
-      if (drift?.drifted) {
-        const msg = `file '${editResolved}' changed on disk since claim '${drift.claim.scope_key}' was stamped (expected sha256 ${drift.expected_hash.slice(0, 12)}, found ${(drift.actual_hash || 'missing').slice(0, 12)}). Re-read and refresh the claim before editing.`;
-        st.session?.respondPermission(p.requestId, {
-          behavior: 'deny',
-          message: `Blocked by Agent Hub: ${msg}`,
-        });
-        if (ctx.activity.length >= MAX_ACTIVITY) ctx.activity.shift();
-        ctx.activity.push({ id: p.toolUseId || p.requestId, name: p.toolName, summary: `Blocked: claim hash drifted (${drift.claim.scope_key})`, status: 'error' });
-        this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
-        return;
+    // Check claim file-drift across single-file AND multi-file inputs (file_path, path, notebook_path, paths[], edits[])
+    if (/^(Edit|Write|MultiEdit|NotebookEdit|file_change|apply_patch|edit_file|write_file|CreateFile|Replace|DeleteFile)$/i.test(String(p.toolName || ''))) {
+      const editTargets = collectInputPaths(p.input);
+      for (const editTargetRaw of editTargets) {
+        const editResolved = path.isAbsolute(editTargetRaw) ? editTargetRaw : path.resolve(effectiveCwd, editTargetRaw);
+        const drift = this.db.checkClaimFileDrift(editResolved);
+        if (drift?.drifted) {
+          const msg = `file '${editResolved}' changed on disk since claim '${drift.claim.scope_key}' was stamped (expected sha256 ${drift.expected_hash.slice(0, 12)}, found ${(drift.actual_hash || 'missing').slice(0, 12)}). Re-read and refresh the claim before editing.`;
+          targetSession?.respondPermission(p.requestId, {
+            behavior: 'deny',
+            message: `Blocked by Agent Hub: ${msg}`,
+          });
+          if (ctx.activity.length >= MAX_ACTIVITY) ctx.activity.shift();
+          ctx.activity.push({ id: p.toolUseId || p.requestId, name: p.toolName, summary: `Blocked: claim hash drifted (${drift.claim.scope_key})`, status: 'error' });
+          this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
+          return;
+        }
       }
     }
     const guard = protectedReason(p.toolName, p.input);
     if (p.toolName === 'ExitPlanMode' && c.autoAcceptPlan) {
-      st.session.respondPermission(p.requestId, { behavior: 'allow' });
+      targetSession?.respondPermission(p.requestId, { behavior: 'allow' });
       ctx.activity.push({ id: p.toolUseId || p.requestId, name: 'plan', summary: 'Plan auto-accepted', status: 'ok' });
       this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
       return;
+    }
+    // Plan mode (read-only): block write tools and mutating shell commands immediately.
+    if (ctx.effectiveMode === 'plan' || ctx.planMode) {
+      const planBlock = planModeBlockReason(p.toolName, p.input);
+      if (planBlock) {
+        targetSession?.respondPermission(p.requestId, {
+          behavior: 'deny',
+          message: `Blocked by Agent Hub: ${planBlock}. Switch out of Plan mode to make edits.`,
+        });
+        if (ctx.activity.length >= MAX_ACTIVITY) ctx.activity.shift();
+        ctx.activity.push({ id: p.toolUseId || p.requestId, name: p.toolName, summary: `Blocked (plan mode): ${p.summary || p.toolName}`, status: 'error' });
+        this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
+        return;
+      }
+    }
+    // Smart `auto_safe` mode: auto-approve routine file reads and edits strictly inside leased/worktree paths;
+    // still requires human approval for readOnlyDirs, protectedReason, destructive/mutating shell commands,
+    // and writes outside leased/worktree paths. Never active on untrusted/tainted triggers.
+    if (
+      !guard &&
+      !ctx.taintGuarded &&
+      !ctx.untrustedTrigger &&
+      ctx.effectiveMode === 'auto_safe' &&
+      p.toolName !== 'ExitPlanMode' &&
+      p.toolName !== 'AskUserQuestion'
+    ) {
+      const activeClaims =
+        typeof this.db.listClaims === 'function' ? this.db.listClaims({ status: 'active', owner: c.id }) : [];
+      const claimPaths = activeClaims.map((cl) => cl.file_path).filter(Boolean);
+      const worktreeRoot = ctx.resolvedWorktreeCwd || st.worktreePath || '';
+      const allowedRoots = worktreeRoot
+        ? [worktreeRoot, ...claimPaths]
+        : claimPaths.length
+          ? claimPaths
+          : [c.cwd || this.config.rootDir].filter(Boolean);
+      const safeEval = evaluateAutoSafe(p.toolName, p.input, {
+        allowedRoots,
+        readOnlyDirs: roDirs,
+        cwd: effectiveCwd,
+      });
+      if (safeEval.allow) {
+        targetSession?.respondPermission(p.requestId, { behavior: 'allow' });
+        if (ctx.activity.length >= MAX_ACTIVITY) ctx.activity.shift();
+        ctx.activity.push({
+          id: p.toolUseId || p.requestId,
+          name: p.toolName,
+          summary: `Allowed (auto_safe: ${safeEval.reason})`,
+          status: 'ok',
+        });
+        this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
+        return;
+      }
     }
     // Guarded Timed Full Auto (yolo) for interactive-approval adapters (Codex app-server, Antigravity ACP):
     // evaluated strictly AFTER readOnlyDirs, claim drift, and protectedReason, and NEVER active on
@@ -1519,7 +2545,7 @@ export class RunnerManager {
       p.toolName !== 'ExitPlanMode' &&
       p.toolName !== 'AskUserQuestion'
     ) {
-      st.session.respondPermission(p.requestId, { behavior: 'allow' });
+      targetSession?.respondPermission(p.requestId, { behavior: 'allow' });
       if (ctx.activity.length >= MAX_ACTIVITY) ctx.activity.shift();
       ctx.activity.push({
         id: p.toolUseId || p.requestId,
@@ -1533,7 +2559,6 @@ export class RunnerManager {
     // Persistent hub approval rules (APP-PLAN §4): evaluated AFTER readOnlyDirs and protectedReason,
     // and NEVER active on runs triggered by untrusted non-owner text.
     if (!guard && !ctx.taintGuarded && !ctx.untrustedTrigger && p.toolName !== 'ExitPlanMode' && p.toolName !== 'AskUserQuestion') {
-      const effectiveCwd = st.worktreePath || c.cwd || this.config.rootDir;
       const rules = this.store.listApprovalRules({ agent: c.id });
       const matched = rules.find((rule) =>
         matchesApprovalRule(rule, {
@@ -1545,7 +2570,7 @@ export class RunnerManager {
         }),
       );
       if (matched) {
-        st.session.respondPermission(p.requestId, { behavior: 'allow' });
+        targetSession?.respondPermission(p.requestId, { behavior: 'allow' });
         if (ctx.activity.length >= MAX_ACTIVITY) ctx.activity.shift();
         ctx.activity.push({
           id: p.toolUseId || p.requestId,
@@ -1576,11 +2601,11 @@ export class RunnerManager {
       if (!this.pendingApprovals.has(id)) return;
       this.pendingApprovals.delete(id);
       const resolved = this.store.resolveApproval(id, { status: 'expired', decided_by: 'timeout', note: 'no decision in time' });
-      st.session?.respondPermission(p.requestId, { behavior: 'deny', message: 'Nobody approved this in time; it was denied automatically.' });
+      targetSession?.respondPermission(p.requestId, { behavior: 'deny', message: 'Nobody approved this in time; it was denied automatically.' });
       this.#afterApproval(st, resolved);
     }, c.approvalTimeoutSec * 1000);
     timer.unref?.();
-    this.pendingApprovals.set(id, { agentId: c.id, requestId: p.requestId, timer });
+    this.pendingApprovals.set(id, { agentId: c.id, requestId: p.requestId, timer, session: targetSession });
     ctx.approvals.push(approval);
     ctx.status = 'awaiting_approval';
     this.store.updateRun(ctx.run_id, { status: 'awaiting_approval' });
@@ -1623,214 +2648,357 @@ export class RunnerManager {
     if (!this.closed) this.#broadcast('run_finished', { run_id: ctx.run_id, agent: st.config.id, status: 'interrupted', message_seq: null });
   }
 
-  #onTurnEnd(st, r) {
+  async #onTurnEnd(st, r) {
     const ctx = st.current;
     if (!ctx) return;
     const c = st.config;
     st.current = null;
-    if (this.closed || st.deleted) {
-      // Hub stopping or agent deleted mid-run: record it for inspection; never post as (or revive) the handle.
-      this.#closeOutRun(st, ctx, this.closed ? 'hub stopped mid-run; check its work before retrying' : 'agent deleted mid-run; check its work');
-      return;
-    }
-    // Any approval still open for this run can no longer be answered.
-    for (const a of ctx.approvals) {
-      const pending = this.pendingApprovals.get(a.id);
-      if (pending) {
-        clearTimeout(pending.timer);
-        this.pendingApprovals.delete(a.id);
-        const resolved = this.store.resolveApproval(a.id, { status: 'expired', decided_by: 'system', note: 'run ended' });
-        if (resolved) this.#broadcast('approval_resolved', { approval: resolved });
-      }
-    }
-    const status = ctx.interrupted ? 'interrupted' : r.ok ? 'done' : 'error';
-    let body = ctx.text.trim() || (r.resultText || '').trim();
-    if (status === 'interrupted') body = `${body ? `${body}\n\n` : ''}_Interrupted._`;
-    else if (!r.ok) body = `${body ? `${body}\n\n` : ''}**Run failed:** ${String(r.error || 'unknown error').slice(0, 800)}`;
-    if (!body) body = '_(no reply)_';
-    body = redactSecrets(body); // transcripts never keep key-shaped strings
-    const finalDiff = (r.diff ? summarizeUnifiedDiff(r.diff, { source: c.provider }) : null) || ctx.diff || null;
-    const meta = {
-      managed: true,
-      run_id: ctx.run_id,
-      hop: ctx.hop + 1,
-      provider: c.provider,
-      model: r.model || c.model || '',
-      status,
-      duration_ms: Date.now() - ctx.started,
-      cost_usd: r.costUsd || 0,
-      usage: r.usage || null,
-      tools: ctx.activity.slice(-20).map((a) => ({ name: a.name, summary: a.summary.slice(0, 120), status: a.status })),
-      approvals: ctx.approvals.length,
-      memory_used: ctx.memoryUsed || 0,
-      ...(ctx.taintGuarded ? { taint_guarded: true } : {}),
-      ...(r.fallbackFrom ? { fallback_from: r.fallbackFrom, fallback_reason: r.fallbackReason || '' } : {}),
-      ...(finalDiff ? { diff_files: finalDiff.files.length, diff_added: finalDiff.added, diff_deleted: finalDiff.deleted } : {}),
-    };
-    let posted = null;
+    st.finalizing = true;
     try {
-      const result = this.runtime.postAndBroadcast({
-        channel: ctx.msg.channel,
-        sender: c.id,
-        reply_to: ctx.msg.reply_to ?? ctx.msg.seq,
-        kind: status === 'error' ? 'alert' : 'chat',
-        body,
-        meta,
-        client: 'agent-hub',
-        // A turn that was already running when its channel was archived still files its one reply there
-        // (the channel stays archived). Nothing else can post to an archived channel.
-        allowArchived: true,
-      });
-      posted = result.message;
-    } catch (err) {
-      st.logs.push({ at: nowIso(), stream: 'post', text: err.message });
-    }
-    const tokens = extractTokenCounts(r.usage);
-    const hasOutput = ctx.output && ctx.output.chunks.length > 0;
-    const turnCostUsd = Number(r.costUsd || 0);
-    const turnModel = r.model || c.model || '';
-    const turnWorkspaceId = this.db.getChannel(ctx.msg.channel)?.workspace_id || 'default';
-    this.store.updateRun(ctx.run_id, {
-      status,
-      reply_seq: posted?.seq ?? null,
-      session_id: r.sessionId || ctx.session_id || '',
-      cost_usd: turnCostUsd,
-      input_tokens: tokens.input_tokens,
-      output_tokens: tokens.output_tokens,
-      error: r.ok ? '' : String(r.error || '').slice(0, 2000),
-      ended_at: nowIso(),
-      ...(finalDiff ? { diff_json: JSON.stringify(finalDiff) } : {}),
-      ...(hasOutput
-        ? { output_json: JSON.stringify({ chunks: ctx.output.chunks, total_bytes: ctx.output.bytes, truncated: ctx.output.truncated }) }
-        : {}),
-    });
-    if (typeof this.db.recordRunnerUsage === 'function') {
-      try {
-        this.db.recordRunnerUsage({
-          workspace_id: turnWorkspaceId,
-          agent_id: c.id,
-          provider: c.provider,
-          model: turnModel,
-          input_tokens: tokens.input_tokens,
-          output_tokens: tokens.output_tokens,
-          cost_usd: turnCostUsd,
-          turn_ok: Boolean(r.ok),
-        });
-        this.#broadcast('usage_updated', {
-          workspace_id: turnWorkspaceId,
-          agent_id: c.id,
-          provider: c.provider,
-          model: turnModel,
-          input_tokens: tokens.input_tokens,
-          output_tokens: tokens.output_tokens,
-          cost_usd: turnCostUsd,
-        });
-      } catch (err) {
-        st.logs.push({ at: nowIso(), stream: 'usage', text: err.message });
+      // Clean up temporary multimodal image attachment files created for this turn
+      if (Array.isArray(ctx.tempImageFiles) && ctx.tempImageFiles.length) {
+        for (const f of ctx.tempImageFiles) {
+          fs.promises.unlink(f).catch(() => {});
+        }
       }
-    }
-    if (c.maxBudgetUsd != null && c.maxBudgetUsd > 0 && typeof this.db.getAgentTotalSpend === 'function') {
-      const totalSpend = this.db.getAgentTotalSpend(c.id).cost_usd;
-      if (totalSpend >= c.maxBudgetUsd) {
-        const justExceeded = !st.budgetPaused;
-        st.budgetPaused = true;
-        st.budgetPausedReason = `budget cap reached ($${totalSpend.toFixed(4)} / $${c.maxBudgetUsd.toFixed(2)})`;
-        for (const item of st.queue) {
-          this.store.updateRun(item.run.id, { status: 'cancelled', error: st.budgetPausedReason, ended_at: nowIso() });
+      if (this.closed || st.deleted) {
+        // Hub stopping or agent deleted mid-run: record it for inspection; never post as (or revive) the handle.
+        this.#closeOutRun(st, ctx, this.closed ? 'hub stopped mid-run; check its work before retrying' : 'agent deleted mid-run; check its work');
+        return;
+      }
+      // Any approval still open for this run can no longer be answered.
+      for (const a of ctx.approvals) {
+        const pending = this.pendingApprovals.get(a.id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingApprovals.delete(a.id);
+          const resolved = this.store.resolveApproval(a.id, { status: 'expired', decided_by: 'system', note: 'run ended' });
+          if (resolved) this.#broadcast('approval_resolved', { approval: resolved });
         }
-        st.queue = [];
-        if (st.session) {
-          try {
-            st.session.stop();
-          } catch {
-            /* ignore */
-          }
-          st.session = null;
+      }
+      const status = ctx.interrupted ? 'interrupted' : r.ok ? 'done' : 'error';
+      let body = ctx.text.trim() || (r.resultText || '').trim();
+      if (status === 'interrupted') body = `${body ? `${body}\n\n` : ''}_Interrupted._`;
+      else if (!r.ok) body = `${body ? `${body}\n\n` : ''}**Run failed:** ${String(r.error || 'unknown error').slice(0, 800)}`;
+      if (!body) body = '_(no reply)_';
+      body = redactSecrets(body); // transcripts never keep key-shaped strings
+      const finalDiff = (r.diff ? summarizeUnifiedDiff(r.diff, { source: c.provider }) : null) || ctx.diff || null;
+
+      const tokens = extractTokenCounts(r.usage);
+      const lastStepTokens = extractTokenCounts(r.lastStepUsage || r.usage);
+      const turnModel = r.model || ctx.turnModel || c.model || '';
+      const pricingOpts = { provider: c.provider, preset: c.preset, baseUrl: c.baseUrl, context: c.context };
+      const reportedCost = Number(r.costUsd || 0);
+      const turnCostUsd =
+        reportedCost > 0
+          ? Number(reportedCost.toFixed(6))
+          : estimateTurnCost(turnModel, r.usage, pricingOpts);
+      const contextWindow =
+        Number(r.contextWindow || ctx.usageLive?.contextWindow || 0) ||
+        getContextWindow(turnModel, pricingOpts);
+      const contextUsed = Math.max(0, lastStepTokens.input_tokens || ctx.usageLive?.contextUsed || 0);
+      const contextPct = contextWindow > 0 ? Math.min(100, Number(((contextUsed / contextWindow) * 100).toFixed(1))) : 0;
+
+      const nowDate = new Date();
+      const todaySince = new Date(Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate())).toISOString();
+      const priorToday = this.store.agentDailySpend(c.id, todaySince).spent_usd || 0;
+      const finalUsageLive = {
+        contextUsed,
+        contextWindow,
+        contextPct,
+        inputTokens: tokens.input_tokens,
+        cachedTokens: tokens.cached_tokens,
+        outputTokens: tokens.output_tokens,
+        costUsd: turnCostUsd,
+        dailyCostUsd: Number((priorToday + turnCostUsd).toFixed(6)),
+        budgetUsd: c.maxBudgetUsd ?? c.dailyBudgetUsd ?? null,
+      };
+
+      const timelineCompact = ctx.timeline.slice(-MAX_TIMELINE).map((e) => {
+        if (e.type === 'tool') {
+          return {
+            id: e.id,
+            type: 'tool',
+            name: e.name,
+            summary: e.summary,
+            ...(e.input ? { input: e.input } : {}),
+            ...(e.output ? { output: e.output } : {}),
+            status: e.status,
+            ok: e.ok,
+            durationMs: e.durationMs,
+            ...(e.file_edit ? { file_edit: e.file_edit } : {}),
+            at: e.at,
+          };
         }
-        if (justExceeded) {
-          this.#broadcast('runner_budget_exceeded', {
-            agent_id: c.id,
-            workspace_id: turnWorkspaceId,
-            spent_usd: totalSpend,
-            max_budget_usd: c.maxBudgetUsd,
-            reason: st.budgetPausedReason,
-          });
-          const wsGeneral = turnWorkspaceId && turnWorkspaceId !== 'default' ? `${turnWorkspaceId}__general` : 'general';
-          const alertChannel = this.db.getChannel(wsGeneral) ? wsGeneral : 'general';
-          const ownerHandle = this.config.defaultHuman || 'human';
-          const alertBody = `@${ownerHandle} Runner @${c.id} was automatically paused after reaching its $${c.maxBudgetUsd.toFixed(2)} budget cap ($${totalSpend.toFixed(4)} spent). Raise or clear Max Budget ($) in Agents to resume.`;
-          let alertSeq = null;
-          try {
-            const alertPost = this.runtime.postAndBroadcast({
-              channel: alertChannel,
-              sender: 'system',
-              to: [ownerHandle],
-              kind: 'alert',
-              subject: `Budget cap exceeded: @${c.id}`,
-              body: alertBody,
-              meta: {
-                managed_notice: true,
-                budget_exceeded: true,
-                agent_id: c.id,
-                spent_usd: totalSpend,
-                max_budget_usd: c.maxBudgetUsd,
-                hop: this.maxHops,
-              },
-              wake: true,
+        return e;
+      });
+
+      if (this.onAfterTurn) {
+        try {
+          const afterRes = await Promise.race([
+            this.onAfterTurn({
+              agentId: c.id,
+              runId: ctx.run_id,
+              channel: ctx.channel,
+              cwd: ctx.effectiveCwd,
+              msg: ctx.msg,
+              status,
+              ok: Boolean(r.ok),
+              diff: finalDiff,
+              costUsd: turnCostUsd,
+              usage: r.usage || null,
+              timeline: timelineCompact,
+              checkpointBefore: ctx.checkpointBefore || '',
+            }),
+            new Promise((resolve) => setTimeout(() => resolve(null), 5000).unref?.()),
+          ]);
+          const refAfter = afterRes?.checkpointAfter || afterRes?.ref || '';
+          if (refAfter) {
+            ctx.checkpointAfter = String(refAfter);
+            ctx.eventSeq += 1;
+            const at = nowIso();
+            this.store.appendRunEvent(ctx.run_id, ctx.eventSeq, 'checkpoint', { phase: 'after', ref: ctx.checkpointAfter });
+            this.#broadcast('run_event', {
+              run_id: ctx.run_id,
+              agent: c.id,
+              channel: ctx.channel,
+              seq: ctx.eventSeq,
+              type: 'checkpoint',
+              phase: 'after',
+              ref: ctx.checkpointAfter,
+              at,
             });
-            alertSeq = alertPost?.message?.seq ?? null;
-          } catch {
-            /* ignore if alert channel missing */
           }
-          if (typeof this.runtime.dispatchWebhookNotification === 'function') {
-            this.runtime.dispatchWebhookNotification('budget', {
-              title: `Budget cap exceeded: @${c.id}`,
-              body: alertBody,
+        } catch (hookErr) {
+          st.logs.push({ at: nowIso(), stream: 'warning', text: `onAfterTurn error: ${hookErr.message}` });
+        }
+      }
+      if (this.closed || st.deleted) {
+        this.#closeOutRun(st, ctx, 'hub stopped mid-run');
+        return;
+      }
+
+      const thinkingClean = ctx.thinking ? redactSecrets(ctx.thinking).trim() : '';
+      const meta = {
+        managed: true,
+        run_id: ctx.run_id,
+        hop: ctx.hop + 1,
+        provider: c.provider,
+        model: turnModel,
+        status,
+        duration_ms: Date.now() - ctx.started,
+        cost_usd: turnCostUsd,
+        usage: r.usage || null,
+        usage_live: finalUsageLive,
+        tools: ctx.activity.slice(-20).map((a) => ({ name: a.name, summary: a.summary.slice(0, 120), status: a.status })),
+        timeline: timelineCompact,
+        ...(thinkingClean
+          ? {
+              thinking_summary: thinkingClean.replace(/\s+/g, ' ').slice(0, 240),
+              thinking: thinkingClean.slice(0, 4000),
+            }
+          : {}),
+        ...(ctx.plan?.length ? { plan: ctx.plan } : {}),
+        ...(ctx.checkpointBefore ? { checkpoint_before: ctx.checkpointBefore } : {}),
+        ...(ctx.checkpointAfter ? { checkpoint_after: ctx.checkpointAfter } : {}),
+        approvals: ctx.approvals.length,
+        memory_used: ctx.memoryUsed || 0,
+        ...(ctx.taintGuarded ? { taint_guarded: true } : {}),
+        ...(r.fallbackFrom ? { fallback_from: r.fallbackFrom, fallback_reason: r.fallbackReason || '' } : {}),
+        ...(finalDiff
+          ? {
+              diff_files: finalDiff.files.length,
+              diff_added: finalDiff.added,
+              diff_deleted: finalDiff.deleted,
+              diff_file_list: finalDiff.files.slice(0, 50).map((f) => ({
+                path: f.path,
+                additions: f.added || 0,
+                deletions: f.deleted || 0,
+                ...(f.untracked ? { untracked: true } : {}),
+              })),
+            }
+          : {}),
+      };
+      let posted = null;
+      try {
+        const result = this.runtime.postAndBroadcast({
+          channel: ctx.msg.channel,
+          sender: c.id,
+          reply_to: ctx.msg.reply_to ?? ctx.msg.seq,
+          kind: status === 'error' ? 'alert' : 'chat',
+          body,
+          meta,
+          client: 'agent-hub',
+          // A turn that was already running when its channel was archived still files its one reply there
+          // (the channel stays archived). Nothing else can post to an archived channel.
+          allowArchived: true,
+        });
+        posted = result.message;
+      } catch (err) {
+        st.logs.push({ at: nowIso(), stream: 'post', text: err.message });
+      }
+      const hasOutput = ctx.output && ctx.output.chunks.length > 0;
+      const turnWorkspaceId = this.db.getChannel(ctx.msg.channel)?.workspace_id || 'default';
+      this.store.updateRun(ctx.run_id, {
+        status,
+        reply_seq: posted?.seq ?? null,
+        session_id: r.sessionId || ctx.session_id || '',
+        cost_usd: turnCostUsd,
+        input_tokens: tokens.input_tokens,
+        output_tokens: tokens.output_tokens,
+        cached_tokens: tokens.cached_tokens,
+        context_used: contextUsed,
+        context_window: contextWindow,
+        timeline_json: timelineCompact.length ? JSON.stringify(timelineCompact) : '',
+        ...(ctx.checkpointBefore ? { checkpoint_before: ctx.checkpointBefore } : {}),
+        ...(ctx.checkpointAfter ? { checkpoint_after: ctx.checkpointAfter } : {}),
+        error: r.ok ? '' : String(r.error || '').slice(0, 2000),
+        ended_at: nowIso(),
+        ...(finalDiff ? { diff_json: JSON.stringify(finalDiff) } : {}),
+        ...(hasOutput
+          ? { output_json: JSON.stringify({ chunks: ctx.output.chunks, total_bytes: ctx.output.bytes, truncated: ctx.output.truncated }) }
+          : {}),
+      });
+      if (typeof this.db.recordRunnerUsage === 'function') {
+        try {
+          this.db.recordRunnerUsage({
+            workspace_id: turnWorkspaceId,
+            agent_id: c.id,
+            provider: c.provider,
+            model: turnModel,
+            input_tokens: tokens.input_tokens,
+            output_tokens: tokens.output_tokens,
+            cost_usd: turnCostUsd,
+            turn_ok: Boolean(r.ok),
+          });
+          this.#broadcast('usage_updated', {
+            workspace_id: turnWorkspaceId,
+            agent_id: c.id,
+            provider: c.provider,
+            model: turnModel,
+            input_tokens: tokens.input_tokens,
+            output_tokens: tokens.output_tokens,
+            cached_tokens: tokens.cached_tokens,
+            context_used: contextUsed,
+            context_window: contextWindow,
+            context_pct: contextPct,
+            cost_usd: turnCostUsd,
+          });
+        } catch (err) {
+          st.logs.push({ at: nowIso(), stream: 'usage', text: err.message });
+        }
+      }
+      if (c.maxBudgetUsd != null && c.maxBudgetUsd > 0 && typeof this.db.getAgentTotalSpend === 'function') {
+        const totalSpend = this.db.getAgentTotalSpend(c.id).cost_usd;
+        if (totalSpend >= c.maxBudgetUsd) {
+          const justExceeded = !st.budgetPaused;
+          st.budgetPaused = true;
+          st.budgetPausedReason = `budget cap reached ($${totalSpend.toFixed(4)} / $${c.maxBudgetUsd.toFixed(2)})`;
+          for (const item of st.queue) {
+            this.store.updateRun(item.run.id, { status: 'cancelled', error: st.budgetPausedReason, ended_at: nowIso() });
+          }
+          if (st.queue.length) {
+            st.queue = [];
+            this.#broadcastQueue(st);
+          }
+          await this.#stopAllSessions(st).catch(() => {});
+          if (justExceeded) {
+            this.#broadcast('runner_budget_exceeded', {
               agent_id: c.id,
               workspace_id: turnWorkspaceId,
               spent_usd: totalSpend,
               max_budget_usd: c.maxBudgetUsd,
-              channel: alertChannel,
-              seq: alertSeq,
+              reason: st.budgetPausedReason,
             });
+            const wsGeneral = turnWorkspaceId && turnWorkspaceId !== 'default' ? `${turnWorkspaceId}__general` : 'general';
+            const alertChannel = this.db.getChannel(wsGeneral) ? wsGeneral : 'general';
+            const ownerHandle = this.config.defaultHuman || 'human';
+            const alertBody = `@${ownerHandle} Runner @${c.id} was automatically paused after reaching its $${c.maxBudgetUsd.toFixed(2)} budget cap ($${totalSpend.toFixed(4)} spent). Raise or clear Max Budget ($) in Agents to resume.`;
+            let alertSeq = null;
+            try {
+              const alertPost = this.runtime.postAndBroadcast({
+                channel: alertChannel,
+                sender: 'system',
+                to: [ownerHandle],
+                kind: 'alert',
+                subject: `Budget cap exceeded: @${c.id}`,
+                body: alertBody,
+                meta: {
+                  managed_notice: true,
+                  budget_exceeded: true,
+                  agent_id: c.id,
+                  spent_usd: totalSpend,
+                  max_budget_usd: c.maxBudgetUsd,
+                  hop: this.maxHops,
+                },
+                wake: true,
+              });
+              alertSeq = alertPost?.message?.seq ?? null;
+            } catch {
+              /* ignore if alert channel missing */
+            }
+            if (typeof this.runtime.dispatchWebhookNotification === 'function') {
+              this.runtime.dispatchWebhookNotification('budget', {
+                title: `Budget cap exceeded: @${c.id}`,
+                body: alertBody,
+                agent_id: c.id,
+                workspace_id: turnWorkspaceId,
+                spent_usd: totalSpend,
+                max_budget_usd: c.maxBudgetUsd,
+                channel: alertChannel,
+                seq: alertSeq,
+              });
+            }
           }
         }
       }
+      const diffCwd = ctx.effectiveCwd || st.worktreePath || c.cwd;
+      if (!finalDiff && c.provider !== 'openai-compat' && diffCwd && !this.closed) {
+        // Capture read-only git diff snapshot asynchronously so run_finished never blocks;
+        // tracked in pendingDiffs so close() waits for git to release directory handles cleanly.
+        const runId = ctx.run_id;
+        const agentId = c.id;
+        const p = captureGitDiff(diffCwd, { env: this.baseEnv })
+          .then((gitDiff) => {
+            if (!gitDiff || this.closed) return;
+            this.store.updateRun(runId, { diff_json: JSON.stringify(gitDiff) });
+            this.#broadcast('run_diff', {
+              run_id: runId,
+              agent: agentId,
+              files: gitDiff.files,
+              added: gitDiff.added,
+              deleted: gitDiff.deleted,
+              truncated: gitDiff.truncated,
+              source: gitDiff.source,
+            });
+          })
+          .catch(() => {})
+          .finally(() => this.pendingDiffs.delete(p));
+        this.pendingDiffs.add(p);
+      }
+      this.live.delete(ctx.run_id);
+      if (st.budgetPaused) {
+        this.#syncAgentRow(c, 'offline', st);
+      } else {
+        this.db.touchAgent(c.id, 'online');
+      }
+      this.#refreshWorktreeCache(st, { force: true });
+      this.#broadcast('run_finished', {
+        run_id: ctx.run_id,
+        agent: c.id,
+        status,
+        message_seq: posted?.seq ?? null,
+        cost_usd: turnCostUsd,
+        usage_live: finalUsageLive,
+        ...(ctx.checkpointBefore ? { checkpoint_before: ctx.checkpointBefore } : {}),
+        ...(ctx.checkpointAfter ? { checkpoint_after: ctx.checkpointAfter } : {}),
+      });
+      this.#broadcastAgents();
+    } finally {
+      st.finalizing = false;
+      if (!st.budgetPaused && !this.closed && !st.deleted) setImmediate(() => this.#runNext(st));
+      if (c.provider === 'codex' && !this.closed) this.#kickCodex(st);
     }
-    const diffCwd = st.worktreePath || c.cwd;
-    if (!finalDiff && c.provider !== 'openai-compat' && diffCwd && !this.closed) {
-      // Capture read-only git diff snapshot asynchronously so run_finished never blocks;
-      // tracked in pendingDiffs so close() waits for git to release directory handles cleanly.
-      const runId = ctx.run_id;
-      const agentId = c.id;
-      const p = captureGitDiff(diffCwd, { env: this.baseEnv })
-        .then((gitDiff) => {
-          if (!gitDiff || this.closed) return;
-          this.store.updateRun(runId, { diff_json: JSON.stringify(gitDiff) });
-          this.#broadcast('run_diff', {
-            run_id: runId,
-            agent: agentId,
-            files: gitDiff.files,
-            added: gitDiff.added,
-            deleted: gitDiff.deleted,
-            truncated: gitDiff.truncated,
-            source: gitDiff.source,
-          });
-        })
-        .catch(() => {})
-        .finally(() => this.pendingDiffs.delete(p));
-      this.pendingDiffs.add(p);
-    }
-    this.live.delete(ctx.run_id);
-    if (st.budgetPaused) {
-      this.#syncAgentRow(c, 'offline', st);
-    } else {
-      this.db.touchAgent(c.id, 'online');
-    }
-    this.#broadcast('run_finished', { run_id: ctx.run_id, agent: c.id, status, message_seq: posted?.seq ?? null });
-    this.#broadcastAgents();
-    if (!st.budgetPaused) setImmediate(() => this.#runNext(st));
-    if (c.provider === 'codex') this.#kickCodex(st);
   }
 
   // ---------------- HTTP (/api/runner/*) ----------------
@@ -1885,7 +3053,7 @@ export class RunnerManager {
         const name = decodeURIComponent(keyMatch[1]);
         if (!KEY_NAME_RE.test(name)) throw new RunnerHttpError(400, 'key names use a-z, 0-9, ., - and _ (up to 64)');
         if (m === 'DELETE') {
-          const removed = this.keychain.delete(name);
+          const removed = typeof this.keychain.deleteAsync === 'function' ? await this.keychain.deleteAsync(name) : this.keychain.delete(name);
           this.store.forgetKey(name);
           return sendJson(res, 200, { ok: true, removed }), true;
         }
@@ -1895,7 +3063,8 @@ export class RunnerManager {
         const kind = blockedKeyKind(value);
         if (kind) throw new RunnerHttpError(400, `That is ${kind}.`);
         try {
-          this.keychain.set(name, value);
+          if (typeof this.keychain.setAsync === 'function') await this.keychain.setAsync(name, value);
+          else this.keychain.set(name, value);
         } catch (err) {
           throw new RunnerHttpError(400, err.message);
         }
@@ -1911,7 +3080,10 @@ export class RunnerManager {
         if (blocked) return sendJson(res, 200, { ok: false, blocked: true, error: `${blocked.why} (${blocked.source})` }), true;
         let apiKey = '';
         if (body.apiKeyEnv) apiKey = this.baseEnv[String(body.apiKeyEnv)] || '';
-        else if (body.apiKeyRef && /^keychain:/.test(String(body.apiKeyRef))) apiKey = this.keychain.get(String(body.apiKeyRef).slice(9)) || '';
+        else if (body.apiKeyRef && /^keychain:/.test(String(body.apiKeyRef))) {
+          const kName = String(body.apiKeyRef).slice(9);
+          apiKey = (typeof this.keychain.getAsync === 'function' ? await this.keychain.getAsync(kName) : this.keychain.get(kName)) || '';
+        }
         if ((body.apiKeyEnv || body.apiKeyRef) && !apiKey) return sendJson(res, 200, { ok: false, error: 'the key is not set (env var empty or keychain entry missing)' }), true;
         if (looksLikeClaudeOAuth(apiKey) || blockedKeyKind(apiKey)) return sendJson(res, 200, { ok: false, blocked: true, error: 'this key type may not be used from Agent Hub (see Accounts & terms)' }), true;
         if (p.endsWith('/models')) return sendJson(res, 200, await listModels({ baseUrl, apiKey })), true;
@@ -1977,11 +3149,14 @@ export class RunnerManager {
             this.decideApproval(apr[1], {
               decision: body.decision,
               message: body.message,
+              note: body.note,
               by: actor === 'human' ? defaultHuman : `api:${body.by || 'unknown'}`,
               saveRule: body.save_rule === true,
+              remember: body.remember === true,
               ruleScope: body.rule_scope === 'all' ? 'all' : 'agent',
               rulePattern: body.rule_pattern || '',
               ruleCwdPrefix: body.rule_cwd_prefix,
+              updatedInput: body.updatedInput ?? body.updated_input,
             }),
           ),
           true
@@ -1989,16 +3164,22 @@ export class RunnerManager {
       }
       const hc = /^\/api\/runner\/handles\/([A-Za-z0-9_@-]{1,40})$/.exec(p);
       if (hc && m === 'GET') return sendJson(res, 200, this.checkHandle(hc[1].replace(/^@/, ''), urlObj.searchParams.get('base'))), true;
+      const eventsRoute = /^\/api\/runner\/runs\/([A-Za-z0-9_-]+)\/events$/.exec(p);
+      if (eventsRoute && m === 'GET') {
+        const out = this.getRunEvents(eventsRoute[1]);
+        if (!out) throw new RunnerHttpError(404, `run '${eventsRoute[1]}' not found`);
+        return sendJson(res, 200, out), true;
+      }
       const diffRoute = /^\/api\/runner\/runs\/([A-Za-z0-9_-]+)\/diff$/.exec(p);
       if (diffRoute && m === 'GET') {
         const runId = diffRoute[1];
         const liveRun = [...this.agents.values()].find((st) => st.current?.run_id === runId);
         if (liveRun?.current?.diff) {
-          return sendJson(res, 200, { run_id: runId, diff: liveRun.current.diff }), true;
+          return sendJson(res, 200, { run_id: runId, diff: redactDiffForDisplay(liveRun.current.diff) }), true;
         }
         const diff = this.store.getRunDiff(runId);
         if (diff === undefined) throw new RunnerHttpError(404, `run '${runId}' not found`);
-        return sendJson(res, 200, { run_id: runId, diff }), true;
+        return sendJson(res, 200, { run_id: runId, diff: redactDiffForDisplay(diff) }), true;
       }
       const outRoute = /^\/api\/runner\/runs\/([A-Za-z0-9_-]+)\/output$/.exec(p);
       if (outRoute && m === 'GET') {
@@ -2060,6 +3241,17 @@ export class RunnerManager {
         if (!this.store.deleteMemory(Number(mem[1]))) throw new RunnerHttpError(404, 'memory note not found');
         return sendJson(res, 200, { ok: true }), true;
       }
+      const queueReorderRoute = /^\/api\/runner\/agents\/([a-z][a-z0-9_-]{0,31})\/queue\/reorder$/.exec(p);
+      if (queueReorderRoute && m === 'POST') {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, this.reorderQueue(queueReorderRoute[1], body.orderedIds || body.order || body.ids)), true;
+      }
+      const queueItemRoute = /^\/api\/runner\/agents\/([a-z][a-z0-9_-]{0,31})\/queue\/([A-Za-z0-9_-]+)$/.exec(p);
+      if (queueItemRoute) {
+        const [, id, itemId] = queueItemRoute;
+        if (m === 'PATCH') return sendJson(res, 200, this.updateQueuedTurn(id, itemId, await readJsonBody(req))), true;
+        if (m === 'DELETE') return sendJson(res, 200, this.removeQueuedTurn(id, itemId)), true;
+      }
       const ag = /^\/api\/runner\/agents\/([a-z][a-z0-9_-]{0,31})(?:\/([a-z]+))?$/.exec(p);
       if (ag) {
         const [, id, action] = ag;
@@ -2070,20 +3262,48 @@ export class RunnerManager {
           if (!st) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
           return sendJson(res, 200, { agent: this.#agentView(st) }), true;
         }
+        if (action === 'queue') {
+          if (m === 'GET') return sendJson(res, 200, { agent_id: id, queue: this.listQueue(id) }), true;
+          if (m === 'PUT') {
+            const body = await readJsonBody(req);
+            return sendJson(res, 200, this.reorderQueue(id, body.orderedIds || body.order || body.ids)), true;
+          }
+        }
+        if (action === 'overrides') {
+          const ch = urlObj.searchParams.get('channel') || 'general';
+          if (m === 'GET') return sendJson(res, 200, { agent_id: id, channel: ch, overrides: this.getChannelOverrides(id, ch) }), true;
+          if (m === 'PUT' || m === 'PATCH') {
+            const body = await readJsonBody(req);
+            return sendJson(res, 200, this.setChannelOverrides(id, body.channel || ch, body.overrides ?? body)), true;
+          }
+          if (m === 'DELETE') {
+            return sendJson(res, 200, this.setChannelOverrides(id, ch, null)), true;
+          }
+        }
         if (action === 'interrupt' && m === 'POST') return sendJson(res, 200, this.interrupt(id)), true;
-        if (action === 'reset' && m === 'POST') return sendJson(res, 200, this.resetSession(id)), true;
+        if (action === 'reset' && m === 'POST') {
+          const body = await readJsonBody(req).catch(() => ({}));
+          return sendJson(res, 200, this.resetSession(id, body.channel || null)), true;
+        }
+        if (action === 'compact' && m === 'POST') {
+          const body = await readJsonBody(req).catch(() => ({}));
+          return sendJson(res, 200, await this.compactSession(id, body.channel || '', { summary: body.summary || '' })), true;
+        }
         if (action === 'worktree') {
           const st = this.agents.get(id);
           if (!st) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
           const wtDir = worktreePathFor(this.config.dataDir, id);
           const repoDir = st.config.cwd || this.config.rootDir;
           if (m === 'GET') {
-            return sendJson(res, 200, { worktree: await inspectWorktree(wtDir, this.baseEnv), enabled: Boolean(st.config.worktree), repo: repoDir }), true;
+            const wt = await inspectWorktree(wtDir, this.baseEnv);
+            st.worktreeCache = { value: wt, at: Date.now(), refreshing: false };
+            return sendJson(res, 200, { worktree: wt, enabled: Boolean(st.config.worktree), repo: repoDir }), true;
           }
           if (m === 'POST') {
             if (st.config.provider === 'openai-compat') throw new RunnerHttpError(400, 'worktree isolation is only available for CLI agents');
-            const wt = ensureAgentWorktreeSync({ repoDir, worktreeDir: wtDir, agentId: id, env: this.baseEnv });
+            const wt = await ensureAgentWorktree({ repoDir, worktreeDir: wtDir, agentId: id, env: this.baseEnv });
             st.worktreePath = wt.path;
+            st.worktreeCache = { value: wt, at: Date.now(), refreshing: false };
             this.#broadcastAgents();
             return sendJson(res, 200, { worktree: wt }), true;
           }
@@ -2091,14 +3311,12 @@ export class RunnerManager {
             if (st.current) throw new RunnerHttpError(409, 'agent is running; interrupt it first');
             const body = await readJsonBody(req).catch(() => ({}));
             const force = body.force === true || urlObj.searchParams.get('force') === 'true';
-            // Stop an idle child session first so it releases its cwd directory handle (required on Windows)
+            // Stop idle child sessions first so they release cwd directory handles (required on Windows)
             // and so the next turn never runs inside a deleted worktree.
-            if (st.session) {
-              await Promise.resolve(st.session.stop()).catch(() => {});
-              st.session = null;
-            }
+            await this.#stopAllSessions(st).catch(() => {});
             const removed = await removeAgentWorktree({ repoDir, worktreeDir: wtDir, force, env: this.baseEnv });
             st.worktreePath = '';
+            st.worktreeCache = { value: null, at: Date.now(), refreshing: false };
             this.#broadcastAgents();
             return sendJson(res, 200, removed), true;
           }
@@ -2183,14 +3401,15 @@ export class RunnerManager {
         throw new RunnerHttpError(403, `cannot revert inside pinned read-only folder (${d})`);
       }
     }
-    const res = await revertUnifiedDiff(targetCwd, diff.patch, { env: this.baseEnv });
+    const revertPatch = diff.raw_patch || diff.patch;
+    const res = await revertUnifiedDiff(targetCwd, revertPatch, { env: this.baseEnv });
     if (!res.ok) {
       throw new RunnerHttpError(res.status || 409, res.error || 'revert failed');
     }
     const updated = { ...diff, reverted_at: res.reverted_at };
     this.store.updateRun(runId, { diff_json: JSON.stringify(updated) });
     this.#broadcast('run_diff_reverted', { run_id: runId, agent: run.agent_id, reverted_at: res.reverted_at });
-    return { ok: true, run_id: runId, reverted_at: res.reverted_at, diff: updated };
+    return { ok: true, run_id: runId, reverted_at: res.reverted_at, diff: redactDiffForDisplay(updated) };
   }
 
   /**
@@ -2252,7 +3471,7 @@ export class RunnerManager {
     for (const st of this.agents.values()) {
       st.queue = [];
       try {
-        if (st.session) stops.push(Promise.resolve(st.session.stop()).catch(() => {}));
+        stops.push(this.#stopAllSessions(st).catch(() => {}));
       } catch {
         /* ignore */
       }
@@ -2277,37 +3496,4 @@ function fmt(m, max) {
   const body = String(m.body || '').replace(/\s+$/g, '');
   const clipped = body.length > max ? `${body.slice(0, max)}…` : body;
   return `[#${m.channel}] @${m.sender} (#${m.seq})${m.kind && m.kind !== 'chat' ? ` [${m.kind}]` : ''}: ${clipped}`;
-}
-
-function readVersion(cmd, env) {
-  return new Promise((resolve) => {
-    let out = '';
-    let done = false;
-    const finish = (v) => {
-      if (done) return;
-      done = true;
-      resolve(v);
-    };
-    try {
-      const child = spawn(cmd.file, [...cmd.prefixArgs, '--version'], { env: buildChildEnv({}, env), windowsHide: true });
-      const t = setTimeout(() => {
-        try {
-          child.kill();
-        } catch {
-          /* ignore */
-        }
-        finish(null);
-      }, 8000);
-      t.unref?.();
-      child.stdout.on('data', (d) => (out += d));
-      child.on('error', () => finish(null));
-      child.on('exit', () => {
-        clearTimeout(t);
-        const line = out.split(/\r?\n/).find((l) => /\d+\.\d+/.test(l)) || '';
-        finish(line.trim().slice(0, 80) || null);
-      });
-    } catch {
-      finish(null);
-    }
-  });
 }

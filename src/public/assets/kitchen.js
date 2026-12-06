@@ -7,6 +7,7 @@ import { agentBadges, agentHueClass, avatar, formatRelativeTime, formatTime } fr
 
 const MODE_SHORT = {
   ask: 'Ask first',
+  auto_safe: 'Auto-Safe',
   'auto-edits': 'Auto-edits',
   auto: 'Auto',
   plan: 'Plan first',
@@ -66,8 +67,27 @@ export function renderKitchenBar({
   liveRun = null,
   runnersEnabled = false,
   usage = null,
+  uiMode = 'full',
+  gitStatus = null,
+  channelWorktree = null,
+  worktrees = [],
+  planMode = false,
+  contextPct = null,
 } = {}) {
   if (!runnersEnabled) return '';
+
+  // Simple mode: zero developer clutter. When built-in AIs exist, show a single quiet chip.
+  if (uiMode === 'simple') {
+    if (!managedAgents.length || !chef) return '';
+    const c = chef.config;
+    const p = (providerInfo?.providers || []).find((x) => x.id === c.provider) || null;
+    const modelDisp = c.model || p?.label || PROVIDER_KITCHEN_LABEL[c.provider] || c.provider;
+    return `<div class="kitchen-bar kitchen-bar-simple" data-active-chef="${escHtml(c.id)}">
+      <span class="kitchen-simple-text">Using: <strong>@${escHtml(c.id)}</strong>${modelDisp ? ` (${escHtml(modelDisp)})` : ''}</span>
+      <span class="kitchen-simple-sep" aria-hidden="true">·</span>
+      <button type="button" class="kitchen-simple-change" data-open-agents="1">Change</button>
+    </div>`;
+  }
 
   // Discovery strip when no managed runner has been created yet, surfacing auto-detected local CLIs (#897).
   if (!managedAgents.length) {
@@ -162,6 +182,38 @@ export function renderKitchenBar({
       })()
     : '';
 
+  const isPlanActive = Boolean(planMode || c.approvalMode === 'plan');
+  const planToggle = `<button type="button" class="kitchen-plan-pill${isPlanActive ? ' is-plan' : ''}" data-toggle-plan-mode="${escHtml(c.id)}" aria-pressed="${isPlanActive ? 'true' : 'false'}" title="Toggle Plan (read-only) vs Build mode (press Tab on empty composer)">${isPlanActive ? 'Plan' : 'Build'}</button>`;
+
+  let worktreeControl = '';
+  if (gitStatus?.isGit) {
+    const activeWtId = channelWorktree?.worktree_id || '';
+    const mainLabel = `Branch: ${gitStatus.branch || 'main'}`;
+    const wtOpts = [
+      `<option value=""${!activeWtId ? ' selected' : ''}>${escHtml(mainLabel)}</option>`,
+      ...(worktrees || [])
+        .filter((w) => w && !w.is_main)
+        .map((w) => {
+          const id = String(w.id || w.slug || w.branch || '');
+          const lbl = `Worktree: ${w.branch || id}`;
+          return `<option value="${escHtml(id)}"${id === activeWtId ? ' selected' : ''}>${escHtml(lbl)}</option>`;
+        }),
+      '<option value="__new__">+ New isolated worktree…</option>',
+    ].join('');
+    worktreeControl = `<select class="kitchen-select kitchen-wt-select" data-channel-worktree-select="1" aria-label="Room git branch or worktree" title="Bind room to an isolated Git worktree">${wtOpts}</select>`;
+  }
+
+  const liveCtxPct =
+    contextPct != null
+      ? Number(contextPct)
+      : liveRun?.usage_live?.pct != null
+        ? Number(liveRun.usage_live.pct)
+        : null;
+  const ctxPill =
+    liveCtxPct != null && Number.isFinite(liveCtxPct)
+      ? `<button type="button" class="kitchen-ctx-pill${liveCtxPct >= 80 ? ' is-warn' : ''}" data-compact-agent="${escHtml(c.id)}" title="Context ${Math.round(liveCtxPct)}% used — click to compact session (/compact)">${iconSvg('scissors')}<span>ctx ${Math.min(100, Math.max(0, Math.round(liveCtxPct)))}%</span></button>`
+      : '';
+
   return `<div class="kitchen-bar ${hue}" data-active-chef="${escHtml(c.id)}">
     <div class="kitchen-bar-controls">
       <label class="sr-only" for="kitchenChefSelect">Active runner</label>
@@ -170,11 +222,14 @@ export function renderKitchenBar({
       ${effortControl}
       ${speedControl}
       ${contextControl}
+      ${planToggle}
       ${modeControl}
+      ${worktreeControl}
       ${budgetTag}
       ${sessionTag}
     </div>
     <div class="kitchen-bar-actions">
+      ${ctxPill}
       ${spendBadge}
       ${isBusy ? `<button type="button" class="btn-danger btn-xs" data-kitchen-stop="${escHtml(c.id)}" title="Interrupt @${escHtml(c.id)}">${iconSvg('stop')} Stop</button>` : ''}
       <button type="button" class="btn-secondary btn-xs" data-kitchen-reset="${escHtml(c.id)}" title="Start a fresh native session for @${escHtml(c.id)}">New</button>
@@ -241,6 +296,7 @@ export function mapDetectedClientTab(name) {
   if (s.includes('junie') || s.includes('jetbrains')) return 'junie';
   if (/\bwarp\b/.test(s)) return 'warp';
   if (s.includes('openhands')) return 'openhands';
+  if (s.includes('hermes')) return 'hermes';
   return 'cli';
 }
 

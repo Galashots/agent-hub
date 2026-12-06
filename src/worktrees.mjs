@@ -1,30 +1,53 @@
-// Git Worktree Isolation & Merge Manager (zero external dependencies, shell: false).
-// Manages isolated agent worktrees under <repo>/.agent-hub-worktrees/<agent>-<slug>
-// on branch agent/<agent>/<slug>, with strict slug validation, unified diff capping,
-// conflict-safe merge + automatic git merge --abort, and safe worktree removal.
-import { execFile } from 'node:child_process';
-import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import { statusError } from './db.mjs';
+// Git Worktree Isolation & Merge Manager (zero external dependencies, shell: false, 100% async I/O).
+// Unifies Hub-managed worktrees (<repo>/.agent-hub-worktrees/<agent>-<slug> on agent/<agent>/<slug>)
+// and runner-managed worktrees (<dataDir>/runners/<agentId>/worktree on ahub/<agentId>), with strict
+// slug validation, untracked-aware byte-safe unified diffs, dirty-checked merge/squash/rebase/ff-only
+// with automatic conflict abort, async worktree removal, and untouched clean worktree auto-pruning.
 
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+function statusError(status, message) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+import {
+  MAX_DIFF_BYTES,
+  execGit,
+  parseNumstatZ,
+  synthesizeUntrackedDiff,
+  truncateUtf8Bytes,
+} from './git.mjs';
+
+export { MAX_DIFF_BYTES };
 export const WORKTREE_DIR_NAME = '.agent-hub-worktrees';
 export const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,48}$/i;
 export const WORKTREE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,100}$/i;
 export const BASE_BRANCH_RE = /^[a-z0-9][a-z0-9._/-]{0,120}$/i;
-export const MAX_DIFF_BYTES = 256 * 1024;
 
-const GIT_TIMEOUT_MS = 15_000;
 const IS_WIN = process.platform === 'win32';
 
-function normPathForCompare(p) {
+async function pathExists(p) {
+  try {
+    await fs.access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function normPathForCompare(p) {
   let resolved = path.resolve(String(p || ''));
   try {
-    resolved = fs.realpathSync.native(resolved);
+    resolved = await fs.realpath(resolved);
   } catch {
     /* path may not exist yet */
   }
-  const trimmed = path.normalize(resolved).replace(/[\\/]+$/, (m) => (m.length > 1 && !/^[A-Za-z]:\\$/.test(resolved) ? '' : m));
+  const trimmed = path.normalize(resolved).replace(/[\\/]+$/, (m) =>
+    m.length > 1 && !/^[A-Za-z]:\\$/.test(resolved) ? '' : m,
+  );
   return IS_WIN ? trimmed.toLowerCase() : trimmed;
 }
 
@@ -61,44 +84,9 @@ export function validateWorktreeId(raw) {
   return s;
 }
 
-function execGit(args, cwd, { env = process.env, timeout = GIT_TIMEOUT_MS, maxBuffer = 2 * 1024 * 1024 } = {}) {
-  return new Promise((resolve) => {
-    execFile(
-      'git',
-      args,
-      {
-        cwd,
-        env,
-        shell: false,
-        windowsHide: true,
-        timeout,
-        maxBuffer,
-        encoding: 'utf8',
-      },
-      (err, stdout, stderr) => {
-        if (err) {
-          resolve({
-            ok: false,
-            code: typeof err.code === 'number' ? err.code : 1,
-            stdout: String(stdout || ''),
-            stderr: String(stderr || err.message || ''),
-          });
-        } else {
-          resolve({
-            ok: true,
-            code: 0,
-            stdout: String(stdout || ''),
-            stderr: String(stderr || ''),
-          });
-        }
-      },
-    );
-  });
-}
-
 async function resolveGitContext(repoHint, env = process.env) {
   const candidate = repoHint && String(repoHint).trim() ? path.resolve(String(repoHint).trim()) : process.cwd();
-  if (!fs.existsSync(candidate)) {
+  if (!(await pathExists(candidate))) {
     return { is_git: false, repo_root: '', git_common_dir: '' };
   }
   const top = await execGit(['rev-parse', '--show-toplevel'], candidate, { env });
@@ -112,19 +100,21 @@ async function resolveGitContext(repoHint, env = process.env) {
   return { is_git: true, repo_root: repoRoot, git_common_dir: gitCommonDir };
 }
 
-function ensureWorktreeExclude(gitCommonDir) {
+async function ensureWorktreeExclude(gitCommonDir) {
   try {
     const infoDir = path.join(gitCommonDir, 'info');
     const excludePath = path.join(infoDir, 'exclude');
-    fs.mkdirSync(infoDir, { recursive: true });
+    await fs.mkdir(infoDir, { recursive: true });
     let existing = '';
-    if (fs.existsSync(excludePath)) {
-      existing = fs.readFileSync(excludePath, 'utf8');
+    try {
+      existing = await fs.readFile(excludePath, 'utf8');
+    } catch {
+      existing = '';
     }
     const lines = existing.split(/\r?\n/).map((l) => l.trim());
     if (!lines.includes(`${WORKTREE_DIR_NAME}/`) && !lines.includes(WORKTREE_DIR_NAME)) {
       const prefix = existing && !existing.endsWith('\n') ? '\n' : '';
-      fs.appendFileSync(excludePath, `${prefix}${WORKTREE_DIR_NAME}/\n`, 'utf8');
+      await fs.appendFile(excludePath, `${prefix}${WORKTREE_DIR_NAME}/\n`, 'utf8');
     }
   } catch {
     /* non-fatal if exclude file is read-only */
@@ -171,10 +161,15 @@ export function parseWorktreePorcelain(stdout) {
   return entries;
 }
 
-function extractAgentAndSlug(branch, dirName, managed) {
-  const m = /^agent\/([^/]+)\/(.+)$/.exec(String(branch || ''));
-  if (m) return { agent: m[1], slug: m[2] };
-  if (managed && dirName) {
+function extractAgentAndSlug(branch, dirName, source, runnerAgentId = '') {
+  const mAgent = /^agent\/([^/]+)\/(.+)$/.exec(String(branch || ''));
+  if (mAgent) return { agent: mAgent[1], slug: mAgent[2] };
+  const mAhub = /^ahub\/([^/]+)$/.exec(String(branch || ''));
+  if (mAhub) return { agent: mAhub[1], slug: 'runner' };
+  if (source === 'runner' && runnerAgentId) {
+    return { agent: runnerAgentId, slug: 'runner' };
+  }
+  if (source === 'hub' && dirName) {
     const idx = dirName.indexOf('-');
     if (idx > 0 && idx < dirName.length - 1) {
       return { agent: dirName.slice(0, idx), slug: dirName.slice(idx + 1) };
@@ -184,7 +179,55 @@ function extractAgentAndSlug(branch, dirName, managed) {
   return { agent: '', slug: '' };
 }
 
-export async function listWorktrees(repoHint, { env = process.env } = {}) {
+async function detectRunnerWorktree(wtAbs, entry, normRunnersRoot) {
+  if (path.basename(wtAbs).toLowerCase() !== 'worktree') return null;
+  const agentDir = path.dirname(wtAbs);
+  const runnersDir = path.dirname(agentDir);
+  if (path.basename(runnersDir).toLowerCase() !== 'runners') return null;
+  const rawAgentId = path.basename(agentDir);
+  if (!SLUG_RE.test(rawAgentId) || rawAgentId.includes('..')) return null;
+
+  if (normRunnersRoot) {
+    const normCurRunners = await normPathForCompare(runnersDir);
+    if (normCurRunners === normRunnersRoot) {
+      return { agentId: rawAgentId };
+    }
+  }
+  if (/^ahub\//i.test(String(entry.branch || ''))) {
+    return { agentId: rawAgentId };
+  }
+  if (entry.detached) {
+    const dataCandidate = path.dirname(runnersDir);
+    const [hasDb, hasTok] = await Promise.all([
+      pathExists(path.join(dataCandidate, 'hub.db')),
+      pathExists(path.join(dataCandidate, 'secret.token')),
+    ]);
+    if (hasDb || hasTok) {
+      return { agentId: rawAgentId };
+    }
+  }
+  return null;
+}
+
+async function countDirtyEntries(wtPath, env) {
+  if (!(await pathExists(wtPath))) return 0;
+  const st = await execGit(['status', '--porcelain', '-z'], wtPath, { env });
+  if (!st.ok || !st.stdout) return 0;
+  const tokens = st.stdout.split('\0');
+  let count = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok) continue;
+    count += 1;
+    // Porcelain v1 -z emits an extra NUL-terminated origPath for renames/copies (R or C in XY)
+    if (tok.length >= 2 && (tok[0] === 'R' || tok[0] === 'C' || tok[1] === 'R' || tok[1] === 'C')) {
+      i += 1;
+    }
+  }
+  return count;
+}
+
+export async function listWorktrees(repoHint, { env = process.env, dataDir = '' } = {}) {
   const ctx = await resolveGitContext(repoHint, env);
   if (!ctx.is_git) {
     return { ok: true, is_git: false, repo_root: '', base_branch: '', worktrees: [] };
@@ -197,44 +240,67 @@ export async function listWorktrees(repoHint, { env = process.env } = {}) {
 
   const parsed = parseWorktreePorcelain(listRes.stdout);
   const managedRoot = path.join(ctx.repo_root, WORKTREE_DIR_NAME);
-  const normManagedRoot = normPathForCompare(managedRoot);
-  const normRepoRoot = normPathForCompare(ctx.repo_root);
+  const [normManagedRoot, normRepoRoot, normRunnersRoot] = await Promise.all([
+    normPathForCompare(managedRoot),
+    normPathForCompare(ctx.repo_root),
+    dataDir ? normPathForCompare(path.join(path.resolve(String(dataDir)), 'runners')) : Promise.resolve(''),
+  ]);
 
-  const mainEntry = parsed.find((w, i) => i === 0 || normPathForCompare(w.path) === normRepoRoot) || parsed[0] || null;
+  let mainEntry = parsed[0] || null;
+  for (let i = 0; i < parsed.length; i++) {
+    if (i === 0 || (await normPathForCompare(parsed[i].path)) === normRepoRoot) {
+      mainEntry = parsed[i];
+      break;
+    }
+  }
   let baseBranch = mainEntry?.branch || '';
   if (!baseBranch) {
     const sym = await execGit(['symbolic-ref', '--short', 'HEAD'], ctx.repo_root, { env });
     baseBranch = sym.ok && sym.stdout.trim() ? sym.stdout.trim() : 'HEAD';
   }
 
+  const usedIds = new Set();
   const worktrees = await Promise.all(
     parsed.map(async (entry, idx) => {
       const wtAbs = path.resolve(entry.path);
-      const normWt = normPathForCompare(wtAbs);
-      const normParent = normPathForCompare(path.dirname(wtAbs));
+      const [normWt, normParent] = await Promise.all([
+        normPathForCompare(wtAbs),
+        normPathForCompare(path.dirname(wtAbs)),
+      ]);
       const isMain = idx === 0 || normWt === normRepoRoot;
-      const managed = !isMain && normParent === normManagedRoot;
+      const isHubManaged = !isMain && normParent === normManagedRoot;
+      const runnerMatch = !isMain && !isHubManaged ? await detectRunnerWorktree(wtAbs, entry, normRunnersRoot) : null;
+      const isRunnerManaged = Boolean(runnerMatch);
+      const managed = isHubManaged || isRunnerManaged;
+      const source = isMain ? 'main' : isHubManaged ? 'hub' : isRunnerManaged ? 'runner' : 'external';
       const dirName = path.basename(wtAbs);
-      const id = isMain
-        ? 'main'
-        : managed
-          ? dirName
-          : `ext-${crypto.createHash('sha256').update(normWt).digest('hex').slice(0, 10)}`;
-      const branch = entry.branch || (entry.detached ? '(detached)' : '');
-      const { agent, slug } = extractAgentAndSlug(entry.branch, dirName, managed);
 
-      let dirtyCount = 0;
-      if (fs.existsSync(wtAbs)) {
-        const st = await execGit(['status', '--porcelain'], wtAbs, { env });
-        if (st.ok && st.stdout) {
-          dirtyCount = st.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
-        }
+      let id;
+      if (isMain) {
+        id = 'main';
+      } else if (isHubManaged) {
+        id = dirName;
+      } else if (isRunnerManaged) {
+        id = `runner-${runnerMatch.agentId.toLowerCase()}`;
+      } else {
+        id = `ext-${crypto.createHash('sha256').update(normWt).digest('hex').slice(0, 10)}`;
       }
+      if (usedIds.has(id)) {
+        id = `${id}-${crypto.createHash('sha256').update(normWt).digest('hex').slice(0, 6)}`;
+      }
+      usedIds.add(id);
+
+      const branch = entry.branch || (entry.detached ? '(detached)' : '');
+      const { agent, slug } = extractAgentAndSlug(entry.branch, dirName, source, runnerMatch?.agentId || '');
+
+      const dirtyCount = await countDirtyEntries(wtAbs, env);
 
       let ahead = 0;
       let behind = 0;
       if (!isMain && entry.head && baseBranch && baseBranch !== 'HEAD' && entry.branch !== baseBranch) {
-        const ab = await execGit(['rev-list', '--left-right', '--count', `${baseBranch}...${entry.head}`], ctx.repo_root, { env });
+        const ab = await execGit(['rev-list', '--left-right', '--count', `${baseBranch}...${entry.head}`], ctx.repo_root, {
+          env,
+        });
         if (ab.ok && ab.stdout.trim()) {
           const parts = ab.stdout.trim().split(/\s+/);
           if (parts.length >= 2) {
@@ -251,6 +317,8 @@ export async function listWorktrees(repoHint, { env = process.env } = {}) {
         head: entry.head ? entry.head.slice(0, 12) : '',
         is_main: isMain,
         managed,
+        source,
+        prunable: Boolean(entry.prunable),
         dirty_count: dirtyCount,
         ahead,
         behind,
@@ -270,7 +338,11 @@ export async function listWorktrees(repoHint, { env = process.env } = {}) {
   };
 }
 
-export async function createWorktree(repoHint, { agent, slug, base_branch = '' } = {}, { env = process.env } = {}) {
+export async function createWorktree(
+  repoHint,
+  { agent, slug, base_branch = '' } = {},
+  { env = process.env, dataDir = '' } = {},
+) {
   const cleanAgent = validateSlug(agent, 'agent').toLowerCase();
   const cleanSlug = validateSlug(slug, 'slug').toLowerCase();
   const cleanBase = validateBaseBranch(base_branch);
@@ -300,12 +372,16 @@ export async function createWorktree(repoHint, { agent, slug, base_branch = '' }
   const managedRoot = path.resolve(ctx.repo_root, WORKTREE_DIR_NAME);
   const id = `${cleanAgent}-${cleanSlug}`;
   const wtPath = path.resolve(managedRoot, id);
-  if (normPathForCompare(path.dirname(wtPath)) !== normPathForCompare(managedRoot)) {
+  const [normWtParent, normManagedRoot] = await Promise.all([
+    normPathForCompare(path.dirname(wtPath)),
+    normPathForCompare(managedRoot),
+  ]);
+  if (normWtParent !== normManagedRoot) {
     throw statusError(400, 'Invalid worktree target path');
   }
   const branchName = `agent/${cleanAgent}/${cleanSlug}`;
 
-  if (fs.existsSync(wtPath)) {
+  if (await pathExists(wtPath)) {
     throw statusError(409, `Worktree '${id}' already exists`);
   }
   const refCheck = await execGit(['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`], ctx.repo_root, { env });
@@ -313,15 +389,15 @@ export async function createWorktree(repoHint, { agent, slug, base_branch = '' }
     throw statusError(409, `Branch '${branchName}' already exists`);
   }
 
-  ensureWorktreeExclude(ctx.git_common_dir);
-  fs.mkdirSync(managedRoot, { recursive: true });
+  await ensureWorktreeExclude(ctx.git_common_dir);
+  await fs.mkdir(managedRoot, { recursive: true });
 
   const addRes = await execGit(['worktree', 'add', '-b', branchName, wtPath, baseRef], ctx.repo_root, { env });
   if (!addRes.ok) {
     throw statusError(500, `Failed to create worktree: ${(addRes.stderr || addRes.stdout || 'unknown git error').trim()}`);
   }
 
-  const listing = await listWorktrees(ctx.repo_root, { env });
+  const listing = await listWorktrees(ctx.repo_root, { env, dataDir });
   const created = listing.worktrees.find((w) => w.id === id) || {
     id,
     path: wtPath,
@@ -329,6 +405,8 @@ export async function createWorktree(repoHint, { agent, slug, base_branch = '' }
     head: '',
     is_main: false,
     managed: true,
+    source: 'hub',
+    prunable: false,
     dirty_count: 0,
     ahead: 0,
     behind: 0,
@@ -339,10 +417,15 @@ export async function createWorktree(repoHint, { agent, slug, base_branch = '' }
   return { ok: true, worktree: created, base_branch: baseRef };
 }
 
-export async function getWorktreeDiff(repoHint, rawId, { base_branch = '' } = {}, { env = process.env } = {}) {
+export async function getWorktreeDiff(
+  repoHint,
+  rawId,
+  { base_branch = '', maxBytes = MAX_DIFF_BYTES } = {},
+  { env = process.env, dataDir = '' } = {},
+) {
   const id = validateWorktreeId(rawId);
   const cleanBase = validateBaseBranch(base_branch);
-  const listing = await listWorktrees(repoHint, { env });
+  const listing = await listWorktrees(repoHint, { env, dataDir });
   if (!listing.is_git) {
     throw statusError(400, 'Workspace is not a git repository');
   }
@@ -358,33 +441,45 @@ export async function getWorktreeDiff(repoHint, rawId, { base_branch = '' } = {}
     diffRef = mb.ok && mb.stdout.trim() ? mb.stdout.trim() : targetBase;
   }
 
-  const [numstatRes, diffRes] = await Promise.all([
-    execGit(['diff', '--numstat', diffRef], wt.path, { env }),
-    execGit(['diff', diffRef], wt.path, { env, maxBuffer: 4 * 1024 * 1024 }),
+  const [numstatRes, diffRes, untrackedRes] = await Promise.all([
+    execGit(['diff', '--numstat', '-z', diffRef], wt.path, { env }),
+    execGit(['-c', 'core.quotepath=false', 'diff', '--no-color', diffRef], wt.path, { env, maxBuffer: 8 * 1024 * 1024 }),
+    execGit(['ls-files', '--others', '--exclude-standard', '-z'], wt.path, { env }),
   ]);
 
   let filesChanged = 0;
   let additions = 0;
   let deletions = 0;
   if (numstatRes.ok && numstatRes.stdout) {
-    for (const line of numstatRes.stdout.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const parts = line.split('\t');
-      if (parts.length < 3) continue;
+    const numMap = parseNumstatZ(numstatRes.stdout);
+    for (const stat of numMap.values()) {
       filesChanged += 1;
-      const add = Number(parts[0]);
-      const del = Number(parts[1]);
-      if (Number.isFinite(add)) additions += add;
-      if (Number.isFinite(del)) deletions += del;
+      additions += stat.additions;
+      deletions += stat.deletions;
     }
   }
 
-  let diffText = diffRes.ok ? diffRes.stdout : '';
-  let truncated = false;
-  if (Buffer.byteLength(diffText, 'utf8') > MAX_DIFF_BYTES) {
-    diffText = Buffer.from(diffText, 'utf8').subarray(0, MAX_DIFF_BYTES).toString('utf8');
-    truncated = true;
+  const diffParts = [];
+  if (diffRes.ok && diffRes.stdout) {
+    diffParts.push(diffRes.stdout);
   }
+
+  const untrackedFiles = untrackedRes.ok && untrackedRes.stdout ? untrackedRes.stdout.split('\0').filter(Boolean) : [];
+  let synthBudget = Math.max(maxBytes * 2, MAX_DIFF_BYTES);
+  for (const relPath of untrackedFiles) {
+    filesChanged += 1;
+    if (synthBudget > 0) {
+      const synth = await synthesizeUntrackedDiff(wt.path, relPath, { maxBytes: synthBudget });
+      additions += synth.additions;
+      if (synth.rawDiff) {
+        diffParts.push(synth.rawDiff);
+        synthBudget -= Buffer.byteLength(synth.rawDiff, 'utf8');
+      }
+    }
+  }
+
+  const combinedDiff = diffParts.filter(Boolean).join('\n').replace(/\n{2,}diff --git /g, '\ndiff --git ');
+  const { text: diffText, truncated } = truncateUtf8Bytes(combinedDiff, maxBytes);
 
   return {
     ok: true,
@@ -396,17 +491,43 @@ export async function getWorktreeDiff(repoHint, rawId, { base_branch = '' } = {}
     files_changed: filesChanged,
     additions,
     deletions,
+    untracked_count: untrackedFiles.length,
   };
 }
 
-export async function mergeWorktree(repoHint, rawId, { strategy = 'merge', remove_after = false } = {}, { env = process.env } = {}) {
+async function assertMainRepoCleanForMerge(repoRoot, env) {
+  const [mergeHead, rebaseHead, dirtyCount] = await Promise.all([
+    execGit(['rev-parse', '--verify', '-q', 'MERGE_HEAD'], repoRoot, { env }),
+    execGit(['rev-parse', '--verify', '-q', 'REBASE_HEAD'], repoRoot, { env }),
+    countDirtyEntries(repoRoot, env),
+  ]);
+  if (mergeHead.ok) {
+    throw statusError(409, 'Main repository already has an in-progress merge; resolve or abort it first');
+  }
+  if (rebaseHead.ok) {
+    throw statusError(409, 'Main repository already has an in-progress rebase; resolve or abort it first');
+  }
+  if (dirtyCount > 0) {
+    throw statusError(
+      409,
+      `Main repository working tree has ${dirtyCount} uncommitted change(s); commit, stash, or discard them before merging`,
+    );
+  }
+}
+
+export async function mergeWorktree(
+  repoHint,
+  rawId,
+  { strategy = 'merge', remove_after = false, message = '' } = {},
+  { env = process.env, dataDir = '' } = {},
+) {
   const id = validateWorktreeId(rawId);
   const cleanStrategy = String(strategy || 'merge').trim().toLowerCase();
-  if (cleanStrategy !== 'merge' && cleanStrategy !== 'ff-only') {
-    throw statusError(400, "strategy must be 'merge' or 'ff-only'");
+  if (!['merge', 'ff-only', 'squash', 'rebase'].includes(cleanStrategy)) {
+    throw statusError(400, "strategy must be 'merge', 'ff-only', 'squash', or 'rebase'");
   }
 
-  const listing = await listWorktrees(repoHint, { env });
+  const listing = await listWorktrees(repoHint, { env, dataDir });
   if (!listing.is_git) {
     throw statusError(400, 'Workspace is not a git repository');
   }
@@ -421,30 +542,118 @@ export async function mergeWorktree(repoHint, rawId, { strategy = 'merge', remov
     throw statusError(400, `Worktree '${id}' is on a detached HEAD and has no branch to merge`);
   }
 
-  const mergeArgs = cleanStrategy === 'ff-only' ? ['merge', '--ff-only', '--', wt.branch] : ['merge', '--no-edit', '--', wt.branch];
-  const mergeRes = await execGit(mergeArgs, listing.repo_root, { env });
-  if (!mergeRes.ok) {
-    // Always abort any in-progress merge so the main working tree remains completely clean!
-    const inMerge = await execGit(['rev-parse', '--verify', '-q', 'MERGE_HEAD'], listing.repo_root, { env });
-    if (inMerge.ok || /CONFLICT|Automatic merge failed|unmerged/i.test(`${mergeRes.stdout}\n${mergeRes.stderr}`)) {
-      await execGit(['merge', '--abort'], listing.repo_root, { env });
+  // Always validate main repo cleanliness before attempting any merge strategy
+  await assertMainRepoCleanForMerge(listing.repo_root, env);
+
+  let output = '';
+
+  if (cleanStrategy === 'merge' || cleanStrategy === 'ff-only') {
+    const mergeArgs =
+      cleanStrategy === 'ff-only' ? ['merge', '--ff-only', '--', wt.branch] : ['merge', '--no-edit', '--', wt.branch];
+    const mergeRes = await execGit(mergeArgs, listing.repo_root, { env });
+    if (!mergeRes.ok) {
+      const inMerge = await execGit(['rev-parse', '--verify', '-q', 'MERGE_HEAD'], listing.repo_root, { env });
+      if (inMerge.ok || /CONFLICT|Automatic merge failed|unmerged/i.test(`${mergeRes.stdout}\n${mergeRes.stderr}`)) {
+        await execGit(['merge', '--abort'], listing.repo_root, { env });
+      }
+      const detail = (mergeRes.stderr || mergeRes.stdout || 'Merge conflict detected').trim().slice(0, 600);
+      return {
+        ok: false,
+        status: 409,
+        conflict: true,
+        id: wt.id,
+        branch: wt.branch,
+        base_branch: listing.base_branch,
+        strategy: cleanStrategy,
+        error: detail,
+      };
     }
-    const detail = (mergeRes.stderr || mergeRes.stdout || 'Merge conflict detected').trim().slice(0, 600);
-    return {
-      ok: false,
-      status: 409,
-      conflict: true,
-      id: wt.id,
-      branch: wt.branch,
-      base_branch: listing.base_branch,
-      error: detail,
-    };
+    output = (mergeRes.stdout || '').trim().slice(0, 600);
+  } else if (cleanStrategy === 'squash') {
+    const squashRes = await execGit(['merge', '--squash', '--', wt.branch], listing.repo_root, { env });
+    if (!squashRes.ok) {
+      // Main repo was verified 100% clean prior to squash; reset working tree + remove SQUASH_MSG cleanly
+      await execGit(['reset', '--hard', 'HEAD'], listing.repo_root, { env });
+      const gitDirRes = await execGit(['rev-parse', '--git-dir'], listing.repo_root, { env });
+      if (gitDirRes.ok && gitDirRes.stdout.trim()) {
+        const gd = path.isAbsolute(gitDirRes.stdout.trim())
+          ? gitDirRes.stdout.trim()
+          : path.resolve(listing.repo_root, gitDirRes.stdout.trim());
+        await fs.rm(path.join(gd, 'SQUASH_MSG'), { force: true }).catch(() => {});
+      }
+      await execGit(['clean', '-fd'], listing.repo_root, { env });
+      const detail = (squashRes.stderr || squashRes.stdout || 'Squash merge conflict detected').trim().slice(0, 600);
+      return {
+        ok: false,
+        status: 409,
+        conflict: true,
+        id: wt.id,
+        branch: wt.branch,
+        base_branch: listing.base_branch,
+        strategy: cleanStrategy,
+        error: detail,
+      };
+    }
+
+    const stagedCheck = await execGit(['diff', '--cached', '--quiet'], listing.repo_root, { env });
+    if (!stagedCheck.ok) {
+      const commitMsg =
+        String(message || '').trim() || `Squash merge '${wt.branch}' into ${listing.base_branch || 'HEAD'}`;
+      const commitRes = await execGit(['commit', '-m', commitMsg], listing.repo_root, { env });
+      if (!commitRes.ok) {
+        await execGit(['reset', '--hard', 'HEAD'], listing.repo_root, { env });
+        throw statusError(500, `Squash commit failed: ${(commitRes.stderr || commitRes.stdout || 'unknown error').trim()}`);
+      }
+      output = `${squashRes.stdout}\n${commitRes.stdout}`.trim().slice(0, 600);
+    } else {
+      output = (squashRes.stdout || 'Already up to date.').trim().slice(0, 600);
+    }
+  } else if (cleanStrategy === 'rebase') {
+    if (wt.dirty_count > 0) {
+      throw statusError(409, `Worktree '${id}' has ${wt.dirty_count} uncommitted change(s); commit them before rebase merge`);
+    }
+    const targetBase = listing.base_branch || 'HEAD';
+    const rebaseRes = await execGit(['rebase', '--', targetBase], wt.path, { env });
+    if (!rebaseRes.ok) {
+      await execGit(['rebase', '--abort'], wt.path, { env });
+      const detail = (rebaseRes.stderr || rebaseRes.stdout || 'Rebase conflict detected').trim().slice(0, 600);
+      return {
+        ok: false,
+        status: 409,
+        conflict: true,
+        id: wt.id,
+        branch: wt.branch,
+        base_branch: listing.base_branch,
+        strategy: cleanStrategy,
+        error: detail,
+      };
+    }
+    const ffRes = await execGit(['merge', '--ff-only', '--', wt.branch], listing.repo_root, { env });
+    if (!ffRes.ok) {
+      const detail = (ffRes.stderr || ffRes.stdout || 'Fast-forward after rebase failed').trim().slice(0, 600);
+      return {
+        ok: false,
+        status: 409,
+        conflict: true,
+        id: wt.id,
+        branch: wt.branch,
+        base_branch: listing.base_branch,
+        strategy: cleanStrategy,
+        error: detail,
+      };
+    }
+    output = `${rebaseRes.stdout}\n${ffRes.stdout}`.trim().slice(0, 600);
   }
 
   let removed = false;
   if (remove_after === true && wt.managed) {
     try {
-      const rm = await removeWorktree(listing.repo_root, wt.id, { force: false }, { env });
+      const rm = await removeWorktree(
+        listing.repo_root,
+        wt.id,
+        { force: false, forceBranchDelete: cleanStrategy === 'squash' },
+        { env, dataDir },
+      );
       removed = Boolean(rm.removed);
     } catch {
       removed = false;
@@ -459,13 +668,18 @@ export async function mergeWorktree(repoHint, rawId, { strategy = 'merge', remov
     strategy: cleanStrategy,
     merged: true,
     removed,
-    output: (mergeRes.stdout || '').trim().slice(0, 600),
+    output,
   };
 }
 
-export async function removeWorktree(repoHint, rawId, { force = false } = {}, { env = process.env } = {}) {
+export async function removeWorktree(
+  repoHint,
+  rawId,
+  { force = false, forceBranchDelete = false } = {},
+  { env = process.env, dataDir = '' } = {},
+) {
   const id = validateWorktreeId(rawId);
-  const listing = await listWorktrees(repoHint, { env });
+  const listing = await listWorktrees(repoHint, { env, dataDir });
   if (!listing.is_git) {
     throw statusError(400, 'Workspace is not a git repository');
   }
@@ -477,7 +691,10 @@ export async function removeWorktree(repoHint, rawId, { force = false } = {}, { 
     throw statusError(400, 'Cannot delete the main worktree');
   }
   if (!wt.managed) {
-    throw statusError(403, `Only Agent Hub managed worktrees inside ${WORKTREE_DIR_NAME}/ can be removed`);
+    throw statusError(
+      403,
+      `Only Agent Hub managed worktrees (${WORKTREE_DIR_NAME}/ or runner worktrees) can be removed`,
+    );
   }
   if (wt.dirty_count > 0 && !force) {
     throw statusError(409, `Worktree '${id}' has ${wt.dirty_count} uncommitted change(s); commit them or pass force=true`);
@@ -487,7 +704,7 @@ export async function removeWorktree(repoHint, rawId, { force = false } = {}, { 
   const rmRes = await execGit(rmArgs, listing.repo_root, { env });
   if (!rmRes.ok) {
     if (force) {
-      fs.rmSync(wt.path, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+      await fs.rm(wt.path, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
       await execGit(['worktree', 'prune'], listing.repo_root, { env });
     } else {
       throw statusError(409, `Failed to remove worktree: ${(rmRes.stderr || rmRes.stdout || 'git error').trim()}`);
@@ -496,7 +713,7 @@ export async function removeWorktree(repoHint, rawId, { force = false } = {}, { 
 
   let branchDeleted = false;
   if (wt.branch && wt.branch !== '(detached)') {
-    const delFlag = force ? '-D' : '-d';
+    const delFlag = force || forceBranchDelete ? '-D' : '-d';
     const brRes = await execGit(['branch', delFlag, '--', wt.branch], listing.repo_root, { env });
     branchDeleted = brRes.ok;
   }
@@ -506,7 +723,76 @@ export async function removeWorktree(repoHint, rawId, { force = false } = {}, { 
     ok: true,
     id: wt.id,
     branch: wt.branch,
+    source: wt.source,
     removed: true,
     branch_deleted: branchDeleted,
+  };
+}
+
+async function hasUnpushedCommits(wt, env) {
+  if (!wt.branch || wt.branch === '(detached)') return false;
+  // Check if branch has an upstream and is ahead of it
+  const up = await execGit(['rev-list', '--count', '@{u}..HEAD'], wt.path, { env });
+  if (up.ok && Number(up.stdout.trim()) > 0) return true;
+  return false;
+}
+
+/**
+ * Automatically prune untouched clean managed worktrees while preserving dirty worktrees
+ * or branches that have commits ahead of base / unpushed commits.
+ */
+export async function pruneCleanWorktrees(repoRoot, { env = process.env, dataDir = '', maxAgeMs = 0 } = {}) {
+  const listing = await listWorktrees(repoRoot, { env, dataDir });
+  if (!listing.is_git) {
+    return { ok: true, is_git: false, repo_root: '', pruned: [], kept: [] };
+  }
+
+  const pruned = [];
+  const kept = [];
+  const now = Date.now();
+
+  for (const wt of listing.worktrees) {
+    if (wt.is_main || !wt.managed) continue;
+
+    if (wt.dirty_count > 0) {
+      kept.push({ id: wt.id, branch: wt.branch, reason: 'dirty' });
+      continue;
+    }
+    if (wt.ahead > 0) {
+      kept.push({ id: wt.id, branch: wt.branch, reason: 'commits_ahead' });
+      continue;
+    }
+    if (!wt.prunable && (await pathExists(wt.path)) && (await hasUnpushedCommits(wt, env))) {
+      kept.push({ id: wt.id, branch: wt.branch, reason: 'unpushed' });
+      continue;
+    }
+    if (maxAgeMs > 0 && !wt.prunable) {
+      try {
+        const st = await fs.stat(wt.path);
+        if (now - st.mtimeMs < maxAgeMs) {
+          kept.push({ id: wt.id, branch: wt.branch, reason: 'recent' });
+          continue;
+        }
+      } catch {
+        /* proceed if missing */
+      }
+    }
+
+    try {
+      const res = await removeWorktree(listing.repo_root, wt.id, { force: wt.prunable }, { env, dataDir });
+      pruned.push({ id: wt.id, branch: wt.branch, source: wt.source, branch_deleted: res.branch_deleted });
+    } catch (err) {
+      kept.push({ id: wt.id, branch: wt.branch, reason: err?.message || 'remove_failed' });
+    }
+  }
+
+  await execGit(['worktree', 'prune'], listing.repo_root, { env });
+
+  return {
+    ok: true,
+    is_git: true,
+    repo_root: listing.repo_root,
+    pruned,
+    kept,
   };
 }

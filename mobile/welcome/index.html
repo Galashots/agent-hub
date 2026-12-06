@@ -12,29 +12,53 @@
     <h1>Agent Hub</h1>
     <p class="subtitle">Connect to your private Agent Hub room over Tailscale, WireGuard, or home LAN.</p>
 
-    <form id="connectForm" class="form" autocomplete="off" novalidate>
-      <label class="field">
-        <span>Room URL</span>
-        <input
-          id="roomUrl"
-          type="url"
-          inputmode="url"
-          placeholder="https://my-pc.tailnet.ts.net"
-          required
-        />
-      </label>
-      <p id="status" class="status" role="status" aria-live="polite"></p>
-      <div class="actions">
-        <button type="submit" id="connectBtn" class="btn-primary">Connect to room</button>
-        <button type="button" id="openAnywayBtn" class="btn-secondary hidden">Open anyway</button>
-        <button type="button" id="clearBtn" class="btn-secondary hidden">Forget saved URL</button>
+    <section id="autoConnectPanel" class="autoconnect hidden" aria-live="polite">
+      <p id="autoStatus" class="auto-status" role="status">Connecting to saved room…</p>
+      <p id="autoTarget" class="auto-target"></p>
+      <button type="button" id="changeRoomBtn" class="btn-secondary">Change room</button>
+    </section>
+
+    <section id="pairingPanel">
+      <div id="savedRoomsSection" class="saved-rooms hidden">
+        <div class="saved-rooms-header">
+          <span class="saved-rooms-title">Saved rooms</span>
+        </div>
+        <ul id="savedRoomsList" class="saved-rooms-list"></ul>
       </div>
-    </form>
+
+      <form id="connectForm" class="form" autocomplete="off" novalidate>
+        <label class="field">
+          <span>Room URL</span>
+          <input
+            id="roomUrl"
+            type="url"
+            inputmode="url"
+            placeholder="https://my-pc.tailnet.ts.net"
+            required
+          />
+        </label>
+        <label class="field">
+          <span>Room name <small>(optional)</small></span>
+          <input
+            id="roomLabel"
+            type="text"
+            maxlength="48"
+            placeholder="Home PC, Office Mac…"
+          />
+        </label>
+        <p id="status" class="status" role="status" aria-live="polite"></p>
+        <div class="actions">
+          <button type="submit" id="connectBtn" class="btn-primary">Connect to room</button>
+          <button type="button" id="openAnywayBtn" class="btn-secondary hidden">Open anyway</button>
+          <button type="button" id="clearBtn" class="btn-secondary hidden">Forget active URL</button>
+        </div>
+      </form>
+    </section>
 
     <p class="hint">
       Keep Agent Hub private: use <code>tailscale serve --bg http://127.0.0.1:18790</code> rather than exposing port 18790 publicly.
     </p>
-    <p class="welcome-version">v2.5.0 · Local · Private</p>
+    <p class="welcome-version">v3.0.0 · Local · Private</p>
   </main>
   <script type="module" src="app.js"></script>
 </body>

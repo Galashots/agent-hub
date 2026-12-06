@@ -16,6 +16,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
 import { killTree } from '../env.mjs';
+import { estimateTurnCost, getContextWindow } from '../presets.mjs';
 import { claudeProtectedDenyRules } from '../protected.mjs';
 import { claudeReadOnlyDenyRules } from '../workspace.mjs';
 import { summarizeToolInput } from './summaries.mjs';
@@ -23,6 +24,7 @@ import { summarizeToolInput } from './summaries.mjs';
 const PERMISSION_MODE = {
   ask: 'default',
   'auto-edits': 'acceptEdits',
+  auto_safe: 'default',
   auto: 'auto',
   plan: 'plan',
   'read-only': 'dontAsk',
@@ -108,14 +110,26 @@ export class ClaudeSession extends EventEmitter {
     this.exited = false;
     this.pendingPermissions = new Map();
     this.toolNames = new Map();
+    this.startedToolIds = new Set();
+    this.toolStartedAt = new Map();
     this.textSeenForMessage = new Set();
     this.currentMessageId = null;
+    this.activeModel = config.model || '';
+    this.activeApprovalMode = config.approvalMode || 'ask';
+    this.inThinkingBlock = false;
+    this.currentThinking = '';
+    this.turnThinking = '';
+    this.lastStepUsage = null;
     this.emittedText = false;
     this.lastEmittedTool = false;
   }
 
   get alive() {
     return Boolean(this.child) && !this.exited;
+  }
+
+  supportsLiveOverride(changedKeys = []) {
+    return Array.isArray(changedKeys) && changedKeys.every((k) => ['model', 'approvalMode', 'planMode'].includes(k));
   }
 
   start() {
@@ -135,6 +149,7 @@ export class ClaudeSession extends EventEmitter {
       env: this.env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      detached: process.platform !== 'win32',
     });
     this.child = child;
     child.stdin.on('error', () => {});
@@ -154,14 +169,50 @@ export class ClaudeSession extends EventEmitter {
     });
   }
 
-  sendTurn(text) {
+  sendTurn(text, turnOpts = {}) {
     if (!this.alive) this.start();
+    const overrides = turnOpts?.overrides && typeof turnOpts.overrides === 'object' ? turnOpts.overrides : null;
+    if (overrides) {
+      const nextMode = overrides.planMode === true ? 'plan' : overrides.approvalMode || null;
+      if (nextMode && nextMode !== this.activeApprovalMode) {
+        this.activeApprovalMode = nextMode;
+        this.#write({
+          type: 'control_request',
+          request_id: crypto.randomUUID(),
+          request: { subtype: 'set_permission_mode', mode: claudePermissionMode(nextMode) },
+        });
+      }
+      if (overrides.model && overrides.model !== this.activeModel) {
+        this.activeModel = overrides.model;
+        this.#write({
+          type: 'control_request',
+          request_id: crypto.randomUUID(),
+          request: { subtype: 'set_model', model: overrides.model },
+        });
+      }
+    }
     this.busy = true;
     this.emittedText = false;
     this.lastEmittedTool = false;
+    this.startedToolIds.clear();
+    this.toolStartedAt.clear();
+    this.inThinkingBlock = false;
+    this.currentThinking = '';
+    this.turnThinking = '';
+    this.lastStepUsage = null;
+    const content = [];
+    for (const img of Array.isArray(turnOpts?.images) ? turnOpts.images : []) {
+      if (img?.base64 && img?.mime) {
+        content.push({
+          type: 'image',
+          source: { type: 'base64', media_type: img.mime, data: img.base64 },
+        });
+      }
+    }
+    content.push({ type: 'text', text });
     this.#write({
       type: 'user',
-      message: { role: 'user', content: [{ type: 'text', text }] },
+      message: { role: 'user', content },
       parent_tool_use_id: null,
       session_id: this.sessionId || undefined,
     });
@@ -244,6 +295,7 @@ export class ClaudeSession extends EventEmitter {
       case 'system':
         if (ev.subtype === 'init') {
           this.sessionId = ev.session_id || this.sessionId;
+          if (ev.model) this.activeModel = ev.model;
           this.emit('session', {
             sessionId: this.sessionId,
             model: ev.model || '',
@@ -266,22 +318,82 @@ export class ClaudeSession extends EventEmitter {
         return;
       case 'stream_event': {
         const e = ev.event || {};
-        if (e.type === 'message_start') this.currentMessageId = e.message?.id || null;
-        if (e.type === 'content_block_delta' && e.delta?.type === 'text_delta') {
-          if (this.currentMessageId) this.textSeenForMessage.add(this.currentMessageId);
-          this.#emitText(e.delta.text);
+        if (e.type === 'message_start') {
+          this.currentMessageId = e.message?.id || null;
+          if (e.message?.model) this.activeModel = e.message.model;
+          if (e.message?.usage) {
+            this.lastStepUsage = { ...e.message.usage };
+            this.#emitLiveUsage(this.lastStepUsage);
+          }
+        } else if (e.type === 'message_delta' && e.usage) {
+          this.lastStepUsage = { ...(this.lastStepUsage || {}), ...e.usage };
+          this.#emitLiveUsage(this.lastStepUsage);
+        } else if (e.type === 'content_block_start') {
+          const cb = e.content_block || {};
+          if (cb.type === 'tool_use') {
+            this.lastEmittedTool = true;
+            const id = cb.id || crypto.randomUUID().slice(0, 10);
+            const name = cb.name || 'tool';
+            const input = cb.input && typeof cb.input === 'object' ? cb.input : {};
+            this.startedToolIds.add(id);
+            this.toolStartedAt.set(id, Date.now());
+            this.toolNames.set(id, name);
+            this.emit('tool', { id, name, input, summary: summarizeToolInput(name, input) });
+          } else if (cb.type === 'thinking') {
+            this.inThinkingBlock = true;
+            this.currentThinking = String(cb.thinking || '');
+          }
+        } else if (e.type === 'content_block_delta') {
+          if (e.delta?.type === 'text_delta') {
+            if (this.currentMessageId) this.textSeenForMessage.add(this.currentMessageId);
+            this.#emitText(e.delta.text);
+          } else if (e.delta?.type === 'thinking_delta') {
+            const delta = String(e.delta.thinking ?? e.delta.text ?? '');
+            if (delta) {
+              this.inThinkingBlock = true;
+              this.currentThinking += delta;
+              this.turnThinking += delta;
+              this.emit('thinking_delta', { delta });
+            }
+          }
+        } else if (e.type === 'content_block_stop') {
+          if (this.inThinkingBlock) {
+            this.inThinkingBlock = false;
+            if (this.currentThinking.trim()) {
+              this.emit('thinking', { text: this.currentThinking });
+            }
+            this.currentThinking = '';
+          }
         }
         return;
       }
       case 'assistant': {
         const msg = ev.message || {};
+        if (msg.model) this.activeModel = msg.model;
+        if (msg.usage) {
+          this.lastStepUsage = { ...msg.usage };
+          this.#emitLiveUsage(this.lastStepUsage);
+        }
         for (const block of msg.content || []) {
           if (block.type === 'text' && !this.textSeenForMessage.has(msg.id)) {
             this.#emitText(block.text);
+          } else if (block.type === 'thinking' && block.thinking) {
+            if (!this.turnThinking) {
+              this.turnThinking = String(block.thinking);
+              this.emit('thinking', { text: this.turnThinking });
+            }
           } else if (block.type === 'tool_use') {
             this.lastEmittedTool = true;
             if (block.id && block.name) this.toolNames.set(block.id, block.name);
-            this.emit('tool', { id: block.id, name: block.name, input: block.input, summary: summarizeToolInput(block.name, block.input) });
+            const alreadyStarted = Boolean(block.id && this.startedToolIds.has(block.id));
+            if (block.id && !this.toolStartedAt.has(block.id)) this.toolStartedAt.set(block.id, Date.now());
+            this.emit('tool', {
+              id: block.id,
+              name: block.name,
+              input: block.input,
+              summary: summarizeToolInput(block.name, block.input),
+              update: alreadyStarted,
+            });
           }
         }
         return;
@@ -292,15 +404,24 @@ export class ClaudeSession extends EventEmitter {
             const content = Array.isArray(block.content)
               ? block.content.filter((c) => c.type === 'text').map((c) => c.text).join('\n')
               : String(block.content ?? '');
+            const id = block.tool_use_id || '';
+            const startedAt = id ? this.toolStartedAt.get(id) : null;
+            const durationMs = startedAt ? Math.max(0, Date.now() - startedAt) : undefined;
             if (content) {
               this.emit('output', {
-                id: block.tool_use_id || '',
-                tool: this.toolNames.get(block.tool_use_id) || 'tool',
+                id,
+                tool: this.toolNames.get(id) || 'tool',
                 stream: block.is_error ? 'stderr' : 'stdout',
                 text: content,
               });
             }
-            this.emit('tool_result', { id: block.tool_use_id, ok: !block.is_error, summary: content.slice(0, 300) });
+            this.emit('tool_result', {
+              id,
+              ok: !block.is_error,
+              summary: content.slice(0, 300),
+              output: content.slice(0, 2000),
+              durationMs,
+            });
           }
         }
         return;
@@ -327,24 +448,57 @@ export class ClaudeSession extends EventEmitter {
         }
         return;
       }
-      case 'result':
+      case 'result': {
         this.busy = false;
         this.sessionId = ev.session_id || this.sessionId;
+        const modelUsageEntry =
+          ev.modelUsage && typeof ev.modelUsage === 'object'
+            ? Object.values(ev.modelUsage).find((m) => m && typeof m === 'object' && Number(m.contextWindow) > 0)
+            : null;
+        const model = this.activeModel || this.config.model || '';
+        const contextWindow =
+          Number(modelUsageEntry?.contextWindow || 0) ||
+          getContextWindow(model, { provider: 'claude', context: this.config.context });
+        const reportedCost = Number(ev.total_cost_usd || 0);
+        const costUsd = reportedCost > 0 ? reportedCost : estimateTurnCost(model, ev.usage, { provider: 'claude', context: this.config.context });
+        const lastStepUsage = this.lastStepUsage;
         this.textSeenForMessage.clear();
         this.toolNames.clear();
+        this.startedToolIds.clear();
+        this.toolStartedAt.clear();
+        this.inThinkingBlock = false;
+        this.currentThinking = '';
+        this.turnThinking = '';
+        this.lastStepUsage = null;
         this.emit('turn_end', {
           ok: !ev.is_error,
           resultText: typeof ev.result === 'string' ? ev.result : '',
-          costUsd: Number(ev.total_cost_usd || 0),
+          costUsd,
           usage: ev.usage || null,
+          lastStepUsage,
+          contextWindow,
+          model,
           sessionId: this.sessionId,
           error: ev.is_error ? String(ev.result || ev.subtype || 'error') : null,
           denials: ev.permission_denials || [],
         });
         return;
+      }
       default:
         return;
     }
+  }
+
+  #emitLiveUsage(u) {
+    if (!u || typeof u !== 'object') return;
+    const model = this.activeModel || this.config.model || '';
+    const inputTokens = Number(u.input_tokens || 0);
+    const cachedTokens = Number(u.cache_read_input_tokens || 0) + Number(u.cache_creation_input_tokens || 0);
+    const outputTokens = Number(u.output_tokens || 0);
+    const contextUsed = inputTokens + cachedTokens;
+    const contextWindow = getContextWindow(model, { provider: 'claude', context: this.config.context });
+    const costUsd = estimateTurnCost(model, u, { provider: 'claude', context: this.config.context });
+    this.emit('usage', { inputTokens, cachedTokens, outputTokens, contextUsed, contextWindow, costUsd, model });
   }
 
   #onExit(code, signal, errMessage = null) {

@@ -172,7 +172,7 @@ test('v2 MCP 2026-07-28: server/discover, -32022 version errors, stateless /mcp,
 
     // 1d. All 26 tools have title + annotations + outputSchema
     const tools = statelessTools.json.result.tools;
-    assert.equal(tools.length, 26, `expected exactly 26 MCP tools, got ${tools.length}`);
+    assert.equal(tools.length, 29, `expected exactly 29 MCP tools, got ${tools.length}`);
     for (const tool of tools) {
       assert.equal(typeof tool.title, 'string', `${tool.name} missing title`);
       assert.ok(tool.title.trim().length > 0, `${tool.name} title empty`);
@@ -1149,7 +1149,7 @@ test('v2 CLI & Packaging: zero ExperimentalWarning without --no-warnings, resolv
     assert.equal(dryReport.ok, true);
     assert.equal(dryReport.dry_run, true);
     const dryClients = new Set(dryReport.results.map((r) => r.client));
-    assert.equal(SUPPORTED_SETUP_CLIENTS.length, 34);
+    assert.equal(SUPPORTED_SETUP_CLIENTS.length, 35);
     for (const c of SUPPORTED_SETUP_CLIENTS) {
       assert.ok(dryClients.has(c), `setup --dry-run missing client ${c}`);
     }
@@ -1178,7 +1178,7 @@ test('v2 CLI & Packaging: zero ExperimentalWarning without --no-warnings, resolv
       detectCli: false,
     });
     assert.equal(install1.ok, true);
-    assert.equal(install1.results.length, 35, '34 apps + 1 detected legacy Antigravity path');
+    assert.equal(install1.results.length, 36, '35 apps + 1 detected legacy Antigravity path');
     const codexResult1 = install1.results.find((r) => r.client === 'codex');
     assert.equal(codexResult1.status, 'updated');
     assert.ok(codexResult1.backup && fs.existsSync(codexResult1.backup), 'Codex update must create .bak backup');
@@ -1620,7 +1620,7 @@ test('v2.2 34-App Setup & Formatters: idempotent round-trip + .bak + sibling pre
       cwd: fakeProj,
       detectCli: false,
     });
-    assert.equal(listing.total, 34);
+    assert.equal(listing.total, 35);
     assert.deepEqual(
       listing.groups.map((g) => g.id),
       ['core', 'chinese', 'global'],
@@ -1854,7 +1854,7 @@ test('v2.2 34-App Setup & Formatters: idempotent round-trip + .bak + sibling pre
       assert.equal(pingMsg.error, undefined);
       assert.deepEqual(pingMsg.result, {});
       assert.equal(toolsMsg.error, undefined);
-      assert.equal(toolsMsg.result.tools.length, 26);
+      assert.equal(toolsMsg.result.tools.length, 29);
       assert.ok(toolsMsg.result.tools.some((t) => t.name === 'hub_post'));
       assert.ok(toolsMsg.result.tools.some((t) => t.name === 'hub_session_start'));
       assert.ok(toolsMsg.result.tools.some((t) => t.name === 'hub_secret_list'));
@@ -2171,7 +2171,7 @@ test('v2.2 Presets: 28 MODEL_PRESETS pass checkTerms() with valid groups, 10 ACP
 
 test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dockerfile & README.md Glama + zh-CN links', () => {
   const serverJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'server.json'), 'utf8'));
-  assert.equal(serverJson.version, '2.5.0');
+  assert.equal(serverJson.version, '3.0.0');
   assert.equal(serverJson.version, VERSION);
   assert.ok(
     typeof serverJson.description === 'string' && serverJson.description.length > 0 && serverJson.description.length <= 100,
@@ -2179,10 +2179,10 @@ test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dock
   );
   assert.equal(serverJson.repository?.id, '1472760710');
   assert.equal(serverJson.packages?.[0]?.registryType, 'oci');
-  assert.match(serverJson.packages?.[0]?.identifier || '', /:2\.5\.0$/);
+  assert.match(serverJson.packages?.[0]?.identifier || '', /:3\.0\.0$/);
 
   const geminiExt = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'gemini-extension.json'), 'utf8'));
-  assert.equal(geminiExt.version, '2.5.0');
+  assert.equal(geminiExt.version, '3.0.0');
   assert.equal(geminiExt.version, VERSION);
   assert.equal(geminiExt.mcpServers?.['agent-hub']?.cwd, '${extensionPath}');
 
@@ -2783,13 +2783,13 @@ test('v2.2.0 Verified Schemas & Fact Integrity: zero dead/retired IDs, exact set
     assert.equal(wsProjSetup.results[0].status, 'skipped');
     assert.match(wsProjSetup.results[0].reason, /--scope user/);
 
-    // 17d. A2A card capabilities.streaming === false (both unit & HTTP)
+    // 17d. A2A card capabilities.streaming === true (v3.0 message/stream SSE)
     const unitCard = buildAgentCard({}, 'http://127.0.0.1:18790');
-    assert.equal(unitCard.capabilities.streaming, false);
+    assert.equal(unitCard.capabilities.streaming, true);
 
     ctx = await startTestHub();
     const liveCard = await (await fetch(`${ctx.url}/.well-known/agent-card.json`)).json();
-    assert.equal(liveCard.capabilities.streaming, false);
+    assert.equal(liveCard.capabilities.streaming, true);
 
     // 17e. MCP 2026-07-28 server/discover reads _meta['io.modelcontextprotocol/clientInfo'].name
     const metaDisc = await ctx.mcpRpc(
@@ -2890,8 +2890,8 @@ test('v2.2.1 About API, opt-in update check (mocked, zero network), UI modal mar
         ok: true,
         status: 200,
         json: async () => ({
-          tag_name: 'v2.9.0',
-          html_url: 'https://github.com/ichikuruma22-star/agent-hub/releases/tag/v2.9.0',
+          tag_name: 'v3.9.0',
+          html_url: 'https://github.com/ichikuruma22-star/agent-hub/releases/tag/v3.9.0',
           published_at: '2026-12-15T00:00:00Z',
         }),
       };
@@ -2973,9 +2973,9 @@ test('v2.2.1 About API, opt-in update check (mocked, zero network), UI modal mar
     mockFetchMode = 'newer';
     const newer = await (await fetch(`${ctx.url}/api/about/check-update`, { headers: ctx.bearer })).json();
     assert.equal(newer.ok, true);
-    assert.equal(newer.latest, '2.9.0');
+    assert.equal(newer.latest, '3.9.0');
     assert.equal(newer.update_available, true);
-    assert.match(newer.release_url, /releases\/tag\/v2\.9\.0$/);
+    assert.match(newer.release_url, /releases\/tag\/v3\.9\.0$/);
 
     // Rate-limit handled gracefully without crashing
     mockFetchMode = 'ratelimit';
@@ -3030,11 +3030,11 @@ test('v2.3.0 Shared Secrets Vault: 26 MCP tools, legacy ["*"] & scoped allowed_a
   const ctx = await startTestHub();
   try {
     // 19a. Verify 26 MCP tools including hub_secret_list and hub_secret_get
-    assert.equal(MCP_TOOLS.length, 26);
+    assert.equal(MCP_TOOLS.length, 29);
     const toolsList = await ctx.mcpRpc('tools/list', {}, { protocolVersion: '2026-07-28' });
     assert.equal(toolsList.status, 200);
     const toolNames = new Set(toolsList.json.result.tools.map((t) => t.name));
-    assert.equal(toolsList.json.result.tools.length, 26);
+    assert.equal(toolsList.json.result.tools.length, 29);
     assert.ok(toolNames.has('hub_secret_list'));
     assert.ok(toolNames.has('hub_secret_get'));
 
@@ -3200,7 +3200,7 @@ test('v2.3.0 Shared Secrets Vault: 26 MCP tools, legacy ["*"] & scoped allowed_a
     // Verify /api/about counts.secrets reflects 3 stored secrets
     const aboutBeforeDel = await (await fetch(`${ctx.url}/api/about`, { headers: ctx.bearer })).json();
     assert.equal(aboutBeforeDel.counts.secrets, 3);
-    assert.equal(aboutBeforeDel.counts.mcp_tools, 26);
+    assert.equal(aboutBeforeDel.counts.mcp_tools, 29);
 
     // 19h. DELETE /api/secrets/:name removes metadata + keychain value
     const delRes = await fetch(`${ctx.url}/api/secrets/scoped_secret`, {
@@ -4035,7 +4035,7 @@ test('v2.5.0 1-Click Auto-Connect Backend: setup-clients enrichment, /api/setup/
     const listJson = await listRes.json();
     assert.equal(listJson.ok, true);
     assert.equal(listJson.local_setup_available, true);
-    assert.equal(listJson.total, 34);
+    assert.equal(listJson.total, 35);
     assert.equal(listJson.configured_count, 0);
     assert.ok(listJson.detected >= 3, 'should detect Claude Desktop, Codex, and desktop-inventory Cursor');
 

@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
 import { killTree } from '../env.mjs';
+import { estimateTurnCost, getContextWindow } from '../presets.mjs';
 import { summarizeToolInput } from './summaries.mjs';
 
 const CODEX_SANDBOX = { 'read-only': 'read-only', 'auto-edits': 'workspace-write' };
@@ -144,18 +145,42 @@ function parseCodex(ev, emit, state) {
       if (item.type === 'agent_message' && ev.type === 'item.completed') {
         emit('text', { delta: (state.wroteText ? '\n\n' : '') + String(item.text || '') });
         state.wroteText = true;
+      } else if (item.type === 'reasoning' && ev.type === 'item.completed') {
+        const txt = String(item.text || item.summary || '').trim();
+        if (txt) emit('thinking', { text: txt });
       } else if (item.type === 'command_execution') {
-        if (ev.type === 'item.started') emit('tool', { id: item.id, name: 'shell', summary: String(item.command || '').slice(0, 160) });
-        else {
-          const ok = item.exit_code === 0 || item.status === 'completed';
-          if (item.aggregated_output) {
-            emit('output', { id: item.id || '', tool: 'shell', stream: ok ? 'stdout' : 'stderr', text: String(item.aggregated_output) });
+        if (ev.type === 'item.started') {
+          if (item.id) state.toolStartedAt.set(item.id, Date.now());
+          emit('tool', { id: item.id, name: 'shell', input: { command: item.command || '' }, summary: String(item.command || '').slice(0, 160) });
+        } else {
+          // Strict exit_code check: Codex sets status='completed' even on non-zero exit codes.
+          const hasExitCode = typeof item.exit_code === 'number' && Number.isFinite(item.exit_code);
+          const ok = hasExitCode ? item.exit_code === 0 : item.status === 'completed';
+          const outText = String(item.aggregated_output || '');
+          const startedAt = item.id ? state.toolStartedAt.get(item.id) : null;
+          const durationMs = startedAt ? Math.max(0, Date.now() - startedAt) : undefined;
+          if (outText) {
+            emit('output', { id: item.id || '', tool: 'shell', stream: ok ? 'stdout' : 'stderr', text: outText });
           }
-          emit('tool_result', { id: item.id, ok, summary: String(item.aggregated_output || '').slice(0, 300) });
+          emit('tool_result', {
+            id: item.id,
+            ok,
+            exitCode: hasExitCode ? item.exit_code : null,
+            summary: outText.slice(0, 300),
+            output: outText.slice(0, 2000),
+            durationMs,
+          });
         }
       } else if (item.type === 'file_change' && ev.type === 'item.completed') {
-        const files = (item.changes || []).map((c) => c.path).join(', ');
-        emit('tool', { id: item.id, name: 'edit', summary: files.slice(0, 160) });
+        const paths = (item.changes || []).map((c) => c.path).filter(Boolean);
+        const files = paths.join(', ');
+        emit('tool', { id: item.id, name: 'file_change', input: { paths }, summary: files.slice(0, 160) });
+        emit('tool_result', {
+          id: item.id,
+          ok: item.status !== 'failed',
+          summary: files.slice(0, 300),
+          ...(paths.length ? { fileEdit: { path: paths[0], paths } } : {}),
+        });
       } else if (item.type === 'error' && ev.type === 'item.completed') {
         emit('log', { stream: 'warning', text: String(item.message || '').slice(0, 500) });
       }
@@ -186,9 +211,17 @@ function parseAgy(ev, emit, state) {
     const s = ev.step_update || {};
     if (s.step_type === 'agent_response' && s.text_delta) {
       emit('text', { delta: s.text_delta });
-    } else if (s.step_type && s.step_type !== 'user_input' && s.step_type !== 'agent_response' && s.state === 'ACTIVE' && !state.seenSteps.has(s.step_index)) {
+    } else if ((s.step_type === 'thinking' || s.step_type === 'reasoning') && (s.text_delta || s.text)) {
+      const delta = String(s.text_delta || s.text || '');
+      if (delta) {
+        state.turnThinking = (state.turnThinking || '') + delta;
+        emit('thinking_delta', { delta });
+      }
+    } else if (s.step_type && s.step_type !== 'user_input' && s.step_type !== 'agent_response' && s.step_type !== 'thinking' && s.step_type !== 'reasoning' && s.state === 'ACTIVE' && !state.seenSteps.has(s.step_index)) {
       state.seenSteps.add(s.step_index);
-      emit('tool', { id: `step-${s.step_index}`, name: s.step_type, summary: String(s.tool_name || s.description || '').slice(0, 160) });
+      const id = `step-${s.step_index}`;
+      state.toolStartedAt.set(id, Date.now());
+      emit('tool', { id, name: s.step_type, summary: String(s.tool_name || s.description || '').slice(0, 160) });
     }
     return;
   }
@@ -235,9 +268,17 @@ function parseStreamJsonCli(ev, emit, state) {
           emit('text', { delta: block.text });
           state.wroteText = true;
           state.resultText += block.text;
+        } else if ((block.type === 'thinking' || block.type === 'reasoning') && (block.thinking || block.text)) {
+          const txt = String(block.thinking || block.text || '').trim();
+          if (txt) {
+            state.turnThinking = (state.turnThinking ? `${state.turnThinking}\n` : '') + txt;
+            emit('thinking', { text: txt });
+          }
         } else if (block.type === 'tool_use' || block.type === 'tool_call') {
           const input = block.input && typeof block.input === 'object' ? block.input : {};
-          emit('tool', { id: block.id || '', name: block.name || 'tool', input, summary: summarizeToolInput(block.name || 'tool', input) });
+          const id = block.id || '';
+          if (id) state.toolStartedAt.set(id, Date.now());
+          emit('tool', { id, name: block.name || 'tool', input, summary: summarizeToolInput(block.name || 'tool', input) });
         }
       }
     } else {
@@ -250,7 +291,23 @@ function parseStreamJsonCli(ev, emit, state) {
     }
     return;
   }
+  if (type === 'thinking' || type === 'reasoning' || type === 'thinking_delta') {
+    const delta = String(ev.delta?.thinking ?? ev.delta?.text ?? ev.thinking ?? ev.text ?? ev.content ?? '');
+    if (delta) {
+      state.turnThinking = (state.turnThinking || '') + delta;
+      emit(type === 'thinking_delta' ? 'thinking_delta' : 'thinking', type === 'thinking_delta' ? { delta } : { text: delta });
+    }
+    return;
+  }
   if (type === 'content_block_delta' || type === 'text' || type === 'delta' || type === 'chunk') {
+    if (ev.delta?.type === 'thinking_delta') {
+      const tDelta = String(ev.delta.thinking ?? ev.delta.text ?? '');
+      if (tDelta) {
+        state.turnThinking = (state.turnThinking || '') + tDelta;
+        emit('thinking_delta', { delta: tDelta });
+      }
+      return;
+    }
     const delta =
       typeof ev.delta === 'string'
         ? ev.delta
@@ -271,13 +328,18 @@ function parseStreamJsonCli(ev, emit, state) {
   if (type === 'tool_use' || type === 'tool_call') {
     const name = ev.name || ev.tool_name || ev.tool || 'tool';
     const input = ev.input && typeof ev.input === 'object' ? ev.input : {};
-    emit('tool', { id: ev.id || ev.tool_use_id || '', name, input, summary: summarizeToolInput(name, input) });
+    const id = ev.id || ev.tool_use_id || '';
+    if (id) state.toolStartedAt.set(id, Date.now());
+    emit('tool', { id, name, input, summary: summarizeToolInput(name, input) });
     return;
   }
   if (type === 'tool_result') {
     const ok = ev.is_error !== true && ev.ok !== false && ev.status !== 'failed';
     const summary = typeof ev.content === 'string' ? ev.content : extractBlocksText(ev.content) || String(ev.output || '');
-    emit('tool_result', { id: ev.tool_use_id || ev.id || '', ok, summary: summary.slice(0, 300) });
+    const id = ev.tool_use_id || ev.id || '';
+    const startedAt = id ? state.toolStartedAt.get(id) : null;
+    const durationMs = startedAt ? Math.max(0, Date.now() - startedAt) : undefined;
+    emit('tool_result', { id, ok, summary: summary.slice(0, 300), output: summary.slice(0, 2000), durationMs });
     return;
   }
   if (type === 'result' || type === 'done' || type === 'completed') {
@@ -344,9 +406,25 @@ export class PerTurnSession extends EventEmitter {
 
   start() {}
 
-  sendTurn(rawText) {
+  supportsLiveOverride(changedKeys = []) {
+    return Array.isArray(changedKeys) && changedKeys.every((k) => ['model', 'effort', 'approvalMode', 'planMode', 'cwd', 'worktreeCwd'].includes(k));
+  }
+
+  sendTurn(rawText, turnOpts = {}) {
     this.busy = true;
     this.interrupted = false;
+    const overrides = turnOpts?.overrides && typeof turnOpts.overrides === 'object' ? turnOpts.overrides : {};
+    const effectiveConfig = {
+      ...this.config,
+      ...(overrides.model !== undefined ? { model: overrides.model } : {}),
+      ...(overrides.effort !== undefined ? { effort: overrides.effort } : {}),
+      ...(overrides.planMode === true
+        ? { approvalMode: this.kind === 'codex' ? 'read-only' : 'plan' }
+        : overrides.approvalMode
+          ? { approvalMode: overrides.approvalMode }
+          : {}),
+    };
+    const effectiveCwd = overrides.worktreeCwd || overrides.cwd || this.cwd;
     const text =
       !this.sessionId && this.systemPrompt
         ? `<instructions>\n${this.systemPrompt}\n</instructions>\n\n${rawText}`
@@ -357,22 +435,25 @@ export class PerTurnSession extends EventEmitter {
       error: null,
       usage: null,
       resultText: '',
+      turnThinking: '',
       wroteText: false,
       seenSteps: new Set(),
+      toolStartedAt: new Map(),
       parsedJson: false,
       rawStdout: '',
     };
-    const args = buildPerTurnArgs(this.kind, this.config, text, {
+    const args = buildPerTurnArgs(this.kind, effectiveConfig, text, {
       resumeId: this.sessionId,
       allowHubMcp: this.agyAllowHubMcp,
       mcpConfigFile: this.mcpConfigFile,
       ...this.codexMcp,
     });
     const child = spawn(this.command.file, [...this.command.prefixArgs, ...args], {
-      cwd: this.cwd,
+      cwd: effectiveCwd,
       env: this.env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      detached: process.platform !== 'win32',
     });
     this.child = child;
     child.stdin.on('error', () => {});
@@ -425,12 +506,21 @@ export class PerTurnSession extends EventEmitter {
       if (isChineseCli && code === 0 && !state.error && (state.wroteText || state.resultText.trim())) {
         state.ok = true;
       }
+      if (state.turnThinking && this.kind === 'antigravity') {
+        emit('thinking', { text: state.turnThinking.trim() });
+      }
       const failed = this.interrupted || errMsg || (!state.ok && (state.error || code !== 0));
+      const model = effectiveConfig.model || '';
+      const costUsd = estimateTurnCost(model, state.usage, { provider: this.kind });
+      const contextWindow = getContextWindow(model, { provider: this.kind });
       this.emit('turn_end', {
         ok: !failed,
         resultText: state.resultText,
-        costUsd: 0,
+        costUsd,
         usage: state.usage,
+        lastStepUsage: state.usage,
+        contextWindow,
+        model,
         sessionId: this.sessionId,
         error: failed
           ? this.interrupted

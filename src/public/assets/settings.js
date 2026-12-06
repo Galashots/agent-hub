@@ -4,13 +4,14 @@
 import { iconSvg } from './icons.js';
 import { escHtml } from './markdown.js';
 import { formatRelativeTime } from './views.js';
+import { renderTelegramBridgeCard } from './automations-ui.js';
 
 const SETTINGS_TABS = [
   { id: 'general', label: 'General' },
   { id: 'tools', label: 'AI Tools & Updates' },
   { id: 'safety', label: 'Safety & Approvals' },
   { id: 'connections', label: 'Connections' },
-  { id: 'webhooks', label: 'Push Webhooks' },
+  { id: 'webhooks', label: 'Bridges & Webhooks' },
   { id: 'data', label: 'Data & Backups' },
 ];
 
@@ -190,7 +191,8 @@ function summarizeAgentPermission(entry) {
   const s = entry?.state || {};
   const mode = c.approvalMode || 'ask';
   let whenAsks = 'Asks before commands & edits';
-  if (mode === 'auto-edits') whenAsks = 'Auto-edits files; asks before commands';
+  if (mode === 'auto_safe') whenAsks = 'Auto-Safe (worktree + lease guarded)';
+  else if (mode === 'auto-edits') whenAsks = 'Auto-edits files; asks before commands';
   else if (mode === 'auto') whenAsks = 'Provider classifier decides';
   else if (mode === 'plan') whenAsks = 'Plans first; asks before changes';
   else if (mode === 'read-only') whenAsks = 'Read-only (no edits or shell writes)';
@@ -334,6 +336,7 @@ export function renderSafetySettingsTab({ settings = {}, paused = false, rules =
           <span>Default approval mode for new agents</span>
           <select class="field-select" name="defaultApprovalMode">
             <option value="ask"${mode === 'ask' ? ' selected' : ''}>Ask me first (recommended)</option>
+            <option value="auto_safe"${mode === 'auto_safe' ? ' selected' : ''}>Auto-Safe (worktree &amp; lease guarded)</option>
             <option value="auto-edits"${mode === 'auto-edits' ? ' selected' : ''}>Auto-edit files</option>
             <option value="plan"${mode === 'plan' ? ' selected' : ''}>Plan first</option>
             <option value="read-only"${mode === 'read-only' ? ' selected' : ''}>Read-only</option>
@@ -381,7 +384,17 @@ export function renderConnectionsSettingsTab({ effective = {}, activeWorkspace =
   `;
 }
 
-export function renderWebhooksSettingsTab({ webhook = {}, testResult = null, saving = false, testing = false } = {}) {
+export function renderWebhooksSettingsTab({
+  webhook = {},
+  testResult = null,
+  saving = false,
+  testing = false,
+  telegramBridge = null,
+  telegramTestResult = null,
+  telegramSaving = false,
+  telegramTesting = false,
+  channels = [],
+} = {}) {
   const cfg = webhook && typeof webhook === 'object' ? webhook : {};
   const enabled = Boolean(cfg.enabled);
   const kind = ['ntfy', 'discord', 'slack', 'telegram', 'generic'].includes(cfg.kind) ? cfg.kind : 'ntfy';
@@ -463,6 +476,13 @@ export function renderWebhooksSettingsTab({ webhook = {}, testResult = null, sav
         <button type="submit" class="btn-primary btn-xs" ${saving ? 'disabled' : ''}>${saving ? 'Saving…' : 'Save'}</button>
       </div>
     </form>
+    ${renderTelegramBridgeCard({
+      bridge: telegramBridge || {},
+      channels,
+      testResult: telegramTestResult,
+      saving: telegramSaving,
+      testing: telegramTesting,
+    })}
   `;
 }
 

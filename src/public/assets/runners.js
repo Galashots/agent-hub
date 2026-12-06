@@ -3,13 +3,14 @@
 import { api, showToast } from './api.js';
 import { iconSvg } from './icons.js';
 import { escHtml, renderMarkdown } from './markdown.js';
-import { agentHueClass, avatar, agentBadges, formatRelativeTime, renderRoomStage } from './views.js';
+import { agentHueClass, avatar, agentBadges, formatRelativeTime, renderRoomStage, renderStructuredToolCards } from './views.js';
 import { bindRecentFolders, refreshRecentFolders, rememberWorkingFolder } from './recent-folders.js';
 
 const $ = (id) => document.getElementById(id);
 
 const MODE_LABELS = {
   ask: 'Ask me first',
+  auto_safe: 'Auto-Safe',
   'auto-edits': 'Auto-edit files',
   auto: 'Provider decides',
   plan: 'Plan first',
@@ -27,12 +28,16 @@ const rs = {
   agents: [], // [{config, state}]
   live: new Map(), // run_id -> run view
   approvals: new Map(), // id -> approval (pending only)
+  queues: new Map(), // agent_id -> queued turn items
   editingId: null,
   dirty: new Set(),
+  dirtyThinking: new Set(),
   frame: 0,
   ctx: null,
   recovery: [],
   openSteps: new Set(),
+  openThinking: new Set(),
+  openOutput: new Set(),
   eventVersion: 0,
   loadedStream: null,
   tick: 0,
@@ -66,6 +71,8 @@ export function managedAgentStates() {
 }
 
 export function runnerSnapshot() {
+  const queues = Object.create(null);
+  for (const [aid, items] of rs.queues) queues[aid] = items;
   return {
     enabled: rs.enabled,
     paused: rs.paused,
@@ -73,8 +80,86 @@ export function runnerSnapshot() {
     agents: rs.agents,
     live: [...rs.live.values()],
     approvals: [...rs.approvals.values()],
+    queues,
     recovery: rs.recovery,
   };
+}
+
+export async function fetchAgentQueue(agentId) {
+  if (!agentId) return [];
+  try {
+    const res = await api(`/api/runner/agents/${encodeURIComponent(agentId)}/queue`);
+    const list = Array.isArray(res?.queue) ? res.queue : [];
+    rs.queues.set(agentId, list);
+    notifyRunnerChange();
+    return list;
+  } catch {
+    return rs.queues.get(agentId) || [];
+  }
+}
+
+export async function updateQueuedTurn(agentId, itemId, patch) {
+  const res = await api(`/api/runner/agents/${encodeURIComponent(agentId)}/queue/${encodeURIComponent(itemId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+  if (Array.isArray(res?.queue)) rs.queues.set(agentId, res.queue);
+  notifyRunnerChange();
+  return res;
+}
+
+export async function reorderAgentQueue(agentId, orderedIds) {
+  const res = await api(`/api/runner/agents/${encodeURIComponent(agentId)}/queue/reorder`, {
+    method: 'POST',
+    body: JSON.stringify({ order: orderedIds, ids: orderedIds }),
+  });
+  if (Array.isArray(res?.queue)) rs.queues.set(agentId, res.queue);
+  notifyRunnerChange();
+  return res;
+}
+
+export async function removeQueuedTurn(agentId, itemId) {
+  const res = await api(`/api/runner/agents/${encodeURIComponent(agentId)}/queue/${encodeURIComponent(itemId)}`, {
+    method: 'DELETE',
+  });
+  if (Array.isArray(res?.queue)) rs.queues.set(agentId, res.queue);
+  else rs.queues.set(agentId, (rs.queues.get(agentId) || []).filter((q) => String(q.id) !== String(itemId)));
+  notifyRunnerChange();
+  return res;
+}
+
+export async function setChannelOverrides(agentId, channel, overrides) {
+  const qs = channel ? `?channel=${encodeURIComponent(channel)}` : '';
+  return api(`/api/runner/agents/${encodeURIComponent(agentId)}/overrides${qs}`, {
+    method: 'PUT',
+    body: JSON.stringify({ channel, ...overrides }),
+  });
+}
+
+export async function compactAgentSession(agentId, channel = '') {
+  return api(`/api/runner/agents/${encodeURIComponent(agentId)}/compact`, {
+    method: 'POST',
+    body: JSON.stringify({ channel }),
+  });
+}
+
+export function getNextBlockedTarget(afterApprovalId = null) {
+  const pending = [...rs.approvals.values()].sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+  if (pending.length) {
+    let idx = 0;
+    if (afterApprovalId) {
+      const cur = pending.findIndex((a) => a.id === afterApprovalId);
+      if (cur >= 0) idx = (cur + 1) % pending.length;
+    }
+    const target = pending[idx];
+    const run = rs.live.get(target.run_id);
+    return { kind: 'approval', id: target.id, agentId: target.agent_id, channel: run?.channel || target.channel || '' };
+  }
+  const waitingRun = [...rs.live.values()].find((r) => r.status === 'awaiting_approval');
+  if (waitingRun) {
+    return { kind: 'run', id: waitingRun.run_id, agentId: waitingRun.agent, channel: waitingRun.channel || '' };
+  }
+  return null;
 }
 
 export async function togglePauseRunners(pause, { interrupt = false } = {}) {
@@ -151,10 +236,20 @@ export function initRunners(ctx) {
   });
   $('liveRuns').addEventListener('click', onLiveClick);
   $('liveRuns').addEventListener('keydown', (e) => {
+    const qaInp = e.target.closest?.('[data-qa-input]');
+    if (qaInp && e.key === 'Enter') {
+      e.preventDefault();
+      const btn = qaInp.closest('[data-approval-id]')?.querySelector('[data-submit-qa]');
+      btn?.click();
+      return;
+    }
     const note = e.target.closest?.('[data-deny-note]');
     if (note && e.key === 'Enter') {
       e.preventDefault();
-      decide(note.dataset.denyNote, 'deny', note.value.trim());
+      const card = note.closest('[data-approval-id]');
+      const submitQa = card?.querySelector('[data-submit-qa]');
+      if (submitQa) submitQa.click();
+      else decide(note.dataset.denyNote, 'deny', note.value.trim());
     }
   });
   $('approvalsPill').addEventListener('click', jumpToFirstApproval);
@@ -163,9 +258,22 @@ export function initRunners(ctx) {
     'toggle',
     (e) => {
       const d = e.target.closest?.('details[data-steps-run]');
-      if (!d) return;
-      if (d.open) rs.openSteps.add(d.dataset.stepsRun);
-      else rs.openSteps.delete(d.dataset.stepsRun);
+      if (d) {
+        if (d.open) rs.openSteps.add(d.dataset.stepsRun);
+        else rs.openSteps.delete(d.dataset.stepsRun);
+        return;
+      }
+      const th = e.target.closest?.('details[data-thinking-run]');
+      if (th) {
+        if (th.open) rs.openThinking.add(th.dataset.thinkingRun);
+        else rs.openThinking.delete(th.dataset.thinkingRun);
+        return;
+      }
+      const out = e.target.closest?.('details[data-output-run]');
+      if (out) {
+        if (out.open) rs.openOutput.add(out.dataset.outputRun);
+        else rs.openOutput.delete(out.dataset.outputRun);
+      }
     },
     true,
   );
@@ -343,6 +451,104 @@ export function attachRunnerSSE(es) {
     if (!run || !chunk) return;
     run.output_tail = [...(run.output_tail || []), chunk].slice(-120);
     run.output_truncated = Boolean(truncated);
+    patchCard(run_id);
+    notifyRunnerChange();
+  });
+  on('run_event', (ev) => {
+    const run = rs.live.get(ev.run_id);
+    if (!run) return;
+    const type = String(ev.type || '');
+    if (type === 'thinking_delta') {
+      run.thinking = (run.thinking || '') + String(ev.delta ?? ev.text ?? '');
+      scheduleThinking(ev.run_id);
+      return;
+    }
+    if (type === 'thinking') {
+      run.thinking = String(ev.text || ev.summary || run.thinking || '');
+      patchCard(ev.run_id);
+      return;
+    }
+    if (type === 'tool_start') {
+      run.timeline = Array.isArray(run.timeline) ? run.timeline.slice() : [];
+      const item = {
+        id: ev.tool_id || ev.id || `${ev.name || 'tool'}_${ev.seq || run.timeline.length}`,
+        name: ev.name || ev.tool || 'tool',
+        summary: ev.summary || ev.target || '',
+        input: ev.input,
+        status: 'running',
+        startedAt: ev.at || new Date().toISOString(),
+      };
+      const idx = run.timeline.findIndex((t) => t.id === item.id);
+      if (idx >= 0) run.timeline[idx] = { ...run.timeline[idx], ...item };
+      else run.timeline.push(item);
+      patchCard(ev.run_id);
+      return;
+    }
+    if (type === 'tool_end') {
+      run.timeline = Array.isArray(run.timeline) ? run.timeline.slice() : [];
+      const id = ev.tool_id || ev.id || '';
+      const idx = id
+        ? run.timeline.findIndex((t) => t.id === id)
+        : run.timeline.findLastIndex((t) => t.name === (ev.name || ev.tool) && t.status === 'running');
+      const patch = {
+        status: ev.ok === false || ev.error ? 'error' : 'done',
+        durationMs: ev.durationMs ?? ev.duration_ms ?? null,
+        output: ev.output ?? ev.error ?? '',
+      };
+      if (idx >= 0) run.timeline[idx] = { ...run.timeline[idx], ...patch };
+      else run.timeline.push({ id: id || `t_${run.timeline.length}`, name: ev.name || ev.tool || 'tool', summary: ev.summary || '', ...patch });
+      if (ev.fileEdit?.path) {
+        const cur = run.diff_summary || { files: [], added: 0, deleted: 0 };
+        const files = (cur.files || []).filter((f) => f.path !== ev.fileEdit.path);
+        files.push({ path: ev.fileEdit.path, added: Number(ev.fileEdit.added || 0), deleted: Number(ev.fileEdit.deleted || 0) });
+        run.diff_summary = {
+          ...cur,
+          files,
+          added: files.reduce((s, f) => s + Number(f.added || 0), 0),
+          deleted: files.reduce((s, f) => s + Number(f.deleted || 0), 0),
+        };
+      }
+      patchCard(ev.run_id);
+      return;
+    }
+    if (type === 'plan') {
+      run.plan = ev.plan || ev.steps || ev.text || '';
+      patchCard(ev.run_id);
+      return;
+    }
+    if (type === 'usage_live') {
+      run.usage_live = {
+        pct: ev.pct ?? (ev.contextWindow > 0 ? Math.round(((ev.contextUsed || 0) / ev.contextWindow) * 100) : null),
+        contextUsed: ev.contextUsed ?? ev.context_used ?? 0,
+        contextWindow: ev.contextWindow ?? ev.context_window ?? 0,
+        costUsd: ev.costUsd ?? ev.cost_usd ?? 0,
+      };
+      patchCard(ev.run_id);
+      notifyRunnerChange();
+      return;
+    }
+    if (type === 'file_edit' && ev.path) {
+      const cur = run.diff_summary || { files: [], added: 0, deleted: 0 };
+      const files = (cur.files || []).filter((f) => f.path !== ev.path);
+      files.push({ path: ev.path, added: Number(ev.added || 0), deleted: Number(ev.deleted || 0) });
+      run.diff_summary = {
+        ...cur,
+        files,
+        added: files.reduce((s, f) => s + Number(f.added || 0), 0),
+        deleted: files.reduce((s, f) => s + Number(f.deleted || 0), 0),
+      };
+      patchCard(ev.run_id);
+      return;
+    }
+    if (type === 'checkpoint') {
+      run.checkpoint = ev.ref || ev.checkpoint || '';
+      patchCard(ev.run_id);
+    }
+  });
+  on('run_queue', (ev) => {
+    const aid = ev?.agent_id || ev?.agent;
+    if (!aid) return;
+    rs.queues.set(aid, Array.isArray(ev.queue) ? ev.queue : []);
     notifyRunnerChange();
   });
   on('run_status', ({ run_id, status }) => {
@@ -492,13 +698,36 @@ function approvalHtml(a) {
     </div>`;
   }
   const isPlan = a.tool_name === 'ExitPlanMode';
-  const isQuestion = a.tool_name === 'AskUserQuestion';
+  const isQuestion = a.tool_name === 'AskUserQuestion' || a.tool_name === 'requestUserInput';
   let detail = '';
   if (isPlan && a.input?.plan) {
     detail = `<div class="approval-plan msg-body">${renderMarkdown(String(a.input.plan).slice(0, 12000), knownAgents())}</div>`;
   } else if (isQuestion) {
-    const qs = (a.input?.questions || []).map((q) => `<li>${escHtml(q.question || '')}</li>`).join('');
-    detail = `<ul class="approval-questions">${qs}</ul><p class="approval-hint">Type your answer below and press Enter; it is sent back as your reply.</p>`;
+    const questions = Array.isArray(a.input?.questions) ? a.input.questions : [];
+    const qsHtml = questions
+      .map((q, qi) => {
+        const qText = String(q.question || q.prompt || q.header || `Question ${qi + 1}`);
+        const opts = Array.isArray(q.options) ? q.options : [];
+        const multi = Boolean(q.multiSelect);
+        const optBtns = opts.length
+          ? `<div class="qa-options-row" data-qa-multi="${multi ? '1' : '0'}">${opts
+              .map((opt) => {
+                const label = typeof opt === 'string' ? opt : opt.label || opt.value || '';
+                const desc = typeof opt === 'object' && opt.description ? ` — ${opt.description}` : '';
+                return `<button type="button" class="qa-opt-chip" data-qa-pick="${escHtml(a.id)}" data-qa-qidx="${qi}" data-qa-val="${escHtml(label)}" aria-pressed="false" title="${escHtml(label + desc)}">${escHtml(label)}</button>`;
+              })
+              .join('')}</div>`
+          : '';
+        return `<li class="qa-question-item" data-qa-item="${qi}">
+          <div class="qa-question-text">${escHtml(qText)}</div>
+          ${optBtns}
+          <input type="text" class="field-input compact qa-answer-input" data-qa-input="${escHtml(a.id)}" data-qa-qidx="${qi}" data-qa-key="${escHtml(q.id || q.question || `q${qi}`)}" placeholder="Type answer or pick an option above…" maxlength="2000" />
+        </li>`;
+      })
+      .join('');
+    detail = questions.length
+      ? `<ul class="approval-questions qa-interactive-list">${qsHtml}</ul>`
+      : `<p class="approval-hint">Type your answer below and press Submit.</p>`;
   } else {
     const input = JSON.stringify(a.input || {}, null, 2);
     detail = `<details class="approval-input"><summary>Full input</summary><pre>${escHtml(input.slice(0, 6000))}</pre></details>`;
@@ -506,10 +735,23 @@ function approvalHtml(a) {
   const title = isPlan
     ? 'Approve this plan?'
     : isQuestion
-      ? 'The agent has a question'
+      ? 'The agent needs your input'
       : a.protected
         ? `Protected action: allow ${escHtml(a.tool_name)} once?`
         : `Allow ${escHtml(a.tool_name)}?`;
+  const actionsHtml = isQuestion
+    ? `<div class="approval-actions">
+        ${!(a.input?.questions || []).length ? `<input type="text" class="field-input compact flex-1" data-deny-note="${escHtml(a.id)}" placeholder="Your answer…" maxlength="2000" />` : '<span class="flex-1 mono-meta">Select options or type answers above</span>'}
+        <button type="button" class="btn-primary btn-xs" data-submit-qa="${escHtml(a.id)}">Submit answer</button>
+        <button type="button" class="btn-secondary btn-xs" data-approve="${escHtml(a.id)}" data-decision="deny">Dismiss</button>
+      </div>`
+    : `<div class="approval-actions">
+        <button type="button" class="btn-primary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow">${isPlan ? 'Approve plan' : 'Allow once'}</button>
+        ${a.can_always && !a.protected && !isPlan ? `<button type="button" class="btn-secondary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow_always" title="Allow this exact rule for the rest of this agent session">Always allow (session)</button>` : ''}
+        ${!a.protected && !isPlan ? `<button type="button" class="btn-secondary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow" data-save-rule="1" title="Allow and save a persistent Agent Hub rule for this exact command in this folder">Save rule</button>` : ''}
+        <input type="text" class="field-input compact flex-1" data-deny-note="${escHtml(a.id)}" placeholder="Optional: tell the agent what to do instead…" maxlength="2000" />
+        <button type="button" class="btn-danger btn-xs" data-approve="${escHtml(a.id)}" data-decision="deny">Deny</button>
+      </div>`;
   return `<div class="approval-card ${a.protected ? 'approval-protected' : ''}" data-approval-id="${escHtml(a.id)}">
     <div class="approval-head">
       ${iconSvg('shield')}
@@ -518,22 +760,58 @@ function approvalHtml(a) {
     </div>
     ${a.reason && !isPlan && !isQuestion ? `<p class="approval-reason">${escHtml(a.reason)}</p>` : ''}
     ${detail}
-    <div class="approval-actions">
-      ${isQuestion ? '' : `<button type="button" class="btn-primary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow">${isPlan ? 'Approve plan' : 'Allow once'}</button>`}
-      ${a.can_always && !a.protected && !isPlan && !isQuestion ? `<button type="button" class="btn-secondary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow_always" title="Allow this exact rule for the rest of this agent session">Always allow (session)</button>` : ''}
-      ${!a.protected && !isPlan && !isQuestion ? `<button type="button" class="btn-secondary btn-xs" data-approve="${escHtml(a.id)}" data-decision="allow" data-save-rule="1" title="Allow and save a persistent Agent Hub rule for this exact command in this folder">Save rule</button>` : ''}
-      <input type="text" class="field-input compact flex-1" data-deny-note="${escHtml(a.id)}" placeholder="${isQuestion ? 'Your answer…' : 'Optional: tell the agent what to do instead…'}" maxlength="2000" />
-      <button type="button" class="btn-danger btn-xs" data-approve="${escHtml(a.id)}" data-decision="deny">${isQuestion ? 'Send answer' : 'Deny'}</button>
-    </div>
+    ${actionsHtml}
   </div>`;
+}
+
+function liveDiffChipsHtml(diffSummary) {
+  const files = Array.isArray(diffSummary?.files) ? diffSummary.files : [];
+  if (!files.length) return '';
+  const chips = files
+    .slice(0, 12)
+    .map((f) => {
+      const fp = typeof f === 'string' ? f : f.path || '';
+      if (!fp) return '';
+      const add = Number(f.added ?? f.additions ?? 0);
+      const del = Number(f.deleted ?? f.deletions ?? 0);
+      const stat = f.untracked ? 'new' : `+${add} -${del}`;
+      return `<button type="button" class="diff-file-pill" data-open-diff-file="${escHtml(fp)}" title="Open ${escHtml(fp)} in Diff Drawer">${iconSvg('gitDiff')}<span>${escHtml(fp)}</span><span class="mono-meta">${escHtml(stat)}</span></button>`;
+    })
+    .join('');
+  return chips ? `<div class="turn-diff-chips live-diff-chips" data-dev-only="1">${chips}</div>` : '';
+}
+
+function liveOutputHtml(run) {
+  const chunks = Array.isArray(run.output_tail) ? run.output_tail : [];
+  if (!chunks.length) return '';
+  const preview = chunks
+    .slice(-40)
+    .map((c) => escHtml(String(c.text || '')))
+    .join('');
+  return `<details class="run-output-disclosure" data-output-run="${escHtml(run.run_id)}" data-dev-only="1"${rs.openOutput.has(run.run_id) ? ' open' : ''}>
+    <summary>${iconSvg('terminal')}<span>Command output (${chunks.length}${run.output_truncated ? '+' : ''})</span></summary>
+    <pre class="kitchen-term-code">${preview}</pre>
+  </details>`;
 }
 
 function cardHtml(run) {
   const hue = agentHueClass(run.agent);
-  const meta = [run.provider, run.model || 'default model', MODE_LABELS[run.approvalMode] || run.approvalMode].filter(Boolean).join(' · ');
+  const uiMode = rs.ctx?.state?.uiMode || 'full';
+  const metaParts = [run.provider, run.model || 'default model', MODE_LABELS[run.approvalMode] || run.approvalMode];
+  if (run.usage_live?.pct != null) metaParts.push(`ctx ${Math.min(100, Math.max(0, Math.round(run.usage_live.pct)))}%`);
+  if (run.usage_live?.costUsd >= 0.0001) metaParts.push(`$${Number(run.usage_live.costUsd).toFixed(run.usage_live.costUsd < 0.01 ? 4 : 2)}`);
+  const meta = metaParts.filter(Boolean).join(' · ');
   const yolo = run.approvalMode === 'yolo' ? '<span class="tag-pill yolo-pill">YOLO</span>' : '';
   const waiting = run.status === 'awaiting_approval' ? 'Waiting for your approval' : 'Thinking';
   const text = run.text ? renderMarkdown(run.text, knownAgents()) : `<span class="run-thinking">${waiting}…</span>`;
+  const thinkingBlock = run.thinking
+    ? `<details class="turn-thinking" data-thinking-run="${escHtml(run.run_id)}"${rs.openThinking.has(run.run_id) ? ' open' : ''}><summary>${iconSvg('brain')}<span>${uiMode === 'simple' ? 'Show thinking' : 'Thinking'}</span></summary><div class="turn-thinking-body" data-thinking-body="${escHtml(run.run_id)}">${escHtml(String(run.thinking).slice(0, 8000))}</div></details>`
+    : '';
+  const toolsBlock = Array.isArray(run.timeline) && run.timeline.length
+    ? renderStructuredToolCards(run.timeline, { uiMode, open: rs.openSteps.has(run.run_id) })
+    : activityHtml(run.activity, run.run_id);
+  const diffBlock = liveDiffChipsHtml(run.diff_summary);
+  const outputBlock = liveOutputHtml(run);
   return `<article class="run-card ${hue} ${run.status === 'awaiting_approval' ? 'needs-approval' : ''}" data-run-id="${escHtml(run.run_id)}">
     <div class="msg-avatar-col">${avatar({ id: run.agent }, { provider: run.provider, preset: managedAgentStates()[run.agent]?.config.preset }, run.status === 'running' ? 'working' : run.status, rs.ctx.state.publicConfig.defaultHuman)}</div>
     <div class="run-main">
@@ -547,7 +825,10 @@ function cardHtml(run) {
         <span class="flex-1"></span>
         <button type="button" class="btn-secondary btn-xs" data-stop-agent="${escHtml(run.agent)}" title="Interrupt this agent">${iconSvg('stop')}<span>Stop</span></button>
       </div>
-      ${activityHtml(run.activity, run.run_id)}
+      ${thinkingBlock}
+      ${toolsBlock}
+      ${diffBlock}
+      ${outputBlock}
       <div class="msg-body run-text">${text}</div>
       <div class="run-approvals">${(run.approvals || []).map(approvalHtml).join('')}</div>
     </div>
@@ -559,9 +840,13 @@ function patchCard(runId) {
   const el = document.querySelector(`.run-card[data-run-id="${CSS.escape(runId)}"]`);
   if (!run || !el) return renderLiveRuns();
   renderRoomIndicators();
-  // Keep a half-typed deny note across re-renders.
+  // Preserve half-typed deny notes and Q&A answers across re-renders.
   const notes = {};
   el.querySelectorAll('[data-deny-note]').forEach((n) => (notes[n.dataset.denyNote] = n.value));
+  const qaVals = {};
+  el.querySelectorAll('[data-qa-input]').forEach((n) => {
+    qaVals[`${n.dataset.qaInput}:${n.dataset.qaQidx}`] = n.value;
+  });
   const focused = document.activeElement?.dataset?.denyNote || null;
   el.outerHTML = cardHtml(run);
   const fresh = document.querySelector(`.run-card[data-run-id="${CSS.escape(runId)}"]`);
@@ -569,35 +854,87 @@ function patchCard(runId) {
     if (notes[n.dataset.denyNote]) n.value = notes[n.dataset.denyNote];
     if (focused === n.dataset.denyNote) n.focus();
   });
+  fresh?.querySelectorAll('[data-qa-input]').forEach((n) => {
+    const k = `${n.dataset.qaInput}:${n.dataset.qaQidx}`;
+    if (qaVals[k]) n.value = qaVals[k];
+  });
+}
+
+/**
+ * Incremental block-level DOM patching so selecting/copying completed paragraphs mid-stream never resets selection.
+ */
+function patchMarkdownBlocks(container, html) {
+  if (!container) return;
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  const nextNodes = Array.from(tpl.content.childNodes);
+  const curNodes = Array.from(container.childNodes);
+  let i = 0;
+  const minLen = Math.min(curNodes.length, nextNodes.length);
+  while (i < minLen) {
+    const a = curNodes[i];
+    const b = nextNodes[i];
+    const same =
+      a.nodeType === b.nodeType &&
+      (a.nodeType === 1 ? a.outerHTML === b.outerHTML : a.textContent === b.textContent);
+    if (!same) break;
+    i++;
+  }
+  // Remove stale trailing nodes from divergence point onward
+  while (container.childNodes.length > i) {
+    container.lastChild.remove();
+  }
+  // Append only changed/new trailing blocks
+  for (let j = i; j < nextNodes.length; j++) {
+    container.appendChild(nextNodes[j]);
+  }
+}
+
+function flushStreamFrame() {
+  rs.frame = 0;
+  const pane = $('viewChat');
+  const nearBottom = pane ? pane.scrollHeight - pane.scrollTop - pane.clientHeight < 160 : false;
+  for (const id of rs.dirty) {
+    const run = rs.live.get(id);
+    const el = document.querySelector(`.run-card[data-run-id="${CSS.escape(id)}"] .run-text`);
+    if (run && el) patchMarkdownBlocks(el, renderMarkdown(run.text || '', knownAgents()));
+  }
+  rs.dirty.clear();
+  for (const id of rs.dirtyThinking) {
+    const run = rs.live.get(id);
+    const body = document.querySelector(`[data-thinking-body="${CSS.escape(id)}"]`);
+    if (run && body) {
+      body.textContent = String(run.thinking || '').slice(0, 8000);
+    } else if (run) {
+      patchCard(id);
+    }
+  }
+  rs.dirtyThinking.clear();
+  if (nearBottom && pane) pane.scrollTop = pane.scrollHeight;
 }
 
 function scheduleText(runId) {
   rs.dirty.add(runId);
-  if (rs.frame) return;
-  rs.frame = requestAnimationFrame(() => {
-    rs.frame = 0;
-    const pane = $('viewChat');
-    const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 160;
-    for (const id of rs.dirty) {
-      const run = rs.live.get(id);
-      const el = document.querySelector(`.run-card[data-run-id="${CSS.escape(id)}"] .run-text`);
-      if (run && el) el.innerHTML = renderMarkdown(run.text || '', knownAgents());
-    }
-    rs.dirty.clear();
-    if (nearBottom) pane.scrollTop = pane.scrollHeight;
-  });
+  if (!rs.frame) rs.frame = requestAnimationFrame(flushStreamFrame);
 }
 
-async function decide(id, decision, message = '', { saveRule = false } = {}) {
+function scheduleThinking(runId) {
+  rs.dirtyThinking.add(runId);
+  if (!rs.frame) rs.frame = requestAnimationFrame(flushStreamFrame);
+}
+
+async function decide(id, decision, message = '', { saveRule = false, updatedInput = null } = {}) {
   try {
+    const payload = {
+      decision,
+      message,
+      by: rs.ctx.state.currentSender || rs.ctx.state.publicConfig.defaultHuman,
+      ...(saveRule ? { save_rule: true } : {}),
+      ...(updatedInput ? { updatedInput } : {}),
+    };
     const res = await api(`/api/runner/approvals/${encodeURIComponent(id)}`, {
       method: 'POST',
-      body: JSON.stringify({
-        decision,
-        message,
-        by: rs.ctx.state.currentSender || rs.ctx.state.publicConfig.defaultHuman,
-        ...(saveRule ? { save_rule: true } : {}),
-      }),
+      body: JSON.stringify(payload),
     });
     if (res?.saved_rule) showToast(`Allowed & saved hub rule (${res.saved_rule.pattern})`, 'success', 2600);
     return true;
@@ -608,6 +945,53 @@ async function decide(id, decision, message = '', { saveRule = false } = {}) {
 }
 
 async function onLiveClick(e) {
+  const diffFileBtn = e.target.closest('[data-open-diff-file]');
+  if (diffFileBtn) {
+    rs.ctx?.openDiffDrawer?.({ file: diffFileBtn.dataset.openDiffFile });
+    return;
+  }
+  const qaPick = e.target.closest('[data-qa-pick]');
+  if (qaPick) {
+    const row = qaPick.closest('.qa-options-row');
+    const multi = row?.dataset.qaMulti === '1';
+    const pressed = qaPick.getAttribute('aria-pressed') === 'true';
+    if (!multi) {
+      row?.querySelectorAll('[data-qa-pick]').forEach((b) => {
+        b.setAttribute('aria-pressed', 'false');
+        b.classList.remove('active');
+      });
+    }
+    const next = !pressed;
+    qaPick.setAttribute('aria-pressed', String(next));
+    qaPick.classList.toggle('active', next);
+    const item = qaPick.closest('.qa-question-item');
+    const input = item?.querySelector('[data-qa-input]');
+    if (input) {
+      const selected = [...(row?.querySelectorAll('[data-qa-pick][aria-pressed="true"]') || [])].map((b) => b.dataset.qaVal);
+      input.value = selected.join(', ');
+    }
+    return;
+  }
+  const submitQa = e.target.closest('[data-submit-qa]');
+  if (submitQa) {
+    const id = submitQa.dataset.submitQa;
+    const approval = rs.approvals.get(id);
+    const card = submitQa.closest('[data-approval-id]');
+    const answers = {};
+    const inputs = card ? [...card.querySelectorAll('[data-qa-input]')] : [];
+    for (const inp of inputs) {
+      const key = inp.dataset.qaKey || `q${inp.dataset.qaQidx}`;
+      answers[key] = inp.value.trim();
+    }
+    const fallbackNote = card?.querySelector(`[data-deny-note="${CSS.escape(id)}"]`)?.value.trim() || '';
+    if (!inputs.length && fallbackNote) answers.answer = fallbackNote;
+    submitQa.disabled = true;
+    const updatedInput = { ...(approval?.input || {}), answers };
+    const summaryText = Object.values(answers).filter(Boolean).join(' | ') || fallbackNote;
+    const ok = await decide(id, 'allow', summaryText, { updatedInput });
+    if (!ok && submitQa.isConnected) submitQa.disabled = false;
+    return;
+  }
   const approve = e.target.closest('[data-approve]');
   if (approve) {
     const id = approve.dataset.approve;

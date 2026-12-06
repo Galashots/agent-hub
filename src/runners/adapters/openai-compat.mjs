@@ -13,6 +13,7 @@
 // A turn succeeds only with a real, non-empty model reply. A provider error inside an SSE stream, an
 // HTTP 200 JSON error body, or an empty reply all fail with the provider's own message (Astra #625).
 import { EventEmitter } from 'node:events';
+import { estimateTurnCost, getContextWindow } from '../presets.mjs';
 import { redactSecrets } from '../schema.mjs';
 import { summarizeToolInput } from './summaries.mjs';
 
@@ -163,6 +164,14 @@ export function isToolCallUnsupportedError(err) {
   return /\b(tools?|tool_choice|function[_ ]?call(?:ing)?|functions?)\b|工具调用|不支持.*(工具|function)/i.test(msg);
 }
 
+/** Heuristic check for HTTP 400/422 errors rejecting `stream_options` / `include_usage`. */
+export function isStreamOptionsUnsupportedError(err) {
+  const status = Number(err?.httpStatus);
+  if (status !== 400 && status !== 422) return false;
+  const msg = String(err?.message || '');
+  return /\b(stream_options|include_usage)\b/i.test(msg);
+}
+
 /** True if a 400/422 clearly points to a non-tool problem (model not found, auth, quota, context length). */
 function isClearlyNonToolClientError(err) {
   const msg = String(err?.message || '');
@@ -271,6 +280,7 @@ export class OpenAICompatSession extends EventEmitter {
     this.toolExecutor = typeof toolExecutor === 'function' ? toolExecutor : null;
     this.maxToolRounds = Math.max(1, Math.min(Number(maxToolRounds) || DEFAULT_MAX_TOOL_ROUNDS, 16));
     this.toolsUnsupported = false;
+    this.streamOptionsUnsupported = false;
     this.history = [];
     this.busy = false;
     this.abort = null;
@@ -281,6 +291,10 @@ export class OpenAICompatSession extends EventEmitter {
     return true;
   }
 
+  supportsLiveOverride(changedKeys = []) {
+    return Array.isArray(changedKeys) && changedKeys.every((k) => ['model', 'effort', 'approvalMode', 'planMode'].includes(k));
+  }
+
   start() {}
 
   #key() {
@@ -289,16 +303,34 @@ export class OpenAICompatSession extends EventEmitter {
   }
 
   /**
-   * One completion request. Resolves `{ text, toolCalls, usage, finishReason, model }` or throws
-   * with the provider's error. `onDelta` receives streamed text chunks.
+   * One completion request. Resolves `{ text, thinking, toolCalls, usage, finishReason, model }` or throws
+   * with the provider's error. `onDelta` receives streamed text chunks; `onThinking` receives reasoning chunks.
    */
-  async request(messages, { onDelta = () => {}, signal, maxTokens, modelOverride, tools = null } = {}) {
+  async request(
+    messages,
+    {
+      onDelta = () => {},
+      onThinking = () => {},
+      onToolStart = () => {},
+      signal,
+      maxTokens,
+      modelOverride,
+      effortOverride,
+      tools = null,
+      includeStreamOptions = true,
+    } = {},
+  ) {
     const reqModel = modelOverride || this.config.model;
+    const reqEffort = effortOverride !== undefined ? effortOverride : this.config.effort;
     const headers = { 'content-type': 'application/json', accept: 'text/event-stream' };
     const key = this.#key();
     if (key) headers.authorization = `Bearer ${key}`;
     const body = { model: reqModel, messages, stream: true };
-    if (this.config.effort) body.reasoning_effort = this.config.effort;
+    const useStreamOptions = includeStreamOptions && !this.streamOptionsUnsupported;
+    if (useStreamOptions) {
+      body.stream_options = { include_usage: true };
+    }
+    if (reqEffort) body.reasoning_effort = reqEffort;
     if (maxTokens) body.max_tokens = maxTokens;
     if (Array.isArray(tools) && tools.length > 0) {
       body.tools = tools;
@@ -319,9 +351,24 @@ export class OpenAICompatSession extends EventEmitter {
       err.httpStatus = res.status;
       const ra = Number(res.headers?.get?.('retry-after'));
       if (Number.isFinite(ra) && ra > 0) err.retryAfterMs = Math.min(ra * 1000, 2000);
+      if (useStreamOptions && !signal?.aborted && isStreamOptionsUnsupportedError(err)) {
+        this.streamOptionsUnsupported = true;
+        return this.request(messages, {
+          onDelta,
+          onThinking,
+          onToolStart,
+          signal,
+          maxTokens,
+          modelOverride,
+          effortOverride,
+          tools,
+          includeStreamOptions: false,
+        });
+      }
       throw err;
     }
     let text = '';
+    let thinking = '';
     let toolCalls = [];
     let usage = null;
     let finishReason = null;
@@ -337,6 +384,11 @@ export class OpenAICompatSession extends EventEmitter {
       const err = providerError(j);
       if (err) throw new Error(`Provider error: ${err}`);
       const choice = j.choices?.[0];
+      const rText = String(choice?.message?.reasoning_content ?? choice?.message?.reasoning ?? '');
+      if (rText) {
+        thinking = rText;
+        onThinking(rText);
+      }
       text = messageText(choice?.message?.content);
       if (Array.isArray(choice?.message?.tool_calls) && choice.message.tool_calls.length) {
         toolCalls = normalizeCompleteToolCalls(choice.message.tool_calls);
@@ -351,6 +403,7 @@ export class OpenAICompatSession extends EventEmitter {
       let buf = '';
       let streamError = null;
       const toolCallSlots = new Map();
+      const announcedToolSlots = new Set();
       const ingestToolCallDelta = (tc, fallbackIdx) => {
         if (!tc || typeof tc !== 'object') return;
         let slotKey = Number.isInteger(tc.index) ? tc.index : fallbackIdx;
@@ -374,48 +427,74 @@ export class OpenAICompatSession extends EventEmitter {
             acc.function.arguments = JSON.stringify(tc.function.arguments);
           }
         }
+        if (acc.function.name.trim() && !announcedToolSlots.has(slotKey)) {
+          announcedToolSlots.add(slotKey);
+          const id = acc.id || `call_${slotKey}_${Date.now().toString(36)}`;
+          acc.id = id;
+          onToolStart({ id, name: acc.function.name.trim() });
+        }
+      };
+
+      const processLine = (rawLine) => {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) return true;
+        const data = line.slice(5).trim();
+        if (!data || data === '[DONE]') return true;
+        let j;
+        try {
+          j = JSON.parse(data);
+        } catch {
+          return true; // keep-alives and comments
+        }
+        const err = providerError(j);
+        if (err) {
+          streamError = err;
+          return false;
+        }
+        const choice = j.choices?.[0];
+        const rDelta = choice?.delta?.reasoning_content ?? choice?.delta?.reasoning ?? choice?.message?.reasoning_content ?? choice?.message?.reasoning ?? '';
+        if (typeof rDelta === 'string' && rDelta) {
+          thinking += rDelta;
+          onThinking(rDelta);
+        }
+        const delta = messageText(choice?.delta?.content) || messageText(choice?.message?.content);
+        if (delta) {
+          text += delta;
+          onDelta(delta);
+        }
+        if (Array.isArray(choice?.delta?.tool_calls)) {
+          for (let i = 0; i < choice.delta.tool_calls.length; i++) {
+            ingestToolCallDelta(choice.delta.tool_calls[i], toolCallSlots.size + i);
+          }
+        } else if (choice?.delta?.function_call) {
+          ingestToolCallDelta({ index: 0, function: choice.delta.function_call }, 0);
+        } else if (Array.isArray(choice?.message?.tool_calls) && toolCallSlots.size === 0) {
+          // Non-standard SSE servers that send full message.tool_calls in one chunk.
+          for (let i = 0; i < choice.message.tool_calls.length; i++) {
+            ingestToolCallDelta(choice.message.tool_calls[i], i);
+          }
+        }
+        if (choice?.finish_reason) finishReason = choice.finish_reason;
+        if (j.usage) usage = j.usage;
+        return true;
       };
 
       outer: for await (const chunk of res.body) {
         buf += decoder.decode(chunk, { stream: true });
         let idx;
         while ((idx = buf.indexOf('\n')) !== -1) {
-          const line = buf.slice(0, idx).trim();
+          const line = buf.slice(0, idx);
           buf = buf.slice(idx + 1);
-          if (!line.startsWith('data:')) continue;
-          const data = line.slice(5).trim();
-          if (data === '[DONE]') continue;
-          let j;
-          try {
-            j = JSON.parse(data);
-          } catch {
-            continue; // keep-alives and comments
+          if (!processLine(line)) break outer;
+        }
+      }
+      // Flush remaining buffered bytes and any final SSE `data:` line lacking a trailing newline.
+      if (!streamError) {
+        buf += decoder.decode();
+        if (buf.trim()) {
+          for (const tailLine of buf.split('\n')) {
+            if (!processLine(tailLine)) break;
           }
-          const err = providerError(j);
-          if (err) {
-            streamError = err;
-            break outer;
-          }
-          const choice = j.choices?.[0];
-          const delta = messageText(choice?.delta?.content) || messageText(choice?.message?.content);
-          if (delta) {
-            text += delta;
-            onDelta(delta);
-          }
-          if (Array.isArray(choice?.delta?.tool_calls)) {
-            for (let i = 0; i < choice.delta.tool_calls.length; i++) {
-              ingestToolCallDelta(choice.delta.tool_calls[i], toolCallSlots.size + i);
-            }
-          } else if (choice?.delta?.function_call) {
-            ingestToolCallDelta({ index: 0, function: choice.delta.function_call }, 0);
-          } else if (Array.isArray(choice?.message?.tool_calls) && toolCallSlots.size === 0) {
-            // Non-standard SSE servers that send full message.tool_calls in one chunk.
-            for (let i = 0; i < choice.message.tool_calls.length; i++) {
-              ingestToolCallDelta(choice.message.tool_calls[i], i);
-            }
-          }
-          if (choice?.finish_reason) finishReason = choice.finish_reason;
-          if (j.usage) usage = j.usage;
         }
       }
       if (streamError) throw new Error(`Provider error: ${streamError}`);
@@ -434,33 +513,51 @@ export class OpenAICompatSession extends EventEmitter {
     if (!text.trim() && toolCalls.length === 0) {
       throw new Error(`The model sent an empty reply${finishReason ? ` (finish_reason: ${finishReason})` : ''}. Check the model id and the account's quota.`);
     }
-    return { text, toolCalls, usage, finishReason, model: reqModel };
+    return { text, thinking, toolCalls, usage, finishReason, model: reqModel };
   }
 
-  async sendTurn(text) {
+  async sendTurn(text, turnOpts = {}) {
     this.busy = true;
     const ac = new AbortController();
     this.abort = ac;
+    const overrides = turnOpts?.overrides && typeof turnOpts.overrides === 'object' ? turnOpts.overrides : {};
+    const primaryModel = overrides.model || this.config.model;
+    const effortOverride = overrides.effort !== undefined ? overrides.effort : undefined;
+    const images = Array.isArray(turnOpts?.images) ? turnOpts.images.filter((i) => i?.base64 && i?.mime) : [];
+    const userContent = images.length
+      ? [
+          { type: 'text', text },
+          ...images.map((img) => ({
+            type: 'image_url',
+            image_url: { url: `data:${img.mime};base64,${img.base64}` },
+          })),
+        ]
+      : text;
+
     const messages = [];
     if (this.systemPrompt) messages.push({ role: 'system', content: this.systemPrompt });
-    messages.push(...this.history.slice(-MAX_HISTORY_TURNS * 2), { role: 'user', content: text });
+    messages.push(...this.history.slice(-MAX_HISTORY_TURNS * 2), { role: 'user', content: userContent });
     if (!this.#key() && this.config.apiKeyEnv) {
       this.busy = false;
       this.emit('turn_end', { ok: false, resultText: '', costUsd: 0, usage: null, sessionId: null, error: `environment variable ${this.config.apiKeyEnv} is not set`, denials: [] });
       return;
     }
-    const chain = [this.config.model, ...(Array.isArray(this.config.fallbackModels) ? this.config.fallbackModels : [])]
+    const chain = [primaryModel, ...(Array.isArray(this.config.fallbackModels) ? this.config.fallbackModels : [])]
       .filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
     let activeTools =
       !this.toolsUnsupported && this.toolExecutor && Array.isArray(this.tools) && this.tools.length > 0
         ? this.tools
         : [];
     let full = '';
+    let turnThinking = '';
     let lastReason = '';
     let usedIdx = 0;
     let totalUsage = null;
-    let lastModel = chain[0] || this.config.model;
+    let lastRoundUsage = null;
+    let lastModel = chain[0] || primaryModel;
     let needParagraphBreak = false;
+    const startedToolIds = new Set();
+    const pricingOpts = { provider: 'openai-compat', preset: this.config.preset, baseUrl: this.config.baseUrl };
 
     const emitTextDelta = (delta) => {
       if (!delta) return;
@@ -473,6 +570,36 @@ export class OpenAICompatSession extends EventEmitter {
       this.emit('text', { delta });
     };
 
+    const emitThinkingDelta = (delta) => {
+      if (!delta) return;
+      turnThinking += delta;
+      this.emit('thinking_delta', { delta });
+    };
+
+    const emitToolStartEarly = ({ id, name }) => {
+      if (!id || startedToolIds.has(id)) return;
+      startedToolIds.add(id);
+      this.emit('tool', { id, name, input: {}, summary: '' });
+    };
+
+    const emitLiveUsage = (stepUsage, modelName) => {
+      if (!stepUsage) return;
+      const inputTokens = Number(stepUsage.prompt_tokens ?? stepUsage.input_tokens ?? 0);
+      const cachedTokens = Number(stepUsage.prompt_tokens_details?.cached_tokens ?? stepUsage.cached_tokens ?? 0);
+      const outputTokens = Number(stepUsage.completion_tokens ?? stepUsage.output_tokens ?? 0);
+      const contextWindow = getContextWindow(modelName, pricingOpts);
+      const costUsd = estimateTurnCost(modelName, totalUsage || stepUsage, pricingOpts);
+      this.emit('usage', {
+        inputTokens,
+        cachedTokens,
+        outputTokens,
+        contextUsed: inputTokens,
+        contextWindow,
+        costUsd,
+        model: modelName,
+      });
+    };
+
     try {
       // Round 0 supports model fallback chain (429/5xx) and one-shot chat-only fallback (400/422 rejecting tools).
       const runRound0 = async () => {
@@ -482,11 +609,14 @@ export class OpenAICompatSession extends EventEmitter {
             const r = await this.request(messages, {
               signal: ac.signal,
               modelOverride: chain[i],
+              effortOverride,
               tools: activeTools,
               onDelta: (delta) => {
                 emittedDelta = true;
                 emitTextDelta(delta);
               },
+              onThinking: (delta) => emitThinkingDelta(delta),
+              onToolStart: (t) => emitToolStartEarly(t),
             });
             usedIdx = i;
             return r;
@@ -505,11 +635,13 @@ export class OpenAICompatSession extends EventEmitter {
                 const retry = await this.request(messages, {
                   signal: ac.signal,
                   modelOverride: chain[i],
+                  effortOverride,
                   tools: null,
                   onDelta: (delta) => {
                     emittedDelta = true;
                     emitTextDelta(delta);
                   },
+                  onThinking: (delta) => emitThinkingDelta(delta),
                 });
                 activeTools = [];
                 this.toolsUnsupported = true;
@@ -560,7 +692,9 @@ export class OpenAICompatSession extends EventEmitter {
 
       let r = await runRound0();
       totalUsage = mergeUsage(totalUsage, r.usage);
+      lastRoundUsage = r.usage || lastRoundUsage;
       lastModel = r.model;
+      emitLiveUsage(r.usage, lastModel);
 
       // Bounded abortable tool-execution loop (up to `maxToolRounds` tool rounds, then one final text-only summary round).
       let round = 0;
@@ -581,25 +715,49 @@ export class OpenAICompatSession extends EventEmitter {
           if (ac.signal.aborted) throw new Error('aborted');
           const toolName = tc.function.name;
           const parsed = parseToolArgs(tc.function.arguments);
+          const alreadyStarted = startedToolIds.has(tc.id);
+          startedToolIds.add(tc.id);
+          const t0 = Date.now();
           this.emit('tool', {
             id: tc.id,
             name: toolName,
             input: parsed.args,
             summary: summarizeToolInput(toolName, parsed.args),
+            update: alreadyStarted,
           });
           if (!parsed.ok) {
-            this.emit('tool_result', { id: tc.id, ok: false, summary: parsed.error.slice(0, 300) });
+            this.emit('tool_result', {
+              id: tc.id,
+              ok: false,
+              summary: parsed.error.slice(0, 300),
+              output: parsed.error.slice(0, 2000),
+              durationMs: Date.now() - t0,
+            });
             messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify({ error: parsed.error }) });
             continue;
           }
           try {
             const result = await this.toolExecutor(toolName, parsed.args, { signal: ac.signal, toolCallId: tc.id });
-            this.emit('tool_result', { id: tc.id, ok: true, summary: summarizeToolResult(result) });
-            messages.push({ role: 'tool', tool_call_id: tc.id, content: serializeToolResult(result) });
+            const summary = summarizeToolResult(result);
+            const serialized = serializeToolResult(result);
+            this.emit('tool_result', {
+              id: tc.id,
+              ok: true,
+              summary,
+              output: redactSecrets(serialized).slice(0, 2000),
+              durationMs: Date.now() - t0,
+            });
+            messages.push({ role: 'tool', tool_call_id: tc.id, content: serialized });
           } catch (toolErr) {
             if (ac.signal.aborted) throw new Error('aborted');
             const errText = String(toolErr?.message || toolErr || 'tool execution failed').slice(0, 500);
-            this.emit('tool_result', { id: tc.id, ok: false, summary: errText.slice(0, 300) });
+            this.emit('tool_result', {
+              id: tc.id,
+              ok: false,
+              summary: errText.slice(0, 300),
+              output: errText.slice(0, 2000),
+              durationMs: Date.now() - t0,
+            });
             messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify({ error: errText }) });
           }
         }
@@ -609,21 +767,33 @@ export class OpenAICompatSession extends EventEmitter {
         r = await this.request(messages, {
           signal: ac.signal,
           modelOverride: lastModel,
+          effortOverride,
           tools: nextTools,
           onDelta: (delta) => emitTextDelta(delta),
+          onThinking: (delta) => emitThinkingDelta(delta),
+          onToolStart: (t) => emitToolStartEarly(t),
         });
         totalUsage = mergeUsage(totalUsage, r.usage);
+        lastRoundUsage = r.usage || lastRoundUsage;
         lastModel = r.model;
+        emitLiveUsage(r.usage, lastModel);
       }
 
+      if (turnThinking.trim()) {
+        this.emit('thinking', { text: turnThinking.trim() });
+      }
       const finalText = full || r.text || '';
+      const costUsd = estimateTurnCost(lastModel, totalUsage, pricingOpts);
+      const contextWindow = getContextWindow(lastModel, pricingOpts);
       this.history.push({ role: 'user', content: text }, { role: 'assistant', content: finalText });
       this.busy = false;
       this.emit('turn_end', {
         ok: true,
         resultText: finalText,
-        costUsd: 0,
+        costUsd,
         usage: totalUsage,
+        lastStepUsage: lastRoundUsage || totalUsage,
+        contextWindow,
         sessionId: null,
         error: null,
         denials: [],
@@ -633,7 +803,19 @@ export class OpenAICompatSession extends EventEmitter {
     } catch (err) {
       this.busy = false;
       const msg = ac.signal.aborted ? 'Interrupted by the human.' : err.message;
-      this.emit('turn_end', { ok: false, resultText: full, costUsd: 0, usage: totalUsage, sessionId: null, error: msg, denials: [] });
+      const costUsd = estimateTurnCost(lastModel, totalUsage, pricingOpts);
+      this.emit('turn_end', {
+        ok: false,
+        resultText: full,
+        costUsd,
+        usage: totalUsage,
+        lastStepUsage: lastRoundUsage || totalUsage,
+        contextWindow: getContextWindow(lastModel, pricingOpts),
+        model: lastModel,
+        sessionId: null,
+        error: msg,
+        denials: [],
+      });
     } finally {
       this.abort = null;
     }

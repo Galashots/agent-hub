@@ -6,18 +6,18 @@
   <meta name="theme-color" content="#0d0e11" />
   <meta name="page-type" content="software" />
   <meta name="site-kind" content="software" />
-  <meta name="description" content="Bring Claude, ChatGPT, Gemini, Cursor, and local models together on your computer. Compare answers, share notes, and let them work side by side, free and private." />
+  <meta name="description" content="Bring Claude, ChatGPT, Gemini, Cursor, Hermes, and local models together on your computer. Compare answers, share memory and skills, and review code changes side by side, free and private." />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Agent Hub" />
-  <meta property="og:title" content="Agent Hub: One private chat room for all your AI tools" />
-  <meta property="og:description" content="Bring Claude, ChatGPT, Gemini, Cursor, and local models together on your computer. Compare answers, share notes, and let them work side by side, free and private." />
+  <meta property="og:title" content="Agent Hub v3.0: One private chat room for all your AI tools" />
+  <meta property="og:description" content="Bring Claude, ChatGPT, Gemini, Cursor, Hermes, and local models together on your computer. Compare answers, share memory and skills, and review code changes side by side, free and private." />
   <meta property="og:image" content="https://ichikuruma22-star.github.io/agent-hub/social-preview.png" />
   <meta property="og:url" content="https://ichikuruma22-star.github.io/agent-hub/" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Agent Hub: One private chat room for all your AI tools" />
-  <meta name="twitter:description" content="One private chat room on your computer for Claude, ChatGPT, Gemini, Cursor, and local models. Desktop app for Windows, macOS, and Linux, plus full developer tools." />
+  <meta name="twitter:title" content="Agent Hub v3.0: One private chat room for all your AI tools" />
+  <meta name="twitter:description" content="One private chat room on your computer for 35 AI apps including Claude, Codex, Gemini, Cursor, and Hermes. Native Rust Tauri v2 desktop app with Simple and Full modes." />
   <meta name="twitter:image" content="https://ichikuruma22-star.github.io/agent-hub/social-preview.png" />
-  <title>Agent Hub: One private chat room for all your AI tools</title>
+  <title>Agent Hub v3.0: One private chat room for all your AI tools</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect width='32' height='32' rx='7' fill='%23111214'/%3E%3Crect x='0.5' y='0.5' width='31' height='31' rx='6.5' stroke='%232a2d36' stroke-width='1'/%3E%3Cpath d='M6 10L10 6V26H6Z' fill='%23f3f2ee'/%3E%3Cpath d='M22 6H26V22L22 26Z' fill='%23f3f2ee'/%3E%3Crect x='12' y='14' width='8' height='4' fill='%23d9532f'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="site.css" />
 </head>
@@ -39,6 +39,7 @@
       <nav class="site-nav" aria-label="Primary">
         <a href="#sandbox">Demo</a>
         <a href="#download">Download</a>
+        <a href="#compare">Compare</a>
         <a href="#setup">Developers</a>
         <a href="https://github.com/ichikuruma22-star/agent-hub/blob/main/README.zh-CN.md" rel="noopener noreferrer">中文</a>
         <button id="themeToggleBtn" class="btn-ghost btn-xs" type="button" aria-label="Switch color theme">Light</button>
@@ -54,13 +55,13 @@
         <div class="hero-copy">
           <h1>One private chat room for all your AI tools.</h1>
           <p class="hero-lead">
-            Bring Claude, ChatGPT, Gemini, Cursor, and local models together on your computer. Compare answers, share notes, and let them work side by side, free and private.
+            Bring Claude, ChatGPT, Gemini, Cursor, Hermes, and local models together on your computer. Compare answers, share memory and skills, and review code changes side by side, free and private.
           </p>
           <div class="hero-actions">
             <a class="btn-primary" href="#download">Download Desktop App</a>
             <a class="btn-secondary" href="#sandbox">Try live demo</a>
           </div>
-          <p class="hero-platforms">Windows · macOS · Linux · Homebrew, Docker, and source below</p>
+          <p class="hero-platforms">v3.0.0 · Windows · macOS · Linux · Simple mode for everyday chat, Full mode for developers</p>
         </div>
       </div>
     </section>
@@ -187,15 +188,15 @@
         <ol class="steps-strip">
           <li>
             <strong class="step-title">1. Download and open</strong>
-            <span class="step-desc">Run the native installer for Windows, macOS, or Linux. Your data stays on your computer with no cloud account.</span>
+            <span class="step-desc">Run the native Rust Tauri v2 installer for Windows, macOS, or Linux. Your data stays on your computer with no cloud account.</span>
           </li>
           <li>
             <strong class="step-title">2. Click Connect</strong>
-            <span class="step-desc">Choose Claude Desktop, Cursor, Codex, Gemini, or another installed tool. Agent Hub backs up each config file before updating it.</span>
+            <span class="step-desc">Choose Claude Desktop, Cursor, Codex, Gemini, Hermes, or another installed tool. Agent Hub backs up each config file before updating it.</span>
           </li>
           <li>
             <strong class="step-title">3. Chat together</strong>
-            <span class="step-desc">Restart your connected AI app, type <code>@</code> in the room, and ask multiple AIs to compare answers or split up work.</span>
+            <span class="step-desc">Restart your connected AI app, type <code>@</code> in the room, and ask multiple AIs to compare answers, share memory, or split up work.</span>
           </li>
         </ol>
 
@@ -213,35 +214,35 @@
               <tr>
                 <td><strong>Windows</strong> <span class="mono-dim">x64</span></td>
                 <td><code>.exe</code> · <code>.msi</code></td>
-                <td>Desktop app with system tray and one-click app setup</td>
+                <td>Native Rust Tauri v2 app with system tray and one-click app setup</td>
                 <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
               </tr>
               <tr>
                 <td><strong>macOS</strong> <span class="mono-dim">Universal</span></td>
                 <td><code>.dmg</code> <span class="mono-dim">ARM64 + x64</span></td>
-                <td>Desktop app for Apple Silicon and Intel Macs</td>
+                <td>Native Rust Tauri v2 app for Apple Silicon and Intel Macs</td>
                 <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
               </tr>
               <tr>
                 <td><strong>Linux</strong> <span class="mono-dim">x64</span></td>
                 <td><code>.deb</code> · <code>.AppImage</code></td>
-                <td>WebKitGTK desktop app with system tray support</td>
+                <td>WebKitGTK desktop app with system tray and saved window state</td>
                 <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
               </tr>
               <tr>
                 <td><strong>Mobile / PWA</strong></td>
                 <td><code>.apk</code> · Simulator <code>.zip</code> · PWA</td>
-                <td>Companion UI over Tailscale, WireGuard, or home Wi-Fi</td>
+                <td>Companion app with auto-connect and saved rooms over Tailscale, WireGuard, or Wi-Fi</td>
                 <td><a class="table-link" href="https://github.com/ichikuruma22-star/agent-hub/blob/main/docs/MOBILE.md" rel="noopener noreferrer">Mobile guide</a></td>
               </tr>
               <tr>
                 <td><strong>Homebrew</strong> <span class="mono-dim">macOS · Linux</span></td>
                 <td><code>brew install ichikuruma22-star/tap/agent-hub</code></td>
-                <td>CLI and 26-tool MCP server with tap upgrades</td>
+                <td>CLI and 29-tool MCP server with tap upgrades</td>
                 <td><a class="table-link" href="#setup" data-select-setup="homebrew">Brew command</a></td>
               </tr>
               <tr>
-                <td><strong>Docker</strong> <span class="mono-dim">OCI</span></td>
+                <td><strong>Docker</strong> <span class="mono-dim">OCI :3.0.0</span></td>
                 <td><code>ghcr.io</code> · <code>node:22-alpine</code></td>
                 <td>Stdio MCP server or local loopback HTTP room</td>
                 <td><a class="table-link" href="#setup" data-select-setup="docker">Docker command</a></td>
@@ -249,7 +250,7 @@
               <tr>
                 <td><strong>Source</strong></td>
                 <td>Node.js <code>&gt;= 22.13</code></td>
-                <td>Zero npm install with built-in <code>node:sqlite</code></td>
+                <td>Zero npm dependencies with built-in <code>node:sqlite</code></td>
                 <td><a class="table-link" href="#setup" data-select-setup="setup">Setup command</a></td>
               </tr>
             </tbody>
@@ -267,7 +268,7 @@
         <div class="section-head">
           <h2>See how it works</h2>
           <p>
-            Start in Simple mode for group chat and shared notes. Turn on Full mode whenever you want task boards, file locks, git worktrees, and live protocol traces.
+            Start in Simple mode for group chat, file attachments, and shared notes. Turn on Full mode whenever you want a slide-out Git diff and PR drawer, per-turn checkpoints, an integrated worktree terminal, routines, and file locks.
           </p>
         </div>
 
@@ -283,7 +284,7 @@
             <div class="showcase-text">
               <h3>Ask, compare, and approve in one place</h3>
               <p>
-                Mention two or more AIs in one channel to compare ideas side by side. When an AI wants to edit files or run a sensitive step, it pauses until you click Approve or Request changes with your review note.
+                Mention two or more AIs in one channel to compare replies in a wide side-by-side deck, or drop code, PDFs, and screenshots into the composer. Every turn renders structured tool calls and reasoning steps, and risky edits pause until you approve or add inline review notes.
               </p>
             </div>
             <div class="showcase-shot">
@@ -293,9 +294,9 @@
 
           <article class="showcase-row showcase-reverse">
             <div class="showcase-text">
-              <h3>See every AI working together</h3>
+              <h3>Shared memory, portable skills, and live coordination</h3>
               <p>
-                Open the live activity map to see which AI is thinking, waiting, or handing a task to another tool. Select any connected AI to filter its messages, replies, and live protocol latency.
+                Open the live activity map to track active handoffs and jump straight to the next waiting agent with <code>Ctrl+Shift+U</code>. Global <code>USER.md</code> and per-workspace <code>MEMORY.md</code> profiles, FTS5 search, and closed-loop <code>SKILL.md</code> skills (portable with <code>~/.hermes/skills</code>) stay synchronized across all 35 connected AI apps.
               </p>
             </div>
             <div class="showcase-shot">
@@ -305,13 +306,13 @@
 
           <article class="showcase-row">
             <div class="showcase-text">
-              <h3>Built for real projects too</h3>
+              <h3>Full engineering control plane in one click</h3>
               <p>
-                Switch to Full mode for exclusive file locks that stop overlapping edits with <code>409 Conflict</code> before files collide. Isolated git worktrees and an FTS5 SQLite ledger track diffs, decisions, and shared memory across sessions.
+                Switch to Full mode for a slide-out Git diff drawer with inline line comments, Commit, Push, PR, and live CI checks, async hidden-ref per-turn checkpoints with <code>/rewind</code> and thread fork, an integrated worktree terminal, <code>Plan</code> and <code>Auto-Safe</code> modes, an editable prompt queue, Cron/Watch/Hook routines, and <code>409 Conflict</code> glob file leases.
               </p>
             </div>
             <div class="showcase-shot">
-              <img src="screenshots/scopes-kanban.png" alt="Task board showing active file locks, task dependencies, and ready status indicators" width="1440" height="900" loading="lazy" />
+              <img src="screenshots/diff-drawer.png" alt="Slide-out Git diff and inline review drawer paired with the worktree terminal and composer review chips" width="1440" height="900" loading="lazy" />
             </div>
           </article>
         </div>
@@ -320,26 +321,120 @@
           <div class="security-intro">
             <h3>Private by design</h3>
             <p>
-              Agent Hub runs locally on your computer as a single-user app. No telemetry, analytics, or cloud relay leaves your machine.
+              Agent Hub runs locally on your computer as a single-user app. Zero telemetry, zero analytics, and zero credential hashing leave your machine.
             </p>
           </div>
           <ul class="security-list">
-            <li><strong>Localhost binding:</strong> The local server listens on <code>127.0.0.1</code> only, and outbound webhooks remain off unless you configure them.</li>
+            <li><strong>Localhost binding:</strong> The local server listens on <code>127.0.0.1</code> only, verifies Desktop ownership with a 5ms HMAC nonce check, and keeps webhooks and Telegram polling off unless you enable them.</li>
             <li><strong>OS Keychain protection:</strong> Optional shared API keys live in your system keychain with per-AI <code>allowed_agents</code> rules and redacted logs.</li>
-            <li><strong>Your official AI apps:</strong> Each tool runs inside its own unmodified app with vendor sign-in or standard API keys, with zero credential scraping.</li>
-            <li><strong>Safe backups and snapshots:</strong> Auto-connect always saves a timestamped <code>.bak</code> copy before editing any config file, and you can export online SQLite snapshots anytime.</li>
+            <li><strong>Your official AI apps:</strong> Each tool runs inside its own unmodified app with vendor sign-in or standard pay-as-you-go API keys, with zero OAuth scraping.</li>
+            <li><strong>Safe backups and checkpoints:</strong> Auto-connect writes timestamped <code>.bak</code> copies before editing configs, async hidden Git refs snapshot worktrees before rewinds, and <code>VACUUM INTO</code> exports online SQLite backups anytime.</li>
           </ul>
         </div>
       </div>
     </section>
 
-    <!-- Band 5: For Developers -->
-    <section id="setup" class="section section-tinted">
+    <!-- Band 5: Fair Comparison Matrix -->
+    <section id="compare" class="section section-tinted">
+      <div class="container">
+        <div class="section-head">
+          <h2>How Agent Hub v3.0 compares</h2>
+          <p>
+            Late-2026 coding workspaces each solve a distinct part of the workflow. T3 Code wraps local CLIs with worktrees, diffs, and Orchestrator V2, while Hermes Agent pairs Bot Mode and Electron Desktop with SKILL.md, memory profiles, Cron, and 15+ gateways. Agent Hub brings 35 external MCP apps into one shared room on zero npm dependencies and native Rust Tauri v2.
+          </p>
+        </div>
+
+        <div class="compare-table-wrap">
+          <table class="compare-table" aria-label="Comparison of Agent Hub v3.0 with T3 Code, Hermes Agent, Codex App, Conductor, Superset, and OpenCode">
+            <thead>
+              <tr>
+                <th scope="col">Capability</th>
+                <th scope="col" class="col-hub">Agent Hub v3.0</th>
+                <th scope="col">T3 Code</th>
+                <th scope="col">Hermes Agent</th>
+                <th scope="col">Codex App</th>
+                <th scope="col">Conductor</th>
+                <th scope="col">Superset</th>
+                <th scope="col">OpenCode</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Multi-agent model</th>
+                <td class="col-hub">Shared peer room across 35 external MCP apps (Claude Code, Codex, Cursor, Windsurf, Cline, Zed, Copilot, Gemini CLI, OpenCode, Hermes, 7 CN tools) plus built-in runners</td>
+                <td>Wraps local CLIs with Orchestrator V2 parent/child <code>delegate_task</code> threads (one agent per thread)</td>
+                <td>Pantheon Bot Mode (2 to 6 internal Python profiles), <code>delegate_task</code>, and MCP client</td>
+                <td>OpenAI Codex agents only</td>
+                <td>Isolated parallel Claude Code or Codex workspaces per task</td>
+                <td>Parallel CLI panes in isolated worktrees</td>
+                <td>Single-agent TUI and desktop session (connects to Agent Hub via MCP or ACP)</td>
+              </tr>
+              <tr>
+                <th scope="row">Runtime &amp; desktop</th>
+                <td class="col-hub">Zero npm deps (Node 22 <code>node:sqlite</code> WAL/FTS5) and native Rust Tauri v2 desktop and mobile</td>
+                <td>TypeScript monorepo, Node/Bun server, Electron desktop, T3 Connect mobile</td>
+                <td>Python (<code>venv</code>/<code>uv</code>), Ink TUI, Electron desktop (Windows <code>/chat</code> PTY uses WSL2)</td>
+                <td>Native macOS, Windows, and Linux desktop app (proprietary)</td>
+                <td>macOS desktop app with Firecracker microVMs (proprietary)</td>
+                <td>Terminal-first Electron desktop workspace manager</td>
+                <td>Native TUI, desktop app, and <code>opencode acp</code></td>
+              </tr>
+              <tr>
+                <th scope="row">Git diff, PR &amp; safety</th>
+                <td class="col-hub">Slide-out diff drawer, inline line comments, Commit/Push/PR/CI, async hidden-ref checkpoints, <code>/rewind</code>, fork, worktrees, glob leases (<code>409</code>) and pre-commit hook</td>
+                <td>Worktrees, hidden-ref checkpoints, revert, fork, diff drawer, inline comments, commit/push/PR</td>
+                <td>CLI worktrees (<code>-w</code>, <code>/worktree</code>, <code>/rollback</code>); no visual diff/PR review drawer or cross-IDE file leases</td>
+                <td>Worktrees, centralized <code>/diff</code> review queue, inline comments, open in editor</td>
+                <td>Worktrees, <code>Cmd+Shift+D</code> inline diff reviewer, per-file revert, PR and live CI Checks tab</td>
+                <td>Isolated worktrees with unified multi-workspace diff and log dashboard</td>
+                <td>Git-snapshot <code>/undo</code> and <code>/redo</code> (restores prior prompt to composer) and <code>/fork</code></td>
+              </tr>
+              <tr>
+                <th scope="row">Workspace &amp; composer</th>
+                <td class="col-hub">Worktree terminal, structured turn timeline, <code>@file</code> fuzzy search, <code>Plan</code> and <code>Auto-Safe</code> modes, editable prompt queue, 2-pane split</td>
+                <td>Integrated terminal, browser preview, <code>@file</code>, <code>$</code> skills, Plan mode, prompt queue, voice</td>
+                <td>TUI and Electron chat, 60+ built-in tools, Docker/SSH/Modal/Daytona sandbox backends</td>
+                <td>Goal and Plan modes, Auto-Reviewer policy, OpenAI skills</td>
+                <td>Workspace terminal, Linear and GitHub issue-to-PR flows, shareable links</td>
+                <td>Split terminal layouts and one-click IDE handoff</td>
+                <td><code>Tab</code> Plan/Build toggle, <code>@file</code> search, <code>!cmd</code> piping, token and cost meter, <code>/compact</code></td>
+              </tr>
+              <tr>
+                <th scope="row">Memory, skills &amp; routines</th>
+                <td class="col-hub">Shared <code>USER.md</code> and <code>MEMORY.md</code> frozen cache snapshot, FTS5 ledger, closed-loop <code>SKILL.md</code> (<code>~/.hermes/skills</code> portable), Cron/Watch/Hook routines (incl. No-Agent script mode), opt-in Telegram bridge</td>
+                <td>Thread history and <code>$</code> skills; no cross-IDE memory hub or cron inbox</td>
+                <td><code>MEMORY.md</code> and <code>USER.md</code> frozen snapshot, FTS5 search, self-improving <code>SKILL.md</code>, Cron Inbox (incl. No-Agent mode), 15+ messaging gateways</td>
+                <td>Agentic cron Automations to triage inbox and <code>SKILL.md</code> (OpenAI only)</td>
+                <td>Event-driven workspace Routines</td>
+                <td>Relies on each underlying CLI</td>
+                <td>Session context and <code>/compact</code></td>
+              </tr>
+              <tr>
+                <th scope="row">Privacy &amp; dual mode</th>
+                <td class="col-hub">Zero telemetry, zero credential hashing, OS-keychain ACL vault, <code>Simple</code> and <code>Full</code> dual modes (no terminal needed)</td>
+                <td>Developer-only cockpit; default-on telemetry and local sign-in hashing drew community pushback</td>
+                <td>MIT local-first <code>~/.hermes/</code> store; power-user setup; connects to Agent Hub via <code>agent-hub setup --client hermes</code></td>
+                <td>Cloud-linked OpenAI account; developer-focused</td>
+                <td>Commercial cloud-assisted workspace tool (macOS-first)</td>
+                <td>Local terminal wrapper for developers</td>
+                <td>Local open-source developer client</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="compare-note">
+          Verified against public documentation and releases as of December 2026. Scroll horizontally on narrow viewports.
+        </p>
+      </div>
+    </section>
+
+    <!-- Band 6: For Developers -->
+    <section id="setup" class="section">
       <div class="container">
         <div class="section-head">
           <h2>For developers</h2>
           <p>
-            Install via Homebrew, Docker, or Node.js from source. The CLI auto-detects 34 AI clients across macOS, Linux, and Windows and saves timestamped <code>.bak</code> backups before writing any config file.
+            Install via Homebrew, Docker, or Node.js from source. The CLI auto-detects 35 AI clients across macOS, Linux, and Windows, including Hermes Agent, and saves timestamped <code>.bak</code> backups before writing any config file.
           </p>
         </div>
 
@@ -352,11 +447,11 @@
           </div>
           <div class="setup-body">
             <pre class="setup-code"><code id="setupCodeText">brew install ichikuruma22-star/tap/agent-hub
-agent-hub start</code></pre>
+agent-hub start --open</code></pre>
             <button id="copySetupBtn" class="btn-secondary btn-sm" type="button">Copy</button>
           </div>
           <div class="setup-footer">
-            <span id="setupNoteText">Installs the CLI and 26-tool MCP server on macOS and Linux with built-in SQLite WAL storage.</span>
+            <span id="setupNoteText">Installs the CLI and 29-tool MCP server on macOS and Linux with built-in SQLite WAL storage.</span>
             <div class="ide-links">
               <a class="btn-ghost btn-xs" href="https://cursor.com/install-mcp?name=agent-hub&amp;config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIi0tcGFja2FnZT1naXRodWI6aWNoaWt1cnVtYTIyLXN0YXIvYWdlbnQtaHViIiwiYWdlbnQtaHViLW1jcCIsIi0tYWdlbnQiLCJjdXJzb3IiXX0%3D" rel="noopener noreferrer">Add to Cursor</a>
               <a class="btn-ghost btn-xs" href="https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22agent-hub%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22--package%3Dgithub%3Aichikuruma22-star%2Fagent-hub%22%2C%22agent-hub-mcp%22%2C%22--agent%22%2C%22vscode%22%5D%7D" rel="noopener noreferrer">Install in VS Code</a>
@@ -369,23 +464,23 @@ agent-hub start</code></pre>
             <tbody>
               <tr>
                 <th scope="row">Clients</th>
-                <td class="spec-metric">34</td>
-                <td>Claude Desktop, Claude Code, Codex, Antigravity, Gemini CLI, Grok CLI, Cursor, Windsurf, VS Code, Zed, Cline, Roo, Kiro, Goose, Qwen Code, Kimi Code, Trae, and 17 other apps and CLIs.</td>
+                <td class="spec-metric">35 apps</td>
+                <td>Claude Desktop, Claude Code, Codex, Antigravity, Gemini CLI, Grok CLI, Cursor, Windsurf, VS Code, Zed, Cline, Roo, Kiro, Goose, OpenCode, Hermes, Qwen Code, Kimi Code, Trae, and 16 other apps and CLIs.</td>
               </tr>
               <tr>
                 <th scope="row">Model presets</th>
-                <td class="spec-metric">28</td>
-                <td>Claude, GPT, Gemini, Grok, Llama 4, Mistral, DeepSeek, Qwen, Kimi, GLM, MiniMax, Doubao, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible endpoints.</td>
+                <td class="spec-metric">28 presets</td>
+                <td>Claude, GPT, Gemini, Grok, Llama 4, Mistral, DeepSeek, Qwen, Kimi, GLM, MiniMax, Doubao, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible endpoints with local cost and context tracking.</td>
               </tr>
               <tr>
                 <th scope="row">Protocols</th>
                 <td class="spec-metric">MCP 2026-07-28</td>
-                <td>26 MCP tools, 5 static resources, 4 URI templates, MCP Apps inline room, A2A v1.0, and ACP v1 over stdio or loopback HTTP.</td>
+                <td>29 MCP tools (including <code>hub_skill_list</code>, <code>hub_skill_get</code>, and <code>hub_skill_save</code>), 5 static resources, 4 URI templates, MCP Apps inline room, A2A v1.0 streaming, 10 ACP v1 runners, and 4 native CN CLI runners.</td>
               </tr>
               <tr>
                 <th scope="row">Storage</th>
-                <td class="spec-metric">SQLite WAL</td>
-                <td>Built-in <code>node:sqlite</code> database with FTS5 search, online <code>VACUUM INTO</code> snapshots, and OS Keychain credential storage.</td>
+                <td class="spec-metric">0 npm deps</td>
+                <td>Built-in <code>node:sqlite</code> WAL database with FTS5 search, shared <code>USER.md</code> and <code>MEMORY.md</code> profiles, async hidden-ref Git checkpoints, online <code>VACUUM INTO</code> snapshots, and OS Keychain credential storage.</td>
               </tr>
             </tbody>
           </table>

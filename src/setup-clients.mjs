@@ -1,5 +1,5 @@
 /**
- * Shared 34-client MCP Auto-Setup Engine for Agent Hub.
+ * Shared 35-client MCP Auto-Setup Engine for Agent Hub.
  *
  * Used by both `cli.mjs setup` and the loopback-only, owner-authenticated
  * `/api/setup/*` HTTP endpoints in `src/server.mjs`.
@@ -433,7 +433,128 @@ export function renderContinueYaml({ nodePath, stdioArgs }) {
 }
 
 // ---------------------------------------------------------------------------
-// Auto-Setup Wizard for 34 AI Coding Apps (`agent-hub setup` & `/api/setup/*`)
+// YAML helpers (Hermes Agent ~/.hermes/config.yaml `mcp_servers:`)
+// ---------------------------------------------------------------------------
+
+export function renderHermesMcpLines(serverKey, { nodePath, stdioArgs }, childIndent = 2) {
+  const pad = ' '.repeat(childIndent);
+  const inner = ' '.repeat(childIndent + 2);
+  const item = ' '.repeat(childIndent + 4);
+  return [
+    `${pad}${serverKey}:`,
+    `${inner}command: ${JSON.stringify(nodePath)}`,
+    `${inner}args:`,
+    ...stdioArgs.map((a) => `${item}- ${JSON.stringify(a)}`),
+    `${inner}enabled: true`,
+    `${inner}timeout: 300`,
+    `${inner}connect_timeout: 60`,
+  ];
+}
+
+function findHermesMcpServersBlock(lines) {
+  let blockLine = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^mcp_servers\s*:(?:\s*(?:\{\s*\}|null|~)?\s*(?:#.*)?)?$/.test(lines[i])) {
+      blockLine = i;
+      break;
+    }
+  }
+  if (blockLine === -1) return null;
+
+  let sectionEnd = lines.length;
+  for (let i = blockLine + 1; i < lines.length; i++) {
+    const l = lines[i];
+    if (l.trim() === '') continue;
+    if (!/^\s/.test(l)) {
+      sectionEnd = i;
+      break;
+    }
+  }
+
+  let childIndent = 2;
+  let hasChildren = false;
+  let lastChildLine = blockLine;
+  for (let i = blockLine + 1; i < sectionEnd; i++) {
+    const l = lines[i];
+    if (l.trim() === '' || /^\s*#/.test(l)) continue;
+    const indent = l.match(/^(\s*)/)[1].length;
+    if (!hasChildren) {
+      childIndent = indent > 0 ? indent : 2;
+      hasChildren = true;
+    }
+    lastChildLine = i;
+  }
+
+  return { extLine: blockLine, sectionEnd, childIndent, hasChildren, lastChildLine };
+}
+
+export function upsertHermesMcpServer(content, serverKey = 'agent_hub', spec) {
+  const raw = String(content || '');
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+
+  if (!raw.trim()) {
+    const lines = ['mcp_servers:', ...renderHermesMcpLines(serverKey, spec, 2)];
+    return `${lines.join(eol)}${eol}`;
+  }
+
+  const lines = raw.replace(/\r\n/g, '\n').split('\n');
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+
+  const block = findHermesMcpServersBlock(lines);
+  let nextLines;
+  if (!block) {
+    const trimmed = [...lines];
+    while (trimmed.length && trimmed[trimmed.length - 1].trim() === '') trimmed.pop();
+    const added = ['mcp_servers:', ...renderHermesMcpLines(serverKey, spec, 2)];
+    nextLines = trimmed.length ? [...trimmed, '', ...added] : added;
+  } else {
+    const entryLines = renderHermesMcpLines(serverKey, spec, block.childIndent);
+    const existing = findGooseExtensionEntry(lines, block, serverKey);
+    if (existing) {
+      nextLines = [...lines.slice(0, existing.start), ...entryLines, ...lines.slice(existing.end)];
+    } else {
+      const updated = [...lines];
+      updated[block.extLine] = 'mcp_servers:';
+      const insertAt = block.hasChildren ? block.lastChildLine + 1 : block.extLine + 1;
+      nextLines = [...updated.slice(0, insertAt), ...entryLines, ...updated.slice(insertAt)];
+    }
+  }
+
+  while (nextLines.length && nextLines[nextLines.length - 1].trim() === '') nextLines.pop();
+  return `${nextLines.join(eol)}${eol}`;
+}
+
+export function removeHermesMcpServer(content, serverKey = 'agent_hub') {
+  const raw = String(content || '');
+  if (!raw.trim()) return { content: raw, removed: false };
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const lines = raw.replace(/\r\n/g, '\n').split('\n');
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+
+  const block = findHermesMcpServersBlock(lines);
+  if (!block) return { content: raw, removed: false };
+  const existing = findGooseExtensionEntry(lines, block, serverKey);
+  if (!existing) return { content: raw, removed: false };
+
+  let nextLines = [...lines.slice(0, existing.start), ...lines.slice(existing.end)];
+
+  const nextBlock = findHermesMcpServersBlock(nextLines);
+  if (nextBlock && !nextBlock.hasChildren) {
+    const before = nextLines.slice(0, nextBlock.extLine);
+    const after = nextLines.slice(nextBlock.sectionEnd);
+    while (before.length && before[before.length - 1].trim() === '') before.pop();
+    while (after.length && after[0].trim() === '') after.shift();
+    nextLines = before.length && after.length ? [...before, '', ...after] : [...before, ...after];
+  } else {
+    while (nextLines.length && nextLines[nextLines.length - 1].trim() === '') nextLines.pop();
+  }
+
+  if (!nextLines.length) return { content: '', removed: true };
+  return { content: `${nextLines.join(eol)}${eol}`, removed: true };
+}
+
+// ---------------------------------------------------------------------------
+// Auto-Setup Wizard for 35 AI Coding Apps (`agent-hub setup` & `/api/setup/*`)
 // ---------------------------------------------------------------------------
 
 export const CLIENT_GROUPS = [
@@ -529,6 +650,9 @@ export const CLIENT_ALIASES = {
   'warp-terminal': 'warp',
   openhands: 'openhands',
   'open-hands': 'openhands',
+  hermes: 'hermes',
+  'hermes-agent': 'hermes',
+  'nous-hermes': 'hermes',
 };
 
 export const EVERYDAY_CLIENT_ORDER = [
@@ -578,6 +702,7 @@ export const CLIENT_RESTART_HINTS = {
   junie: 'Restart your JetBrains IDE',
   warp: 'Restart Warp Terminal',
   openhands: 'Start a new OpenHands session',
+  hermes: 'Restart Hermes Agent (or open a new `hermes` session)',
 };
 
 export function getClientRestartHint(clientId, label = '') {
@@ -669,6 +794,18 @@ export function isClientConfigured(targetPath, format = 'json-mcpServers') {
       const raw = fs.readFileSync(targetPath, 'utf8');
       if (!raw.trim()) return false;
       return /^\s*mcpServers\s*:/m.test(raw) && /\bagent-hub\b/.test(raw);
+    }
+
+    if (format === 'yaml-hermes') {
+      const raw = fs.readFileSync(targetPath, 'utf8');
+      if (!raw.trim()) return false;
+      const lines = raw.replace(/\r\n/g, '\n').split('\n');
+      const block = findHermesMcpServersBlock(lines);
+      if (!block) return false;
+      return (
+        findGooseExtensionEntry(lines, block, 'agent_hub') !== null ||
+        findGooseExtensionEntry(lines, block, 'agent-hub') !== null
+      );
     }
 
     // JSON / JSONC formats
@@ -1133,6 +1270,16 @@ export function buildClientDefinitions({ homeDir, cwd, platform, appDataDir, env
       projectPaths: () => [],
       detectPaths: () => [path.join(homeDir, '.openhands', 'mcp.json'), path.join(homeDir, '.openhands')],
     },
+    {
+      id: 'hermes',
+      group: 'global',
+      label: 'Hermes Agent',
+      defaultAgent: 'hermes',
+      cliBin: 'hermes',
+      userPaths: () => [{ path: path.join(homeDir, '.hermes', 'config.yaml'), format: 'yaml-hermes' }],
+      projectPaths: () => [],
+      detectPaths: () => [path.join(homeDir, '.hermes', 'config.yaml'), path.join(homeDir, '.hermes')],
+    },
   ];
 }
 
@@ -1241,6 +1388,28 @@ export function computeClientMutation({ targetPath, format, nodePath, stdioArgs,
       exists,
       nextContent,
       preview: nextContent.trimEnd(),
+    };
+  }
+
+  if (format === 'yaml-hermes') {
+    const current = exists ? fs.readFileSync(targetPath, 'utf8') : '';
+    if (uninstall) {
+      if (!exists) return { changed: false, exists, nextContent: current, preview: '(file not found)' };
+      const { content: nextContent, removed } = removeHermesMcpServer(current, 'agent_hub');
+      return {
+        changed: removed,
+        exists,
+        nextContent,
+        preview: removed ? '- remove mcp_servers.agent_hub' : '(not configured)',
+      };
+    }
+    const nextContent = upsertHermesMcpServer(current, 'agent_hub', { nodePath, stdioArgs });
+    const changed = nextContent !== current;
+    return {
+      changed,
+      exists,
+      nextContent,
+      preview: ['mcp_servers:', ...renderHermesMcpLines('agent_hub', { nodePath, stdioArgs }, 2)].join('\n'),
     };
   }
 

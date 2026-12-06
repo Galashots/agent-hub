@@ -15,6 +15,8 @@ import {
 
 const GLOB_META_RE = /[*?[\]{}]/;
 const PRIORITY_RANK = { urgent: 0, high: 1, medium: 2, low: 3 };
+export const USER_PROFILE_CHAR_CAP = 1500;
+export const WORKSPACE_MEMORY_CHAR_CAP = 2500;
 
 export function normalizeLeasePath(raw) {
   let s = String(raw || '').trim().replace(/\\/g, '/');
@@ -326,7 +328,7 @@ export class HubDB {
 
       CREATE TABLE IF NOT EXISTS claims (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        scope_key TEXT NOT NULL UNIQUE,
+        scope_key TEXT NOT NULL,
         contest TEXT NOT NULL DEFAULT '',
         target TEXT NOT NULL,
         owner TEXT NOT NULL,
@@ -334,8 +336,10 @@ export class HubDB {
         summary TEXT NOT NULL DEFAULT '',
         notes TEXT NOT NULL DEFAULT '',
         expires_at TEXT,
+        workspace_id TEXT NOT NULL DEFAULT 'default',
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        UNIQUE(workspace_id, scope_key)
       );
 
       CREATE INDEX IF NOT EXISTS idx_claims_status_contest ON claims(status, contest);
@@ -439,6 +443,8 @@ export class HubDB {
     this.addColumnIfMissing('messages', 'proposal_decision_note', 'TEXT');
     this.addColumnIfMissing('messages', 'proposal_decided_at', 'TEXT');
     this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_messages_proposal ON messages(kind, proposal_status);
+      CREATE INDEX IF NOT EXISTS idx_messages_ack ON messages(ack_required);
       CREATE TABLE IF NOT EXISTS message_acks (
         seq INTEGER NOT NULL,
         agent_id TEXT NOT NULL,
@@ -568,8 +574,239 @@ export class HubDB {
       );
     `);
     this.ensureMemory();
+    this.ensureV3Tables();
+    this.migrateClaimsWorkspaceScope();
     this.migrateDeliveries();
     this.migrateMentionsText();
+    this.pruneRunnerRuns();
+  }
+
+  ensureV3Tables() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS memory_profiles (
+        scope TEXT PRIMARY KEY,
+        content TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS skills (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT,
+        name TEXT NOT NULL,
+        description TEXT,
+        prompt TEXT NOT NULL,
+        agent TEXT,
+        mode TEXT,
+        source TEXT,
+        created_at TEXT,
+        updated_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_skills_workspace ON skills(workspace_id, name);
+
+      CREATE TABLE IF NOT EXISTS automations (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT,
+        name TEXT NOT NULL,
+        trigger_type TEXT NOT NULL,
+        cron_expr TEXT,
+        watch_glob TEXT,
+        hook_event TEXT,
+        action_type TEXT NOT NULL,
+        channel TEXT,
+        agent_id TEXT,
+        model TEXT,
+        prompt TEXT,
+        command TEXT,
+        worktree INTEGER DEFAULT 0,
+        max_retries INTEGER DEFAULT 0,
+        enabled INTEGER DEFAULT 1,
+        last_run_at TEXT,
+        next_run_at TEXT,
+        created_at TEXT,
+        updated_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_automations_workspace ON automations(workspace_id, enabled);
+
+      CREATE TABLE IF NOT EXISTS automation_runs (
+        id TEXT PRIMARY KEY,
+        automation_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        trigger_source TEXT,
+        output TEXT,
+        error TEXT,
+        message_seq INTEGER,
+        started_at TEXT,
+        finished_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_automation_runs_auto ON automation_runs(automation_id, started_at DESC);
+
+      CREATE TABLE IF NOT EXISTS channel_worktrees (
+        workspace_id TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        worktree_id TEXT NOT NULL,
+        worktree_path TEXT NOT NULL,
+        branch TEXT,
+        updated_at TEXT,
+        PRIMARY KEY (workspace_id, channel)
+      );
+
+      CREATE TABLE IF NOT EXISTS attachments (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT,
+        filename TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        storage_path TEXT NOT NULL,
+        text_preview TEXT,
+        created_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_attachments_workspace ON attachments(workspace_id, created_at DESC);
+    `);
+  }
+
+  /**
+   * Safely migrate pre-v3.0 `claims` tables (where `scope_key` was globally UNIQUE) to
+   * `UNIQUE(workspace_id, scope_key)` without dropping any existing rows. Idempotent.
+   */
+  migrateClaimsWorkspaceScope() {
+    const indexes = this.db.prepare('PRAGMA index_list(claims)').all();
+    let hasLegacyGlobalUnique = false;
+    for (const idx of indexes) {
+      if (!idx.unique) continue;
+      const safeName = String(idx.name || '').replace(/"/g, '""');
+      const cols = this.db.prepare(`PRAGMA index_info("${safeName}")`).all().map((c) => c.name);
+      if (cols.length === 1 && cols[0] === 'scope_key') {
+        hasLegacyGlobalUnique = true;
+        break;
+      }
+    }
+    if (!hasLegacyGlobalUnique) {
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_claims_workspace_scope ON claims(workspace_id, scope_key);');
+      return;
+    }
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec(`
+        CREATE TABLE claims_v3_migrated (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          scope_key TEXT NOT NULL,
+          contest TEXT NOT NULL DEFAULT '',
+          target TEXT NOT NULL,
+          owner TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'active',
+          summary TEXT NOT NULL DEFAULT '',
+          notes TEXT NOT NULL DEFAULT '',
+          expires_at TEXT,
+          file_path TEXT NOT NULL DEFAULT '',
+          content_hash TEXT NOT NULL DEFAULT '',
+          workspace_id TEXT NOT NULL DEFAULT 'default',
+          paths_json TEXT NOT NULL DEFAULT '[]',
+          mode TEXT NOT NULL DEFAULT 'exclusive',
+          depends_on_json TEXT NOT NULL DEFAULT '[]',
+          priority TEXT NOT NULL DEFAULT 'medium',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(workspace_id, scope_key)
+        );
+        INSERT INTO claims_v3_migrated (
+          id, scope_key, contest, target, owner, status, summary, notes, expires_at,
+          file_path, content_hash, workspace_id, paths_json, mode, depends_on_json, priority,
+          created_at, updated_at
+        )
+        SELECT
+          id, scope_key, COALESCE(contest, ''), target, owner, COALESCE(status, 'active'),
+          COALESCE(summary, ''), COALESCE(notes, ''), expires_at,
+          COALESCE(file_path, ''), COALESCE(content_hash, ''),
+          COALESCE(NULLIF(workspace_id, ''), 'default'),
+          COALESCE(paths_json, '[]'), COALESCE(mode, 'exclusive'),
+          COALESCE(depends_on_json, '[]'), COALESCE(priority, 'medium'),
+          created_at, updated_at
+        FROM claims;
+        DROP TABLE claims;
+        ALTER TABLE claims_v3_migrated RENAME TO claims;
+        CREATE INDEX IF NOT EXISTS idx_claims_status_contest ON claims(status, contest);
+        CREATE INDEX IF NOT EXISTS idx_claims_workspace_scope ON claims(workspace_id, scope_key);
+      `);
+      this.db
+        .prepare("INSERT OR REPLACE INTO hub_meta (key, value) VALUES ('claims_ws_scope_v3', ?)")
+        .run(nowIso());
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /**
+   * Bound SQLite growth for `runner_runs`: keep at most `keep` (default 500) completed runs and
+   * clear oversized inline blobs (`diff_json`, `output_json`, `timeline_json`) beyond `keepBlobs` (default 100).
+   */
+  pruneRunnerRuns({ keep = 500, keepBlobs = 100 } = {}) {
+    if (!this.hasTable('runner_runs')) return { deleted: 0, trimmed: 0 };
+    const maxKeep = Math.max(20, Math.min(Number(keep) || 500, 5000));
+    const maxBlobs = Math.max(10, Math.min(Number(keepBlobs) || 100, maxKeep));
+    let deleted = 0;
+    let trimmed = 0;
+    try {
+      const oldRows = this.db
+        .prepare(
+          `SELECT id FROM runner_runs
+           WHERE status NOT IN ('queued', 'running', 'awaiting_approval')
+           ORDER BY started_at DESC, rowid DESC
+           LIMIT -1 OFFSET ?`,
+        )
+        .all(maxKeep);
+      if (oldRows.length > 0) {
+        const ids = oldRows.map((r) => r.id);
+        const placeholders = ids.map(() => '?').join(',');
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+          if (this.hasTable('runner_turn_events')) {
+            this.db.prepare(`DELETE FROM runner_turn_events WHERE run_id IN (${placeholders})`).run(...ids);
+          }
+          if (this.hasTable('runner_approvals')) {
+            this.db.prepare(`DELETE FROM runner_approvals WHERE run_id IN (${placeholders}) AND status != 'pending'`).run(...ids);
+          }
+          deleted = Number(this.db.prepare(`DELETE FROM runner_runs WHERE id IN (${placeholders})`).run(...ids)?.changes || 0);
+          this.db.exec('COMMIT');
+        } catch (err) {
+          this.db.exec('ROLLBACK');
+          throw err;
+        }
+      }
+
+      const trimCols = [];
+      if (this.hasColumn('runner_runs', 'diff_json')) trimCols.push("diff_json = ''");
+      if (this.hasColumn('runner_runs', 'output_json')) trimCols.push("output_json = ''");
+      if (this.hasColumn('runner_runs', 'timeline_json')) trimCols.push("timeline_json = ''");
+      if (trimCols.length > 0) {
+        const blobRows = this.db
+          .prepare(
+            `SELECT id FROM runner_runs
+             WHERE status NOT IN ('queued', 'running', 'awaiting_approval')
+             ORDER BY started_at DESC, rowid DESC
+             LIMIT -1 OFFSET ?`,
+          )
+          .all(maxBlobs);
+        if (blobRows.length > 0) {
+          const ids = blobRows.map((r) => r.id);
+          const placeholders = ids.map(() => '?').join(',');
+          const whereNonEmpty = [];
+          if (this.hasColumn('runner_runs', 'diff_json')) whereNonEmpty.push("diff_json != ''");
+          if (this.hasColumn('runner_runs', 'output_json')) whereNonEmpty.push("output_json != ''");
+          if (this.hasColumn('runner_runs', 'timeline_json')) whereNonEmpty.push("timeline_json != ''");
+          trimmed = Number(
+            this.db
+              .prepare(`UPDATE runner_runs SET ${trimCols.join(', ')} WHERE id IN (${placeholders}) AND (${whereNonEmpty.join(' OR ')})`)
+              .run(...ids)?.changes || 0,
+          );
+        }
+      }
+    } catch {
+      /* non-fatal retention cleanup */
+    }
+    return { deleted, trimmed };
   }
 
   /**
@@ -934,10 +1171,22 @@ export class HubDB {
     if (!key) return null;
     const row = this.db.prepare(`
       SELECT w.*,
-             (SELECT COUNT(*) FROM channels c WHERE c.workspace_id = w.id AND c.archived = 0) AS channel_count,
-             (SELECT COUNT(*) FROM messages m JOIN channels c ON c.name = m.channel WHERE c.workspace_id = w.id AND m.deleted_at IS NULL) AS message_count
-      FROM workspaces w WHERE w.id = ?
-    `).get(key);
+             COALESCE(ch.channel_count, 0) AS channel_count,
+             COALESCE(ch.message_count, 0) AS message_count
+      FROM workspaces w
+      LEFT JOIN (
+        SELECT c.workspace_id,
+               SUM(CASE WHEN c.archived = 0 THEN 1 ELSE 0 END) AS channel_count,
+               COALESCE(SUM(mc.cnt), 0) AS message_count
+        FROM channels c
+        LEFT JOIN (
+          SELECT channel, COUNT(*) AS cnt FROM messages WHERE deleted_at IS NULL GROUP BY channel
+        ) mc ON mc.channel = c.name
+        WHERE c.workspace_id = ?
+        GROUP BY c.workspace_id
+      ) ch ON ch.workspace_id = w.id
+      WHERE w.id = ?
+    `).get(key, key);
     return this.hydrateWorkspace(row);
   }
 
@@ -945,9 +1194,19 @@ export class HubDB {
     const whereSql = includeArchived ? '' : 'WHERE w.archived = 0';
     const rows = this.db.prepare(`
       SELECT w.*,
-             (SELECT COUNT(*) FROM channels c WHERE c.workspace_id = w.id AND c.archived = 0) AS channel_count,
-             (SELECT COUNT(*) FROM messages m JOIN channels c ON c.name = m.channel WHERE c.workspace_id = w.id AND m.deleted_at IS NULL) AS message_count
+             COALESCE(ch.channel_count, 0) AS channel_count,
+             COALESCE(ch.message_count, 0) AS message_count
       FROM workspaces w
+      LEFT JOIN (
+        SELECT c.workspace_id,
+               SUM(CASE WHEN c.archived = 0 THEN 1 ELSE 0 END) AS channel_count,
+               COALESCE(SUM(mc.cnt), 0) AS message_count
+        FROM channels c
+        LEFT JOIN (
+          SELECT channel, COUNT(*) AS cnt FROM messages WHERE deleted_at IS NULL GROUP BY channel
+        ) mc ON mc.channel = c.name
+        GROUP BY c.workspace_id
+      ) ch ON ch.workspace_id = w.id
       ${whereSql}
       ORDER BY CASE WHEN w.id = 'default' THEN 0 ELSE 1 END, w.created_at ASC, w.name ASC
     `).all();
@@ -1252,6 +1511,7 @@ export class HubDB {
       this.db.prepare('INSERT INTO channels (name, topic, created_by, created_at, archived, workspace_id, display_name) SELECT ?, topic, created_by, created_at, archived, workspace_id, ? FROM channels WHERE name = ?').run(b, nextDisplay, a);
       this.db.prepare('UPDATE messages SET channel = ? WHERE channel = ?').run(b, a);
       this.db.prepare('UPDATE channel_cursors SET channel = ? WHERE channel = ?').run(b, a);
+      if (this.hasTable('channel_worktrees')) this.db.prepare('UPDATE channel_worktrees SET channel = ? WHERE channel = ?').run(b, a);
       if (this.hasTable('runner_runs')) this.db.prepare('UPDATE runner_runs SET channel = ? WHERE channel = ?').run(b, a);
       this.db.prepare('DELETE FROM channels WHERE name = ?').run(a);
       this.db.exec('COMMIT');
@@ -1331,6 +1591,7 @@ export class HubDB {
         this.db.prepare('DELETE FROM runner_runs WHERE channel = ?').run(ch);
       }
       this.db.prepare('DELETE FROM channel_cursors WHERE channel = ?').run(ch);
+      if (this.hasTable('channel_worktrees')) this.db.prepare('DELETE FROM channel_worktrees WHERE channel = ?').run(ch);
       messages = this.db.prepare('DELETE FROM messages WHERE channel = ?').run(ch).changes;
       this.db.prepare('DELETE FROM channels WHERE name = ?').run(ch);
       this.db.exec('COMMIT');
@@ -2250,7 +2511,7 @@ export class HubDB {
     const rawPri = String(priority || 'medium').trim().toLowerCase();
     const cleanPriority = ['urgent', 'high', 'medium', 'low'].includes(rawPri) ? rawPri : 'medium';
 
-    const existing = this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(key);
+    const existing = this.db.prepare('SELECT * FROM claims WHERE scope_key = ? AND workspace_id = ?').get(key, cleanWs);
     const isExpired = existing?.expires_at && Date.parse(existing.expires_at) < Date.now();
     if (existing && existing.status === 'active' && !isExpired && existing.owner !== normOwner && !force) {
       return {
@@ -2316,7 +2577,7 @@ export class HubDB {
         UPDATE claims
         SET contest = ?, target = ?, owner = ?, status = 'active', summary = ?, notes = ?, file_path = ?, content_hash = ?,
             paths_json = ?, mode = ?, depends_on_json = ?, priority = ?, expires_at = ?, updated_at = ?
-        WHERE scope_key = ?
+        WHERE id = ?
       `).run(
         cleanProject || existing.contest,
         cleanTarget,
@@ -2331,7 +2592,7 @@ export class HubDB {
         cleanPriority,
         expiresAt,
         ts,
-        key,
+        existing.id,
       );
     } else {
       this.db.prepare(`
@@ -2357,7 +2618,7 @@ export class HubDB {
       );
     }
 
-    const claim = this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(key);
+    const claim = this.db.prepare('SELECT * FROM claims WHERE scope_key = ? AND workspace_id = ?').get(key, cleanWs);
     return { ok: true, conflict: false, claim: this.hydrateClaim(claim) };
   }
 
@@ -2404,8 +2665,15 @@ export class HubDB {
   }
 
   listReadyClaims({ contest = null, project = null, workspace_id = null, owner = null, priority = null } = {}) {
-    const allRows = this.db.prepare('SELECT scope_key, status FROM claims').all();
-    const statusByKey = new Map(allRows.map((r) => [String(r.scope_key).toLowerCase(), r.status]));
+    const allRows = this.db.prepare('SELECT workspace_id, scope_key, status FROM claims').all();
+    const statusByWsKey = new Map();
+    const statusByKey = new Map();
+    for (const r of allRows) {
+      const ws = String(r.workspace_id || 'default').toLowerCase();
+      const sk = String(r.scope_key).toLowerCase();
+      statusByWsKey.set(`${ws}\0${sk}`, r.status);
+      if (ws === 'default' || !statusByKey.has(sk)) statusByKey.set(sk, r.status);
+    }
     const active = this.listClaims({ status: 'active', contest, project, workspace_id, owner });
     const priFilter = priority && priority !== 'all' ? String(priority).trim().toLowerCase() : null;
 
@@ -2414,7 +2682,11 @@ export class HubDB {
         if (c.expired) return false;
         if (priFilter && c.priority !== priFilter) return false;
         if (!c.depends_on.length) return true;
-        return c.depends_on.every((dep) => statusByKey.get(String(dep).toLowerCase()) === 'done');
+        const cWs = String(c.workspace_id || 'default').toLowerCase();
+        return c.depends_on.every((dep) => {
+          const d = String(dep).toLowerCase();
+          return (statusByWsKey.get(`${cWs}\0${d}`) ?? statusByKey.get(d)) === 'done';
+        });
       })
       .sort((a, b) => {
         const pa = PRIORITY_RANK[a.priority] ?? 2;
@@ -2472,17 +2744,30 @@ export class HubDB {
     return null;
   }
 
-  getClaim(idOrKey) {
-    const existing = Number.isInteger(Number(idOrKey)) && String(idOrKey).match(/^\d+$/)
-      ? this.db.prepare('SELECT * FROM claims WHERE id = ?').get(Number(idOrKey))
-      : this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(String(idOrKey || '').trim().toLowerCase());
+  getClaim(idOrKey, workspaceId = null) {
+    if (Number.isInteger(Number(idOrKey)) && /^\d+$/.test(String(idOrKey))) {
+      const existing = this.db.prepare('SELECT * FROM claims WHERE id = ?').get(Number(idOrKey));
+      return existing ? this.hydrateClaim(existing) : null;
+    }
+    const key = String(idOrKey || '').trim().toLowerCase();
+    const cleanWs =
+      workspaceId && String(workspaceId).trim() && String(workspaceId).trim().toLowerCase() !== 'all'
+        ? String(workspaceId).trim().toLowerCase()
+        : null;
+    const existing = cleanWs
+      ? this.db.prepare('SELECT * FROM claims WHERE scope_key = ? AND workspace_id = ?').get(key, cleanWs)
+      : this.db
+          .prepare("SELECT * FROM claims WHERE scope_key = ? ORDER BY CASE WHEN workspace_id = 'default' THEN 0 ELSE 1 END, id DESC LIMIT 1")
+          .get(key);
     return existing ? this.hydrateClaim(existing) : null;
   }
 
   updateClaim(idOrKey, patch = {}) {
-    const existing = Number.isInteger(Number(idOrKey)) && String(idOrKey).match(/^\d+$/)
-      ? this.db.prepare('SELECT * FROM claims WHERE id = ?').get(Number(idOrKey))
-      : this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(String(idOrKey).trim().toLowerCase());
+    const cleanWs =
+      patch.workspace_id && String(patch.workspace_id).trim() && String(patch.workspace_id).trim().toLowerCase() !== 'all'
+        ? String(patch.workspace_id).trim().toLowerCase()
+        : null;
+    const existing = this.getClaim(idOrKey, cleanWs);
     if (!existing) return null;
     const validStatuses = ['active', 'done', 'released', 'blocked'];
     const nextStatus = patch.status && validStatuses.includes(patch.status) ? patch.status : existing.status;
@@ -2520,26 +2805,24 @@ export class HubDB {
     return this.hydrateClaim(this.db.prepare('SELECT * FROM claims WHERE id = ?').get(existing.id));
   }
 
-  deleteClaim(idOrKey) {
-    const existing = Number.isInteger(Number(idOrKey)) && String(idOrKey).match(/^\d+$/)
-      ? this.db.prepare('SELECT id FROM claims WHERE id = ?').get(Number(idOrKey))
-      : this.db.prepare('SELECT id FROM claims WHERE scope_key = ?').get(String(idOrKey).trim().toLowerCase());
+  deleteClaim(idOrKey, workspaceId = null) {
+    const existing = this.getClaim(idOrKey, workspaceId);
     if (!existing) return false;
     this.db.prepare('DELETE FROM claims WHERE id = ?').run(existing.id);
     return true;
   }
 
-  releaseClaim({ scope_key, status = 'done', notes = '' }) {
+  releaseClaim({ scope_key, status = 'done', notes = '', workspace_id = null }) {
     const key = String(scope_key || '').trim().toLowerCase();
-    const existing = this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(key);
+    const existing = this.getClaim(key, workspace_id);
     if (!existing) return { ok: false, message: `Claim '${key}' not found` };
     const newStatus = ['done', 'released', 'blocked', 'active'].includes(status) ? status : 'done';
     const ts = nowIso();
     this.db.prepare(`
       UPDATE claims SET status = ?, notes = CASE WHEN ? != '' THEN ? ELSE notes END, updated_at = ?
-      WHERE scope_key = ?
-    `).run(newStatus, String(notes || ''), String(notes || ''), ts, key);
-    return { ok: true, claim: this.hydrateClaim(this.db.prepare('SELECT * FROM claims WHERE scope_key = ?').get(key)) };
+      WHERE id = ?
+    `).run(newStatus, String(notes || ''), String(notes || ''), ts, existing.id);
+    return { ok: true, claim: this.hydrateClaim(this.db.prepare('SELECT * FROM claims WHERE id = ?').get(existing.id)) };
   }
 
   listClaims({ status = 'active', contest = null, project = null, workspace_id = null, owner = null } = {}) {
@@ -3972,6 +4255,752 @@ export class HubDB {
       .prepare("INSERT INTO hub_meta (key, value) VALUES ('webhook_config', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
       .run(JSON.stringify(clean));
     return this.getWebhookConfig();
+  }
+
+  // ---------------- v3.0 Memory Profiles (USER.md & MEMORY.md) ----------------
+
+  resolveProfileScope(rawScope, workspaceId = 'default') {
+    const cleanWs = String(workspaceId || 'default').trim().toLowerCase() || 'default';
+    const s = String(rawScope || '').trim().toLowerCase();
+    if (s === 'user' || s === 'user.md' || s === 'global') {
+      return { dbScope: 'user', kind: 'user', workspaceId: null, limit: USER_PROFILE_CHAR_CAP };
+    }
+    if (s === 'workspace' || s === 'memory' || s === 'memory.md') {
+      return { dbScope: `workspace:${cleanWs}`, kind: 'workspace', workspaceId: cleanWs, limit: WORKSPACE_MEMORY_CHAR_CAP };
+    }
+    if (s.startsWith('workspace:')) {
+      const ws = s.slice('workspace:'.length).trim() || cleanWs;
+      return { dbScope: `workspace:${ws}`, kind: 'workspace', workspaceId: ws, limit: WORKSPACE_MEMORY_CHAR_CAP };
+    }
+    throw statusError(400, "Profile scope must be 'user' or 'workspace' (or 'workspace:<id>')");
+  }
+
+  getMemoryProfile(rawScope, { workspace_id = 'default', dataDir = '', workspaceCwd = '' } = {}) {
+    const { dbScope, kind, workspaceId, limit } = this.resolveProfileScope(rawScope, workspace_id);
+    const row = this.db.prepare('SELECT scope, content, updated_at FROM memory_profiles WHERE scope = ?').get(dbScope);
+    if (row) {
+      const content = String(row.content || '');
+      return {
+        scope: dbScope,
+        kind,
+        workspace_id: workspaceId,
+        content,
+        length: content.length,
+        limit,
+        updated_at: row.updated_at || null,
+        source: 'db',
+      };
+    }
+    let diskPath = '';
+    if (kind === 'user' && dataDir) {
+      diskPath = path.join(dataDir, 'USER.md');
+    } else if (kind === 'workspace') {
+      const cwd = workspaceCwd || this.getWorkspace(workspaceId)?.cwd || '';
+      if (cwd) diskPath = path.join(cwd, '.agent-hub', 'MEMORY.md');
+    }
+    if (diskPath) {
+      try {
+        if (fs.existsSync(diskPath) && fs.statSync(diskPath).isFile()) {
+          const raw = fs.readFileSync(diskPath, 'utf8').slice(0, limit);
+          return {
+            scope: dbScope,
+            kind,
+            workspace_id: workspaceId,
+            content: raw,
+            length: raw.length,
+            limit,
+            updated_at: null,
+            source: 'disk',
+            disk_path: diskPath,
+          };
+        }
+      } catch {
+        /* ignore unreadable disk profile */
+      }
+    }
+    return {
+      scope: dbScope,
+      kind,
+      workspace_id: workspaceId,
+      content: '',
+      length: 0,
+      limit,
+      updated_at: null,
+      source: 'empty',
+    };
+  }
+
+  getMemoryProfiles(workspaceId = 'default', { dataDir = '', workspaceCwd = '' } = {}) {
+    const wsId = String(workspaceId || 'default').trim().toLowerCase() || 'default';
+    const cwd = workspaceCwd || this.getWorkspace(wsId)?.cwd || '';
+    const user = this.getMemoryProfile('user', { workspace_id: wsId, dataDir, workspaceCwd: cwd });
+    const workspace = this.getMemoryProfile('workspace', { workspace_id: wsId, dataDir, workspaceCwd: cwd });
+    return {
+      workspace_id: wsId,
+      user,
+      workspace,
+      user_profile: user.content,
+      workspace_memory: workspace.content,
+    };
+  }
+
+  saveMemoryProfile({ scope, workspace_id = 'default', content = '', syncDisk = false, dataDir = '', workspaceCwd = '' } = {}) {
+    const { dbScope, kind, workspaceId, limit } = this.resolveProfileScope(scope, workspace_id);
+    const text = String(content ?? '').replace(/\r\n/g, '\n');
+    if (text.length > limit) {
+      const label = kind === 'user' ? 'USER.md' : 'MEMORY.md';
+      throw statusError(400, `${label} exceeds the ${limit.toLocaleString('en-US')}-character budget (${text.length}/${limit})`);
+    }
+    if (text.trim() && looksLikeSecret(text)) {
+      throw statusError(400, 'Profile looks like it contains an API key or secret token; store secrets in Settings → Secrets instead');
+    }
+    const ts = nowIso();
+    this.db
+      .prepare(
+        'INSERT INTO memory_profiles (scope, content, updated_at) VALUES (?, ?, ?) ON CONFLICT(scope) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at',
+      )
+      .run(dbScope, text, ts);
+
+    let syncedPath = null;
+    if (syncDisk) {
+      if (kind === 'user' && dataDir) {
+        fs.mkdirSync(dataDir, { recursive: true });
+        syncedPath = path.join(dataDir, 'USER.md');
+        fs.writeFileSync(syncedPath, text, 'utf8');
+      } else if (kind === 'workspace') {
+        const cwd = workspaceCwd || this.getWorkspace(workspaceId)?.cwd || '';
+        if (cwd && fs.existsSync(cwd)) {
+          const dir = path.join(cwd, '.agent-hub');
+          fs.mkdirSync(dir, { recursive: true });
+          syncedPath = path.join(dir, 'MEMORY.md');
+          fs.writeFileSync(syncedPath, text, 'utf8');
+        }
+      }
+    }
+
+    return {
+      scope: dbScope,
+      kind,
+      workspace_id: workspaceId,
+      content: text,
+      length: text.length,
+      limit,
+      updated_at: ts,
+      ...(syncedPath ? { synced_path: syncedPath, disk_path: syncedPath } : {}),
+    };
+  }
+
+  // ---------------- v3.0 Skills Registry (SQLite + Disk Merge) ----------------
+
+  normalizeSkillSlug(raw) {
+    const slug = String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^\/+/, '')
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 64);
+    if (!slug || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(slug) || slug.includes('..')) {
+      throw statusError(400, 'Skill id/name must produce a slug matching /^[a-z0-9][a-z0-9._-]{0,63}$/');
+    }
+    return slug;
+  }
+
+  hydrateSkill(r) {
+    if (!r) return null;
+    return {
+      id: r.id,
+      workspace_id: r.workspace_id || 'default',
+      name: r.name,
+      description: r.description || '',
+      prompt: r.prompt,
+      agent: r.agent || '',
+      mode: r.mode || '',
+      source: r.source || 'db',
+      created_at: r.created_at || null,
+      updated_at: r.updated_at || null,
+    };
+  }
+
+  listSkills({ workspace_id = null } = {}) {
+    const cleanWs =
+      workspace_id && String(workspace_id).trim() && String(workspace_id).trim().toLowerCase() !== 'all'
+        ? String(workspace_id).trim().toLowerCase()
+        : null;
+    const rows = cleanWs
+      ? this.db
+          .prepare("SELECT * FROM skills WHERE workspace_id = ? OR workspace_id IS NULL OR workspace_id = '' ORDER BY updated_at DESC, name ASC")
+          .all(cleanWs)
+      : this.db.prepare('SELECT * FROM skills ORDER BY updated_at DESC, name ASC').all();
+    return rows.map((r) => this.hydrateSkill(r));
+  }
+
+  getSkill(id) {
+    const key = String(id || '').trim().toLowerCase();
+    if (!key) return null;
+    const row = this.db.prepare('SELECT * FROM skills WHERE id = ?').get(key);
+    return this.hydrateSkill(row);
+  }
+
+  upsertSkill({ id = '', workspace_id = 'default', name = '', description = '', prompt = '', agent = '', mode = '', source = 'db' } = {}) {
+    const slug = this.normalizeSkillSlug(id || name);
+    const cleanName = String(name || slug).trim().slice(0, 80);
+    const cleanPrompt = String(prompt || '').trim();
+    if (!cleanPrompt || cleanPrompt.length > 128 * 1024) {
+      throw statusError(400, 'Skill prompt is required (<= 128 KB)');
+    }
+    const cleanDesc =
+      String(description || '').trim().slice(0, 200) ||
+      (cleanPrompt.split('\n').find((l) => l.trim()) || '').replace(/^#+\s*/, '').trim().slice(0, 160);
+    const cleanWs = String(workspace_id || 'default').trim().toLowerCase() || 'default';
+    const cleanAgent = agent ? normalizeAgent(agent, this.aliases) || String(agent).trim().slice(0, 48) : '';
+    const cleanMode = String(mode || '').trim().slice(0, 32);
+    const cleanSource = String(source || 'db').trim().slice(0, 32);
+    const ts = nowIso();
+    const existing = this.getSkill(slug);
+    if (existing) {
+      this.db
+        .prepare(
+          'UPDATE skills SET workspace_id = ?, name = ?, description = ?, prompt = ?, agent = ?, mode = ?, source = ?, updated_at = ? WHERE id = ?',
+        )
+        .run(cleanWs, cleanName, cleanDesc, cleanPrompt, cleanAgent, cleanMode, cleanSource, ts, slug);
+    } else {
+      this.db
+        .prepare(
+          'INSERT INTO skills (id, workspace_id, name, description, prompt, agent, mode, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(slug, cleanWs, cleanName, cleanDesc, cleanPrompt, cleanAgent, cleanMode, cleanSource, ts, ts);
+    }
+    return this.getSkill(slug);
+  }
+
+  deleteSkill(id) {
+    const key = String(id || '').trim().toLowerCase();
+    if (!key) return false;
+    return this.db.prepare('DELETE FROM skills WHERE id = ?').run(key).changes > 0;
+  }
+
+  // ---------------- v3.0 Automations & Runs ----------------
+
+  hydrateAutomation(r) {
+    if (!r) return null;
+    const wsId = r.workspace_id || 'default';
+    const ws = this.getWorkspace(wsId);
+    const cwd = ws?.cwd || '';
+    return {
+      id: r.id,
+      workspace_id: wsId,
+      name: r.name,
+      trigger_type: r.trigger_type,
+      trigger_kind: r.trigger_type,
+      cron_expr: r.cron_expr || '',
+      watch_glob: r.watch_glob || '',
+      watch_cwd: cwd,
+      cwd,
+      hook_event: r.hook_event || '',
+      action_type: r.action_type,
+      action_kind: r.action_type === 'script' ? 'command' : r.action_type,
+      channel: r.channel || (wsId === 'default' ? 'general' : `${wsId}__general`),
+      agent_id: r.agent_id || '',
+      agent: r.agent_id || '',
+      model: r.model || '',
+      prompt: r.prompt || '',
+      command: r.command || '',
+      worktree: Boolean(r.worktree),
+      max_retries: Number(r.max_retries || 0),
+      enabled: Boolean(r.enabled),
+      last_run_at: r.last_run_at || null,
+      next_run_at: r.next_run_at || null,
+      created_at: r.created_at || null,
+      updated_at: r.updated_at || null,
+    };
+  }
+
+  listAutomations({ workspace_id = null, enabledOnly = false } = {}) {
+    const conds = [];
+    const params = [];
+    if (workspace_id && workspace_id !== 'all') {
+      conds.push('workspace_id = ?');
+      params.push(String(workspace_id).trim().toLowerCase());
+    }
+    if (enabledOnly) conds.push('enabled = 1');
+    const whereSql = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const rows = this.db.prepare(`SELECT * FROM automations ${whereSql} ORDER BY created_at DESC, name ASC`).all(...params);
+    return rows.map((r) => this.hydrateAutomation(r));
+  }
+
+  getAutomation(id) {
+    const row = this.db.prepare('SELECT * FROM automations WHERE id = ?').get(String(id || '').trim());
+    return this.hydrateAutomation(row);
+  }
+
+  createAutomation(input = {}) {
+    const name = String(input.name || '').trim().slice(0, 120);
+    if (!name) throw statusError(400, 'Automation name is required');
+    const rawTrigger = String(input.trigger_type || input.trigger_kind || input.type || 'cron').trim().toLowerCase();
+    const validTriggers = ['cron', 'file_watch', 'hook', 'webhook', 'manual'];
+    if (!validTriggers.includes(rawTrigger)) {
+      throw statusError(400, `trigger_type must be one of: ${validTriggers.join(', ')}`);
+    }
+    const rawAction = String(
+      input.action_type || input.action_kind || (input.command && !input.prompt ? 'command' : 'agent'),
+    )
+      .trim()
+      .toLowerCase();
+    const actionType = rawAction === 'script' ? 'command' : rawAction;
+    if (actionType !== 'agent' && actionType !== 'command') {
+      throw statusError(400, "action_type must be 'agent' or 'command' (script)");
+    }
+
+    const wsId = String(input.workspace_id || 'default').trim().toLowerCase() || 'default';
+    const cronExpr = String(input.cron_expr ?? input.cron ?? input.schedule ?? '').trim().slice(0, 120);
+    const watchGlob = String(input.watch_glob ?? input.glob ?? '').trim().slice(0, 240);
+    const hookEvent = String(input.hook_event ?? input.event ?? '').trim().slice(0, 64);
+    const channel = input.channel ? normalizeChannel(input.channel) : wsId === 'default' ? 'general' : `${wsId}__general`;
+    const agentId = input.agent_id || input.agent ? normalizeAgent(input.agent_id || input.agent, this.aliases) : '';
+    const model = String(input.model || '').trim().slice(0, 120);
+    const prompt = String(input.prompt || '').trim().slice(0, 32000);
+    const command = String(input.command || '').trim().slice(0, 4096);
+    if (actionType === 'command' && !command) {
+      throw statusError(400, 'command is required for No-Agent script/command automations');
+    }
+    if (actionType === 'agent' && !prompt) {
+      throw statusError(400, 'prompt is required for agent automations');
+    }
+    const worktree = input.worktree ? 1 : 0;
+    const maxRetries = Math.max(0, Math.min(5, Number(input.max_retries ?? 0) || 0));
+    const enabled = input.enabled === false || input.enabled === 0 ? 0 : 1;
+    const id =
+      input.id && /^[a-z0-9][a-z0-9._-]{1,63}$/i.test(String(input.id).trim())
+        ? String(input.id).trim()
+        : `auto_${crypto.randomBytes(6).toString('hex')}`;
+    const ts = nowIso();
+
+    this.db
+      .prepare(`
+        INSERT INTO automations (
+          id, workspace_id, name, trigger_type, cron_expr, watch_glob, hook_event,
+          action_type, channel, agent_id, model, prompt, command, worktree, max_retries,
+          enabled, last_run_at, next_run_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+      `)
+      .run(
+        id,
+        wsId,
+        name,
+        rawTrigger,
+        cronExpr,
+        watchGlob,
+        hookEvent,
+        actionType,
+        channel,
+        agentId,
+        model,
+        prompt,
+        command,
+        worktree,
+        maxRetries,
+        enabled,
+        input.next_run_at || null,
+        ts,
+        ts,
+      );
+    return this.getAutomation(id);
+  }
+
+  updateAutomation(id, patch = {}) {
+    const existing = this.getAutomation(id);
+    if (!existing) return null;
+    const name = patch.name !== undefined ? String(patch.name || '').trim().slice(0, 120) : existing.name;
+    if (!name) throw statusError(400, 'Automation name cannot be empty');
+    const rawTrigger =
+      patch.trigger_type !== undefined || patch.trigger_kind !== undefined
+        ? String(patch.trigger_type ?? patch.trigger_kind).trim().toLowerCase()
+        : existing.trigger_type;
+    const validTriggers = ['cron', 'file_watch', 'hook', 'webhook', 'manual'];
+    if (!validTriggers.includes(rawTrigger)) {
+      throw statusError(400, `trigger_type must be one of: ${validTriggers.join(', ')}`);
+    }
+    const rawAction =
+      patch.action_type !== undefined || patch.action_kind !== undefined
+        ? String(patch.action_type ?? patch.action_kind).trim().toLowerCase()
+        : existing.action_type;
+    const actionType = rawAction === 'script' ? 'command' : rawAction;
+    if (actionType !== 'agent' && actionType !== 'command') {
+      throw statusError(400, "action_type must be 'agent' or 'command'");
+    }
+    const wsId = patch.workspace_id !== undefined ? String(patch.workspace_id || 'default').trim().toLowerCase() : existing.workspace_id;
+    const cronExpr = patch.cron_expr !== undefined || patch.cron !== undefined ? String(patch.cron_expr ?? patch.cron ?? '').trim().slice(0, 120) : existing.cron_expr;
+    const watchGlob = patch.watch_glob !== undefined || patch.glob !== undefined ? String(patch.watch_glob ?? patch.glob ?? '').trim().slice(0, 240) : existing.watch_glob;
+    const hookEvent = patch.hook_event !== undefined || patch.event !== undefined ? String(patch.hook_event ?? patch.event ?? '').trim().slice(0, 64) : existing.hook_event;
+    const channel = patch.channel !== undefined ? normalizeChannel(patch.channel) : existing.channel;
+    const agentId =
+      patch.agent_id !== undefined || patch.agent !== undefined
+        ? normalizeAgent(patch.agent_id ?? patch.agent ?? '', this.aliases)
+        : existing.agent_id;
+    const model = patch.model !== undefined ? String(patch.model || '').trim().slice(0, 120) : existing.model;
+    const prompt = patch.prompt !== undefined ? String(patch.prompt || '').trim().slice(0, 32000) : existing.prompt;
+    const command = patch.command !== undefined ? String(patch.command || '').trim().slice(0, 4096) : existing.command;
+    const worktree = patch.worktree !== undefined ? (patch.worktree ? 1 : 0) : existing.worktree ? 1 : 0;
+    const maxRetries =
+      patch.max_retries !== undefined ? Math.max(0, Math.min(5, Number(patch.max_retries) || 0)) : existing.max_retries;
+    const enabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0;
+    const lastRunAt = patch.last_run_at !== undefined ? patch.last_run_at : existing.last_run_at;
+    const nextRunAt = patch.next_run_at !== undefined ? patch.next_run_at : existing.next_run_at;
+
+    this.db
+      .prepare(`
+        UPDATE automations
+        SET workspace_id = ?, name = ?, trigger_type = ?, cron_expr = ?, watch_glob = ?, hook_event = ?,
+            action_type = ?, channel = ?, agent_id = ?, model = ?, prompt = ?, command = ?,
+            worktree = ?, max_retries = ?, enabled = ?, last_run_at = ?, next_run_at = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        wsId,
+        name,
+        rawTrigger,
+        cronExpr,
+        watchGlob,
+        hookEvent,
+        actionType,
+        channel,
+        agentId,
+        model,
+        prompt,
+        command,
+        worktree,
+        maxRetries,
+        enabled,
+        lastRunAt,
+        nextRunAt,
+        nowIso(),
+        existing.id,
+      );
+    return this.getAutomation(existing.id);
+  }
+
+  deleteAutomation(id) {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return false;
+    this.db.prepare('DELETE FROM automation_runs WHERE automation_id = ?').run(cleanId);
+    return this.db.prepare('DELETE FROM automations WHERE id = ?').run(cleanId).changes > 0;
+  }
+
+  recordAutomationRun(entry = {}) {
+    const id = String(entry.id || `arun_${crypto.randomBytes(6).toString('hex')}`);
+    const automationId = String(entry.automation_id || entry.automationId || '').trim();
+    if (!automationId) return null;
+    const status = String(entry.status || (entry.ok === false ? 'failed' : 'succeeded')).slice(0, 32);
+    const triggerSource = String(entry.trigger_source || entry.trigger || 'manual').slice(0, 64);
+    const output = String(entry.output || '').slice(0, 32000);
+    const error = String(entry.error || '').slice(0, 4000);
+    const messageSeq = entry.message_seq ?? entry.result?.message_seq ?? null;
+    const startedAt = entry.started_at || entry.startedAt || nowIso();
+    const finishedAt = entry.finished_at || entry.finishedAt || nowIso();
+    this.db
+      .prepare(`
+        INSERT INTO automation_runs (id, automation_id, status, trigger_source, output, error, message_seq, started_at, finished_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          status = excluded.status, output = excluded.output, error = excluded.error,
+          message_seq = excluded.message_seq, finished_at = excluded.finished_at
+      `)
+      .run(id, automationId, status, triggerSource, output, error, messageSeq, startedAt, finishedAt);
+    this.db
+      .prepare('UPDATE automations SET last_run_at = ?, updated_at = ? WHERE id = ?')
+      .run(finishedAt, nowIso(), automationId);
+    return this.db.prepare('SELECT * FROM automation_runs WHERE id = ?').get(id);
+  }
+
+  listAutomationRuns({ automation_id = null, limit = 50 } = {}) {
+    const lim = Math.max(1, Math.min(Number(limit) || 50, 200));
+    const cleanId = automation_id && String(automation_id).trim() ? String(automation_id).trim() : null;
+    const rows = cleanId
+      ? this.db
+          .prepare(
+            `SELECT r.*, a.name AS automation_name, a.action_type, a.trigger_type, a.channel
+             FROM automation_runs r
+             LEFT JOIN automations a ON a.id = r.automation_id
+             WHERE r.automation_id = ?
+             ORDER BY r.started_at DESC, r.rowid DESC
+             LIMIT ?`,
+          )
+          .all(cleanId, lim)
+      : this.db
+          .prepare(
+            `SELECT r.*, a.name AS automation_name, a.action_type, a.trigger_type, a.channel
+             FROM automation_runs r
+             LEFT JOIN automations a ON a.id = r.automation_id
+             ORDER BY r.started_at DESC, r.rowid DESC
+             LIMIT ?`,
+          )
+          .all(lim);
+    return rows;
+  }
+
+  // ---------------- v3.0 Channel Worktree Bindings ----------------
+
+  getChannelWorktree(channel, workspaceId = null) {
+    const ch = normalizeChannel(channel);
+    const chRow = this.getChannel(ch);
+    const wsId = workspaceId
+      ? String(workspaceId).trim().toLowerCase()
+      : chRow?.workspace_id || 'default';
+    return (
+      this.db
+        .prepare('SELECT * FROM channel_worktrees WHERE workspace_id = ? AND channel = ?')
+        .get(wsId, ch) || null
+    );
+  }
+
+  setChannelWorktree({ workspace_id = null, channel, worktree_id, worktree_path, branch = '' } = {}) {
+    const ch = normalizeChannel(channel);
+    const chRow = this.getChannel(ch);
+    const wsId = workspace_id
+      ? String(workspace_id).trim().toLowerCase()
+      : chRow?.workspace_id || 'default';
+    const wtId = String(worktree_id || '').trim();
+    const wtPath = String(worktree_path || '').trim();
+    if (!wtId || !wtPath) throw statusError(400, 'worktree_id and worktree_path are required');
+    const ts = nowIso();
+    this.db
+      .prepare(`
+        INSERT INTO channel_worktrees (workspace_id, channel, worktree_id, worktree_path, branch, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(workspace_id, channel) DO UPDATE SET
+          worktree_id = excluded.worktree_id,
+          worktree_path = excluded.worktree_path,
+          branch = excluded.branch,
+          updated_at = excluded.updated_at
+      `)
+      .run(wsId, ch, wtId, wtPath, String(branch || ''), ts);
+    return this.getChannelWorktree(ch, wsId);
+  }
+
+  deleteChannelWorktree(channel, workspaceId = null) {
+    const ch = normalizeChannel(channel);
+    const chRow = this.getChannel(ch);
+    const wsId = workspaceId
+      ? String(workspaceId).trim().toLowerCase()
+      : chRow?.workspace_id || 'default';
+    return (
+      this.db
+        .prepare('DELETE FROM channel_worktrees WHERE workspace_id = ? AND channel = ?')
+        .run(wsId, ch).changes > 0
+    );
+  }
+
+  listChannelWorktrees(workspaceId = null) {
+    const cleanWs =
+      workspaceId && String(workspaceId).trim() && String(workspaceId).trim().toLowerCase() !== 'all'
+        ? String(workspaceId).trim().toLowerCase()
+        : null;
+    return cleanWs
+      ? this.db.prepare('SELECT * FROM channel_worktrees WHERE workspace_id = ? ORDER BY updated_at DESC').all(cleanWs)
+      : this.db.prepare('SELECT * FROM channel_worktrees ORDER BY updated_at DESC').all();
+  }
+
+  // ---------------- v3.0 Attachments (Non-image code/text/PDF/image files) ----------------
+
+  saveAttachment({ id = '', workspace_id = 'default', filename, mime, size, storage_path, text_preview = '' } = {}) {
+    const attId = id || `att_${crypto.randomBytes(8).toString('hex')}`;
+    const cleanWs = String(workspace_id || 'default').trim().toLowerCase() || 'default';
+    const cleanFilename = String(filename || 'attachment').trim().slice(0, 180);
+    const cleanMime = String(mime || 'application/octet-stream').trim().slice(0, 120);
+    const cleanSize = Math.max(0, Number(size) || 0);
+    const cleanPreview = String(text_preview || '').slice(0, 8192);
+    const ts = nowIso();
+    this.db
+      .prepare(`
+        INSERT INTO attachments (id, workspace_id, filename, mime, size, storage_path, text_preview, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(attId, cleanWs, cleanFilename, cleanMime, cleanSize, String(storage_path || ''), cleanPreview, ts);
+    return this.getAttachment(attId);
+  }
+
+  getAttachment(id) {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return null;
+    return this.db.prepare('SELECT * FROM attachments WHERE id = ?').get(cleanId) || null;
+  }
+
+  listAttachments(workspaceId = null, limit = 50) {
+    const lim = Math.max(1, Math.min(Number(limit) || 50, 200));
+    const cleanWs =
+      workspaceId && String(workspaceId).trim() && String(workspaceId).trim().toLowerCase() !== 'all'
+        ? String(workspaceId).trim().toLowerCase()
+        : null;
+    return cleanWs
+      ? this.db.prepare('SELECT * FROM attachments WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ?').all(cleanWs, lim)
+      : this.db.prepare('SELECT * FROM attachments ORDER BY created_at DESC LIMIT ?').all(lim);
+  }
+
+  // ---------------- v3.0 Channel Fork & Chat Rewind ----------------
+
+  forkChannel(sourceChannel, { up_to_seq = null, name = '', created_by = this.defaultHuman } = {}) {
+    const srcName = normalizeChannel(sourceChannel);
+    const src = this.getChannel(srcName);
+    if (!src) throw statusError(404, `Channel '${sourceChannel}' not found`);
+    const wsId = src.workspace_id || 'default';
+    const baseDisplay = src.display_name || src.name;
+    const rawTarget = String(name || '').trim() || `${baseDisplay}-fork-${crypto.randomBytes(2).toString('hex')}`;
+    const created = this.ensureChannel(rawTarget, `Fork of #${baseDisplay}`, created_by, { workspace_id: wsId });
+    if (created.name === src.name) {
+      throw statusError(409, 'Fork channel name must differ from source channel');
+    }
+
+    const maxSeq = up_to_seq != null && Number.isFinite(Number(up_to_seq)) ? Number(up_to_seq) : null;
+    const rows =
+      maxSeq != null
+        ? this.db
+            .prepare('SELECT * FROM messages WHERE channel = ? AND deleted_at IS NULL AND seq <= ? ORDER BY seq ASC')
+            .all(src.name, maxSeq)
+        : this.db
+            .prepare('SELECT * FROM messages WHERE channel = ? AND deleted_at IS NULL ORDER BY seq ASC')
+            .all(src.name);
+
+    const seqMap = new Map();
+    let copied = 0;
+    for (const r of rows) {
+      const oldMeta = safeJsonParse(r.meta_json, {});
+      const remappedReply = r.reply_to != null ? seqMap.get(Number(r.reply_to)) ?? null : null;
+      const posted = this.postMessage({
+        channel: created.name,
+        sender: r.sender,
+        to: safeJsonParse(r.to_agents_json, []),
+        reply_to: remappedReply,
+        kind: r.kind,
+        subject: r.subject,
+        body: r.body,
+        files: safeJsonParse(r.files_json, []),
+        meta: { ...oldMeta, forked_from_channel: src.name, forked_from_seq: Number(r.seq) },
+        created_at: r.created_at,
+        ack_required: Boolean(r.ack_required),
+        delivery_mode: r.delivery_mode || 'steer',
+        proposal_status: r.proposal_status || null,
+      });
+      seqMap.set(Number(r.seq), posted.seq);
+      copied += 1;
+    }
+
+    return {
+      ok: true,
+      channel: this.getChannel(created.name),
+      source_channel: src.name,
+      up_to_seq: maxSeq,
+      copied_messages: copied,
+    };
+  }
+
+  rewindChannelMessages(channel, upToSeq) {
+    const ch = normalizeChannel(channel);
+    const numSeq = Number(upToSeq);
+    if (!Number.isInteger(numSeq) || numSeq < 0) {
+      throw statusError(400, 'up_to_seq must be a non-negative integer');
+    }
+    const rows = this.db
+      .prepare('SELECT seq, sender, body FROM messages WHERE channel = ? AND deleted_at IS NULL AND seq > ? ORDER BY seq ASC')
+      .all(ch, numSeq);
+    const firstUserMsg = rows.find((r) => r.sender === this.defaultHuman) || rows[0] || null;
+    const ts = nowIso();
+    if (rows.length > 0) {
+      this.db
+        .prepare('UPDATE messages SET deleted_at = ?, pinned = 0 WHERE channel = ? AND deleted_at IS NULL AND seq > ?')
+        .run(ts, ch, numSeq);
+    }
+    return {
+      ok: true,
+      channel: ch,
+      up_to_seq: numSeq,
+      removed_count: rows.length,
+      removed_seqs: rows.map((r) => Number(r.seq)),
+      reverted_prompt: firstUserMsg ? String(firstUserMsg.body || '') : '',
+    };
+  }
+
+  // ---------------- v3.0 Opt-In Telegram Bridge Config (OFF by default) ----------------
+
+  getTelegramConfig() {
+    const defaults = {
+      enabled: false,
+      allowed_chat_ids: [],
+      default_channel: 'general',
+      default_agent: '',
+      poll_timeout_sec: 25,
+      last_update_id: 0,
+      has_token_hint: false,
+    };
+    const row = this.db.prepare("SELECT value FROM hub_meta WHERE key = 'telegram_bridge_config'").get();
+    if (!row?.value) return defaults;
+    const saved = safeJsonParse(row.value, {});
+    if (!saved || typeof saved !== 'object') return defaults;
+    const allowed = Array.isArray(saved.allowed_chat_ids)
+      ? [...new Set(saved.allowed_chat_ids.map((x) => String(x || '').trim()).filter((x) => /^-?\d{1,32}$/.test(x)))]
+      : [];
+    return {
+      enabled: Boolean(saved.enabled),
+      allowed_chat_ids: allowed,
+      default_channel: normalizeChannel(saved.default_channel || 'general'),
+      default_agent: saved.default_agent ? normalizeAgent(saved.default_agent, this.aliases) : '',
+      poll_timeout_sec: Math.max(5, Math.min(50, Number(saved.poll_timeout_sec) || 25)),
+      last_update_id: Math.max(0, Number(saved.last_update_id) || 0),
+      has_token_hint: Boolean(saved.has_token_hint),
+    };
+  }
+
+  saveTelegramConfig(input = {}) {
+    const cur = this.getTelegramConfig();
+    const rawIds =
+      input.allowed_chat_ids !== undefined
+        ? input.allowed_chat_ids
+        : input.allowedChatIds !== undefined
+          ? input.allowedChatIds
+          : cur.allowed_chat_ids;
+    const list = Array.isArray(rawIds)
+      ? rawIds
+      : typeof rawIds === 'string' && rawIds.trim()
+        ? rawIds.split(/[,\s]+/)
+        : [];
+    const allowedChatIds = [
+      ...new Set(
+        list
+          .map((x) => String(x || '').trim())
+          .filter(Boolean)
+          .map((x) => {
+            if (!/^-?\d{1,32}$/.test(x)) {
+              throw statusError(400, `Invalid Telegram chat id '${x}' (expected numeric chat id)`);
+            }
+            return x;
+          }),
+      ),
+    ];
+    const clean = {
+      enabled: input.enabled !== undefined ? Boolean(input.enabled) : cur.enabled,
+      allowed_chat_ids: allowedChatIds,
+      default_channel:
+        input.default_channel !== undefined || input.defaultChannel !== undefined || input.channel !== undefined
+          ? normalizeChannel(input.default_channel ?? input.defaultChannel ?? input.channel ?? 'general')
+          : cur.default_channel,
+      default_agent:
+        input.default_agent !== undefined || input.defaultAgent !== undefined
+          ? normalizeAgent(input.default_agent ?? input.defaultAgent ?? '', this.aliases)
+          : cur.default_agent,
+      poll_timeout_sec:
+        input.poll_timeout_sec !== undefined
+          ? Math.max(5, Math.min(50, Number(input.poll_timeout_sec) || 25))
+          : cur.poll_timeout_sec,
+      last_update_id:
+        input.last_update_id !== undefined
+          ? Math.max(0, Number(input.last_update_id) || 0)
+          : cur.last_update_id,
+      has_token_hint: input.has_token_hint !== undefined ? Boolean(input.has_token_hint) : cur.has_token_hint,
+    };
+    this.db
+      .prepare("INSERT INTO hub_meta (key, value) VALUES ('telegram_bridge_config', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(JSON.stringify(clean));
+    return this.getTelegramConfig();
   }
 }
 

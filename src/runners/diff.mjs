@@ -1,12 +1,100 @@
 // Bounded, read-only per-run diff capture and unified-diff summary helpers.
 // Used both for live diffs streamed by Codex app-server / ACP and for read-only git working-tree
-// diff snapshots after a managed agent completes a run. All patches pass through redactSecrets().
+// diff snapshots after a managed agent completes a run. Display previews pass through redactSecrets();
+// raw revert patches are preserved unredacted so `git apply --reverse` never fails on secret-shaped lines.
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { killTree } from './env.mjs';
 import { redactSecrets } from './schema.mjs';
 
 const DEFAULT_MAX_BYTES = 64 * 1024;
 const GIT_TIMEOUT_MS = 3500;
+
+/** Truncate a string to at most `maxBytes` UTF-8 bytes without splitting a multibyte codepoint. */
+export function truncateUtf8Bytes(str, maxBytes = DEFAULT_MAX_BYTES) {
+  const s = String(str ?? '');
+  const limit = Math.max(0, Number(maxBytes) || 0);
+  const buf = Buffer.from(s, 'utf8');
+  if (buf.length <= limit) return { text: s, truncated: false };
+  let end = limit;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+  return { text: buf.subarray(0, end).toString('utf8'), truncated: true };
+}
+
+/** Unquote a git C-escaped path (e.g. `"dir/file with \\303\\251.txt"` -> `dir/file with é.txt`). */
+export function unquoteGitPath(raw) {
+  const s = String(raw || '').trim();
+  if (!s.startsWith('"') || !s.endsWith('"') || s.length < 2) return s;
+  const inner = s.slice(1, -1);
+  const bytes = [];
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '\\' && i + 1 < inner.length) {
+      const next = inner[i + 1];
+      if (next >= '0' && next <= '7') {
+        const oct = inner.slice(i + 1, i + 4);
+        if (/^[0-7]{3}$/.test(oct)) {
+          bytes.push(parseInt(oct, 8));
+          i += 3;
+          continue;
+        }
+      }
+      const map = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 };
+      if (map[next] !== undefined) {
+        bytes.push(map[next]);
+        i += 1;
+        continue;
+      }
+    }
+    const encoded = Buffer.from(ch, 'utf8');
+    for (const b of encoded) bytes.push(b);
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+function parseDiffGitLine(line) {
+  const rest = line.slice('diff --git '.length).trim();
+  if (!rest) return '';
+  // Parse two tokens (each optionally double-quoted with C escapes)
+  const tokens = [];
+  let i = 0;
+  while (i < rest.length && tokens.length < 2) {
+    while (i < rest.length && rest[i] === ' ') i++;
+    if (i >= rest.length) break;
+    if (rest[i] === '"') {
+      let j = i + 1;
+      while (j < rest.length) {
+        if (rest[j] === '\\' && j + 1 < rest.length) {
+          j += 2;
+          continue;
+        }
+        if (rest[j] === '"') {
+          j++;
+          break;
+        }
+        j++;
+      }
+      tokens.push(unquoteGitPath(rest.slice(i, j)));
+      i = j;
+    } else {
+      // Unquoted path (may contain spaces in unquoted `a/... b/...` headers)
+      if (tokens.length === 0) {
+        const splitIdx = rest.indexOf(' b/', i);
+        const splitQuotedIdx = rest.indexOf(' "b/', i);
+        const cut = splitIdx >= 0 && (splitQuotedIdx < 0 || splitIdx < splitQuotedIdx) ? splitIdx : splitQuotedIdx;
+        if (cut >= 0) {
+          tokens.push(rest.slice(i, cut));
+          i = cut + 1;
+          continue;
+        }
+      }
+      tokens.push(rest.slice(i));
+      i = rest.length;
+    }
+  }
+  const target = tokens[1] || tokens[0] || rest;
+  return target.replace(/^[ab]\//, '');
+}
 
 function runGit(args, cwd, env) {
   return new Promise((resolve) => {
@@ -22,34 +110,50 @@ function runGit(args, cwd, env) {
   });
 }
 
+/** Strip raw unredacted revert patches before returning a diff object over HTTP/SSE. */
+export function redactDiffForDisplay(diff) {
+  if (!diff || typeof diff !== 'object') return diff;
+  const { raw_patch: _drop, ...safe } = diff;
+  if (typeof safe.patch === 'string') {
+    safe.patch = redactSecrets(safe.patch);
+  }
+  return safe;
+}
+
 /**
- * Parse a unified diff string into a compact, secret-redacted summary object:
- *   { source, files: [{ path, added, deleted }], added, deleted, truncated, patch }
+ * Parse a unified diff string into a compact summary object:
+ *   { source, files: [{ path, added, deleted }], added, deleted, truncated, patch, raw_patch? }
+ * `patch` is secret-redacted for safe UI display unless `redact: false` is passed;
+ * `raw_patch` preserves the unredacted patch (byte-safe UTF-8 truncated) for clean `git apply --reverse`.
  */
-export function summarizeUnifiedDiff(rawDiff, { source = 'adapter', maxBytes = DEFAULT_MAX_BYTES } = {}) {
-  const clean = redactSecrets(String(rawDiff || '').replace(/\r\n/g, '\n')).trim();
-  if (!clean) return null;
+export function summarizeUnifiedDiff(rawDiff, { source = 'adapter', maxBytes = DEFAULT_MAX_BYTES, redact = true } = {}) {
+  const normalized = String(rawDiff || '').replace(/\r\n/g, '\n');
+  if (!normalized.trim()) return null;
+  const displayRaw = redact ? redactSecrets(normalized) : normalized;
+  const cleanRaw = normalized.trimEnd();
+  const cleanDisplay = displayRaw.trimEnd();
+  if (!cleanDisplay.trim()) return null;
 
   const files = [];
   let current = null;
   let totalAdded = 0;
   let totalDeleted = 0;
 
-  for (const line of clean.split('\n')) {
+  for (const line of cleanRaw.split('\n')) {
     if (line.startsWith('diff --git ')) {
-      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-      current = { path: m ? m[2] : line.slice(11), added: 0, deleted: 0 };
+      current = { path: parseDiffGitLine(line), added: 0, deleted: 0 };
       files.push(current);
       continue;
     }
     if (line.startsWith('+++ ')) {
-      const p = line.slice(4).trim().replace(/^b\//, '');
-      if (p && p !== '/dev/null') {
+      const rawPath = line.slice(4).trim().replace(/\t.*$/, '');
+      const unquoted = unquoteGitPath(rawPath).replace(/^b\//, '');
+      if (unquoted && unquoted !== '/dev/null') {
         if (!current) {
-          current = { path: p, added: 0, deleted: 0 };
+          current = { path: unquoted, added: 0, deleted: 0 };
           files.push(current);
-        } else if (!current.path) {
-          current.path = p;
+        } else {
+          current.path = unquoted;
         }
       }
       continue;
@@ -64,12 +168,9 @@ export function summarizeUnifiedDiff(rawDiff, { source = 'adapter', maxBytes = D
     }
   }
 
-  let patch = clean;
-  let truncated = false;
-  if (Buffer.byteLength(patch, 'utf8') > maxBytes) {
-    patch = patch.slice(0, maxBytes);
-    truncated = true;
-  }
+  const rawTrunc = truncateUtf8Bytes(cleanRaw, maxBytes);
+  const displayTrunc = redact ? truncateUtf8Bytes(cleanDisplay, maxBytes) : rawTrunc;
+  const truncated = rawTrunc.truncated || displayTrunc.truncated;
 
   return {
     source,
@@ -77,7 +178,8 @@ export function summarizeUnifiedDiff(rawDiff, { source = 'adapter', maxBytes = D
     added: totalAdded,
     deleted: totalDeleted,
     truncated,
-    patch,
+    patch: displayTrunc.text,
+    ...(redact ? { raw_patch: rawTrunc.text } : {}),
   };
 }
 
@@ -85,23 +187,37 @@ export function summarizeUnifiedDiff(rawDiff, { source = 'adapter', maxBytes = D
  * Read-only git working-tree diff snapshot for `cwd`. Returns null if `cwd` is not a git repo
  * or has no changes. Never modifies the repository.
  */
-export async function captureGitDiff(cwd, { maxBytes = DEFAULT_MAX_BYTES, env = process.env } = {}) {
+export async function captureGitDiff(cwd, { maxBytes = DEFAULT_MAX_BYTES, env = process.env, redact = true } = {}) {
   if (!cwd || !fs.existsSync(cwd)) return null;
   const inside = await runGit(['rev-parse', '--is-inside-work-tree'], cwd, env);
   if (!inside || inside.trim() !== 'true') return null;
 
   const hasHead = (await runGit(['rev-parse', '--verify', 'HEAD'], cwd, env)) !== null;
-  const diffArgs = hasHead ? ['diff', '--no-color', 'HEAD'] : ['diff', '--no-color'];
-  const patchOut = await runGit(diffArgs, cwd, env);
-  const statusOut = await runGit(['status', '--porcelain'], cwd, env);
+  const diffArgs = hasHead
+    ? ['-c', 'core.quotepath=false', 'diff', '--no-color', 'HEAD']
+    : ['-c', 'core.quotepath=false', 'diff', '--no-color'];
+  const [patchOut, statusOut] = await Promise.all([
+    runGit(diffArgs, cwd, env),
+    runGit(['-c', 'core.quotepath=false', 'status', '--porcelain', '-z'], cwd, env),
+  ]);
 
-  const untracked = String(statusOut || '')
-    .split(/\r?\n/)
-    .filter((l) => l.startsWith('?? '))
-    .map((l) => l.slice(3).trim())
-    .filter(Boolean);
+  const untracked = [];
+  if (statusOut) {
+    const entries = statusOut.split('\0');
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry) continue;
+      if (entry.startsWith('?? ')) {
+        const p = entry.slice(3);
+        if (p) untracked.push(p);
+      } else if (/^[RC]/.test(entry) || /^.[RC]/.test(entry)) {
+        // Rename/copy in -z format consumes an extra NUL-terminated path entry
+        i++;
+      }
+    }
+  }
 
-  const summary = summarizeUnifiedDiff(patchOut || '', { source: 'git', maxBytes });
+  const summary = summarizeUnifiedDiff(patchOut || '', { source: 'git', maxBytes, redact });
   if (!summary && !untracked.length) return null;
 
   if (!summary) {
@@ -126,7 +242,13 @@ export async function captureGitDiff(cwd, { maxBytes = DEFAULT_MAX_BYTES, env = 
 
 function runGitStdin(args, input, cwd, env = process.env) {
   return new Promise((resolve) => {
-    const child = spawn('git', args, { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn('git', args, {
+      cwd,
+      env,
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
     let stdout = '';
     let stderr = '';
     let done = false;
@@ -137,11 +259,7 @@ function runGitStdin(args, input, cwd, env = process.env) {
       resolve({ ok, code, stdout: stdout.trim(), stderr: stderr.trim() });
     };
     const timer = setTimeout(() => {
-      try {
-        child.kill();
-      } catch {
-        /* ignore */
-      }
+      killTree(child);
       finish(false, -1);
     }, 8000);
     timer.unref?.();

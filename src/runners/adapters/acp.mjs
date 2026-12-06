@@ -14,6 +14,7 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
 import { killTree } from '../env.mjs';
+import { estimateTurnCost, getContextWindow } from '../presets.mjs';
 import { summarizeToolInput } from './summaries.mjs';
 
 export function buildAcpArgs(provider, config = {}) {
@@ -115,6 +116,14 @@ export class AcpSession extends EventEmitter {
     this.pendingRpc = new Map();
     this.pendingPermissions = new Map();
     this.toolTitles = new Map();
+    this.toolStartedAt = new Map();
+    this.availableModes = [];
+    this.configOptions = [];
+    this.currentModeId = '';
+    this.activeModel = config.model || '';
+    this.activeEffort = config.effort || '';
+    this.turnThinking = '';
+    this.lastUsage = null;
     this.emittedText = false;
     this.lastEmittedTool = false;
     this.turnText = '';
@@ -124,6 +133,10 @@ export class AcpSession extends EventEmitter {
 
   get alive() {
     return Boolean(this.child) && !this.exited;
+  }
+
+  supportsLiveOverride(changedKeys = []) {
+    return Array.isArray(changedKeys) && changedKeys.every((k) => ['model', 'effort', 'approvalMode', 'planMode'].includes(k));
   }
 
   start() {
@@ -137,6 +150,7 @@ export class AcpSession extends EventEmitter {
       env: this.env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      detached: process.platform !== 'win32',
     });
     this.child = child;
     child.stdin.on('error', () => {});
@@ -154,40 +168,97 @@ export class AcpSession extends EventEmitter {
     });
   }
 
-  async sendTurn(rawText) {
+  async sendTurn(rawText, turnOpts = {}) {
     if (!this.alive) this.start();
     this.busy = true;
     this.emittedText = false;
     this.lastEmittedTool = false;
     this.turnText = '';
+    this.turnThinking = '';
+    this.lastUsage = null;
     this.turnDiffs = [];
     this.toolTitles.clear();
+    this.toolStartedAt.clear();
 
     try {
       await this.#ensureSession();
+      const overrides = turnOpts?.overrides && typeof turnOpts.overrides === 'object' ? turnOpts.overrides : null;
+      if (overrides) {
+        const nextMode = overrides.planMode === true ? 'plan' : overrides.approvalMode || null;
+        if (nextMode && this.availableModes.length) {
+          const wanted = this.#matchAcpMode(this.availableModes, nextMode);
+          if (wanted && wanted !== this.currentModeId) {
+            await this.#request('session/set_mode', { sessionId: this.sessionId, modeId: wanted }, 5000)
+              .then(() => {
+                this.currentModeId = wanted;
+              })
+              .catch(() => {});
+          }
+        }
+        if (overrides.model && overrides.model !== this.activeModel) {
+          this.activeModel = overrides.model;
+          const modelOpt = this.configOptions.find((o) => o?.category === 'model' || o?.id === 'model');
+          if (modelOpt) {
+            await this.#request(
+              'session/set_config_option',
+              { sessionId: this.sessionId, configId: modelOpt.id, value: overrides.model },
+              5000,
+            ).catch(() => {});
+          }
+        }
+        if (overrides.effort && overrides.effort !== this.activeEffort) {
+          this.activeEffort = overrides.effort;
+          const effortOpt = this.configOptions.find(
+            (o) => o?.category === 'reasoning_effort' || o?.id === 'effort' || o?.id === 'reasoning_effort',
+          );
+          if (effortOpt) {
+            await this.#request(
+              'session/set_config_option',
+              { sessionId: this.sessionId, configId: effortOpt.id, value: overrides.effort },
+              5000,
+            ).catch(() => {});
+          }
+        }
+      }
       const text =
         !this.sentInstructions && this.systemPrompt
           ? `<instructions>\n${this.systemPrompt}\n</instructions>\n\n${rawText}`
           : rawText;
       this.sentInstructions = true;
+      const prompt = [{ type: 'text', text }];
+      for (const img of Array.isArray(turnOpts?.images) ? turnOpts.images : []) {
+        if (img?.base64 && img?.mime) {
+          prompt.push({ type: 'image', mimeType: img.mime, data: img.base64 });
+        }
+      }
       const res = await this.#request(
         'session/prompt',
         {
           sessionId: this.sessionId,
-          prompt: [{ type: 'text', text }],
+          prompt,
         },
         0, // prompt turns can run as long as needed (approval waits, tool runs, etc.)
       );
       if (!this.busy) return;
       this.busy = false;
+      if (this.turnThinking.trim()) {
+        this.emit('thinking', { text: this.turnThinking.trim() });
+      }
       const stopReason = String(res?.stopReason || 'end_turn');
       const ok = stopReason !== 'cancelled' && stopReason !== 'error';
       const combinedDiff = this.turnDiffs.join('\n');
+      const usage = res?.usage || this.lastUsage || null;
+      const model = this.activeModel || this.config.model || '';
+      const costUsd = estimateTurnCost(model, usage, { provider: this.provider, preset: this.config.preset });
+      const contextWindow = getContextWindow(model, { provider: this.provider, preset: this.config.preset });
       this.emit('turn_end', {
         ok,
         resultText: this.turnText,
-        costUsd: 0,
-        usage: res?.usage || null,
+        costUsd,
+        usage,
+        lastStepUsage: usage,
+        contextWindow,
+        model,
         sessionId: this.sessionId,
         diff: combinedDiff,
         error: ok ? null : stopReason === 'cancelled' ? 'Interrupted by the human.' : `ACP stopReason: ${stopReason}`,
@@ -196,11 +267,14 @@ export class AcpSession extends EventEmitter {
     } catch (err) {
       if (!this.busy) return;
       this.busy = false;
+      const model = this.activeModel || this.config.model || '';
+      const costUsd = estimateTurnCost(model, this.lastUsage, { provider: this.provider, preset: this.config.preset });
       this.emit('turn_end', {
         ok: false,
         resultText: this.turnText,
-        costUsd: 0,
-        usage: null,
+        costUsd,
+        usage: this.lastUsage,
+        model,
         sessionId: this.sessionId,
         diff: this.turnDiffs.join('\n'),
         error: err.message || 'ACP turn failed',
@@ -247,14 +321,21 @@ export class AcpSession extends EventEmitter {
 
         // Best-effort mode selection when the ACP server advertises modes.
         const availableModes = res?.modes?.availableModes || [];
+        this.availableModes = availableModes;
+        this.currentModeId = res?.modes?.currentModeId || '';
         if (availableModes.length && this.config.approvalMode) {
           const wanted = this.#matchAcpMode(availableModes, this.config.approvalMode);
-          if (wanted && wanted !== res?.modes?.currentModeId) {
-            await this.#request('session/set_mode', { sessionId: this.sessionId, modeId: wanted }, 5000).catch(() => {});
+          if (wanted && wanted !== this.currentModeId) {
+            await this.#request('session/set_mode', { sessionId: this.sessionId, modeId: wanted }, 5000)
+              .then(() => {
+                this.currentModeId = wanted;
+              })
+              .catch(() => {});
           }
         }
         // Best-effort model selection when the ACP server advertises a model config option.
         const configOpts = Array.isArray(res?.configOptions) ? res.configOptions : [];
+        this.configOptions = configOpts;
         if (this.config.model) {
           const modelOpt = configOpts.find((o) => o?.category === 'model' || o?.id === 'model');
           if (modelOpt) {
@@ -449,11 +530,51 @@ export class AcpSession extends EventEmitter {
       if (text) this.#emitText(text);
       return;
     }
+    if (kind === 'agent_thought_chunk' || kind === 'thought_chunk' || kind === 'thinking') {
+      const text = extractTextBlock(update.content ?? update.text);
+      if (text) {
+        this.turnThinking += text;
+        this.emit('thinking_delta', { delta: text });
+      }
+      return;
+    }
+    if (kind === 'plan') {
+      const entries = Array.isArray(update.entries)
+        ? update.entries
+        : Array.isArray(update.plan)
+          ? update.plan
+          : Array.isArray(update.items)
+            ? update.items
+            : [];
+      this.emit('plan', {
+        items: entries.map((e) => ({
+          content: String(e?.content || e?.title || e?.step || e || ''),
+          status: String(e?.status || 'pending'),
+          priority: String(e?.priority || ''),
+        })),
+      });
+      return;
+    }
+    if (kind === 'usage' || update.usage) {
+      const u = update.usage || update;
+      this.lastUsage = u;
+      const model = this.activeModel || this.config.model || '';
+      const inputTokens = Number(u.inputTokens ?? u.input_tokens ?? u.prompt_tokens ?? 0);
+      const cachedTokens = Number(u.cachedTokens ?? u.cached_tokens ?? u.cachedInputTokens ?? 0);
+      const outputTokens = Number(u.outputTokens ?? u.output_tokens ?? u.completion_tokens ?? 0);
+      const contextWindow = Number(u.contextWindow || 0) || getContextWindow(model, { provider: this.provider, preset: this.config.preset });
+      const costUsd = estimateTurnCost(model, u, { provider: this.provider, preset: this.config.preset });
+      this.emit('usage', { inputTokens, cachedTokens, outputTokens, contextUsed: inputTokens, contextWindow, costUsd, model });
+      if (kind === 'usage') return;
+    }
     if (kind === 'tool_call') {
       this.lastEmittedTool = true;
       const norm = normalizeAcpToolCall(update);
       const id = update.toolCallId || update.id || '';
-      if (id) this.toolTitles.set(id, norm.toolName);
+      if (id) {
+        this.toolTitles.set(id, norm.toolName);
+        this.toolStartedAt.set(id, Date.now());
+      }
       this.emit('tool', {
         id,
         name: norm.toolName,
@@ -465,11 +586,15 @@ export class AcpSession extends EventEmitter {
     if (kind === 'tool_call_update') {
       const content = Array.isArray(update.content) ? update.content : [];
       const textBlocks = [];
+      let fileEdit = null;
       for (const block of content) {
         if (block && block.type === 'diff') {
           const patch = formatAcpDiffBlock(block);
           this.turnDiffs.push(patch);
           this.emit('diff', { diff: this.turnDiffs.join('\n'), source: 'acp' });
+          const additions = block.newText != null ? String(block.newText).split(/\r?\n/).length : 0;
+          const deletions = block.oldText != null ? String(block.oldText).split(/\r?\n/).length : 0;
+          fileEdit = { path: String(block.path || ''), additions, deletions };
         } else if (block) {
           textBlocks.push(block);
         }
@@ -485,11 +610,15 @@ export class AcpSession extends EventEmitter {
         });
       }
       if (update.status === 'completed' || update.status === 'failed') {
-        const text = outText.slice(0, 300);
+        const startedAt = id ? this.toolStartedAt.get(id) : null;
+        const durationMs = startedAt ? Math.max(0, Date.now() - startedAt) : undefined;
         this.emit('tool_result', {
           id,
           ok: update.status === 'completed',
-          summary: text,
+          summary: outText.slice(0, 300),
+          output: outText.slice(0, 2000),
+          durationMs,
+          ...(fileEdit ? { fileEdit } : {}),
         });
       }
     }

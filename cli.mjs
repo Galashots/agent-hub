@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Agent Hub CLI — zero-dependency command-line interface for managing the local hub,
- * auto-configuring 34 AI coding apps (global & Chinese ecosystem), installing git lease guards,
- * proxying stdio MCP, and messaging across peers.
+ * auto-configuring 35 AI coding apps (global & Chinese ecosystem), managing git worktrees,
+ * installing git lease guards, proxying stdio MCP, and messaging across peers.
  */
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -24,17 +24,21 @@ import {
   buildClientDefinitions,
   buildStdioArgs,
   computeClientMutation,
+  getClientRestartHint,
   isClientConfigured,
   listSetupClients,
   readJsonObject,
   removeGooseExtension,
+  removeHermesMcpServer,
   removeTomlArrayTable,
   removeTomlSection,
   renderContinueYaml,
   renderGooseExtensionLines,
+  renderHermesMcpLines,
   setupClients,
   stripJsonc,
   upsertGooseExtension,
+  upsertHermesMcpServer,
   upsertTomlArrayTable,
   upsertTomlSection,
 } from './src/setup-clients.mjs';
@@ -46,16 +50,20 @@ export {
   buildClientDefinitions,
   buildStdioArgs,
   computeClientMutation,
+  getClientRestartHint,
   isClientConfigured,
   listSetupClients,
   readJsonObject,
   removeGooseExtension,
+  removeHermesMcpServer,
   removeTomlArrayTable,
   removeTomlSection,
   renderContinueYaml,
+  renderHermesMcpLines,
   setupClients,
   stripJsonc,
   upsertGooseExtension,
+  upsertHermesMcpServer,
   upsertTomlArrayTable,
   upsertTomlSection,
 };
@@ -90,6 +98,7 @@ const BOOLEAN_FLAGS = new Set([
   'hook',
   'wait',
   'ack-required',
+  'remove-after',
 ]);
 
 export function parseFlags(args) {
@@ -423,11 +432,41 @@ function normalizeDecision(raw) {
   return '';
 }
 
+function openBrowserUrl(targetUrl) {
+  let parsed;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (/[&|<>^"`\r\n]/.test(targetUrl)) return false;
+  const opener =
+    process.platform === 'win32'
+      ? ['cmd', ['/c', 'start', '', targetUrl]]
+      : process.platform === 'darwin'
+        ? ['open', [targetUrl]]
+        : ['xdg-open', [targetUrl]];
+  try {
+    const child = spawn(opener[0], opener[1], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      shell: false,
+    });
+    child.on('error', () => {});
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function usage(baseUrl) {
   console.log(`Agent Hub CLI v${VERSION} (${baseUrl})
 
 Lifecycle & Setup:
-  start [--preset general|security|minimal] [--port <n>] [--data-dir <dir>]
+  start [--preset general|security|minimal] [--port <n>] [--data-dir <dir>] [--open]
   stop                                      Stop running daemon via PID file
   status                                    Show server health, PID, and preset
   url                                       Print one-click authenticated browser URL
@@ -440,7 +479,10 @@ Lifecycle & Setup:
   init-rules [--file AGENTS.md|CLAUDE.md|GEMINI.md|QWEN.md|CODEBUDDY.md] [--all] [--client <id>] [--force]
                                             Write universal multi-agent coordination rules block
   install-git-guard [--force] [--uninstall] Install pre-commit hook blocking exclusive lease collisions
-  doctor                                    Verify Node version, SQLite FTS5, config & health
+  worktree <list|create|diff|merge|remove|prune> [--dir <repo>] [--agent <id>] [--slug <name>]
+           [--base <branch>] [--strategy merge|squash|rebase|ff-only] [--remove-after] [--force] [--json]
+                                            Manage isolated git worktrees for parallel agents
+  doctor                                    Verify Node, SQLite FTS5, git, gh, MCP clients, config & health
   mcp-config [--agent <name>] [--client <id>] [--transport stdio|http]
                                             Print ready-to-paste MCP configs for all ${SUPPORTED_SETUP_CLIENTS.length} AI apps
 
@@ -600,6 +642,16 @@ function buildHttpSnippetForFormat(format, clientId, { httpUrl, tokenHint }) {
       `      Authorization: ${JSON.stringify(`Bearer ${tokenHint}`)}`,
     ].join('\n');
   }
+  if (format === 'yaml-hermes') {
+    return [
+      'mcp_servers:',
+      '  agent_hub:',
+      `    url: ${JSON.stringify(httpUrl)}`,
+      '    enabled: true',
+      '    headers:',
+      `      Authorization: ${JSON.stringify(`Bearer ${tokenHint}`)}`,
+    ].join('\n');
+  }
   if (format === 'yaml-continue') {
     return [
       'name: Agent Hub',
@@ -647,6 +699,9 @@ function buildStdioSnippetForFormat(format, { nodePath, stdioArgs }) {
   }
   if (format === 'yaml-goose') {
     return ['extensions:', ...renderGooseExtensionLines('agent-hub', { nodePath, stdioArgs }, 2)].join('\n');
+  }
+  if (format === 'yaml-hermes') {
+    return ['mcp_servers:', ...renderHermesMcpLines('agent_hub', { nodePath, stdioArgs }, 2)].join('\n');
   }
   if (format === 'yaml-continue') {
     return renderContinueYaml({ nodePath, stdioArgs }).trimEnd();
@@ -779,6 +834,10 @@ function printMcpConfigs(config, options = 'claude') {
       console.log(`# Note:           Qwen Code uses "httpUrl" for Streamable HTTP ("url" maps to legacy SSE).`);
       console.log(`# CLI shortcut:   qwen mcp add --transport http agent-hub "${httpUrl}"`);
     }
+    if (def.id === 'hermes') {
+      console.log(`# CLI shortcut:   hermes mcp add agent_hub -- "${nodePath}" --no-warnings "${stdioPath}" --agent ${agentName}`);
+      console.log(`# Restart hint:   ${getClientRestartHint('hermes', def.label)}`);
+    }
     console.log('');
     if (transport === 'http') {
       console.log(buildHttpSnippetForFormat(fmt, def.id, { httpUrl, tokenHint }));
@@ -844,6 +903,9 @@ function printMcpConfigs(config, options = 'claude') {
     console.log(`\n# 12. Continue.dev (~/.continue/mcpServers/agent-hub.yaml or .continue/mcpServers/agent-hub.yaml):`);
     console.log(buildHttpSnippetForFormat('yaml-continue', 'continue', { httpUrl, tokenHint }));
 
+    console.log(`\n# 13. Nous Hermes Agent (~/.hermes/config.yaml):`);
+    console.log(buildHttpSnippetForFormat('yaml-hermes', 'hermes', { httpUrl, tokenHint }));
+
     console.log(`\n# A2A v1.0 Agent Card:`);
     console.log(`GET ${config.baseUrl}/.well-known/agent-card.json`);
     return;
@@ -892,6 +954,10 @@ function printMcpConfigs(config, options = 'claude') {
 
   console.log(`\n# 10. Continue.dev (~/.continue/mcpServers/agent-hub.yaml or .continue/mcpServers/agent-hub.yaml):`);
   console.log(buildStdioSnippetForFormat('yaml-continue', { nodePath, stdioArgs }));
+
+  console.log(`\n# 11. Nous Hermes Agent (~/.hermes/config.yaml):`);
+  console.log(`#     CLI: hermes mcp add agent_hub -- "${nodePath}" --no-warnings "${stdioPath}" --agent ${agentName}`);
+  console.log(buildStdioSnippetForFormat('yaml-hermes', { nodePath, stdioArgs }));
 
   console.log(`\n# Streamable HTTP MCP (supports 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26):`);
   console.log(`POST ${httpUrl}`);
@@ -983,6 +1049,57 @@ async function runDoctor(rt) {
     ok: tokenExists,
     detail: tokenExists ? rt.config.tokenPath : 'Not created yet (auto-generated on first start)',
   });
+
+  // Git & GitHub CLI (for worktrees, checkpoints, diffs & PR creation)
+  let gitOk = false;
+  let gitDetail = "'git' not found on PATH";
+  try {
+    const out = execFileSync('git', ['--version'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    }).trim();
+    if (out) {
+      gitOk = true;
+      gitDetail = out;
+    }
+  } catch {
+    /* git missing */
+  }
+  checks.push({ name: 'Git CLI', ok: gitOk, detail: gitDetail });
+
+  let ghOk = false;
+  let ghDetail = "'gh' not on PATH (optional — needed for PR creation)";
+  try {
+    const out = execFileSync('gh', ['--version'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    })
+      .split(/\r?\n/)[0]
+      .trim();
+    if (out) {
+      ghOk = true;
+      ghDetail = out;
+    }
+  } catch {
+    /* gh optional */
+  }
+  checks.push({ name: 'GitHub CLI (gh)', ok: ghOk, detail: ghDetail });
+
+  // Connected MCP clients summary
+  try {
+    const listing = listSetupClients({ scope: 'user', cwd: process.cwd() });
+    const configured = listing.clients.filter((c) => c.configured);
+    const names = configured.length ? `: ${configured.map((c) => c.id).slice(0, 8).join(', ')}${configured.length > 8 ? '…' : ''}` : '';
+    checks.push({
+      name: `Connected MCP clients (${listing.total} supported)`,
+      ok: configured.length > 0,
+      detail: `${configured.length} connected, ${listing.detected} detected${names}`,
+    });
+  } catch {
+    /* ignore client detection failure */
+  }
 
   for (const p of Object.values(PROVIDERS)) {
     if (!p.command) continue;
@@ -1114,6 +1231,10 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`  [${tag}] ${r.label} (@${r.agent}) -> ${loc}`);
       if (r.backup) console.log(`                 backup: ${r.backup}`);
       if (r.error) console.log(`                 error:  ${r.error}`);
+      if (r.status === 'created' || r.status === 'updated' || r.status === 'removed' || (report.dry_run && (r.status === 'would_create' || r.status === 'would_update'))) {
+        const hint = r.restart_hint || getClientRestartHint(r.client, r.label);
+        if (hint) console.log(`                 next:   ${hint}`);
+      }
       if (report.dry_run && r.preview && r.status !== 'unchanged' && r.status !== 'skipped') {
         console.log(`                 ${r.preview.replace(/\n/g, '\n                 ')}`);
       }
@@ -1242,11 +1363,116 @@ export async function main(argv = process.argv.slice(2)) {
     return;
   }
 
+  if (cmd === 'worktree') {
+    const sub = String(pos[0] || 'list').trim().toLowerCase();
+    const repoHint = flags.dir ? path.resolve(flags.dir) : process.cwd();
+    const wtMod = await import('./src/worktrees.mjs');
+    const wtOpts = { env: process.env, dataDir: rt.config.dataDir };
+
+    if (sub === 'list' || sub === 'ls') {
+      const listing = await wtMod.listWorktrees(repoHint, wtOpts);
+      if (asJson) return console.log(JSON.stringify(listing, null, 2));
+      if (!listing.is_git) {
+        console.log(`Not a git repository: ${repoHint}`);
+        return;
+      }
+      const list = listing.worktrees || [];
+      if (!list.length) {
+        console.log(`No Agent Hub worktrees in ${listing.repo_root}`);
+        return;
+      }
+      for (const w of list) {
+        const dirtyTag = w.dirty ? `dirty(${w.changed_files || 0})` : 'clean';
+        console.log(`  ${w.id.padEnd(28)} [${dirtyTag.padEnd(10)}] ${w.branch || '(detached)'} -> ${w.path}`);
+      }
+      return;
+    }
+
+    if (sub === 'create' || sub === 'new') {
+      const slug = flags.slug || pos[1] || '';
+      const agent = flags.agent || process.env.AGENT_HUB_AGENT || 'hub';
+      if (!slug) throw new Error('worktree create requires <slug> (or --slug <name>)');
+      const created = await wtMod.createWorktree(
+        repoHint,
+        { agent, slug, base_branch: flags.base || flags['base-branch'] || '' },
+        wtOpts,
+      );
+      if (asJson) return console.log(JSON.stringify(created, null, 2));
+      console.log(`Created worktree ${created.worktree.id} (${created.worktree.branch}) -> ${created.worktree.path}`);
+      return;
+    }
+
+    if (sub === 'diff') {
+      const id = pos[1] || flags.id || '';
+      if (!id) throw new Error('worktree diff requires <id>');
+      const diff = await wtMod.getWorktreeDiff(
+        repoHint,
+        id,
+        { base_branch: flags.base || flags['base-branch'] || '' },
+        wtOpts,
+      );
+      if (asJson) return console.log(JSON.stringify(diff, null, 2));
+      console.log(diff.diff || '(no changes)');
+      return;
+    }
+
+    if (sub === 'merge') {
+      const id = pos[1] || flags.id || '';
+      if (!id) throw new Error('worktree merge requires <id>');
+      const merged = await wtMod.mergeWorktree(
+        repoHint,
+        id,
+        {
+          strategy: flags.strategy || 'merge',
+          remove_after: Boolean(flags['remove-after']),
+        },
+        wtOpts,
+      );
+      if (asJson) {
+        console.log(JSON.stringify(merged, null, 2));
+        if (!merged.ok) process.exitCode = 1;
+        return;
+      }
+      if (!merged.ok) {
+        console.error(`Merge failed for ${id}: ${merged.error || 'conflict'}`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(`Merged ${merged.branch} into ${merged.base_branch} (${merged.strategy || 'merge'})`);
+      return;
+    }
+
+    if (sub === 'remove' || sub === 'rm' || sub === 'delete') {
+      const id = pos[1] || flags.id || '';
+      if (!id) throw new Error('worktree remove requires <id>');
+      const removed = await wtMod.removeWorktree(repoHint, id, { force: Boolean(flags.force) }, wtOpts);
+      if (asJson) return console.log(JSON.stringify(removed, null, 2));
+      console.log(`Removed worktree ${removed.id}`);
+      return;
+    }
+
+    if (sub === 'prune') {
+      const pruned = await wtMod.pruneCleanWorktrees(repoHint, {
+        ...wtOpts,
+        maxAgeMs: flags['max-age-ms'] ? Number(flags['max-age-ms']) : 0,
+      });
+      if (asJson) return console.log(JSON.stringify(pruned, null, 2));
+      console.log(`Pruned ${pruned.pruned?.length || 0} clean worktree(s).`);
+      return;
+    }
+
+    throw new Error(`Unknown worktree subcommand "${sub}". Use: list, create, diff, merge, remove, prune.`);
+  }
+
   if (cmd === 'start') {
     const h = await ensureRunning(rt);
     const token = readExistingToken(rt.config);
+    const loginUrl = `${rt.baseUrl}/?token=${token}`;
     console.log(`Agent Hub running at ${rt.baseUrl} (latest_seq=${h.latest_seq}, preset=${h.preset || rt.config.preset})`);
-    console.log(`Open UI: ${rt.baseUrl}/?token=${token}`);
+    console.log(`Open UI: ${loginUrl}`);
+    if (flags.open && process.env.AGENT_HUB_NO_OPEN !== '1') {
+      openBrowserUrl(loginUrl);
+    }
     return;
   }
 

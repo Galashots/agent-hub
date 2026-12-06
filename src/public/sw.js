@@ -4,7 +4,7 @@
  *   - NEVER caches /api/*, /events, /mcp, /health, or any non-GET / credentialed dynamic response.
  *   - Uses network-first so server upgrades take effect immediately without sticky stale bundles.
  */
-const CACHE_NAME = 'ahub-shell-v1';
+const CACHE_NAME = 'ahub-shell-v3';
 const SHELL_ASSETS = [
   '/manifest.webmanifest',
   '/favicon.svg',
@@ -18,8 +18,8 @@ const OFFLINE_HTML = `<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#0d1117" />
-  <title>Agent Hub — Offline</title>
+  <meta name="theme-color" content="#0d0e11" />
+  <title>Agent Hub · Offline</title>
   <style>
     body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0d0e11; color: #f2f3f5; font-family: system-ui, -apple-system, sans-serif; padding: 24px; }
     main { max-width: 380px; background: #191c22; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 24px; text-align: center; }

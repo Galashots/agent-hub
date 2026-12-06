@@ -171,8 +171,42 @@ export async function inspectWorktree(worktreeDir, env = process.env) {
 }
 
 /**
+ * Async creation (or reuse) of an isolated git worktree for `agentId` under `worktreeDir`,
+ * leaving `repoDir` untouched without blocking the event loop.
+ */
+export async function ensureAgentWorktree({ repoDir, worktreeDir, agentId, env = process.env }) {
+  if (!repoDir || !fs.existsSync(repoDir)) {
+    throw new Error(`worktree source folder does not exist: ${repoDir || '(empty)'}`);
+  }
+  const top = await runGitAsync(['rev-parse', '--show-toplevel'], repoDir, env);
+  if (!top.ok || !top.stdout) {
+    throw new Error(`worktree isolation requires a git repository (${repoDir} is not a git repo)`);
+  }
+  const hasHead = await runGitAsync(['rev-parse', '--verify', 'HEAD'], top.stdout, env);
+  if (!hasHead.ok) {
+    throw new Error(`git repository at ${top.stdout} has no commits yet; make an initial commit before using worktrees`);
+  }
+
+  const existing = await inspectWorktree(worktreeDir, env);
+  if (existing.exists) {
+    return { created: false, repo: top.stdout, ...existing };
+  }
+
+  await fs.promises.mkdir(path.dirname(worktreeDir), { recursive: true });
+  const branchName = `ahub/${String(agentId).replace(/[^a-z0-9_-]/gi, '-')}`;
+  let add = await runGitAsync(['worktree', 'add', '-B', branchName, worktreeDir, 'HEAD'], top.stdout, env);
+  if (!add.ok) {
+    add = await runGitAsync(['worktree', 'add', '--detach', worktreeDir, 'HEAD'], top.stdout, env);
+  }
+  if (!add.ok) {
+    throw new Error(`failed to create git worktree: ${add.stderr || 'unknown git error'}`);
+  }
+  return { created: true, repo: top.stdout, ...(await inspectWorktree(worktreeDir, env)) };
+}
+
+/**
  * Create (or reuse) an isolated git worktree for `agentId` under `worktreeDir`, leaving `repoDir` untouched.
- * Synchronous so RunnerManager.#createSession stays fast (<0.1 ms when already created).
+ * Legacy synchronous wrapper retained for backwards compatibility; prefer async `ensureAgentWorktree`.
  */
 export function ensureAgentWorktreeSync({ repoDir, worktreeDir, agentId, env = process.env }) {
   if (!repoDir || !fs.existsSync(repoDir)) {
@@ -222,7 +256,7 @@ export async function removeAgentWorktree({ repoDir, worktreeDir, force = false,
   const rm = await runGitAsync(args, gitCwd, env);
   if (!rm.ok) {
     if (force) {
-      fs.rmSync(worktreeDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+      await fs.promises.rm(worktreeDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
       await runGitAsync(['worktree', 'prune'], gitCwd, env);
       return { ok: true, removed: true, dirty: info.dirty };
     }

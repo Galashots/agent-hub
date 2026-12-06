@@ -831,9 +831,12 @@ button, input {
    Sections
    ========================================================================== */
 .section {
-  padding: 68px 0;
+  padding: 68px 20px;
   border-top: 1px solid var(--border);
   scroll-margin-top: 60px;
+}
+.section > .container {
+  width: min(1140px, 100%);
 }
 .section-tinted {
   background: var(--bg-rail);
@@ -1121,13 +1124,12 @@ button, input {
   gap: 0;
 }
 .steps-strip li {
-  padding: 18px 20px 18px 0;
+  padding: 20px;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 .steps-strip li + li {
-  padding-left: 20px;
   border-left: 1px solid var(--border);
 }
 .step-title {
@@ -1146,6 +1148,7 @@ button, input {
 .download-table-wrap {
   overflow-x: auto;
   border-top: 1px solid var(--border-strong);
+  padding: 16px 20px 0;
 }
 
 .download-table {
@@ -1186,6 +1189,65 @@ button, input {
   font-size: 0.85rem;
   color: var(--text-muted);
   max-width: 60ch;
+}
+
+/* ==========================================================================
+   Comparison Matrix (Fair Late-2026 Architectural Comparison)
+   ========================================================================== */
+.compare-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  padding: 16px 20px;
+}
+
+.compare-table {
+  width: 100%;
+  min-width: 920px;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+}
+.compare-table th,
+.compare-table td {
+  padding: 12px 14px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+  line-height: 1.48;
+  color: var(--text-secondary);
+}
+.compare-table thead th {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  border-bottom: 1px solid var(--border-strong);
+  white-space: nowrap;
+}
+.compare-table tbody th {
+  font-weight: 650;
+  color: var(--text-primary);
+  width: 136px;
+  white-space: nowrap;
+}
+.compare-table tbody tr:last-child th,
+.compare-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.compare-table .col-hub {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+.compare-table thead .col-hub {
+  border-bottom: 2px solid var(--accent);
+}
+
+.compare-note {
+  margin: 14px 0 0;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+  max-width: 68ch;
 }
 
 /* ==========================================================================
@@ -1245,10 +1307,9 @@ button, input {
     grid-template-columns: 1fr;
   }
   .steps-strip li {
-    padding: 14px 0;
+    padding: 16px 20px;
   }
   .steps-strip li + li {
-    padding-left: 0;
     border-left: 0;
     border-top: 1px solid var(--border);
   }
@@ -1268,7 +1329,7 @@ button, input {
     padding: 40px 0 28px;
   }
   .section {
-    padding: 52px 0;
+    padding: 52px 20px;
   }
   .section-replay {
     padding: 0 0 48px;
@@ -1278,6 +1339,18 @@ button, input {
 @media (max-width: 680px) {
   .container {
     width: calc(100% - 32px);
+  }
+  .section {
+    padding: 48px 16px;
+  }
+  .section > .container {
+    width: 100%;
+  }
+  .download-table-wrap {
+    padding: 16px 16px 0;
+  }
+  .compare-table-wrap {
+    padding: 16px;
   }
   .header-inner {
     min-height: 54px;
