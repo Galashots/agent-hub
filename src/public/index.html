@@ -727,6 +727,19 @@
           </div>
         </div>
 
+        <div id="autoWakeRailBar" class="autowake-rail-bar">
+          <label class="autowake-toggle-row" for="autoWakeMasterToggle" title="Automatically wake installed local AI tools when you @mention them">
+            <span class="autowake-toggle-copy">
+              <span class="autowake-toggle-label">Auto-Wake idle AIs</span>
+              <span id="autoWakeRailHint" class="autowake-toggle-hint">Wakes installed AIs on @mention</span>
+            </span>
+            <span class="toggle-pill-wrap">
+              <input id="autoWakeMasterToggle" class="toggle-pill-input" type="checkbox" checked />
+              <span class="toggle-pill-track" aria-hidden="true"></span>
+            </span>
+          </label>
+        </div>
+
         <form id="agentForm" class="inline-popover hidden" data-dev-only="1">
           <input id="agentIdInput" class="field-input" type="text" required placeholder="agent id (e.g. claude, cursor)" autocomplete="off" />
           <input id="agentNameInput" class="field-input" type="text" placeholder="Display name" autocomplete="off" />

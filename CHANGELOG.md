@@ -4,6 +4,31 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [3.0.1] - 2026-12-06
+
+### Added
+- **Always-Reachable `@mention` Auto-Wake & Live Push Engine (`src/auto-wake.mjs`, `src/server.mjs`, `src/setup-clients.mjs`, `mcp-stdio.mjs`, `cli.mjs`, `src/public/*`, `test/v3-auto-wake.test.mjs`)**:
+  - Added a 4-layer `AutoWakeEngine` (`src/auto-wake.mjs`) covering 8 detected local CLIs (`claude`, `codex`, `gemini`, `agy`, `opencode`, `qwen`, `kimi`, `copilot`) plus configured managed runners: `P1` active `hub_wait` or enabled managed runner (no duplicate wake), `P2` live push channel SSE tracking (`/events?push_agent=...`), `P3` `<2ms` loopback HTTP hooks, and `P4` universal 2.5s grace-window (`grace_ms: 2500`) Auto-Wake fallback reusing or creating an `auto_safe` managed runner.
+  - Built anti-loop and safety guards into `AutoWakeEngine`: single-flight per-agent mutex with mention-burst coalescing, monotonic `last_woken_seq` watermark, self-mention/system/status/alert skip, autonomous agent-to-agent `max_hops = 6` cap (reset on human posts), 5s cold-wake cooldown, 3-failure circuit breaker (reset on manual wake or toggle), and atomic persistence to `data/auto-wake.json`.
+  - Added Claude Code `<2ms` loopback HTTP hooks (`POST /api/hooks/claude` for `UserPromptSubmit`, `PostToolUse`, and `Stop` with subagent skip, atomic `last_pushed_seq` watermark, and `<2` Stop continuation cap), optional `SessionStart` `asyncRewake: true` `hook-watch`, `--claude-channel` in `mcp-stdio.mjs` (negotiating MCP `2025-11-25`, advertising `capabilities.experimental["claude/channel"]`, and emitting `notifications/claude/channel`), and Antigravity hooks (`POST /api/hooks/antigravity` via `~/.gemini/config/hooks.json` `PreInvocation`/`Stop`).
+  - Added CLI commands `agent-hub install-hooks` (`--client`, `--uninstall`, `--no-rewake`, `--json`), `agent-hub hook-check` (fail-open exit `0` when offline), and `agent-hub hook-watch` (per-session `os.tmpdir()` lockfile, writes unread `@mention` prompt to stderr and exits `2`), plus owner-authenticated `GET /api/agents/reachability`, `GET/PUT /api/auto-wake`, `POST /api/agents/:id/wake`, and loopback local-owner `GET/POST /api/setup/hooks` preserving existing user hooks with `.bak` backups.
+  - Upgraded the Web and Desktop UI (`src/public/*`) in both `Simple` and `Full` modes with composer reachability pills (`listening`, `live push`, `auto-wake`, `manual IDE`), the Connected AIs rail **Auto-Wake idle AIs** toggle and **Ready on @mention** detected CLI rows with 1-click `Wake`, inline message wake chips (`grace` + `Wake now`, `waking`, `failed` + `Retry wake`, and 6s fallback nudge), and Connect Apps **Keep open sessions listening (Hooks)** setup for Claude Code and Antigravity.
+  - Added `test/v3-auto-wake.test.mjs` and wired it into `npm test`, expanding verification to **11** zero-dependency test suites.
+- **Bundled Self-Starting Cross-Platform Desktop Runtime (`desktop/*`, `scripts/stage-desktop-runtime.mjs`, `.github/workflows/desktop.yml`)**:
+  - Bundled the zero-dependency Agent Hub runtime (`src/`, `cli.mjs`, `mcp-stdio.mjs`, `package.json`, `LICENSE`) into native Rust Tauri v2 installers for Windows (`.exe` / `.msi`), macOS (Universal `.dmg`), and Linux (`.deb` / `.AppImage`) via `scripts/stage-desktop-runtime.mjs`.
+  - Replaced the Windows-only PowerShell launcher with a cross-platform Rust launcher (`desktop/src/room.rs`) that locates Node.js (`>=22.13.0`) across `PATH` and standard install directories (Program Files, Homebrew, Volta, nvm, fnm), reconnects automatically when a local room is already listening on `127.0.0.1`, or starts the bundled runtime automatically with writable state under `AGENT_HUB_DATA_DIR` and signs in via 5ms HMAC-SHA256 `/health?nonce=` proof.
+  - Updated `desktop/welcome/` and tray actions with clear launch progress states, actionable Node.js `22.13+` download guidance when missing, 1-click switch back to the built-in local room, and working **Restart Local Hub**.
+- **Documentation & GitHub Showcase Polish (`README.md`, `README.zh-CN.md`, `docs/`)**:
+  - Updated `README.md`, `README.zh-CN.md`, `docs/index.html`, `docs/banner.svg`, and `docs/social-preview.svg` for `v3.0.1` self-starting Desktop onboarding, added the `diff-drawer.png`, `desktop-dark.png`, and `connect-apps.png` visual showcase to both READMEs, and synced `3.0.1` across Docker `:3.0.1` snippets and `docs/CLIENTS.md`.
+
+### Fixed
+- **Windows Loopback Auto-Start Timeout (`desktop/src/room.rs`)**:
+  - Fixed a loopback probe regression on Windows where `TcpStream::connect_timeout(2s)` hit `ErrorKind::TimedOut` before Windows TCP returned `ConnectionRefused` (~2.1s), preventing automatic room startup from running. Probing now uses a 750ms connect timeout and treats both `ConnectionRefused` and `TimedOut` as not-running to trigger immediate auto-start on attempt 1.
+- **Bundled Read-Only Runtime & `AGENT_HUB_DATA_DIR` Support (`src/server.mjs`, `src/config.mjs`)**:
+  - Verified and hardened `AGENT_HUB_DATA_DIR` isolation so every runtime write (`hub.sqlite`, `secret.token`, `hub.pid`, `hub.log`, `screenshots/`, `attachments/`, `runners/`, `USER.md`, `backups/`) targets `AGENT_HUB_DATA_DIR` with zero writes to read-only install directories, creates missing directories and `secret.token` automatically on boot, and keeps running cleanly with closed stdin.
+- **Cross-Platform CI Fixes (`e3817cc`, `desktop/src/room.rs`, `src/runners/env.mjs`, `src/automations.mjs`)**:
+  - Resolved the Linux Rust `clippy` dead-code warning on `ConnectStatus::starting`, normalized Windows backslash paths in `resolveWindowsShim()` for POSIX hosts, and kept awaited automation retry timers referenced with clean shutdown wakeups on Node.js 22.
+
 ## [3.0.0] - 2026-12-06
 
 ### Added

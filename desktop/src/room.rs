@@ -1,71 +1,138 @@
 use crate::settings::Settings;
 use serde::Serialize;
 use std::{
-    fs,
+    collections::HashSet,
+    env,
+    fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddrV4, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use tauri::webview::Cookie;
 
-pub const OFFLINE: &str = "Your room is offline. Start its Agent Hub server, then try again.";
+pub const NODE_DOWNLOAD_URL: &str = "https://nodejs.org/en/download";
+pub const MIN_NODE_VERSION: (u32, u32, u32) = (22, 13, 0);
+
+pub const OFFLINE: &str =
+    "Your local room could not be reached. Click Start room again or check Room settings.";
 pub const UNEXPECTED: &str =
     "The service on this port could not be verified as your Agent Hub room.";
 pub const LOGIN_REJECTED: &str =
     "The Hub did not accept the connection. Check your room settings and try again.";
+pub const NODE_REQUIRED: &str =
+    "Node.js 22.13+ is needed to start your local room automatically.";
+pub const RUNTIME_MISSING: &str =
+    "The bundled Agent Hub runtime could not be found. Reinstall Agent Hub or choose a room folder in Room settings.";
+pub const DIR_SERVER_MISSING: &str =
+    "The configured room folder does not contain src/server.mjs. Choose another folder or use the built-in local room.";
+pub const START_FAILED: &str =
+    "Your local room did not finish starting. Try again or check Room settings.";
 
-pub const MAX_CONNECT_BUDGET: Duration = Duration::from_secs(12);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const MAX_CONNECT_BUDGET: Duration = Duration::from_secs(14);
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(750);
+const PROBE_IO_TIMEOUT: Duration = Duration::from_millis(2000);
+const STARTUP_POLL_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const STARTUP_WAIT_BUDGET: Duration = Duration::from_secs(10);
+const STOP_WAIT_BUDGET: Duration = Duration::from_secs(3);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(4);
 const BACKOFF_MS: [u64; 4] = [200, 400, 800, 1500];
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+static LAUNCH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[derive(Clone, Debug, Default)]
+pub struct RuntimePaths {
+    pub resource_dir: Option<PathBuf>,
+    pub local_data_dir: Option<PathBuf>,
+}
+
+impl RuntimePaths {
+    pub fn builtin_data_dir(&self) -> Option<PathBuf> {
+        self.local_data_dir
+            .as_ref()
+            .map(|dir| dir.join("room").join("data"))
+    }
+}
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ConnectStatus {
     pub phase: &'static str,
     pub message: String,
     pub attempt: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl ConnectStatus {
     pub fn checking(attempt: u32) -> Self {
         Self {
             phase: "checking",
-            message: "Checking local hub...".to_owned(),
+            message: "Opening your room…".to_owned(),
             attempt,
+            action: None,
+            detail: None,
         }
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn starting(attempt: u32) -> Self {
         Self {
             phase: "starting",
-            message: "Starting Agent Hub...".to_owned(),
+            message: "Starting your local room…".to_owned(),
             attempt,
+            action: None,
+            detail: None,
+        }
+    }
+
+    pub fn restarting(attempt: u32) -> Self {
+        Self {
+            phase: "starting",
+            message: "Restarting your local room…".to_owned(),
+            attempt,
+            action: None,
+            detail: None,
         }
     }
 
     pub fn verifying(attempt: u32) -> Self {
         Self {
             phase: "verifying",
-            message: "Verifying room...".to_owned(),
+            message: "Verifying your room…".to_owned(),
             attempt,
+            action: None,
+            detail: None,
         }
     }
 
     pub fn signing_in(attempt: u32) -> Self {
         Self {
             phase: "signing_in",
-            message: "Signing in...".to_owned(),
+            message: "Signing in…".to_owned(),
             attempt,
+            action: None,
+            detail: None,
         }
     }
 
     pub fn connected(attempt: u32) -> Self {
         Self {
             phase: "connected",
-            message: "Opening room...".to_owned(),
+            message: "Opening your room…".to_owned(),
             attempt,
+            action: None,
+            detail: None,
         }
     }
 
@@ -74,6 +141,35 @@ impl ConnectStatus {
             phase: "error",
             message: message.into(),
             attempt,
+            action: None,
+            detail: None,
+        }
+    }
+
+    pub fn from_failure(failure: &ConnectFailure, attempt: u32) -> Self {
+        Self {
+            phase: "error",
+            message: failure.message.clone(),
+            attempt,
+            action: failure.action,
+            detail: failure.detail.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectFailure {
+    pub message: String,
+    pub action: Option<&'static str>,
+    pub detail: Option<String>,
+}
+
+impl ConnectFailure {
+    pub fn simple(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            action: None,
+            detail: None,
         }
     }
 }
@@ -83,36 +179,88 @@ pub struct ConnectedRoom {
     pub cookie: Option<Cookie<'static>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ConnectError {
-    message: &'static str,
+    message: String,
+    action: Option<&'static str>,
+    detail: Option<String>,
     retryable: bool,
 }
 
 impl ConnectError {
-    const fn retryable(message: &'static str) -> Self {
+    fn retryable(message: impl Into<String>) -> Self {
         Self {
-            message,
+            message: message.into(),
+            action: None,
+            detail: None,
             retryable: true,
         }
     }
 
-    const fn fatal(message: &'static str) -> Self {
+    fn fatal(message: impl Into<String>) -> Self {
         Self {
-            message,
+            message: message.into(),
+            action: None,
+            detail: None,
             retryable: false,
+        }
+    }
+
+    fn fatal_with_action(
+        message: impl Into<String>,
+        action: Option<&'static str>,
+        detail: Option<String>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            action,
+            detail,
+            retryable: false,
+        }
+    }
+
+    fn install_node(detail: Option<String>) -> Self {
+        Self::fatal_with_action(NODE_REQUIRED, Some("install_node"), detail)
+    }
+
+    fn into_failure(self) -> ConnectFailure {
+        ConnectFailure {
+            message: self.message,
+            action: self.action,
+            detail: self.detail,
         }
     }
 }
 
 struct HealthResponse {
     proof: Option<String>,
+    pid: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProbeError {
-    ConnectionRefused,
+    NotRunning,
     Retryable(&'static str),
     Fatal(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeBinary {
+    pub path: PathBuf,
+    pub version: (u32, u32, u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeLookupError {
+    Missing,
+    TooOld { found: String },
+}
+
+struct LaunchSpec<'a> {
+    runtime_root: &'a Path,
+    server_script: &'a Path,
+    data_dir: &'a Path,
+    port: u16,
 }
 
 pub fn retry_delay(attempt: u32) -> Duration {
@@ -128,26 +276,425 @@ pub fn desktop_room_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}/?desktop=1")
 }
 
-/// Connects to the configured local Agent Hub room using an exponential backoff loop
-/// (`200ms -> 400ms -> 800ms -> 1500ms`, up to ~12s total), reloading `Settings::load`
-/// on every attempt and emitting live `ConnectStatus` updates.
+/// Parses `node -v` output (e.g. `v22.13.0`, `v24.11.1`, `v22.14.0-nightly`) into `(major, minor, patch)`.
+pub fn parse_node_version(raw: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core = without_v.split(['-', '+']).next()?.trim();
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    let major: u32 = parts[0].parse().ok()?;
+    let minor: u32 = parts[1].parse().ok()?;
+    let patch: u32 = if parts.len() == 3 {
+        parts[2].parse().ok()?
+    } else {
+        0
+    };
+    Some((major, minor, patch))
+}
+
+pub fn is_supported_node_version(version: (u32, u32, u32)) -> bool {
+    version >= MIN_NODE_VERSION
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+fn collect_versioned_node_binaries(parent_dir: &Path, relative_tail: &[&str]) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(parent_dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<((u32, u32, u32), PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(ver) = parse_node_version(name_str) else {
+            continue;
+        };
+        let mut candidate = entry.path();
+        for seg in relative_tail {
+            candidate.push(seg);
+        }
+        if is_executable_file(&candidate) {
+            found.push((ver, candidate));
+        }
+    }
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+fn node_candidate_paths() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |path: PathBuf| {
+        #[cfg(windows)]
+        let key = path.to_string_lossy().to_ascii_lowercase();
+        #[cfg(not(windows))]
+        let key = path.to_string_lossy().into_owned();
+        if !key.is_empty() && seen.insert(key) {
+            candidates.push(path);
+        }
+    };
+
+    // 1. Check PATH first so user-selected toolchains take priority.
+    #[cfg(windows)]
+    let bin_name = "node.exe";
+    #[cfg(not(windows))]
+    let bin_name = "node";
+
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            if dir.is_absolute() && !dir.to_string_lossy().starts_with(r"\\") {
+                push_unique(dir.join(bin_name));
+            }
+        }
+    }
+
+    // 2. Check standard OS and version-manager install locations (GUI apps often miss shell PATH).
+    #[cfg(target_os = "windows")]
+    {
+        push_unique(PathBuf::from(r"C:\Program Files\nodejs\node.exe"));
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(base) = env::var_os(var) {
+                push_unique(PathBuf::from(base).join("nodejs").join("node.exe"));
+            }
+        }
+        if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+            let local = PathBuf::from(&local_app_data);
+            push_unique(local.join("Programs").join("nodejs").join("node.exe"));
+            push_unique(local.join("Volta").join("bin").join("node.exe"));
+            for p in collect_versioned_node_binaries(
+                &local.join("fnm").join("node-versions"),
+                &["installation", "node.exe"],
+            ) {
+                push_unique(p);
+            }
+        }
+        if let Some(nvm_symlink) = env::var_os("NVM_SYMLINK") {
+            push_unique(PathBuf::from(nvm_symlink).join("node.exe"));
+        }
+        if let Some(nvm_home) = env::var_os("NVM_HOME") {
+            for p in collect_versioned_node_binaries(Path::new(&nvm_home), &["node.exe"]) {
+                push_unique(p);
+            }
+        }
+        if let Some(app_data) = env::var_os("APPDATA") {
+            let roaming = PathBuf::from(app_data);
+            push_unique(
+                roaming
+                    .join("fnm")
+                    .join("aliases")
+                    .join("default")
+                    .join("node.exe"),
+            );
+            for p in collect_versioned_node_binaries(
+                &roaming.join("fnm").join("node-versions"),
+                &["installation", "node.exe"],
+            ) {
+                push_unique(p);
+            }
+            for p in collect_versioned_node_binaries(&roaming.join("nvm"), &["node.exe"]) {
+                push_unique(p);
+            }
+        }
+        if let Some(profile) = env::var_os("USERPROFILE") {
+            let home = PathBuf::from(profile);
+            push_unique(home.join(".volta").join("bin").join("node.exe"));
+            push_unique(
+                home.join(".fnm")
+                    .join("aliases")
+                    .join("default")
+                    .join("node.exe"),
+            );
+            for p in collect_versioned_node_binaries(
+                &home.join(".fnm").join("node-versions"),
+                &["installation", "node.exe"],
+            ) {
+                push_unique(p);
+            }
+            push_unique(
+                home.join("scoop")
+                    .join("apps")
+                    .join("nodejs")
+                    .join("current")
+                    .join("node.exe"),
+            );
+            push_unique(
+                home.join("scoop")
+                    .join("apps")
+                    .join("nodejs-lts")
+                    .join("current")
+                    .join("node.exe"),
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        push_unique(PathBuf::from("/opt/homebrew/bin/node"));
+        push_unique(PathBuf::from("/usr/local/bin/node"));
+        push_unique(PathBuf::from("/usr/bin/node"));
+        if let Some(home_os) = env::var_os("HOME") {
+            let home = PathBuf::from(home_os);
+            push_unique(home.join(".volta").join("bin").join("node"));
+            push_unique(
+                home.join(".fnm")
+                    .join("aliases")
+                    .join("default")
+                    .join("bin")
+                    .join("node"),
+            );
+            push_unique(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("fnm")
+                    .join("aliases")
+                    .join("default")
+                    .join("bin")
+                    .join("node"),
+            );
+            for p in collect_versioned_node_binaries(
+                &home.join(".nvm").join("versions").join("node"),
+                &["bin", "node"],
+            ) {
+                push_unique(p);
+            }
+            for p in collect_versioned_node_binaries(
+                &home.join(".fnm").join("node-versions"),
+                &["installation", "bin", "node"],
+            ) {
+                push_unique(p);
+            }
+            for p in collect_versioned_node_binaries(
+                &home
+                    .join("Library")
+                    .join("Application Support")
+                    .join("fnm")
+                    .join("node-versions"),
+                &["installation", "bin", "node"],
+            ) {
+                push_unique(p);
+            }
+            push_unique(home.join(".asdf").join("shims").join("node"));
+            push_unique(
+                home.join(".local")
+                    .join("share")
+                    .join("mise")
+                    .join("shims")
+                    .join("node"),
+            );
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        push_unique(PathBuf::from("/usr/local/bin/node"));
+        push_unique(PathBuf::from("/usr/bin/node"));
+        if let Some(home_os) = env::var_os("HOME") {
+            let home = PathBuf::from(home_os);
+            push_unique(home.join(".volta").join("bin").join("node"));
+            push_unique(
+                home.join(".fnm")
+                    .join("aliases")
+                    .join("default")
+                    .join("bin")
+                    .join("node"),
+            );
+            push_unique(
+                home.join(".local")
+                    .join("share")
+                    .join("fnm")
+                    .join("aliases")
+                    .join("default")
+                    .join("bin")
+                    .join("node"),
+            );
+            for p in collect_versioned_node_binaries(
+                &home.join(".nvm").join("versions").join("node"),
+                &["bin", "node"],
+            ) {
+                push_unique(p);
+            }
+            for p in collect_versioned_node_binaries(
+                &home.join(".fnm").join("node-versions"),
+                &["installation", "bin", "node"],
+            ) {
+                push_unique(p);
+            }
+            for p in collect_versioned_node_binaries(
+                &home
+                    .join(".local")
+                    .join("share")
+                    .join("fnm")
+                    .join("node-versions"),
+                &["installation", "bin", "node"],
+            ) {
+                push_unique(p);
+            }
+            push_unique(home.join(".asdf").join("shims").join("node"));
+            push_unique(
+                home.join(".local")
+                    .join("share")
+                    .join("mise")
+                    .join("shims")
+                    .join("node"),
+            );
+        }
+    }
+
+    candidates
+}
+
+fn probe_node_version(binary: &Path) -> Option<(u32, u32, u32)> {
+    let mut cmd = Command::new(binary);
+    cmd.arg("-v")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_node_version(&text)
+}
+
+/// Discovers a Node.js binary `>= 22.13.0` from PATH and standard platform install directories.
+pub fn find_node_binary() -> Result<NodeBinary, NodeLookupError> {
+    let mut best_old: Option<(u32, u32, u32)> = None;
+    for candidate in node_candidate_paths() {
+        if !is_executable_file(&candidate) {
+            continue;
+        }
+        let Some(version) = probe_node_version(&candidate) else {
+            continue;
+        };
+        if is_supported_node_version(version) {
+            return Ok(NodeBinary {
+                path: candidate,
+                version,
+            });
+        }
+        if best_old.is_none_or(|prev| version > prev) {
+            best_old = Some(version);
+        }
+    }
+    match best_old {
+        Some((maj, min, pat)) => Err(NodeLookupError::TooOld {
+            found: format!("v{maj}.{min}.{pat}"),
+        }),
+        None => Err(NodeLookupError::Missing),
+    }
+}
+
+/// Resolves the bundled Agent Hub runtime root and its `src/server.mjs` entrypoint.
+pub fn resolve_bundled_runtime(paths: &RuntimePaths) -> Option<(PathBuf, PathBuf)> {
+    let mut candidates = Vec::new();
+    if let Some(res) = &paths.resource_dir {
+        candidates.push(res.join("runtime"));
+        candidates.push(res.clone());
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("runtime"));
+            candidates.push(exe_dir.join("resources").join("runtime"));
+            if let Some(contents_dir) = exe_dir.parent() {
+                candidates.push(contents_dir.join("Resources").join("runtime"));
+            }
+        }
+    }
+    // Dev fallback when running from the source checkout (`cargo run` / `cargo test`).
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    candidates.push(manifest_dir.join("runtime"));
+    if let Some(repo_root) = manifest_dir.parent() {
+        candidates.push(repo_root.to_path_buf());
+    }
+
+    for root in candidates {
+        let server = root.join("src").join("server.mjs");
+        if server.is_file() {
+            return Some((root, server));
+        }
+    }
+    None
+}
+
+/// Connects to the local Agent Hub room (auto-starting it seamlessly when stopped),
+/// retrying transient errors with exponential backoff (`200ms -> 400ms -> 800ms -> 1500ms`).
 pub fn connect_with_retry<F>(
     config_dir: &Path,
     sandbox: bool,
+    runtime_paths: &RuntimePaths,
     on_status: F,
-) -> Result<ConnectedRoom, &'static str>
+) -> Result<ConnectedRoom, ConnectFailure>
 where
     F: FnMut(ConnectStatus),
 {
-    connect_with_retry_budget(config_dir, sandbox, MAX_CONNECT_BUDGET, on_status)
+    connect_with_retry_budget(
+        config_dir,
+        sandbox,
+        runtime_paths,
+        MAX_CONNECT_BUDGET,
+        on_status,
+    )
+}
+
+/// Safely stops a cryptographically verified local Agent Hub process owned by the
+/// configured or built-in room, then restarts and reconnects to it.
+pub fn restart_and_connect<F>(
+    config_dir: &Path,
+    sandbox: bool,
+    runtime_paths: &RuntimePaths,
+    mut on_status: F,
+) -> Result<ConnectedRoom, ConnectFailure>
+where
+    F: FnMut(ConnectStatus),
+{
+    on_status(ConnectStatus::restarting(1));
+    if let Ok(settings) = Settings::load(config_dir, sandbox) {
+        stop_verified_local_hub(&settings, runtime_paths);
+    }
+    connect_with_retry_budget(
+        config_dir,
+        sandbox,
+        runtime_paths,
+        MAX_CONNECT_BUDGET,
+        on_status,
+    )
 }
 
 fn connect_with_retry_budget<F>(
     config_dir: &Path,
     sandbox: bool,
+    runtime_paths: &RuntimePaths,
     budget: Duration,
     mut on_status: F,
-) -> Result<ConnectedRoom, &'static str>
+) -> Result<ConnectedRoom, ConnectFailure>
 where
     F: FnMut(ConnectStatus),
 {
@@ -164,12 +711,13 @@ where
                     attempt += 1;
                     continue;
                 }
-                on_status(ConnectStatus::error(message, attempt));
-                return Err(message);
+                let failure = ConnectFailure::simple(message);
+                on_status(ConnectStatus::from_failure(&failure, attempt));
+                return Err(failure);
             }
         };
 
-        match connect_once(&settings, attempt, &mut on_status) {
+        match connect_once(&settings, runtime_paths, attempt, &mut on_status) {
             Ok(room) => {
                 on_status(ConnectStatus::connected(attempt));
                 return Ok(room);
@@ -177,8 +725,9 @@ where
             Err(err) => {
                 let delay = retry_delay(attempt);
                 if !err.retryable || started.elapsed() + delay > budget {
-                    on_status(ConnectStatus::error(err.message, attempt));
-                    return Err(err.message);
+                    let failure = err.into_failure();
+                    on_status(ConnectStatus::from_failure(&failure, attempt));
+                    return Err(failure);
                 }
                 std::thread::sleep(delay);
                 attempt += 1;
@@ -189,6 +738,7 @@ where
 
 fn connect_once<F>(
     settings: &Settings,
+    runtime_paths: &RuntimePaths,
     attempt: u32,
     on_status: &mut F,
 ) -> Result<ConnectedRoom, ConnectError>
@@ -197,62 +747,43 @@ where
 {
     on_status(ConnectStatus::checking(attempt));
 
+    // Mode 1: Configured local repository/folder (`settings.directory = Some(root)`).
     if let Some(root) = &settings.directory {
+        let data_dir = root.join("data");
+        let server_script = root.join("src").join("server.mjs");
         let nonce = generate_nonce_hex().map_err(ConnectError::fatal)?;
         let health = match probe_health(settings.port, Some(&nonce)) {
             Ok(h) => h,
-            Err(ProbeError::ConnectionRefused) => {
-                #[cfg(windows)]
-                {
-                    on_status(ConnectStatus::starting(attempt));
-                    match room_script(include_str!("start-room.ps1"), root, settings.port, 0) {
-                        Some(0) => probe_health(settings.port, Some(&nonce))
-                            .map_err(probe_to_connect_error)?,
-                        Some(2) => {
-                            return Err(ConnectError::fatal(
-                                "The configured directory is missing its existing room or sign-in file. Check the room directory and try again.",
-                            ));
-                        }
-                        Some(4) => {
-                            return Err(ConnectError::fatal(
-                                "Node.js is required to start this room. Install Node.js or start the room on this PC, then try again.",
-                            ));
-                        }
-                        Some(5) => {
-                            return Err(ConnectError::retryable(
-                                "This room already has a server process. Check its port in connection.json and try again.",
-                            ));
-                        }
-                        _ => {
-                            return Err(ConnectError::retryable(
-                                "Your room could not start. Check the room settings and try again.",
-                            ));
-                        }
-                    }
+            Err(ProbeError::NotRunning) => {
+                if !server_script.is_file() {
+                    return Err(ConnectError::fatal_with_action(
+                        DIR_SERVER_MISSING,
+                        Some("use_builtin"),
+                        Some(format!("Missing {}", server_script.display())),
+                    ));
                 }
-                #[cfg(not(windows))]
-                {
-                    return Err(ConnectError::retryable(OFFLINE));
-                }
+                on_status(ConnectStatus::starting(attempt));
+                launch_and_wait_for_health(
+                    &LaunchSpec {
+                        runtime_root: root,
+                        server_script: &server_script,
+                        data_dir: &data_dir,
+                        port: settings.port,
+                    },
+                    &nonce,
+                )?
             }
             Err(other) => return Err(probe_to_connect_error(other)),
         };
 
         on_status(ConnectStatus::verifying(attempt));
-        let token_raw = fs::read_to_string(root.join("data/secret.token"))
-            .map_err(|_| ConnectError::fatal("Could not read the room's local sign-in file."))?;
-        let token = token_raw.trim();
-        if token.is_empty() {
-            return Err(ConnectError::fatal(
-                "Could not read the room's local sign-in file.",
-            ));
-        }
+        let token = read_room_token(&data_dir)?;
 
         let verified_socket: Option<TcpStream> = match health.proof.as_deref() {
             Some(proof) => {
                 // v3.0.0+ cryptographic HMAC-SHA256 proof (~5ms, zero PowerShell).
                 // Never fall back to legacy PID scripts if a server returned an invalid proof.
-                if !verify_health_proof(token, &nonce, proof) {
+                if !verify_health_proof(&token, &nonce, proof) {
                     return Err(ConnectError::fatal(UNEXPECTED));
                 }
                 None
@@ -261,7 +792,7 @@ where
                 // Backwards compatibility for <3.0.0 servers without `/health?nonce=` proof.
                 #[cfg(windows)]
                 {
-                    let socket = dial_loopback(settings.port, LOGIN_TIMEOUT)
+                    let socket = dial_loopback(settings.port, LOGIN_TIMEOUT, LOGIN_TIMEOUT)
                         .map_err(|_| ConnectError::retryable(OFFLINE))?;
                     let client_port = socket
                         .local_addr()
@@ -281,47 +812,370 @@ where
         on_status(ConnectStatus::signing_in(attempt));
         let socket = match verified_socket {
             Some(s) => s,
-            None => dial_loopback(settings.port, LOGIN_TIMEOUT)
+            None => dial_loopback(settings.port, LOGIN_TIMEOUT, LOGIN_TIMEOUT)
                 .map_err(|_| ConnectError::retryable(OFFLINE))?,
         };
-        let cookie = login_with_token(socket, settings.port, token)?;
+        let cookie = login_with_token(socket, settings.port, &token)?;
         return Ok(ConnectedRoom {
             settings: settings.clone(),
             cookie: Some(cookie),
         });
     }
 
-    // Remote/manual local hub without configured directory: verify `/health` only.
-    probe_health(settings.port, None).map_err(probe_to_connect_error)?;
-    Ok(ConnectedRoom {
-        settings: settings.clone(),
-        cookie: None,
-    })
+    // Mode 2: Built-in default local room (`settings.directory = None`).
+    // First probe the configured port: if an external hub is already running, connect straight to it;
+    // if our own built-in room is already running, verify its HMAC proof and sign in automatically!
+    let nonce = generate_nonce_hex().map_err(ConnectError::fatal)?;
+    let builtin_data_dir = runtime_paths.builtin_data_dir();
+
+    match probe_health(settings.port, Some(&nonce)) {
+        Ok(health) => {
+            if let (Some(data_dir), Some(proof)) =
+                (builtin_data_dir.as_deref(), health.proof.as_deref())
+            {
+                if let Some(token) = try_read_room_token(data_dir) {
+                    if verify_health_proof(&token, &nonce, proof) {
+                        on_status(ConnectStatus::verifying(attempt));
+                        on_status(ConnectStatus::signing_in(attempt));
+                        let socket = dial_loopback(settings.port, LOGIN_TIMEOUT, LOGIN_TIMEOUT)
+                            .map_err(|_| ConnectError::retryable(OFFLINE))?;
+                        let cookie = login_with_token(socket, settings.port, &token)?;
+                        return Ok(ConnectedRoom {
+                            settings: settings.clone(),
+                            cookie: Some(cookie),
+                        });
+                    }
+                }
+            }
+            // An external Agent Hub server is already listening on this port.
+            Ok(ConnectedRoom {
+                settings: settings.clone(),
+                cookie: None,
+            })
+        }
+        Err(ProbeError::NotRunning) => {
+            let Some(data_dir) = builtin_data_dir else {
+                return Err(ConnectError::retryable(OFFLINE));
+            };
+            let Some((runtime_root, server_script)) = resolve_bundled_runtime(runtime_paths) else {
+                return Err(ConnectError::fatal_with_action(
+                    RUNTIME_MISSING,
+                    Some("open_settings"),
+                    None,
+                ));
+            };
+
+            on_status(ConnectStatus::starting(attempt));
+            let health = launch_and_wait_for_health(
+                &LaunchSpec {
+                    runtime_root: &runtime_root,
+                    server_script: &server_script,
+                    data_dir: &data_dir,
+                    port: settings.port,
+                },
+                &nonce,
+            )?;
+
+            on_status(ConnectStatus::verifying(attempt));
+            let token = read_room_token(&data_dir)?;
+            let Some(proof) = health.proof.as_deref() else {
+                return Err(ConnectError::fatal(UNEXPECTED));
+            };
+            if !verify_health_proof(&token, &nonce, proof) {
+                return Err(ConnectError::fatal(UNEXPECTED));
+            }
+
+            on_status(ConnectStatus::signing_in(attempt));
+            let socket = dial_loopback(settings.port, LOGIN_TIMEOUT, LOGIN_TIMEOUT)
+                .map_err(|_| ConnectError::retryable(OFFLINE))?;
+            let cookie = login_with_token(socket, settings.port, &token)?;
+            Ok(ConnectedRoom {
+                settings: settings.clone(),
+                cookie: Some(cookie),
+            })
+        }
+        Err(other) => Err(probe_to_connect_error(other)),
+    }
+}
+
+fn try_read_room_token(data_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(data_dir.join("secret.token")).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn read_room_token(data_dir: &Path) -> Result<String, ConnectError> {
+    if let Some(token) = try_read_room_token(data_dir) {
+        return Ok(token);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    try_read_room_token(data_dir)
+        .ok_or_else(|| ConnectError::fatal("Could not read the room's local sign-in file."))
+}
+
+fn read_last_log_line(log_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(log_path).ok()?;
+    raw.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| {
+            let capped: String = line.chars().take(180).collect();
+            capped
+        })
+}
+
+fn launch_and_wait_for_health(
+    spec: &LaunchSpec<'_>,
+    nonce: &str,
+) -> Result<HealthResponse, ConnectError> {
+    let lock = LAUNCH_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Re-probe under the launch lock so concurrent connect triggers never double-spawn.
+    if let Ok(health) =
+        probe_health_with_timeout(spec.port, Some(nonce), STARTUP_POLL_CONNECT_TIMEOUT)
+    {
+        return Ok(health);
+    }
+
+    let node = match find_node_binary() {
+        Ok(bin) => bin,
+        Err(NodeLookupError::Missing) => return Err(ConnectError::install_node(None)),
+        Err(NodeLookupError::TooOld { found }) => {
+            return Err(ConnectError::install_node(Some(format!(
+                "Found Node.js {found}. Upgrade to Node.js 22.13 or newer."
+            ))));
+        }
+    };
+
+    fs::create_dir_all(spec.data_dir).map_err(|_| {
+        ConnectError::fatal(
+            "Could not create the local room data directory. Check folder permissions and try again.",
+        )
+    })?;
+
+    let log_path = spec.data_dir.join("hub.log");
+    let (stdout_cfg, stderr_cfg) = match OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(file) => match file.try_clone() {
+            Ok(clone) => (Stdio::from(file), Stdio::from(clone)),
+            Err(_) => (Stdio::from(file), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
+
+    let mut cmd = Command::new(&node.path);
+    cmd.arg("--no-warnings")
+        .arg(spec.server_script)
+        .current_dir(spec.runtime_root)
+        .env("AGENT_HUB_DATA_DIR", spec.data_dir)
+        .env("AGENT_HUB_HOST", "127.0.0.1")
+        .env("AGENT_HUB_PORT", spec.port.to_string())
+        .env_remove("AGENT_HUB_TOKEN")
+        .env_remove("AGENT_HUB_CONFIG")
+        .env_remove("AGENT_HUB_URL")
+        .env_remove("NODE_OPTIONS")
+        .stdin(Stdio::null())
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn setsid() -> i32;
+        }
+        // Safety: `setsid` is async-signal-safe (POSIX) and detaches the child into its own
+        // session so the local hub survives closing or restarting the Desktop window.
+        unsafe {
+            cmd.pre_exec(|| {
+                unsafe {
+                    let _ = setsid();
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = cmd.spawn().map_err(|err| {
+        ConnectError::fatal_with_action(
+            START_FAILED,
+            None,
+            Some(format!("Could not launch Node.js: {err}")),
+        )
+    })?;
+
+    let deadline = Instant::now() + STARTUP_WAIT_BUDGET;
+    std::thread::sleep(STARTUP_POLL_INTERVAL);
+    loop {
+        let tick_start = Instant::now();
+        match probe_health_with_timeout(spec.port, Some(nonce), STARTUP_POLL_CONNECT_TIMEOUT) {
+            Ok(health) => return Ok(health),
+            Err(ProbeError::Fatal(msg)) => return Err(ConnectError::fatal(msg)),
+            Err(ProbeError::NotRunning | ProbeError::Retryable(_)) => {}
+        }
+
+        if let Ok(Some(exit_status)) = child.try_wait() {
+            if let Ok(health) =
+                probe_health_with_timeout(spec.port, Some(nonce), STARTUP_POLL_CONNECT_TIMEOUT)
+            {
+                return Ok(health);
+            }
+            let detail = match read_last_log_line(&log_path) {
+                Some(line) => format!("Hub exited ({exit_status}): {line}"),
+                None => format!("Hub process exited early ({exit_status})."),
+            };
+            return Err(ConnectError::fatal_with_action(
+                START_FAILED,
+                None,
+                Some(detail),
+            ));
+        }
+
+        if Instant::now() >= deadline {
+            return Err(ConnectError {
+                message: START_FAILED.to_owned(),
+                action: None,
+                detail: read_last_log_line(&log_path),
+                retryable: true,
+            });
+        }
+
+        if let Some(remaining) = STARTUP_POLL_INTERVAL.checked_sub(tick_start.elapsed()) {
+            std::thread::sleep(remaining);
+        }
+    }
+}
+
+fn stop_verified_local_hub(settings: &Settings, runtime_paths: &RuntimePaths) {
+    let data_dir = match &settings.directory {
+        Some(dir) => dir.join("data"),
+        None => match runtime_paths.builtin_data_dir() {
+            Some(dir) => dir,
+            None => return,
+        },
+    };
+    let Some(token) = try_read_room_token(&data_dir) else {
+        return;
+    };
+    let Ok(pid_raw) = fs::read_to_string(data_dir.join("hub.pid")) else {
+        return;
+    };
+    let Ok(recorded_pid) = pid_raw.trim().parse::<u32>() else {
+        return;
+    };
+    if recorded_pid == 0 || recorded_pid == std::process::id() {
+        return;
+    }
+    let Ok(nonce) = generate_nonce_hex() else {
+        return;
+    };
+    let Ok(health) = probe_health(settings.port, Some(&nonce)) else {
+        return;
+    };
+    let Some(proof) = health.proof.as_deref() else {
+        return;
+    };
+    if health.pid != Some(recorded_pid) || !verify_health_proof(&token, &nonce, proof) {
+        return;
+    }
+
+    terminate_process(recorded_pid);
+
+    let deadline = Instant::now() + STOP_WAIT_BUDGET;
+    while Instant::now() < deadline {
+        if matches!(
+            probe_health_with_timeout(settings.port, None, Duration::from_millis(200)),
+            Err(ProbeError::NotRunning)
+        ) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn terminate_process(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let taskkill = env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32/taskkill.exe");
+        let _ = Command::new(taskkill)
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 fn probe_to_connect_error(err: ProbeError) -> ConnectError {
     match err {
-        ProbeError::ConnectionRefused => ConnectError::retryable(OFFLINE),
+        ProbeError::NotRunning => ConnectError::retryable(OFFLINE),
         ProbeError::Retryable(msg) => ConnectError::retryable(msg),
         ProbeError::Fatal(msg) => ConnectError::fatal(msg),
     }
 }
 
-fn dial_loopback(port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
+fn classify_connect_error(kind: std::io::ErrorKind) -> ProbeError {
+    match kind {
+        // On Windows loopback (127.0.0.1), TcpStream::connect_timeout hits TimedOut
+        // before TCP finishes SYN retries (~2.1s) and surfaces ConnectionRefused.
+        // Treating both as NotRunning ensures auto-start triggers immediately on Attempt 1.
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut => {
+            ProbeError::NotRunning
+        }
+        _ => ProbeError::Retryable(OFFLINE),
+    }
+}
+
+fn dial_loopback(
+    port: u16,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> std::io::Result<TcpStream> {
     let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-    let socket = TcpStream::connect_timeout(&address.into(), timeout)?;
-    socket.set_read_timeout(Some(timeout))?;
-    socket.set_write_timeout(Some(timeout))?;
+    let socket = TcpStream::connect_timeout(&address.into(), connect_timeout)?;
+    socket.set_read_timeout(Some(io_timeout))?;
+    socket.set_write_timeout(Some(io_timeout))?;
     Ok(socket)
 }
 
 fn probe_health(port: u16, nonce: Option<&str>) -> Result<HealthResponse, ProbeError> {
-    let mut socket = match dial_loopback(port, PROBE_TIMEOUT) {
+    probe_health_with_timeout(port, nonce, PROBE_CONNECT_TIMEOUT)
+}
+
+fn probe_health_with_timeout(
+    port: u16,
+    nonce: Option<&str>,
+    connect_timeout: Duration,
+) -> Result<HealthResponse, ProbeError> {
+    let mut socket = match dial_loopback(port, connect_timeout, PROBE_IO_TIMEOUT) {
         Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-            return Err(ProbeError::ConnectionRefused);
-        }
-        Err(_) => return Err(ProbeError::Retryable(OFFLINE)),
+        Err(e) => return Err(classify_connect_error(e.kind())),
     };
     let path = match nonce {
         Some(n) => format!("/health?nonce={n}"),
@@ -334,7 +1188,8 @@ fn probe_health(port: u16, nonce: Option<&str>) -> Result<HealthResponse, ProbeE
         .write_all(request.as_bytes())
         .map_err(|_| ProbeError::Retryable(OFFLINE))?;
 
-    let (status_code, raw) = read_http_response(socket).map_err(|_| ProbeError::Retryable(OFFLINE))?;
+    let (status_code, raw) =
+        read_http_response(socket).map_err(|_| ProbeError::Retryable(OFFLINE))?;
     if status_code == 502 || status_code == 503 || status_code == 504 {
         return Err(ProbeError::Retryable(OFFLINE));
     }
@@ -353,7 +1208,11 @@ fn probe_health(port: u16, nonce: Option<&str>) -> Result<HealthResponse, ProbeE
         .get("proof")
         .and_then(|v| v.as_str())
         .map(str::to_owned);
-    Ok(HealthResponse { proof })
+    let pid = health
+        .get("pid")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
+    Ok(HealthResponse { proof, pid })
 }
 
 fn login_with_token(
@@ -389,7 +1248,9 @@ fn read_http_response(socket: TcpStream) -> std::io::Result<(u16, String)> {
         .split_ascii_whitespace()
         .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid HTTP status"))?;
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid HTTP status")
+        })?;
     let mut rest = String::new();
     reader.read_to_string(&mut rest)?;
     Ok((status_code, rest))
@@ -629,12 +1490,8 @@ fn verify_windows_owner(root: &Path, port: u16, client_port: u16) -> Result<(), 
 
 #[cfg(windows)]
 fn room_script(script: &str, root: &Path, port: u16, client_port: u16) -> Option<i32> {
-    use std::{
-        os::windows::process::CommandExt,
-        path::PathBuf,
-        process::{Command, Stdio},
-    };
-    let shell = PathBuf::from(std::env::var_os("SystemRoot")?)
+    use std::os::windows::process::CommandExt;
+    let shell = PathBuf::from(env::var_os("SystemRoot")?)
         .join("System32/WindowsPowerShell/v1.0/powershell.exe");
     Command::new(shell)
         .args([
@@ -647,7 +1504,7 @@ fn room_script(script: &str, root: &Path, port: u16, client_port: u16) -> Option
         .env("AH_DESKTOP_ROOM", root)
         .env("AH_DESKTOP_PORT", port.to_string())
         .env("AH_DESKTOP_CLIENT", client_port.to_string())
-        .creation_flags(0x0800_0000)
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -752,7 +1609,11 @@ mod tests {
         let valid = hmac_sha256_hex(token.trim().as_bytes(), nonce.as_bytes());
         assert!(verify_health_proof(token, nonce, &valid));
         assert!(verify_health_proof(token, nonce, &valid.to_ascii_uppercase()));
-        assert!(!verify_health_proof(token, "fedcba9876543210fedcba9876543210", &valid));
+        assert!(!verify_health_proof(
+            token,
+            "fedcba9876543210fedcba9876543210",
+            &valid
+        ));
         assert!(!verify_health_proof("wrong_token", nonce, &valid));
         assert!(!verify_health_proof(token, nonce, "not-hex"));
         assert!(!verify_health_proof(token, nonce, ""));
@@ -783,6 +1644,61 @@ mod tests {
         assert_eq!(retry_delay(3), Duration::from_millis(800));
         assert_eq!(retry_delay(4), Duration::from_millis(1500));
         assert_eq!(retry_delay(7), Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn treats_loopback_timed_out_and_connection_refused_as_not_running() {
+        assert_eq!(
+            classify_connect_error(std::io::ErrorKind::ConnectionRefused),
+            ProbeError::NotRunning
+        );
+        assert_eq!(
+            classify_connect_error(std::io::ErrorKind::TimedOut),
+            ProbeError::NotRunning
+        );
+        assert_eq!(
+            classify_connect_error(std::io::ErrorKind::PermissionDenied),
+            ProbeError::Retryable(OFFLINE)
+        );
+
+        // Live loopback check against an unused ephemeral port must report NotRunning
+        // cleanly within the 750ms probe window (not Retryable(OFFLINE) on Windows!).
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = dead.local_addr().unwrap().port();
+        drop(dead);
+
+        let started = Instant::now();
+        let res = probe_health(port, None);
+        assert!(matches!(res, Err(ProbeError::NotRunning)));
+        assert!(
+            started.elapsed() < Duration::from_millis(1800),
+            "probe_health on unused loopback port should finish crisply, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn parses_and_validates_node_versions_accurately() {
+        assert_eq!(parse_node_version("v22.13.0\n"), Some((22, 13, 0)));
+        assert_eq!(parse_node_version("v24.0.0\r\n"), Some((24, 0, 0)));
+        assert_eq!(parse_node_version("22.14.1-nightly"), Some((22, 14, 1)));
+        assert_eq!(parse_node_version("v20.18.0"), Some((20, 18, 0)));
+        assert_eq!(parse_node_version("v22.12.9"), Some((22, 12, 9)));
+        assert_eq!(parse_node_version(""), None);
+        assert_eq!(parse_node_version("not-a-version"), None);
+
+        assert!(is_supported_node_version(
+            parse_node_version("v22.13.0").unwrap()
+        ));
+        assert!(is_supported_node_version(
+            parse_node_version("v24.0.0").unwrap()
+        ));
+        assert!(!is_supported_node_version(
+            parse_node_version("v20.18.0").unwrap()
+        ));
+        assert!(!is_supported_node_version(
+            parse_node_version("v22.12.9").unwrap()
+        ));
     }
 
     fn read_mock_request(stream: &mut TcpStream) -> String {
@@ -859,7 +1775,7 @@ mod tests {
                     let body = serde_json::json!({
                         "ok": true,
                         "service": "agent-hub",
-                        "version": "3.0.0",
+                        "version": "3.0.1",
                         "proof": proof
                     })
                     .to_string();
@@ -883,6 +1799,7 @@ mod tests {
         let connected = connect_with_retry_budget(
             config_dir.path(),
             false,
+            &RuntimePaths::default(),
             Duration::from_secs(3),
             |s| statuses.push(s),
         )
@@ -937,11 +1854,17 @@ mod tests {
             let _ = stream.flush();
         });
 
-        let err = connect_with_retry_budget(config_dir.path(), false, Duration::from_secs(2), |_| {})
-            .err()
-            .unwrap();
+        let err = connect_with_retry_budget(
+            config_dir.path(),
+            false,
+            &RuntimePaths::default(),
+            Duration::from_secs(2),
+            |_| {},
+        )
+        .err()
+        .unwrap();
         server.join().unwrap();
-        assert_eq!(err, UNEXPECTED);
+        assert_eq!(err.message, UNEXPECTED);
     }
 
     #[test]
@@ -968,7 +1891,7 @@ mod tests {
             let body = serde_json::json!({
                 "ok": true,
                 "service": "agent-hub",
-                "version": "3.0.0"
+                "version": "3.0.1"
             })
             .to_string();
             let resp = format!(
@@ -983,6 +1906,7 @@ mod tests {
         let connected = connect_with_retry_budget(
             config_dir.path(),
             false,
+            &RuntimePaths::default(),
             Duration::from_secs(3),
             move |status| {
                 if status.attempt == 1 && status.phase == "checking" {
@@ -1002,5 +1926,224 @@ mod tests {
         assert_eq!(connected.settings.port, live_port);
         assert!(!connected.settings.close_to_tray);
         assert!(connected.cookie.is_none());
+    }
+
+    #[test]
+    fn auto_starts_bundled_server_verifies_hmac_signs_in_and_stops_cleanly() {
+        // Reserve an ephemeral free loopback port, then release it so the auto-started hub can bind it.
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let config_dir = tempfile::tempdir().unwrap();
+        let local_data_dir = tempfile::tempdir().unwrap();
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("desktop crate lives under repo root")
+            .to_path_buf();
+        assert!(
+            repo_root.join("src").join("server.mjs").is_file(),
+            "expected src/server.mjs at repo root"
+        );
+
+        Settings {
+            port,
+            directory: None,
+            close_to_tray: true,
+        }
+        .save(config_dir.path(), false)
+        .unwrap();
+
+        let runtime_paths = RuntimePaths {
+            resource_dir: Some(repo_root),
+            local_data_dir: Some(local_data_dir.path().to_path_buf()),
+        };
+
+        // Ensure the spawned server is always cleaned up even if an assertion panics.
+        struct HubGuard {
+            settings: Settings,
+            runtime_paths: RuntimePaths,
+        }
+        impl Drop for HubGuard {
+            fn drop(&mut self) {
+                stop_verified_local_hub(&self.settings, &self.runtime_paths);
+            }
+        }
+        let guard = HubGuard {
+            settings: Settings {
+                port,
+                directory: None,
+                close_to_tray: true,
+            },
+            runtime_paths: runtime_paths.clone(),
+        };
+
+        let mut statuses = Vec::new();
+        let connected = connect_with_retry_budget(
+            config_dir.path(),
+            false,
+            &runtime_paths,
+            Duration::from_secs(12),
+            |s| statuses.push(s),
+        )
+        .expect("bundled server should auto-start, pass HMAC verification, and issue a session cookie");
+
+        let data_dir = runtime_paths.builtin_data_dir().unwrap();
+        assert!(data_dir.join("secret.token").is_file());
+        assert!(data_dir.join("hub.sqlite").is_file());
+        assert!(data_dir.join("hub.pid").is_file());
+        assert!(data_dir.join("hub.log").is_file());
+
+        assert_eq!(connected.settings.port, port);
+        assert!(
+            connected.cookie.is_some(),
+            "auto-started built-in room must return an authenticated session cookie"
+        );
+        let phases: Vec<&str> = statuses.iter().map(|s| s.phase).collect();
+        assert_eq!(
+            phases,
+            vec!["checking", "starting", "verifying", "signing_in", "connected"]
+        );
+
+        // Second connect against the already-running built-in room must reconnect immediately
+        // without re-spawning and still produce an authenticated session cookie.
+        let mut second_statuses = Vec::new();
+        let reconnected = connect_with_retry_budget(
+            config_dir.path(),
+            false,
+            &runtime_paths,
+            Duration::from_secs(4),
+            |s| second_statuses.push(s),
+        )
+        .expect("reconnecting to running built-in room should succeed immediately");
+        assert!(reconnected.cookie.is_some());
+        let second_phases: Vec<&str> = second_statuses.iter().map(|s| s.phase).collect();
+        assert_eq!(
+            second_phases,
+            vec!["checking", "verifying", "signing_in", "connected"]
+        );
+
+        // Clean shutdown verified via HMAC + PID check.
+        drop(guard);
+        assert!(matches!(
+            probe_health_with_timeout(port, None, Duration::from_millis(300)),
+            Err(ProbeError::NotRunning)
+        ));
+    }
+
+    #[test]
+    fn missing_server_in_configured_directory_returns_use_builtin_action() {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let empty_room = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        Settings {
+            port,
+            directory: Some(empty_room.path().to_path_buf()),
+            close_to_tray: true,
+        }
+        .save(config_dir.path(), false)
+        .unwrap();
+
+        let err = connect_with_retry_budget(
+            config_dir.path(),
+            false,
+            &RuntimePaths::default(),
+            Duration::from_secs(4),
+            |_| {},
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.message, DIR_SERVER_MISSING);
+        assert_eq!(err.action, Some("use_builtin"));
+    }
+
+    #[test]
+    fn restart_and_connect_replaces_verified_local_hub_pid() {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let config_dir = tempfile::tempdir().unwrap();
+        let local_data_dir = tempfile::tempdir().unwrap();
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("desktop crate lives under repo root")
+            .to_path_buf();
+
+        Settings {
+            port,
+            directory: None,
+            close_to_tray: true,
+        }
+        .save(config_dir.path(), false)
+        .unwrap();
+
+        let runtime_paths = RuntimePaths {
+            resource_dir: Some(repo_root),
+            local_data_dir: Some(local_data_dir.path().to_path_buf()),
+        };
+
+        struct HubGuard {
+            settings: Settings,
+            runtime_paths: RuntimePaths,
+        }
+        impl Drop for HubGuard {
+            fn drop(&mut self) {
+                stop_verified_local_hub(&self.settings, &self.runtime_paths);
+            }
+        }
+        let guard = HubGuard {
+            settings: Settings {
+                port,
+                directory: None,
+                close_to_tray: true,
+            },
+            runtime_paths: runtime_paths.clone(),
+        };
+
+        let first = connect_with_retry_budget(
+            config_dir.path(),
+            false,
+            &runtime_paths,
+            Duration::from_secs(12),
+            |_| {},
+        )
+        .expect("initial auto-start should succeed");
+        assert!(first.cookie.is_some());
+
+        let data_dir = runtime_paths.builtin_data_dir().unwrap();
+        let first_pid: u32 = fs::read_to_string(data_dir.join("hub.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(first_pid > 0);
+
+        let mut restart_statuses = Vec::new();
+        let restarted = restart_and_connect(config_dir.path(), false, &runtime_paths, |s| {
+            restart_statuses.push(s);
+        })
+        .expect("restart_and_connect should cleanly restart the verified local hub");
+        assert!(restarted.cookie.is_some());
+        assert_eq!(restart_statuses[0].message, "Restarting your local room…");
+
+        let second_pid: u32 = fs::read_to_string(data_dir.join("hub.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_ne!(
+            first_pid, second_pid,
+            "Restart Local Hub must replace the running hub with a fresh process"
+        );
+
+        drop(guard);
+        assert!(matches!(
+            probe_health_with_timeout(port, None, Duration::from_millis(300)),
+            Err(ProbeError::NotRunning)
+        ));
     }
 }

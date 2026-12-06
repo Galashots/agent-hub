@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Disposable Local Demo for Agent Hub v3.0.0 (`npm run demo` or `agent-hub demo`).
+ * Disposable Local Demo for Agent Hub v3.0.1 (`npm run demo` or `agent-hub demo`).
  *
  * Launches an isolated Agent Hub instance in a temp directory (never touches
  * ./data or port 18790) seeded with a multi-client OAuth token rotation and
@@ -338,7 +338,7 @@ async function runCodexDemoListener() {
 runCodexDemoListener().catch(() => {});
 
 console.log('');
-console.log('  Agent Hub v3.0.0 - Local Demo');
+console.log('  Agent Hub v3.0.1 - Local Demo');
 console.log('  ---------------------------------------------------------------');
 console.log(`  Web UI    : ${loginUrl}`);
 console.log(`  Temp Data : ${demoDir} (deleted on exit)`);

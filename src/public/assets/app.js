@@ -51,6 +51,7 @@ import {
   EVERYDAY_STARTERS,
   PLAYBOOK_TEMPLATES,
   buildConnectSnippet,
+  computeMessageWakeState,
   defaultConnectHandle,
   filterConnectApps,
   formatCompactSpend,
@@ -67,6 +68,7 @@ import {
   renderLedgerSecretsList,
   renderMessageFeed,
   renderMessageHtml,
+  renderMessageWakeStrip,
   renderMissionCard,
   renderPlaybookCards,
   renderRosterList,
@@ -100,6 +102,7 @@ import { describeParticipant, renderNotifyBar, resolveRecipients } from './recip
 import {
   WORKSPACE_MODE_STORAGE_KEY,
   computeTextareaRows,
+  extractWakeableMentions,
   findFirstUnreadSeq,
   findLastEditableSeq,
   formatWindowTitle,
@@ -218,6 +221,17 @@ const state = {
   setupApplying: false,
   setupApplyingAll: false,
   setupApplyResult: null,
+  setupHooksData: null,
+  setupHooksAvailable: true,
+  setupHooksBusy: false,
+  setupHooksResult: null,
+  hooksIncludeAsyncRewake: true,
+  reachability: null,
+  reachabilityUnavailable: false,
+  autoWakePerAgent: {},
+  autoWakeConfigLoaded: false,
+  autoWakeBusy: false,
+  wakeStatusBySeq: new Map(),
   scopedTokens: [],
   mintedToken: null,
   paletteIdx: 0,
@@ -395,6 +409,7 @@ function applyWorkspaceMode(mode, { persist = true, silent = false } = {}) {
   updateHeader();
   renderPlaybookStrip();
   if (state.agents.length || $('rosterList')?.innerHTML) renderRoster();
+  updateNotifyBar();
   lastKitchenBarHtml = null;
   renderKitchenBarUI();
   renderPromptQueueUI();
@@ -620,7 +635,7 @@ async function selectWorkspace(nextWsId, { load = true } = {}) {
       else await loadClaims();
     } else if (state.view === 'findings') await loadFindings();
     else await loadMessages();
-    await Promise.all([loadOverview(), loadAttention(), loadUsageData()]);
+    await Promise.all([loadOverview(), loadAttention(), loadUsageData(), loadReachability().catch(() => {})]);
   }
 }
 
@@ -1383,6 +1398,7 @@ function selectChannel(nextChannel, { resetPinned = true } = {}) {
   renderKitchenInspectorUI();
   restoreChannelDraft(composerChannel());
   loadMessages();
+  loadReachability().catch(() => {});
   loadGitStatus().catch(() => {});
   if (state.diffOpen || state.splitMode === 'diff') refreshDiffDrawer().catch(() => {});
   if (state.terminalOpen || state.splitMode === 'terminal') loadTerminalData().catch(() => {});
@@ -1718,30 +1734,362 @@ function renderChannels() {
   updateDocumentTitle();
 }
 
+function messageRenderState() {
+  const snap = runnerSnapshot();
+  return {
+    ...state,
+    managed: managedAgentStates(),
+    liveRuns: Array.isArray(snap?.liveRuns) ? snap.liveRuns : [],
+  };
+}
+
+function syncAutoWakeRailControls() {
+  const bar = $('autoWakeRailBar');
+  const toggle = $('autoWakeMasterToggle');
+  const hint = $('autoWakeRailHint');
+  if (bar) bar.classList.toggle('hidden', Boolean(state.reachabilityUnavailable));
+  const enabled = state.reachability?.auto_wake_enabled !== false;
+  if (toggle) {
+    toggle.checked = enabled;
+    toggle.disabled = Boolean(state.autoWakeBusy);
+  }
+  if (hint) {
+    const reachAgents = Array.isArray(state.reachability?.agents) ? state.reachability.agents : [];
+    const autoCount = reachAgents.filter((a) => a && a.state === 'auto_wake').length;
+    if (!enabled) {
+      hint.textContent = 'Off · wake manually on messages';
+    } else if (autoCount > 0) {
+      hint.textContent = `${autoCount} local ${autoCount === 1 ? 'AI' : 'AIs'} ready on @mention`;
+    } else {
+      hint.textContent = 'Wakes installed AIs on @mention';
+    }
+  }
+}
+
+let reachabilityReqId = 0;
+async function loadReachability({ refreshConfig = false } = {}) {
+  const reqId = ++reachabilityReqId;
+  const ch = composerChannel();
+  try {
+    const qs = ch && ch !== 'all' ? `?channel=${encodeURIComponent(ch)}` : '';
+    const data = await api(`/api/agents/reachability${qs}`);
+    if (reqId !== reachabilityReqId) return null;
+    if (data && data.ok !== false && Array.isArray(data.agents)) {
+      state.reachability = data;
+      state.reachabilityUnavailable = false;
+      const nextPer = { ...(state.autoWakePerAgent || {}) };
+      for (const a of data.agents) {
+        if (a?.id && typeof a.auto_wake === 'boolean') {
+          nextPer[a.id] = a.auto_wake;
+        }
+      }
+      state.autoWakePerAgent = nextPer;
+      if (!state.autoWakeConfigLoaded || refreshConfig) {
+        api('/api/auto-wake')
+          .then((cfg) => {
+            state.autoWakeConfigLoaded = true;
+            if (cfg && typeof cfg.per_agent === 'object' && cfg.per_agent) {
+              state.autoWakePerAgent = { ...state.autoWakePerAgent, ...cfg.per_agent };
+            }
+          })
+          .catch(() => {});
+      }
+      syncAutoWakeRailControls();
+      renderRoster();
+      updateNotifyBar();
+      syncVisibleMessageWakeBars();
+      scheduleWakeNudges();
+      return data;
+    }
+  } catch (err) {
+    if (reqId !== reachabilityReqId) return null;
+    if (err?.status === 404) {
+      state.reachabilityUnavailable = true;
+      syncAutoWakeRailControls();
+    }
+  }
+  return null;
+}
+
+async function updateAutoWakeConfig(patch) {
+  if (state.autoWakeBusy) return;
+  const prevReach = state.reachability;
+  const prevPer = { ...(state.autoWakePerAgent || {}) };
+  state.autoWakeBusy = true;
+  if (state.reachability && typeof patch.enabled === 'boolean') {
+    state.reachability = { ...state.reachability, auto_wake_enabled: patch.enabled };
+  }
+  if (patch.per_agent && typeof patch.per_agent === 'object') {
+    state.autoWakePerAgent = { ...prevPer, ...patch.per_agent };
+  }
+  syncAutoWakeRailControls();
+  try {
+    const res = await api('/api/auto-wake', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+    state.autoWakeConfigLoaded = true;
+    if (res && typeof res.per_agent === 'object' && res.per_agent) {
+      state.autoWakePerAgent = { ...res.per_agent };
+    }
+    if (typeof patch.enabled === 'boolean') {
+      showToast(patch.enabled ? 'Auto-Wake enabled for idle AIs' : 'Auto-Wake paused', 'info', 2200);
+    }
+    await loadReachability({ refreshConfig: true });
+  } catch (err) {
+    state.reachability = prevReach;
+    state.autoWakePerAgent = prevPer;
+    showToast(err?.message || 'Could not update Auto-Wake settings', 'error', 3500);
+  } finally {
+    state.autoWakeBusy = false;
+    syncAutoWakeRailControls();
+    renderRoster();
+    updateNotifyBar();
+  }
+}
+
+function syncMessageWakeBar(seq) {
+  const seqNum = Number(seq);
+  if (!seqNum) return;
+  const listEl = $('messageList');
+  if (!listEl) return;
+  const row = listEl.querySelector(`.msg-row[data-seq="${seqNum}"]`);
+  if (!row) return;
+  const msg = state.messages.find((m) => Number(m.seq) === seqNum);
+  if (!msg || msg.deleted_at) return;
+
+  const rs = messageRenderState();
+  const stripHtml = renderMessageWakeStrip(msg, rs);
+  const { nudgeTargets } = computeMessageWakeState(msg, rs);
+
+  const content = row.querySelector('.msg-content');
+  if (content) {
+    const existing = content.querySelector('.msg-wake-strip');
+    if (stripHtml) {
+      if (existing) {
+        existing.outerHTML = stripHtml;
+      } else {
+        const footer = content.querySelector('.msg-footer');
+        if (footer) footer.insertAdjacentHTML('beforebegin', stripHtml);
+        else content.insertAdjacentHTML('beforeend', stripHtml);
+      }
+    } else if (existing) {
+      existing.remove();
+    }
+  }
+
+  const actions = row.querySelector('.msg-actions');
+  if (actions) {
+    actions.querySelectorAll('.msg-act-wake').forEach((el) => el.remove());
+    if (nudgeTargets.length) {
+      const ch = msg.channel || '';
+      const btns = nudgeTargets
+        .map(
+          (aid) =>
+            `<button type="button" class="msg-act-btn msg-act-wake" data-wake-agent="${escHtml(aid)}" data-wake-seq="${seqNum}" data-wake-channel="${escHtml(ch)}" title="Wake @${escHtml(aid)} now">${iconSvg('zap')}<span>Wake @${escHtml(aid)} now</span></button>`,
+        )
+        .join('');
+      actions.insertAdjacentHTML('afterbegin', btns);
+    }
+  }
+}
+
+function syncVisibleMessageWakeBars() {
+  if (state.view !== 'chat') return;
+  const recent = (state.messages || []).slice(-25);
+  for (const m of recent) {
+    if (m && m.seq && !m.deleted_at) syncMessageWakeBar(m.seq);
+  }
+}
+
+let wakeNudgeTimer = null;
+function scheduleWakeNudges() {
+  clearTimeout(wakeNudgeTimer);
+  wakeNudgeTimer = null;
+  if (state.view !== 'chat' || !state.messages.length) return;
+  const now = Date.now();
+  const humanLower = String(state.publicConfig.defaultHuman || 'human').toLowerCase();
+  const actorLower = String(state.currentSender || '').toLowerCase();
+  const managed = managedAgentStates();
+  let minWait = Infinity;
+  for (const m of state.messages.slice(-20)) {
+    if (!m || m.deleted_at || !m.seq) continue;
+    const senderLower = String(m.sender || '').toLowerCase();
+    if (senderLower !== humanLower && (!actorLower || senderLower !== actorLower)) continue;
+    const createdMs = Date.parse(m.created_at || '');
+    if (Number.isNaN(createdMs)) continue;
+    const age = now - createdMs;
+    if (age >= 6100) continue;
+    const targets = extractWakeableMentions(m, {
+      reachability: state.reachability,
+      managed,
+      defaultHuman: state.publicConfig.defaultHuman || 'human',
+    });
+    if (!targets.length) continue;
+    const wait = Math.max(150, 6150 - age);
+    if (wait < minWait) minWait = wait;
+  }
+  if (Number.isFinite(minWait)) {
+    wakeNudgeTimer = setTimeout(() => {
+      syncVisibleMessageWakeBars();
+      scheduleWakeNudges();
+    }, minWait);
+  }
+}
+
+function clearWakeStatusForAgent(agentId, channel = '', upToSeq = Infinity) {
+  const target = String(agentId || '').trim().toLowerCase();
+  if (!target) return;
+  const touchedSeqs = [];
+  for (const [seq, byAgent] of state.wakeStatusBySeq.entries()) {
+    if (seq >= upToSeq) continue;
+    const entry = byAgent.get(target);
+    if (!entry) continue;
+    if (channel && entry.channel && entry.channel !== channel) continue;
+    byAgent.delete(target);
+    touchedSeqs.push(seq);
+    if (byAgent.size === 0) state.wakeStatusBySeq.delete(seq);
+  }
+  for (const seq of touchedSeqs) syncMessageWakeBar(seq);
+  // Also refresh recent human messages in that channel so any 6s nudge button clears immediately.
+  for (const m of state.messages.slice(-20)) {
+    if (!m || !m.seq || m.deleted_at) continue;
+    if (channel && m.channel && m.channel !== channel) continue;
+    if (Number(m.seq) < upToSeq) syncMessageWakeBar(m.seq);
+  }
+}
+
+function handleAutoWakeStatus(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  const agent = String(payload.agent || '').trim();
+  if (!agent) return;
+  const agentLow = agent.toLowerCase();
+  const phase = String(payload.phase || '').trim().toLowerCase();
+  const seq = Number(payload.seq || 0);
+  if (!seq) {
+    if (phase === 'done' || phase === 'failed') loadReachability().catch(() => {});
+    return;
+  }
+  const byAgent = state.wakeStatusBySeq.get(seq) || new Map();
+  if (phase === 'cancelled' || phase === 'done') {
+    byAgent.delete(agentLow);
+    if (byAgent.size === 0) state.wakeStatusBySeq.delete(seq);
+  } else if (['grace', 'waking', 'failed'].includes(phase)) {
+    byAgent.set(agentLow, {
+      agent,
+      channel: String(payload.channel || state.channel || ''),
+      seq,
+      phase,
+      grace_ms: Number(payload.grace_ms || 0),
+      reason: String(payload.reason || ''),
+      updatedAt: Date.now(),
+    });
+    state.wakeStatusBySeq.set(seq, byAgent);
+  }
+  syncMessageWakeBar(seq);
+  if (phase === 'done' || phase === 'failed') {
+    loadReachability().catch(() => {});
+  }
+}
+
+async function wakeAgentNow(agentId, { channel = '', seq = 0, text = '', triggerBtn = null } = {}) {
+  const cleanId = String(agentId || '').trim();
+  if (!cleanId) return;
+  const targetChannel = channel || composerChannel();
+  let targetSeq = Number(seq) || 0;
+  let targetText = String(text || '').trim();
+  if (!targetSeq && !targetText) {
+    const low = cleanId.toLowerCase();
+    const recentMention = [...(state.messages || [])]
+      .reverse()
+      .find((m) => {
+        if (!m || m.deleted_at) return false;
+        if (targetChannel && targetChannel !== 'all' && m.channel !== targetChannel) return false;
+        return extractWakeableMentions(m, {
+          reachability: state.reachability,
+          managed: managedAgentStates(),
+          defaultHuman: state.publicConfig.defaultHuman || 'human',
+        }).some((id) => id.toLowerCase() === low);
+      });
+    if (recentMention) {
+      targetSeq = Number(recentMention.seq);
+      targetText = String(recentMention.body || '');
+    }
+  } else if (targetSeq && !targetText) {
+    const msgObj = (state.messages || []).find((m) => Number(m.seq) === targetSeq);
+    if (msgObj?.body) targetText = String(msgObj.body);
+  }
+
+  const prevLabel = triggerBtn ? triggerBtn.innerHTML : null;
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = 'Waking…';
+  }
+  if (targetSeq) {
+    handleAutoWakeStatus({ agent: cleanId, channel: targetChannel, seq: targetSeq, phase: 'waking' });
+  }
+  try {
+    await api(`/api/agents/${encodeURIComponent(cleanId)}/wake`, {
+      method: 'POST',
+      body: JSON.stringify({
+        channel: targetChannel,
+        ...(targetSeq ? { seq: targetSeq } : {}),
+        ...(targetText ? { text: targetText } : {}),
+      }),
+    });
+    showToast(`Waking @${cleanId}…`, 'info', 2200);
+    loadReachability().catch(() => {});
+  } catch (err) {
+    const reason = err?.message || 'Wake request failed';
+    if (targetSeq) {
+      handleAutoWakeStatus({ agent: cleanId, channel: targetChannel, seq: targetSeq, phase: 'failed', reason });
+    }
+    showToast(reason, 'error', 4000);
+  } finally {
+    if (triggerBtn && triggerBtn.isConnected) {
+      triggerBtn.disabled = false;
+      if (prevLabel != null) triggerBtn.innerHTML = prevLabel;
+    }
+  }
+}
+
 function renderRoster() {
   $('rosterList').innerHTML = renderRosterList(state.agents, managedAgentStates(), state.publicConfig.defaultHuman, {
     uiMode: state.uiMode,
+    reachability: state.reachability,
   });
+  syncAutoWakeRailControls();
   renderRoomIndicators();
   updateNotifyBar();
   const visible = state.agents.filter((a) => a.id !== 'system' && !a.metadata?.removed_at && !a.metadata?.retired_at);
   const readyCount = visible.filter((a) => ['waiting', 'online', 'working'].includes(a.status)).length;
   const listeningCount = visible.filter((a) => a.status === 'waiting').length;
-  $('onlineCountPill').textContent = String(readyCount);
-  $('rosterSummary').textContent = listeningCount
-    ? `${readyCount} ready · ${listeningCount} listening`
-    : `${visible.length} connected`;
+  const reachAgents = Array.isArray(state.reachability?.agents) ? state.reachability.agents : [];
+  const autoWakeCount = reachAgents.filter((a) => a && a.state === 'auto_wake').length;
+  const liveReachCount = reachAgents.filter((a) => a && (a.state === 'listening' || a.state === 'push')).length;
+  const pillCount = Math.max(readyCount, liveReachCount) + autoWakeCount;
+  $('onlineCountPill').textContent = String(pillCount);
+  if (autoWakeCount > 0 && (liveReachCount > 0 || readyCount > 0)) {
+    $('rosterSummary').textContent = `${Math.max(readyCount, liveReachCount)} ready · ${autoWakeCount} auto-wake`;
+  } else if (autoWakeCount > 0) {
+    $('rosterSummary').textContent = `${autoWakeCount} ready on @mention`;
+  } else {
+    $('rosterSummary').textContent = listeningCount
+      ? `${readyCount} ready · ${listeningCount} listening`
+      : `${visible.length} connected`;
+  }
 }
 
 function renderMessages({ stickToBottom = false } = {}) {
   const pane = $('viewChat');
   const nearBottom = stickToBottom || pane.scrollHeight - pane.scrollTop - pane.clientHeight < 120;
 
-  $('messageList').innerHTML = renderMessageFeed(state.messages, state);
+  $('messageList').innerHTML = renderMessageFeed(state.messages, messageRenderState());
   renderPlaybookStrip();
   $('loadOlderWrap').classList.toggle('hidden', !state.hasMoreMessages || state.messages.length === 0);
   $('feedStats').textContent = `${state.messages.length} shown`;
   renderLiveRuns();
+  scheduleWakeNudges();
 
   if (nearBottom) {
     pane.scrollTop = pane.scrollHeight;
@@ -4556,6 +4904,8 @@ function connectSSE() {
       }
     }
     if (state.inspectedAgentId && msg.sender === state.inspectedAgentId) renderKitchenInspectorUI();
+    clearWakeStatusForAgent(msg.sender, msg.channel, Number(msg.seq) || Infinity);
+    scheduleWakeNudges();
   });
 
   es.addEventListener('message_updated', (ev) => {
@@ -4672,6 +5022,33 @@ function connectSSE() {
   es.addEventListener('setup_updated', () => {
     if ($('connectDialog')?.open) {
       loadSetupClients({ keepApplyResult: true }).catch(() => {});
+      loadSetupHooks().catch(() => {});
+    }
+  });
+
+  es.addEventListener('reachability_updated', (ev) => {
+    try {
+      const d = ev.data ? JSON.parse(ev.data) : null;
+      if (d && Array.isArray(d.agents) && (!d.channel || d.channel === composerChannel())) {
+        state.reachability = d;
+        state.reachabilityUnavailable = false;
+        syncAutoWakeRailControls();
+        renderRoster();
+        updateNotifyBar();
+        syncVisibleMessageWakeBars();
+        return;
+      }
+    } catch {
+      /* fall through to fresh fetch */
+    }
+    loadReachability().catch(() => {});
+  });
+
+  es.addEventListener('auto_wake_status', (ev) => {
+    try {
+      handleAutoWakeStatus(JSON.parse(ev.data));
+    } catch {
+      /* ignore malformed wake event */
     }
   });
 
@@ -5275,8 +5652,9 @@ function updateNotifyBar() {
     defaultHuman: state.publicConfig.defaultHuman || 'human',
     sender: state.currentSender,
     channel: composerChannel(),
+    reachability: state.reachability,
   });
-  const html = renderNotifyBar(result);
+  const html = renderNotifyBar(result, { uiMode: state.uiMode });
   bar.innerHTML = html;
   bar.classList.toggle('hidden', !html);
   bar.classList.toggle('has-problem', result.problems.length > 0);
@@ -5397,6 +5775,18 @@ function updateMentionAutocomplete() {
     (r) => r && !state.agents.some((a) => a.id === r),
   );
   const activeChannel = state.channel;
+  const reachAgents = Array.isArray(state.reachability?.agents) ? state.reachability.agents : [];
+  const reachById = new Map(reachAgents.filter((r) => r?.id).map((r) => [String(r.id).toLowerCase(), r]));
+  const reachStatusText = (r) =>
+    !r ? '' : r.state === 'listening' ? 'listening' : r.state === 'push' ? 'live push' : r.state === 'auto_wake' ? 'auto-wake' : r.cli_id ? 'manual' : 'manual IDE';
+  const registeredIds = new Set(state.agents.map((a) => String(a.id).toLowerCase()));
+  const autoWakeExtras = reachAgents
+    .filter((r) => r?.id && !registeredIds.has(String(r.id).toLowerCase()) && (r.state === 'auto_wake' || r.cli_id))
+    .map((r) => ({
+      id: r.id,
+      label: r.label && r.label.toLowerCase() !== String(r.id).toLowerCase() ? r.label : '',
+      status: reachStatusText(r) || 'auto-wake',
+    }));
   const candidates = [
     ...state.agents
       .filter((a) => {
@@ -5408,9 +5798,12 @@ function updateMentionAutocomplete() {
       })
       .map((a) => {
         const d = describeParticipant(a);
-        const who = a.id === state.publicConfig.defaultHuman ? 'You' : d.label;
-        return { id: a.id, label: a.display_name && a.display_name !== a.id ? a.display_name : '', status: [who, a.status].filter(Boolean).join(' · ') };
+        const reach = reachById.get(String(a.id).toLowerCase()) || null;
+        const who = a.id === state.publicConfig.defaultHuman ? 'You' : state.uiMode === 'simple' ? '' : d.label;
+        const st = a.id === state.publicConfig.defaultHuman ? '' : reachStatusText(reach) || a.status;
+        return { id: a.id, label: a.display_name && a.display_name !== a.id ? a.display_name : '', status: [who, st].filter(Boolean).join(' · ') };
       }),
+    ...autoWakeExtras,
     ...roleNames.flatMap((r) => [
       { id: r, label: 'role', status: 'role · least busy' },
       { id: `${r}*`, label: 'role', status: 'role · all instances' },
@@ -5574,6 +5967,11 @@ function renderConnectSnippet() {
     applying: state.setupApplying,
     applyResult: state.setupApplyResult,
     manualOpen: state.connectManualOpen,
+    hooksStatus: state.setupHooksData,
+    hooksAvailable: state.setupHooksAvailable,
+    hooksBusy: state.setupHooksBusy,
+    hooksResult: state.setupHooksResult,
+    includeAsyncRewake: state.hooksIncludeAsyncRewake,
   });
 
   if (activeInput) {
@@ -5772,11 +6170,79 @@ function testConnectedAgentInChat(handle) {
   }
 }
 
+async function loadSetupHooks() {
+  try {
+    const data = await api('/api/setup/hooks');
+    if (data && data.ok !== false && data.clients) {
+      state.setupHooksData = data;
+      state.setupHooksAvailable = true;
+      const cc = data.clients['claude-code'] || data.clients.claude;
+      if (cc && cc.installed && typeof cc.includeAsyncRewake === 'boolean') {
+        state.hooksIncludeAsyncRewake = cc.includeAsyncRewake;
+      }
+      if ($('connectDialog')?.open) renderConnectSnippet();
+      return data;
+    }
+  } catch (err) {
+    if (err?.status === 403 || err?.status === 404) {
+      state.setupHooksAvailable = false;
+      if ($('connectDialog')?.open) renderConnectSnippet();
+    }
+  }
+  return null;
+}
+
+async function applySetupHooks(clientKey, action = 'install') {
+  if (!clientKey || state.setupHooksBusy) return;
+  const includeAsyncRewake = clientKey === 'claude-code' ? state.hooksIncludeAsyncRewake !== false : undefined;
+  state.setupHooksBusy = true;
+  state.setupHooksResult = null;
+  renderConnectSnippet();
+  try {
+    const res = await api('/api/setup/hooks', {
+      method: 'POST',
+      body: JSON.stringify({
+        client: clientKey,
+        action,
+        ...(includeAsyncRewake !== undefined ? { includeAsyncRewake } : {}),
+      }),
+    });
+    const label = clientKey === 'claude-code' ? 'Claude Code' : 'Antigravity';
+    state.setupHooksResult = {
+      ok: true,
+      client: clientKey,
+      action,
+      backup: res?.backup || res?.backupPath || '',
+      path: res?.path || '',
+    };
+    showToast(
+      action === 'uninstall' ? `Removed ${label} auto-push hooks` : `Enabled ${label} auto-push hooks (backup saved)`,
+      action === 'uninstall' ? 'info' : 'success',
+      3200,
+    );
+    await loadSetupHooks();
+    loadReachability().catch(() => {});
+  } catch (err) {
+    if (err?.status === 403) state.setupHooksAvailable = false;
+    state.setupHooksResult = {
+      ok: false,
+      client: clientKey,
+      action,
+      error: err?.message || 'Could not update hooks automatically.',
+    };
+    showToast(err?.message || 'Hook setup failed', 'error', 4000);
+  } finally {
+    state.setupHooksBusy = false;
+    renderConnectSnippet();
+  }
+}
+
 function selectConnectClient(clientId, { ensureVisible = false } = {}) {
   if (!clientId) return;
   state.connectClient = clientId;
   state.connectManualOpen = null;
   state.setupApplyResult = null;
+  state.setupHooksResult = null;
   state.setupPreview = null;
   if (!state.connectAgentCustom) {
     state.connectAgent = defaultConnectHandle(clientId);
@@ -5820,6 +6286,7 @@ function openConnectDialog() {
   clearMintedToken();
   state.connectManualOpen = null;
   state.setupApplyResult = null;
+  state.setupHooksResult = null;
   state.setupPreview = null;
   if (!state.connectAgentCustom) {
     state.connectAgent = defaultConnectHandle(state.connectClient);
@@ -5830,6 +6297,7 @@ function openConnectDialog() {
   renderConnectSnippet();
   $('connectDialog').showModal();
   loadSetupClients().then(() => loadConnectPreview());
+  loadSetupHooks();
   loadScopedTokens();
 }
 
@@ -7046,6 +7514,16 @@ function bindEvents() {
   });
 
   $('messageList').addEventListener('click', async (e) => {
+    const wakeBtn = e.target.closest('[data-wake-agent]');
+    if (wakeBtn) {
+      await wakeAgentNow(wakeBtn.dataset.wakeAgent, {
+        channel: wakeBtn.dataset.wakeChannel || composerChannel(),
+        seq: Number(wakeBtn.dataset.wakeSeq || 0),
+        triggerBtn: wakeBtn,
+      });
+      return;
+    }
+
     const resetBtn = e.target.closest('[data-reset-filters]');
     if (resetBtn) {
       resetFeedFilters();
@@ -7521,7 +7999,10 @@ function bindEvents() {
     updateNotifyBar();
     renderKitchenBarUI();
   });
-  $('postChannelSelect').addEventListener('change', updateNotifyBar);
+  $('postChannelSelect').addEventListener('change', () => {
+    updateNotifyBar();
+    loadReachability().catch(() => {});
+  });
 
   // Inline Composer Kitchen Bar interactions
   $('kitchenBar').addEventListener('change', async (e) => {
@@ -8066,7 +8547,23 @@ function bindEvents() {
     renderKitchenBarUI();
     closeMobileDrawers();
   }
+  $('autoWakeMasterToggle')?.addEventListener('change', async (e) => {
+    await updateAutoWakeConfig({ enabled: Boolean(e.target.checked) });
+  });
+  $('rosterList').addEventListener('change', async (e) => {
+    const toggle = e.target.closest('[data-toggle-agent-autowake]');
+    if (!toggle) return;
+    const aid = toggle.dataset.toggleAgentAutowake;
+    if (!aid) return;
+    const nextPer = { ...(state.autoWakePerAgent || {}), [aid]: Boolean(toggle.checked) };
+    await updateAutoWakeConfig({ per_agent: nextPer });
+  });
   $('rosterList').addEventListener('click', async (e) => {
+    const wakeBtn = e.target.closest('[data-wake-agent]');
+    if (wakeBtn) {
+      await wakeAgentNow(wakeBtn.dataset.wakeAgent, { channel: composerChannel(), triggerBtn: wakeBtn });
+      return;
+    }
     const rosterAction = e.target.closest('[data-roster-action]');
     if (rosterAction) {
       closeMobileDrawers();
@@ -8894,7 +9391,22 @@ function bindEvents() {
     },
     true,
   );
+  $('connectDetailCard')?.addEventListener('change', (e) => {
+    const rewake = e.target?.closest('[data-hooks-rewake]');
+    if (rewake) {
+      state.hooksIncludeAsyncRewake = Boolean(rewake.checked);
+      const cc = state.setupHooksData?.clients?.['claude-code'] || state.setupHooksData?.clients?.claude;
+      if (cc?.installed && state.connectClient === 'claude') {
+        applySetupHooks('claude-code', 'install');
+      }
+    }
+  });
   $('connectDetailCard')?.addEventListener('click', (e) => {
+    const hookBtn = e.target.closest('[data-setup-hooks-action]');
+    if (hookBtn) {
+      applySetupHooks(hookBtn.dataset.hooksClient || '', hookBtn.dataset.setupHooksAction || 'install');
+      return;
+    }
     const applyBtn = e.target.closest('[data-setup-apply]');
     if (applyBtn) {
       applyConnectSetup(applyBtn.dataset.setupApply || 'connect');
@@ -9359,6 +9871,7 @@ async function bootstrap(attempt = 1) {
     loadMcpTraces();
     loadGitStatus().catch(() => {});
     loadWorkspaceSkills().catch(() => {});
+    loadReachability().catch(() => {});
     connectSSE();
   } catch (err) {
     if (err?.status === 401) {
@@ -9512,6 +10025,11 @@ initRunners({
     renderRadar();
     renderKitchenInspectorUI();
     updateDocumentTitle();
+    const activeRuns = Array.isArray(runnerSnapshot()?.liveRuns) ? runnerSnapshot().liveRuns : [];
+    for (const run of activeRuns) {
+      if (run?.agent) clearWakeStatusForAgent(run.agent, run.channel || '', Infinity);
+    }
+    syncVisibleMessageWakeBars();
   },
 });
 bootstrap();

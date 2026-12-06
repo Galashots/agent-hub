@@ -455,3 +455,131 @@ export function isDesktopShell(win = typeof window !== 'undefined' ? window : nu
   }
   return detected;
 }
+
+const MENTION_SCAN_RE = /(?:^|[^a-zA-Z0-9_.-])@([a-zA-Z][a-zA-Z0-9_-]{0,31})(?:#[A-Za-z0-9_-]{1,40})?\*?/g;
+
+/**
+ * Extract wakeable agent handles mentioned in a message.
+ * A handle is wakeable if reachability knows it has a local CLI or managed runner
+ * (even when Auto-Wake is off or its circuit breaker is open), or if a managed runner exists for it.
+ */
+export function extractWakeableMentions(msg, { reachability = null, managed = {}, defaultHuman = 'human' } = {}) {
+  if (!msg || msg.deleted_at) return [];
+  const senderLower = String(msg.sender || '').trim().toLowerCase();
+  const humanLower = String(defaultHuman || 'human').trim().toLowerCase();
+  const reachAgents = Array.isArray(reachability?.agents) ? reachability.agents : [];
+  const reachById = new Map(reachAgents.filter((a) => a?.id).map((a) => [String(a.id).toLowerCase(), a]));
+
+  const rawTargets = new Set();
+  for (const id of Array.isArray(msg.mentions) ? msg.mentions : []) {
+    const clean = String(id || '').trim().replace(/^@/, '').toLowerCase();
+    if (clean) rawTargets.add(clean);
+  }
+  for (const id of Array.isArray(msg.to) ? msg.to : []) {
+    const clean = String(id || '').trim().replace(/^@/, '').toLowerCase();
+    if (clean) rawTargets.add(clean);
+  }
+  const stripped = String(msg.body || '').replace(/```[\s\S]*?```/g, ' ').replace(/`[^`\n]+`/g, ' ');
+  MENTION_SCAN_RE.lastIndex = 0;
+  let m;
+  while ((m = MENTION_SCAN_RE.exec(stripped)) !== null) {
+    const clean = String(m[1] || '').toLowerCase();
+    if (clean) rawTargets.add(clean);
+  }
+
+  const out = [];
+  for (const id of rawTargets) {
+    if (!id || id === senderLower || id === humanLower || id === 'system' || id === 'all' || id === 'everyone' || id === 'team' || id === '*') {
+      continue;
+    }
+    const reach = reachById.get(id) || null;
+    const managedEntry = managed && typeof managed === 'object' ? managed[id] : null;
+    const wakeable = Boolean(
+      reach?.cli_id ||
+      reach?.managed_id ||
+      reach?.state === 'auto_wake' ||
+      (managedEntry && managedEntry.config?.enabled !== false),
+    );
+    if (wakeable) {
+      out.push(reach?.id || id);
+    }
+  }
+  return out;
+}
+
+/**
+ * Determine which wakeable @mentioned agents on a human message have not replied or started a run
+ * after `nudgeDelayMs` (default 6s) and are not already showing an active wake chip.
+ */
+export function findUnansweredWakeTargets(
+  msg,
+  {
+    messages = [],
+    liveRuns = [],
+    wakeStatusForSeq = null,
+    reachability = null,
+    managed = {},
+    defaultHuman = 'human',
+    currentSender = '',
+    nowMs = Date.now(),
+    nudgeDelayMs = 6000,
+    maxAgeMs = 30 * 60 * 1000,
+  } = {},
+) {
+  if (!msg || msg.deleted_at || !msg.seq) return [];
+  const senderLower = String(msg.sender || '').trim().toLowerCase();
+  const humanLower = String(defaultHuman || 'human').trim().toLowerCase();
+  const actorLower = String(currentSender || '').trim().toLowerCase();
+  // Only show the fallback Wake button on human-authored messages.
+  if (!senderLower || (senderLower !== humanLower && (!actorLower || senderLower !== actorLower))) return [];
+  if (['status', 'alert'].includes(String(msg.kind || '').toLowerCase())) return [];
+
+  const createdMs = Date.parse(msg.created_at || '');
+  if (Number.isNaN(createdMs)) return [];
+  const ageMs = nowMs - createdMs;
+  if (ageMs < nudgeDelayMs || ageMs > maxAgeMs) return [];
+
+  const targets = extractWakeableMentions(msg, { reachability, managed, defaultHuman });
+  if (!targets.length) return [];
+
+  const seqNum = Number(msg.seq);
+  const channel = String(msg.channel || '');
+  const repliedAgents = new Set();
+  for (const other of Array.isArray(messages) ? messages : []) {
+    if (!other || other.deleted_at) continue;
+    if (channel && other.channel && other.channel !== channel) continue;
+    if (Number(other.seq) > seqNum || Number(other.reply_to) === seqNum) {
+      const s = String(other.sender || '').trim().toLowerCase();
+      if (s) repliedAgents.add(s);
+    }
+  }
+
+  const runningAgents = new Set();
+  for (const run of Array.isArray(liveRuns) ? liveRuns : []) {
+    if (!run || !run.agent) continue;
+    if (channel && run.channel && run.channel !== channel) continue;
+    if (['running', 'queued', 'starting', 'awaiting_approval'].includes(String(run.status || 'running').toLowerCase())) {
+      runningAgents.add(String(run.agent).trim().toLowerCase());
+    }
+  }
+
+  const activeWakeSet = new Set();
+  if (wakeStatusForSeq instanceof Map) {
+    for (const [k, v] of wakeStatusForSeq.entries()) {
+      if (v && ['grace', 'waking', 'failed'].includes(String(v.phase || '').toLowerCase())) {
+        activeWakeSet.add(String(k).toLowerCase());
+      }
+    }
+  } else if (wakeStatusForSeq && typeof wakeStatusForSeq === 'object') {
+    for (const [k, v] of Object.entries(wakeStatusForSeq)) {
+      if (v && ['grace', 'waking', 'failed'].includes(String(v.phase || '').toLowerCase())) {
+        activeWakeSet.add(String(k).toLowerCase());
+      }
+    }
+  }
+
+  return targets.filter((id) => {
+    const low = String(id).toLowerCase();
+    return !repliedAgents.has(low) && !runningAgents.has(low) && !activeWakeSet.has(low);
+  });
+}

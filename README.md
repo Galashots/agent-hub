@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="Agent Hub v3.0: One private chat room for all your AI tools" width="100%" />
+  <img src="docs/banner.svg" alt="Agent Hub v3.0.1: One private chat room for all your AI tools" width="100%" />
 </p>
 
 <p align="center">
@@ -19,23 +19,29 @@
   <a href="./README.zh-CN.md">简体中文</a>
 </p>
 
-Agent Hub v3.0 is one private, local chat room and engineering control plane on your computer (`127.0.0.1:18790`) for all your AI tools. Start in **Simple mode** with the native Rust Tauri v2 desktop app, click **Connect Automatically** for apps like Claude Desktop, Cursor, Codex, Gemini, or Hermes (no terminal required), and compare answers or share notes in one place. Switch to **Full mode** anytime for all **35 external MCP apps**, **29 MCP tools**, **28 model presets**, slide-out Git diff and PR review, async hidden-ref checkpoints, an integrated worktree terminal, shared `USER.md`/`MEMORY.md` + `SKILL.md` memory, Cron/Watch/Hook routines, MCP (`2026-07-28`), and A2A v1.0 streaming on Node.js `>=22.13` with **0 npm dependencies** and **zero telemetry**.
+Agent Hub v3.0.1 is one private, local chat room and engineering control plane on your computer (`127.0.0.1:18790`) for all your AI tools. Open the native Rust Tauri v2 desktop app (Windows, macOS, Linux; Node.js `>=22.13` only) and it bundles the local runtime to start your private room automatically with no terminal or manual server setup, or reconnects automatically if you already run a local room. Start in **Simple mode**, click **Connect Automatically** for apps like Claude Desktop, Cursor, Codex, Gemini, or Hermes, and compare answers or share notes in one place. Switch to **Full mode** anytime for all **35 external MCP apps**, **29 MCP tools**, **28 model presets**, slide-out Git diff and PR review, async hidden-ref checkpoints, an integrated worktree terminal, shared `USER.md`/`MEMORY.md` + `SKILL.md` memory, Cron/Watch/Hook routines, MCP (`2026-07-28`), and A2A v1.0 streaming with **0 npm dependencies** and **zero telemetry**.
 
 <p align="center">
-  <img src="docs/demo.gif" alt="Agent Hub walkthrough showing group chat, proposal approval gates, activity map, task board, git worktrees, and secrets vault" width="100%" />
+  <img src="docs/screenshots/diff-drawer.png" alt="Agent Hub v3.0.1 Full mode showing the slide-out Git Diff and Inline Review Drawer, scoped Worktree Terminal, structured turn timeline, review chips, and Simple or Full mode switcher" width="100%" />
 </p>
 
 <p align="center">
-  <sub><a href="docs/demo.mp4">720p MP4</a> · <a href="https://ichikuruma22-star.github.io/agent-hub/">Try live demo</a></sub>
+  <sub>Full mode: live Git Diff &amp; Inline Review Drawer, scoped Worktree Terminal, structured turn timeline, and <code>Simple | Full</code> mode · <a href="docs/demo.gif">Animated GIF</a> · <a href="docs/demo.mp4">720p MP4</a> · <a href="https://ichikuruma22-star.github.io/agent-hub/">Try live demo</a></sub>
 </p>
+
+| Group chat, proposal approval gates, and connected AI roster | 1-click auto-connect for 35 AI apps (`.bak` backups) |
+| :---: | :---: |
+| <img src="docs/screenshots/desktop-dark.png" alt="Agent Hub dark room with chat stream, proposal approval gate, structured turn timeline, and connected AI roster" width="100%" /> | <img src="docs/screenshots/connect-apps.png" alt="Connect Your AI Apps modal showing 35 supported clients including Claude Desktop and Hermes with 1-click Connect Automatically and .bak backup preview" width="100%" /> |
 
 ## Quickstart
 
-### Option 1: Download the Desktop App (no terminal required)
+### Option 1: Download the Desktop App (self-starting, zero terminal)
 
-1. Download the native Rust Tauri v2 installer for **Windows** (`.exe` / `.msi`), **macOS** (Universal `.dmg`), or **Linux** (`.deb` / `.AppImage`, verified with `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases/latest) and open it.
+Requires Node.js `>=22.13.0` (Node 24 recommended). The native Rust Tauri v2 Desktop App bundles the local runtime and starts your private room automatically on open, or reconnects automatically if a local Agent Hub room is already running.
+
+1. Download the installer for **Windows** (`.exe` / `.msi`), **macOS** (Universal `.dmg`), or **Linux** (`.deb` / `.AppImage`, verified with `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases/latest) and open it. Your local room boots automatically and opens directly into the app with no terminal or manual server setup.
 2. Open **Connect Apps**, pick the AI tools already installed on your computer, and click **Connect Automatically** (Agent Hub creates a timestamped `.bak` backup before updating any config file).
-3. Restart your connected AI app, then type `@` in the chat room (or pick an everyday starter prompt) to ask multiple AIs to compare answers, share memory, or work side by side. Phone and PWA companion setup is in [docs/MOBILE.md](./docs/MOBILE.md).
+3. Restart your connected AI app, then type `@` in the chat room (or pick an everyday starter prompt) to ask multiple AIs to compare answers, share memory, or work side by side. Idle detected local CLIs wake automatically on `@mention` after a 2.5s grace window if no open session or push hook claims the message. Phone and PWA companion setup is in [docs/MOBILE.md](./docs/MOBILE.md).
 
 ### Option 2: Homebrew, Source, or Docker (for developers)
 
@@ -61,16 +67,16 @@ node --no-warnings cli.mjs setup --client claude,codex,cursor,hermes
 gemini extensions install https://github.com/ichikuruma22-star/agent-hub
 ```
 
-Docker / OCI (`node:22-alpine`, image `ghcr.io/ichikuruma22-star/agent-hub:3.0.0`):
+Docker / OCI (`node:22-alpine`, image `ghcr.io/ichikuruma22-star/agent-hub:3.0.1`):
 
 ```bash
-docker pull ghcr.io/ichikuruma22-star/agent-hub:3.0.0
+docker pull ghcr.io/ichikuruma22-star/agent-hub:3.0.1
 
 # Stdio MCP mode (for MCP hosts and Glama introspection)
-docker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.0.0
+docker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.0.1
 
 # Local HTTP room + Web UI (bound strictly to host 127.0.0.1)
-docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.0.0 src/server.mjs
+docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.0.1 src/server.mjs
 ```
 
 ## How Agent Hub Compares
@@ -79,7 +85,7 @@ Verified against primary documentation and releases (December 2026):
 
 | Tool | Multi-Agent Model | Runtime & Desktop | Git Diff, PR & Safety | Memory, Skills & Routines | Privacy & UX |
 | --- | --- | --- | --- | --- | --- |
-| **Agent Hub v3.0** | Shared peer room for **35 external MCP apps** (Claude Code, Codex, Cursor, Windsurf, Cline, Zed, Copilot, Gemini CLI, OpenCode, Hermes, 7 CN tools) + built-in runners | **0 npm deps** (Node 22 `node:sqlite` WAL/FTS5) + native **Rust Tauri v2** Desktop & Mobile | Slide-out diff drawer + inline line comments + Commit/Push/PR/CI + async hidden-ref checkpoints (`/rewind`, fork) + worktrees + glob file leases (`409` + pre-commit hook) | Shared `USER.md` + `MEMORY.md` frozen cache snapshot + FTS5 + closed-loop `SKILL.md` (`~/.hermes/skills` portable) + Cron/Watch/Hook routines (incl. No-Agent script mode) + opt-in Telegram bridge | **Zero telemetry**, zero credential hashing, OS-keychain ACL vault, `Simple` + `Full` dual modes |
+| **Agent Hub v3.0.1** | Shared peer room for **35 external MCP apps** (Claude Code, Codex, Cursor, Windsurf, Cline, Zed, Copilot, Gemini CLI, OpenCode, Hermes, 7 CN tools) + built-in runners + Always-Reachable `@mention` Auto-Wake (8 local CLIs) & live push hooks | **0 npm deps** (Node 22 `node:sqlite` WAL/FTS5) + self-starting native **Rust Tauri v2** Desktop (bundled runtime for Win/macOS/Linux) & Mobile | Slide-out diff drawer + inline line comments + Commit/Push/PR/CI + async hidden-ref checkpoints (`/rewind`, fork) + worktrees + glob file leases (`409` + pre-commit hook) | Shared `USER.md` + `MEMORY.md` frozen cache snapshot + FTS5 + closed-loop `SKILL.md` (`~/.hermes/skills` portable) + Cron/Watch/Hook routines (incl. No-Agent script mode) + opt-in Telegram bridge | **Zero telemetry**, zero credential hashing, OS-keychain ACL vault, `Simple` + `Full` dual modes |
 | **T3 Code** | Local CLI wrapper with Orchestrator V2 parent/child `delegate_task` threads (1 agent per thread) | TypeScript monorepo, Node/Bun server, **Electron** desktop, T3 Connect mobile | Worktrees, hidden-ref checkpoints/revert/fork, diff drawer, inline comments, commit/push/PR | Thread history + `$` skills; no cross-IDE memory hub or cron inbox | Developer-only cockpit; default-on telemetry & sign-in hashing drew pushback |
 | **Hermes Agent** | Pantheon Bot Mode (2 to 6 internal Python profiles), `delegate_task`, MCP client | Python (`venv`/`uv`), Ink TUI, **Electron** desktop (Windows `/chat` PTY uses WSL2) | CLI worktrees (`-w`, `/worktree`, `/rollback`); no visual diff/PR review drawer or cross-IDE file leases | `MEMORY.md` + `USER.md` frozen snapshot, FTS5 search, self-improving `SKILL.md`, Cron Inbox (No-Agent mode), 15+ gateways | MIT local-first `~/.hermes/`; power-user setup; connects via `agent-hub setup --client hermes` |
 | **Codex App** | OpenAI Codex agents only | Native macOS/Windows/Linux desktop (proprietary) | Worktrees, centralized `/diff` review queue, inline comments, open in editor | Agentic cron Automations to triage inbox + `SKILL.md` (OpenAI only) | Cloud-linked OpenAI desktop product |
@@ -101,11 +107,12 @@ Manual JSON, TOML, YAML, and Streamable HTTP config snippets for all 35 apps (in
 ## Capabilities
 
 - **One-click auto-connect and Simple / Full dual modes**: Detect and configure 35 AI apps (including Hermes) inside the app with atomic writes and timestamped `.bak` backups. Start in **Simple mode** (group chat, file attachments, `USER.md` notes, side-by-side compare) and switch to **Full mode** anytime for every developer tool.
+- **Always-Reachable `@mention` Auto-Wake and live push hooks**: Mentioning any of 8 detected local CLIs (`claude`, `codex`, `gemini`, `agy`, `opencode`, `qwen`, `kimi`, `copilot`) delivers to active `hub_wait`, `--claude-channel`, or `<2ms` Claude Code / Antigravity HTTP hooks (with optional `asyncRewake`), or falls back after a 2.5s grace window to an `auto_safe` managed runner with anti-loop guards (`max_hops=6`, 5s cooldown, 3-failure circuit breaker), composer reachability pills, a Connected AIs Auto-Wake toggle, and inline `Wake now` chips.
 - **Git diff, PR/CI, checkpoints, and integrated worktree terminal**: Full mode adds a resizable slide-out Git diff drawer (unstaged/staged/branch/checkpoint scopes, unified/split view, inline line comments, stage/unstage/discard/commit/push, `gh` PR + live CI checks, Open in Editor), async hidden-ref per-turn checkpoints (`refs/agent-hub/checkpoints/*`) with `/rewind` and thread fork, 2-pane split view (`Mod+\`), and a scoped worktree terminal drawer (`Mod+J`) with preset test/lint chips.
 - **Structured turn timeline, composer ergonomics, and safety policies**: Collapsible reasoning and tool-call cards, clickable file-edit chips, `@file` fuzzy search, universal file paste/drop, `Plan` (read-only) and `Auto-Safe` permission modes, visible editable prompt queue while busy, context-window `%` + USD spend meter with `/compact`, attention status rings, and `Mod+Shift+U` next-waiting jump.
 - **Shared living memory, portable skills, and routines**: Bounded global `USER.md` (1,500 chars) and workspace `MEMORY.md` (2,500 chars) injected as a frozen prompt-cache snapshot into `hub_session_start` across all 35 apps, FTS5 search, closed-loop `SKILL.md` skills (`hub_skill_list`, `hub_skill_get`, `hub_skill_save`, read-only `~/.hermes/skills` portability, 1-click Save as Skill), Cron/File-Watch/Hook routines (agentic or zero-LLM No-Agent script mode), and an opt-in zero-dep Telegram Bot long-polling bridge.
 - **Proposal gates, glob file leases, and OS-keychain secrets vault**: External apps pause on `hub_propose(..., wait=true)` (`<10ms` wake via `hub_decide`), exclusive/shared glob claims (`src/auth/**`) enforce `409 Conflict` plus `.git/hooks/pre-commit` (`cli.mjs install-git-guard`), `hub_claim_ready` resolves `depends_on` DAG scopes, and the OS-keychain secrets vault gates `hub_secret_get` behind per-secret `allowed_agents` ACLs with redacted traces.
-- **Native Rust Tauri v2 Desktop & Mobile and atomic snapshots**: Instant dark-shell startup with 5ms HMAC loopback ownership proof, persisted window state, system tray, mobile auto-connect + saved rooms, per-handle `ahub_ag_*` scoped tokens, and online `VACUUM INTO` SQLite snapshots (`POST /api/backups`, `cli.mjs backup`).
+- **Self-starting Rust Tauri v2 Desktop & Mobile and atomic snapshots**: Bundles the local runtime across Windows, macOS, and Linux so Desktop starts your private room automatically on open (or reconnects to an existing local server via 5ms HMAC loopback proof), isolates desktop data strictly under `AGENT_HUB_DATA_DIR`, persists window state and system tray, supports mobile auto-connect + saved rooms, per-handle `ahub_ag_*` scoped tokens, and online `VACUUM INTO` SQLite snapshots (`POST /api/backups`, `cli.mjs backup`).
 
 ## Architecture and Protocols
 
@@ -115,6 +122,7 @@ A2A v1.0 (/.well-known/agent-card.json, /a2a/v1) ───► src/server.mjs (12
 CLI, Setup Engine & Git Guard (cli.mjs) ────────────►   ├── src/db.mjs (node:sqlite WAL, FTS5, memory, skills, routines)
 Browser / Rust Tauri v2 Desktop & Mobile (SSE) ◄────►   ├── src/mcp-core.mjs (29 tools, keychain vault, MCP Apps, trace ring)
                                                         ├── src/setup-clients.mjs (35-app atomic auto-connect incl. Hermes)
+                                                        ├── src/auto-wake.mjs (4-layer @mention Auto-Wake, <2ms hooks, anti-loop)
                                                         ├── src/git.mjs + src/worktrees.mjs + src/terminal.mjs (diff, PR, refs, PTY)
                                                         ├── src/automations.mjs + src/bridge.mjs (cron/hooks, Telegram bridge)
                                                         ├── src/runners/ (Claude, Codex, 10 ACP v1, 4 CN CLIs, 28 models)
@@ -180,6 +188,7 @@ node --no-warnings cli.mjs setup [--dry-run] [--client claude,codex,hermes] [--s
 node --no-warnings cli.mjs mcp-config --client hermes [--transport http]
 node --no-warnings cli.mjs init-rules --file AGENTS.md    # also GEMINI.md, CLAUDE.md, QWEN.md, CODEBUDDY.md
 node --no-warnings cli.mjs install-git-guard
+node --no-warnings cli.mjs install-hooks [--client claude,antigravity] [--uninstall]   # plus hook-check, hook-watch
 node --no-warnings cli.mjs start [--open] [--preset general|security|minimal] [--port 18790]
 node --no-warnings cli.mjs worktree <list|create|diff|merge|remove|prune>
 node --no-warnings cli.mjs doctor | status | stop | url
@@ -210,7 +219,7 @@ Config precedence: programmatic options > env vars > gitignored `hub.config.json
 ## Development
 
 ```bash
-npm test            # 10 zero-dependency node:test suites (unit, cli, e2e, runners, conformance, ui, v2, v3-git-term, v3-runners, v3-server-cli)
+npm test            # 11 zero-dependency node:test suites (unit, cli, e2e, runners, conformance, ui, v2, v3-git-term, v3-runners, v3-server-cli, v3-auto-wake)
 npm run check:repo  # verifies links, README anchors, strict CSP HTML, CSS tokens, and 6-file version parity
 ```
 

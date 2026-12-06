@@ -1690,3 +1690,307 @@ export function setupClients(options = {}) {
     results,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Auto-Push Open-Session Hooks Installer (Claude Code & Antigravity)
+// ---------------------------------------------------------------------------
+
+export const SUPPORTED_HOOK_CLIENTS = Object.freeze(['claude-code', 'antigravity']);
+
+const HOOK_CLIENT_ALIASES = Object.freeze({
+  claude: 'claude-code',
+  'claude-code': 'claude-code',
+  claudecode: 'claude-code',
+  antigravity: 'antigravity',
+  agy: 'antigravity',
+});
+
+export function resolveHooksClientId(raw) {
+  if (typeof raw !== 'string') return null;
+  const key = raw.trim().toLowerCase();
+  if (!key) return null;
+  return Object.prototype.hasOwnProperty.call(HOOK_CLIENT_ALIASES, key) ? HOOK_CLIENT_ALIASES[key] : null;
+}
+
+function normalizePosixPath(p) {
+  return path.resolve(String(p || '')).replace(/\\/g, '/');
+}
+
+function isAgentHubClaudeHookEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (entry.type === 'http' && typeof entry.url === 'string' && /\/api\/hooks\/claude(?:\?|$)/i.test(entry.url)) {
+    return true;
+  }
+  if (entry.type === 'command') {
+    const args = Array.isArray(entry.args) ? entry.args.map(String) : [];
+    const cmdStr = `${String(entry.command || '')} ${args.join(' ')}`;
+    if (
+      (args.includes('hook-watch') || args.includes('hook-check') || /\bhook-(?:watch|check)\b/.test(cmdStr)) &&
+      (/cli\.mjs/i.test(cmdStr) || /agent-hub/i.test(cmdStr))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isAgentHubAntigravityHookEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (entry.type === 'http' && typeof entry.url === 'string' && /\/api\/hooks\/antigravity(?:\?|$)/i.test(entry.url)) {
+    return true;
+  }
+  if (entry.type === 'command') {
+    const args = Array.isArray(entry.args) ? entry.args.map(String) : [];
+    const cmdStr = `${String(entry.command || '')} ${args.join(' ')}`;
+    if (
+      (args.includes('hook-check') || /\bhook-check\b/.test(cmdStr)) &&
+      (/--client=antigravity/i.test(cmdStr) || /cli\.mjs/i.test(cmdStr) || /agent-hub/i.test(cmdStr))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function filterEventRules(rules, predicate) {
+  if (!Array.isArray(rules)) return { kept: [], matched: [] };
+  const kept = [];
+  const matched = [];
+  for (const rule of rules) {
+    if (!rule || typeof rule !== 'object') {
+      kept.push(rule);
+      continue;
+    }
+    if (Array.isArray(rule.hooks)) {
+      const remaining = [];
+      for (const h of rule.hooks) {
+        if (predicate(h)) matched.push(h);
+        else remaining.push(h);
+      }
+      if (remaining.length > 0) {
+        kept.push({ ...rule, hooks: remaining });
+      }
+    } else if (predicate(rule)) {
+      matched.push(rule);
+    } else {
+      kept.push(rule);
+    }
+  }
+  return { kept, matched };
+}
+
+function resolveHooksPaths({ homeDir = os.homedir() } = {}) {
+  const home = homeDir || os.homedir();
+  return {
+    'claude-code': path.join(home, '.claude', 'settings.json'),
+    antigravity: path.join(home, '.gemini', 'config', 'hooks.json'),
+  };
+}
+
+export function getHooksStatus({ hubUrl = '', cliPath = '', homeDir = os.homedir() } = {}) {
+  const paths = resolveHooksPaths({ homeDir });
+
+  // Inspect Claude Code (~/.claude/settings.json)
+  const claudePath = paths['claude-code'];
+  let claudeInstalled = false;
+  let claudeIncludeAsyncRewake = false;
+  const claudeEvents = [];
+  try {
+    if (fs.existsSync(claudePath)) {
+      const data = readJsonObject(claudePath);
+      const hooks = data?.hooks && typeof data.hooks === 'object' ? data.hooks : {};
+      for (const ev of ['UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionStart']) {
+        const { matched } = filterEventRules(hooks[ev], isAgentHubClaudeHookEntry);
+        if (matched.length > 0) {
+          claudeEvents.push(ev);
+          if (ev === 'SessionStart' && matched.some((h) => h.asyncRewake === true)) {
+            claudeIncludeAsyncRewake = true;
+          }
+        }
+      }
+      claudeInstalled =
+        claudeEvents.includes('UserPromptSubmit') ||
+        claudeEvents.includes('PostToolUse') ||
+        claudeEvents.includes('Stop');
+    }
+  } catch {
+    claudeInstalled = false;
+  }
+
+  // Inspect Antigravity (~/.gemini/config/hooks.json)
+  const agyPath = paths.antigravity;
+  let agyInstalled = false;
+  const agyEvents = [];
+  try {
+    if (fs.existsSync(agyPath)) {
+      const data = readJsonObject(agyPath);
+      const hooks = data?.hooks && typeof data.hooks === 'object' ? data.hooks : {};
+      for (const ev of ['PreInvocation', 'Stop']) {
+        const { matched } = filterEventRules(hooks[ev], isAgentHubAntigravityHookEntry);
+        if (matched.length > 0) agyEvents.push(ev);
+      }
+      agyInstalled = agyEvents.includes('PreInvocation') || agyEvents.includes('Stop');
+    }
+  } catch {
+    agyInstalled = false;
+  }
+
+  return {
+    ok: true,
+    hub_url: hubUrl || undefined,
+    cli_path: cliPath || undefined,
+    clients: {
+      'claude-code': {
+        installed: claudeInstalled,
+        path: claudePath,
+        includeAsyncRewake: claudeIncludeAsyncRewake,
+        events: claudeEvents,
+      },
+      antigravity: {
+        installed: agyInstalled,
+        path: agyPath,
+        events: agyEvents,
+      },
+    },
+  };
+}
+
+export function applyHooksConfig({
+  client,
+  action = 'install',
+  hubUrl = 'http://127.0.0.1:18790',
+  cliPath = '',
+  homeDir = os.homedir(),
+  includeAsyncRewake = true,
+  nodePath = process.execPath,
+  agent = '',
+} = {}) {
+  const canonicalClient = resolveHooksClientId(client);
+  if (!canonicalClient) {
+    throw new Error(`Unsupported hooks client '${client}'. Supported: ${SUPPORTED_HOOK_CLIENTS.join(', ')}`);
+  }
+  const cleanAction = String(action || 'install').trim().toLowerCase();
+  const isUninstall = cleanAction === 'uninstall' || cleanAction === 'remove';
+  if (!isUninstall && cleanAction !== 'install') {
+    throw new Error(`Unsupported hooks action '${action}' (expected 'install' or 'uninstall')`);
+  }
+
+  const baseUrl = String(hubUrl || 'http://127.0.0.1:18790').replace(/\/+$/, '');
+  const resolvedCliPath = cliPath ? normalizePosixPath(cliPath) : normalizePosixPath(path.join(loadConfig().rootDir, 'cli.mjs'));
+  const paths = resolveHooksPaths({ homeDir });
+  const targetPath = paths[canonicalClient];
+  const exists = fs.existsSync(targetPath);
+  const currentRaw = exists ? fs.readFileSync(targetPath, 'utf8') : '';
+  const data = exists ? readJsonObject(targetPath) : {};
+
+  if (!data.hooks || typeof data.hooks !== 'object' || Array.isArray(data.hooks)) {
+    data.hooks = {};
+  }
+
+  if (canonicalClient === 'claude-code') {
+    const managedEvents = ['UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionStart'];
+    for (const ev of managedEvents) {
+      const { kept } = filterEventRules(data.hooks[ev], isAgentHubClaudeHookEntry);
+      if (kept.length > 0) data.hooks[ev] = kept;
+      else delete data.hooks[ev];
+    }
+
+    if (!isUninstall) {
+      const cleanAgent = agent ? String(agent).trim().toLowerCase().replace(/^@/, '') : '';
+      const claudeHookUrl = cleanAgent
+        ? `${baseUrl}/api/hooks/claude?agent=${encodeURIComponent(cleanAgent)}`
+        : `${baseUrl}/api/hooks/claude`;
+      const httpHook = { type: 'http', url: claudeHookUrl, timeout: 2 };
+
+      data.hooks.UserPromptSubmit = [...(data.hooks.UserPromptSubmit || []), { hooks: [{ ...httpHook }] }];
+      data.hooks.PostToolUse = [...(data.hooks.PostToolUse || []), { matcher: '*', hooks: [{ ...httpHook }] }];
+      data.hooks.Stop = [...(data.hooks.Stop || []), { hooks: [{ ...httpHook }] }];
+
+      if (includeAsyncRewake !== false) {
+        const watchArgs = [
+          '--no-warnings',
+          resolvedCliPath,
+          'hook-watch',
+          `--agent=${cleanAgent || 'claude'}`,
+          `--url=${baseUrl}`,
+        ];
+        data.hooks.SessionStart = [
+          ...(data.hooks.SessionStart || []),
+          {
+            hooks: [
+              {
+                type: 'command',
+                command: nodePath || process.execPath,
+                args: watchArgs,
+                asyncRewake: true,
+                timeout: 580,
+              },
+            ],
+          },
+        ];
+      }
+    }
+  } else if (canonicalClient === 'antigravity') {
+    const managedEvents = ['PreInvocation', 'Stop'];
+    for (const ev of managedEvents) {
+      const { kept } = filterEventRules(data.hooks[ev], isAgentHubAntigravityHookEntry);
+      if (kept.length > 0) data.hooks[ev] = kept;
+      else delete data.hooks[ev];
+    }
+
+    if (!isUninstall) {
+      const cleanAgent = agent ? String(agent).trim().toLowerCase().replace(/^@/, '') : '';
+      for (const ev of managedEvents) {
+        const args = [
+          '--no-warnings',
+          resolvedCliPath,
+          'hook-check',
+          '--client=antigravity',
+          `--event=${ev}`,
+          `--url=${baseUrl}`,
+          ...(cleanAgent ? [`--agent=${cleanAgent}`] : []),
+        ];
+        data.hooks[ev] = [
+          ...(data.hooks[ev] || []),
+          {
+            hooks: [
+              {
+                type: 'command',
+                command: nodePath || process.execPath,
+                args,
+                timeout: 5,
+              },
+            ],
+          },
+        ];
+      }
+    }
+  }
+
+  if (isUninstall && Object.keys(data.hooks).length === 0) {
+    delete data.hooks;
+  }
+
+  const nextContent = `${JSON.stringify(data, null, 2)}\n`;
+  const changed = !exists ? !isUninstall : nextContent !== currentRaw;
+  let backup = null;
+
+  if (changed) {
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    if (exists) backup = backupFile(targetPath);
+    writeFileAtomically(targetPath, nextContent);
+  }
+
+  const status = getHooksStatus({ hubUrl: baseUrl, cliPath: resolvedCliPath, homeDir });
+  return {
+    ok: true,
+    client: canonicalClient,
+    action: isUninstall ? 'uninstall' : 'install',
+    installed: !isUninstall,
+    includeAsyncRewake: canonicalClient === 'claude-code' ? !isUninstall && includeAsyncRewake !== false : false,
+    path: targetPath,
+    backup,
+    changed,
+    clients: status.clients,
+  };
+}

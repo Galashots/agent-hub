@@ -17,6 +17,7 @@ import {
   saveWorkspaceSkill,
   validateCron,
 } from './automations.mjs';
+import { AutoWakeEngine } from './auto-wake.mjs';
 import { AgentBusBridge, TELEGRAM_TOKEN_KEY, TelegramBridge } from './bridge.mjs';
 import {
   SUPPORTED_SETUP_CLIENTS,
@@ -54,10 +55,13 @@ import {
 import { MAX_SCREENSHOTS, MAX_SCREENSHOT_BYTES, MAX_GALLERY_BYTES } from './public/assets/chat-images.js';
 import { desktopInventoryFile, readDesktopClients } from './desktop-clients.mjs';
 import {
+  applyHooksConfig,
   buildClientDefinitions,
   getClientRestartHint,
+  getHooksStatus,
   isClientConfigured,
   listSetupClients,
+  resolveHooksClientId,
   resolveSetupClientId,
   setupClients,
 } from './setup-clients.mjs';
@@ -576,6 +580,11 @@ function sendText(res, status, text, contentType = 'text/plain; charset=utf-8', 
 export function createHubServer(options = {}) {
   const config = loadConfig(options);
   if (options.rootDir) config.rootDir = path.resolve(options.rootDir);
+  ensureDataDir(config.dataDir);
+  const isBundledRuntime =
+    !options.rootDir &&
+    !fs.existsSync(path.join(config.rootDir, '.git')) &&
+    !isPathInsideRoot(path.resolve(config.dataDir), path.resolve(config.rootDir));
   const host = config.host;
   const port = config.port;
   const db = new HubDB(config.dbPath, {
@@ -614,7 +623,7 @@ export function createHubServer(options = {}) {
   if (initialSettings.maxHops) config.runners.maxHops = initialSettings.maxHops;
 
   if (options.seed !== false) {
-    db.seedWorkspace(config);
+    db.seedWorkspace(isBundledRuntime ? { ...config, rootDir: config.dataDir } : config);
   }
 
   const sseClients = new Map();
@@ -751,6 +760,9 @@ export function createHubServer(options = {}) {
       const uris = resourceUrisForEvent(event, data);
       if (uris.length) notifyResourceUpdated(uris);
     }
+    if (event === 'runners_updated' && autoWake && !autoWake.closed) {
+      autoWake.broadcastReachability();
+    }
   }
 
   function broadcastNewMessage(message, wake) {
@@ -796,17 +808,21 @@ export function createHubServer(options = {}) {
     }
     if (changed) {
       broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+      autoWake?.broadcastReachability();
     }
   }
 
   function notifyWaiters(msg) {
     let wokeAny = false;
+    const wokenAgents = new Set();
     for (const w of [...waiters]) {
       if (matchesWaiter(msg, w)) {
         clearTimeout(w.timer);
         if (w.onAbort && w.signal) w.signal.removeEventListener('abort', w.onAbort);
         waiters.delete(w);
         wokeAny = true;
+        wokenAgents.add(w.agent);
+        autoWake?.markClaimed(w.agent, msg.seq, { channel: msg.channel, reason: 'hub_wait' });
         const excluded = db.getAgentExcludedChannels(w.agent);
         const pending = db
           .readMessages({
@@ -825,13 +841,16 @@ export function createHubServer(options = {}) {
     }
     if (wokeAny) {
       broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+      autoWake?.broadcastReachability();
     }
+    return wokenAgents;
   }
 
   function waitForMessages({ agent, since_seq, channel = null, mentions_only = true, timeoutMs = 60000, signal = null }) {
     const normAgent = normalizeAgent(agent, config.aliases);
     db.assertAgentAllowed(normAgent, channel);
     db.touchAgent(normAgent, 'waiting');
+    autoWake?.markClaimed(normAgent, db.getLatestSeq(), { channel, reason: 'hub_wait' });
     broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
 
     const excluded = db.getAgentExcludedChannels(normAgent);
@@ -846,6 +865,7 @@ export function createHubServer(options = {}) {
 
     if (existing.length > 0) {
       db.touchAgent(normAgent, 'online');
+      autoWake?.markClaimed(normAgent, existing[existing.length - 1].seq, { channel, reason: 'hub_wait' });
       broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
       return Promise.resolve({
         woke: true,
@@ -870,6 +890,7 @@ export function createHubServer(options = {}) {
         if (signal && waiter.onAbort) signal.removeEventListener('abort', waiter.onAbort);
         db.touchAgent(normAgent, nextStatus);
         broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+        autoWake?.broadcastReachability();
         resolve(val);
       };
 
@@ -913,11 +934,13 @@ export function createHubServer(options = {}) {
 
       waiters.add(waiter);
       broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+      autoWake?.broadcastReachability();
     });
   }
 
   let bridge = null;
   let runner = null;
+  let autoWake = null;
 
   function getAttentionPayload({ agent = config.defaultHuman, workspaceId = null } = {}) {
     const cleanAgent = normalizeAgent(agent || config.defaultHuman, config.aliases) || config.defaultHuman;
@@ -1112,7 +1135,7 @@ export function createHubServer(options = {}) {
     void automationEngine.fireHook(eventName, payload).catch(() => {});
   }
 
-  function postAndBroadcast({ wake = true, forceWake = false, ...msgParams }) {
+  function postAndBroadcast({ wake = true, forceWake = false, skipAutoWake = false, ...msgParams }) {
     const message = db.postMessage(msgParams);
     let bus_delivered = [];
     if (wake && bridge) {
@@ -1173,8 +1196,15 @@ export function createHubServer(options = {}) {
     if (telegramBridge) {
       void telegramBridge.notifyMessage(message).catch(() => {});
     }
-    notifyWaiters(message);
+    const wokenByWaiter = notifyWaiters(message);
     routeToRunners(message);
+    if (autoWake) {
+      if (!skipAutoWake && wake) {
+        autoWake.onMessage(message, { wokenByWaiter });
+      } else if (message.sender && message.sender !== 'system') {
+        autoWake.markClaimed(message.sender, message.seq, { channel: message.channel, reason: 'posted' });
+      }
+    }
     return { message, bus_delivered };
   }
 
@@ -1183,8 +1213,9 @@ export function createHubServer(options = {}) {
     (importedMsg, { initial }) => {
       if (!initial) {
         broadcastNewMessage(importedMsg, true);
-        notifyWaiters(importedMsg);
+        const wokenByWaiter = notifyWaiters(importedMsg);
         routeToRunners(importedMsg);
+        autoWake?.onMessage(importedMsg, { wokenByWaiter });
       }
     },
     {
@@ -1329,6 +1360,7 @@ export function createHubServer(options = {}) {
     terminalManager,
     automationEngine,
     telegramBridge,
+    autoWake,
     skillsHomeDir: options.skillsHomeDir,
     includeExternalSkills: options.includeExternalSkills !== false,
     postAndBroadcast,
@@ -1427,11 +1459,28 @@ export function createHubServer(options = {}) {
         if (runnerTurnCounter % 25 === 0) {
           db.pruneRunnerRuns();
         }
+        autoWake?.onRunnerTurnEnd({ agentId, status, ok: Boolean(ok), channel });
         return checkpointAfter ? { checkpointAfter, ref: checkpointAfter } : null;
       },
     });
     runtime.runner = runner;
   }
+
+  autoWake = new AutoWakeEngine({
+    db,
+    config,
+    runnerManager: runner,
+    broadcastEvent,
+    getActiveWaiters,
+    postAndBroadcast,
+    env: options.runnerEnv || process.env,
+    detectCliTools: options.autoWakeDetectCliTools || null,
+    enabled: options.autoWakeEnabled,
+    graceMs: options.autoWakeGraceMs,
+    maxHops: options.autoWakeMaxHops,
+    cooldownMs: options.autoWakeCooldownMs,
+  });
+  runtime.autoWake = autoWake;
 
   const allowedOriginSet = new Set();
   const allowedHostPorts = new Set();
@@ -1792,6 +1841,27 @@ export function createHubServer(options = {}) {
         );
       }
 
+      // Loopback-only P3 turn-boundary HTTP hooks (<2ms; Claude Code & Antigravity)
+      if (req.method === 'POST' && (pathname === '/api/hooks/claude' || pathname === '/api/hooks/antigravity')) {
+        if (!isDirectLoopbackRequest(req)) {
+          return sendJson(res, 403, { error: 'Hook endpoints are strictly loopback-only' });
+        }
+        if (req.headers.origin && !authenticateRequest(req, urlObj)) {
+          return sendJson(res, 403, { error: 'Cross-origin hook requests require authentication' });
+        }
+        const payload = await readJsonBody(req, 256 * 1024);
+        const hookCtx = {
+          agent: urlObj.searchParams.get('agent') || '',
+          event: urlObj.searchParams.get('event') || '',
+          sessionId: urlObj.searchParams.get('session_id') || '',
+        };
+        const out =
+          pathname === '/api/hooks/claude'
+            ? autoWake.handleClaudeHook(payload, hookCtx)
+            : autoWake.handleAntigravityHook(payload, hookCtx);
+        return sendJson(res, 200, out);
+      }
+
       // Everything below requires valid Bearer token (master or scoped participant token) or session cookie
       const auth = authenticateRequest(req, urlObj);
       if (!auth) {
@@ -2046,8 +2116,23 @@ export function createHubServer(options = {}) {
             const calledTool = item?.method === 'tools/call' ? item?.params?.name || '' : '';
             const isSecretRead = calledTool === 'hub_secret_get';
             const errMsg = r?.error?.message || (r?.result?.isError ? r?.result?.content?.[0]?.text || 'tool error' : '');
+            const traceAgent = agentParam || item?.params?.arguments?.agent || item?.params?.arguments?.from || 'anonymous';
+            if (
+              autoWake &&
+              !r?.error &&
+              !r?.result?.isError &&
+              (calledTool === 'hub_read' || calledTool === 'hub_wait' || calledTool === 'hub_post' || calledTool === 'hub_session_start')
+            ) {
+              const claimedAgent = normalizeAgent(traceAgent, config.aliases);
+              if (claimedAgent && claimedAgent !== 'anonymous') {
+                const sc = r?.result?.structuredContent;
+                const msgs = Array.isArray(sc?.messages) ? sc.messages : Array.isArray(sc?.unread_mentions) ? sc.unread_mentions : [];
+                const maxSeq = msgs.length > 0 ? msgs[msgs.length - 1]?.seq : sc?.message?.seq ?? db.getLatestSeq();
+                autoWake.markClaimed(claimedAgent, maxSeq, { reason: `mcp:${calledTool}` });
+              }
+            }
             const trace = mcpTraces.record({
-              agent: agentParam || item?.params?.arguments?.agent || item?.params?.arguments?.from || 'anonymous',
+              agent: traceAgent,
               transport: transportName,
               protocol_version: itemVer,
               method: item?.method || 'unknown',
@@ -2097,6 +2182,14 @@ export function createHubServer(options = {}) {
 
       // ---------------- Live SSE Stream (/events) with Last-Event-ID Replay ----------------
       if (req.method === 'GET' && pathname === '/events') {
+        const rawPushAgent = urlObj.searchParams.get('push_agent') || '';
+        let pushAgent = '';
+        if (rawPushAgent) {
+          pushAgent = boundAgent ? requireBoundMatch(rawPushAgent, 'push_agent') : normalizeAgent(rawPushAgent, config.aliases);
+        }
+        const pushKind = String(urlObj.searchParams.get('push_kind') || 'sse_push').trim().slice(0, 40);
+        const pushSessionId = String(urlObj.searchParams.get('session_id') || '').trim().slice(0, 120);
+
         res.writeHead(200, {
           ...BASE_SECURITY_HEADERS,
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -2105,6 +2198,9 @@ export function createHubServer(options = {}) {
           'X-Accel-Buffering': 'no',
         });
         sseClients.set(res, actor);
+        const unregisterPush = pushAgent
+          ? autoWake?.registerPushSubscriber(pushAgent, { kind: pushKind, sessionId: pushSessionId })
+          : null;
 
         const lastEventHeader = req.headers['last-event-id'];
         const sinceRaw = urlObj.searchParams.get('since_seq') ?? lastEventHeader;
@@ -2141,23 +2237,23 @@ export function createHubServer(options = {}) {
           );
         }
 
+        const cleanupSse = () => {
+          clearInterval(ka);
+          sseClients.delete(res);
+          unregisterPush?.();
+        };
         const ka = setInterval(() => {
           if (res.writableEnded || res.destroyed) {
-            clearInterval(ka);
-            sseClients.delete(res);
+            cleanupSse();
             return;
           }
           try {
             res.write(': keepalive\n\n');
           } catch {
-            clearInterval(ka);
-            sseClients.delete(res);
+            cleanupSse();
           }
         }, 20000);
-        req.on('close', () => {
-          clearInterval(ka);
-          sseClients.delete(res);
-        });
+        req.on('close', cleanupSse);
         return;
       }
 
@@ -3310,10 +3406,34 @@ export function createHubServer(options = {}) {
         return res.end(data);
       }
 
+      const isReadOnlyFsError = (err) =>
+        ['EACCES', 'EPERM', 'EROFS'].includes(String(err?.code || '').toUpperCase());
+
+      const resolveWritableWorkspaceCwd = (cwd) => {
+        if (!cwd) return config.dataDir;
+        if (isBundledRuntime && isPathInsideRoot(path.resolve(cwd), path.resolve(config.rootDir))) {
+          return config.dataDir;
+        }
+        return cwd;
+      };
+
+      const saveWorkspaceSkillSafe = async (cwd, skillData) => {
+        const primaryCwd = resolveWritableWorkspaceCwd(cwd);
+        try {
+          return await saveWorkspaceSkill(primaryCwd, skillData);
+        } catch (err) {
+          if (isReadOnlyFsError(err) && path.resolve(primaryCwd) !== path.resolve(config.dataDir)) {
+            ensureDataDir(config.dataDir);
+            return await saveWorkspaceSkill(config.dataDir, skillData);
+          }
+          throw err;
+        }
+      };
+
       // ---------------- v3.0 Self-Improving Skills (/api/skills) ----------------
       if (pathname === '/api/skills' && req.method === 'GET') {
         const wsId = String(urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || 'default').trim().toLowerCase() || 'default';
-        const cwd = resolveWorktreeRepoRoot(wsId);
+        const cwd = resolveWritableWorkspaceCwd(resolveWorktreeRepoRoot(wsId));
         const dbSkills = db.listSkills({ workspace_id: wsId });
         const merged = await loadWorkspaceSkills(cwd, dbSkills, {
           homeDir: options.skillsHomeDir,
@@ -3331,7 +3451,7 @@ export function createHubServer(options = {}) {
         let filePath = null;
         let source = 'db';
         if (body.write_disk !== false && cwd) {
-          const savedDisk = await saveWorkspaceSkill(cwd, {
+          const savedDisk = await saveWorkspaceSkillSafe(cwd, {
             id: body.id || '',
             name: body.name || '',
             description: body.description || '',
@@ -3369,7 +3489,7 @@ export function createHubServer(options = {}) {
           let filePath = null;
           let source = body.source || 'db';
           if (body.write_disk !== false && cwd) {
-            const savedDisk = await saveWorkspaceSkill(cwd, {
+            const savedDisk = await saveWorkspaceSkillSafe(cwd, {
               id: skillId,
               name: body.name || skillId,
               description: body.description || '',
@@ -3397,14 +3517,16 @@ export function createHubServer(options = {}) {
         if (req.method === 'DELETE') {
           requireOwner('Deleting skills is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
           const wsId = String(urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || 'default').trim().toLowerCase() || 'default';
-          const cwd = resolveWorktreeRepoRoot(wsId);
+          const cwd = resolveWritableWorkspaceCwd(resolveWorktreeRepoRoot(wsId));
           const deletedDb = db.deleteSkill(skillId);
           let deletedDisk = false;
-          try {
-            const resDel = await deleteWorkspaceSkill(cwd, skillId);
-            deletedDisk = Boolean(resDel?.deleted);
-          } catch {
-            deletedDisk = false;
+          for (const dir of [...new Set([cwd, config.dataDir].filter(Boolean))]) {
+            try {
+              const resDel = await deleteWorkspaceSkill(dir, skillId);
+              if (resDel?.deleted) deletedDisk = true;
+            } catch {
+              /* ignore read-only or missing skill file */
+            }
           }
           if (!deletedDb && !deletedDisk) {
             throw new HttpError(404, `Skill '${skillId}' not found`);
@@ -3417,7 +3539,7 @@ export function createHubServer(options = {}) {
       // ---------------- v3.0 Memory Profiles (USER.md & MEMORY.md) ----------------
       if (pathname === '/api/memory/profiles' && req.method === 'GET') {
         const wsId = String(urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || 'default').trim().toLowerCase() || 'default';
-        const cwd = resolveWorktreeRepoRoot(wsId);
+        const cwd = resolveWritableWorkspaceCwd(resolveWorktreeRepoRoot(wsId));
         const profiles = db.getMemoryProfiles(wsId, { dataDir: config.dataDir, workspaceCwd: cwd });
         return sendJson(res, 200, { ok: true, ...profiles });
       }
@@ -3426,16 +3548,34 @@ export function createHubServer(options = {}) {
         requireOwner('Editing USER.md / MEMORY.md profiles is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
         const body = await readJsonBody(req);
         const wsId = String(body.workspace || body.workspace_id || 'default').trim().toLowerCase() || 'default';
-        const cwd = resolveWorktreeRepoRoot(wsId);
-        const profile = db.saveMemoryProfile({
-          scope: body.scope || 'user',
-          workspace_id: wsId,
-          content: body.content ?? '',
-          syncDisk: Boolean(body.syncDisk ?? body.sync_disk),
-          dataDir: config.dataDir,
-          workspaceCwd: cwd,
-        });
-        const profiles = db.getMemoryProfiles(wsId, { dataDir: config.dataDir, workspaceCwd: cwd });
+        const cwd = resolveWritableWorkspaceCwd(resolveWorktreeRepoRoot(wsId));
+        let profile;
+        let effectiveCwd = cwd;
+        try {
+          profile = db.saveMemoryProfile({
+            scope: body.scope || 'user',
+            workspace_id: wsId,
+            content: body.content ?? '',
+            syncDisk: Boolean(body.syncDisk ?? body.sync_disk),
+            dataDir: config.dataDir,
+            workspaceCwd: cwd,
+          });
+        } catch (err) {
+          if (isReadOnlyFsError(err) && path.resolve(cwd) !== path.resolve(config.dataDir)) {
+            effectiveCwd = config.dataDir;
+            profile = db.saveMemoryProfile({
+              scope: body.scope || 'user',
+              workspace_id: wsId,
+              content: body.content ?? '',
+              syncDisk: Boolean(body.syncDisk ?? body.sync_disk),
+              dataDir: config.dataDir,
+              workspaceCwd: config.dataDir,
+            });
+          } else {
+            throw err;
+          }
+        }
+        const profiles = db.getMemoryProfiles(wsId, { dataDir: config.dataDir, workspaceCwd: effectiveCwd });
         broadcastEvent('memory_updated', { profile: profile.scope, workspace_id: wsId });
         return sendJson(res, 200, { ok: true, profile, profiles });
       }
@@ -4107,6 +4247,49 @@ export function createHubServer(options = {}) {
             results,
           });
         }
+
+        if (req.method === 'GET' && pathname === '/api/setup/hooks') {
+          requireLocalOwner(req, 'Managing local IDE hooks is limited to the local owner in the web UI');
+          const setupOpts = buildLocalSetupOptions({ scope: 'user' });
+          const status = getHooksStatus({
+            hubUrl: `http://${host}:${serverPort}`,
+            cliPath: path.join(config.rootDir, 'cli.mjs'),
+            homeDir: setupOpts.homeDir || os.homedir(),
+          });
+          return sendJson(res, 200, { ok: true, clients: status.clients });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/setup/hooks') {
+          requireLocalOwner(req, 'Managing local IDE hooks is limited to the local owner in the web UI');
+          const body = await readJsonBody(req);
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            throw new HttpError(400, 'Request body must be a JSON object');
+          }
+          if (body.path !== undefined || body.targetPath !== undefined || body.homeDir !== undefined) {
+            throw new HttpError(400, 'Raw config paths are not allowed');
+          }
+          const hookClient = resolveHooksClientId(body.client);
+          if (!hookClient) {
+            throw new HttpError(400, `Unsupported hooks client '${body.client}'. Supported: claude-code, antigravity`);
+          }
+          const hookAction = String(body.action || 'install').trim().toLowerCase();
+          if (hookAction !== 'install' && hookAction !== 'uninstall') {
+            throw new HttpError(400, `Unsupported hooks action '${hookAction}' (expected 'install' or 'uninstall')`);
+          }
+          const setupOpts = buildLocalSetupOptions({ scope: 'user' });
+          const result = applyHooksConfig({
+            client: hookClient,
+            action: hookAction,
+            includeAsyncRewake: body.includeAsyncRewake !== false,
+            hubUrl: `http://${host}:${serverPort}`,
+            cliPath: path.join(config.rootDir, 'cli.mjs'),
+            homeDir: setupOpts.homeDir || os.homedir(),
+            nodePath: process.execPath,
+          });
+          broadcastEvent('setup_updated', { hooks: true, client: hookClient, action: hookAction, installed: result.installed }, null, true);
+          autoWake?.broadcastReachability();
+          return sendJson(res, 200, result);
+        }
       }
 
       // ---------------- Managed agents (/api/runner/*) ----------------
@@ -4137,6 +4320,38 @@ export function createHubServer(options = {}) {
         return sendJson(res, 200, { agents: db.listAgents(getActiveWaiters()) });
       }
 
+      if (req.method === 'GET' && pathname === '/api/agents/reachability') {
+        const ch = urlObj.searchParams.get('channel') || null;
+        return sendJson(res, 200, autoWake.getReachability({ channel: ch }));
+      }
+
+      if (pathname === '/api/auto-wake') {
+        if (req.method === 'GET') {
+          return sendJson(res, 200, { ok: true, ...autoWake.getConfig() });
+        }
+        if (req.method === 'PUT') {
+          requireOwner('Changing auto-wake settings is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+          const body = await readJsonBody(req);
+          const updated = autoWake.updateConfig(body);
+          return sendJson(res, 200, { ok: true, ...updated });
+        }
+      }
+
+      const wakeAgentMatch = /^\/api\/agents\/([^/]+)\/wake$/.exec(pathname);
+      if (req.method === 'POST' && wakeAgentMatch) {
+        requireOwner('Waking an agent manually is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const targetId = decodeURIComponent(wakeAgentMatch[1]);
+        if (!targetId) throw new HttpError(400, 'Invalid agent id');
+        const body = await readJsonBody(req).catch(() => ({}));
+        const result = await autoWake.wakeNow({
+          agent: targetId,
+          channel: body.channel || 'general',
+          seq: body.seq ?? null,
+          text: body.text || '',
+        });
+        return sendJson(res, result.ok ? 200 : 500, result);
+      }
+
       if (req.method === 'POST' && pathname === '/api/agents') {
         const body = await readJsonBody(req);
         if (boundAgent) requireBoundMatch(body.agent || body.id, 'agent');
@@ -4159,6 +4374,7 @@ export function createHubServer(options = {}) {
         abortWaitersForAgent(targetId, { channel: result.channel });
         const agents = db.listAgents(getActiveWaiters());
         broadcastEvent('agents_updated', { agents });
+        autoWake?.broadcastReachability();
         return sendJson(res, 200, { ok: true, ...result, agents });
       }
 
@@ -4173,6 +4389,7 @@ export function createHubServer(options = {}) {
         if (!agent) throw new HttpError(404, `Agent @${targetId} not found`);
         const agents = db.listAgents(getActiveWaiters());
         broadcastEvent('agents_updated', { agents });
+        autoWake?.broadcastReachability();
         return sendJson(res, 200, { ok: true, agent, agents });
       }
 
@@ -4516,6 +4733,8 @@ export function createHubServer(options = {}) {
       }
 
       if (req.method === 'GET' && pathname === '/api/messages') {
+        const readerAgent = boundAgent || urlObj.searchParams.get('agent') || '';
+        const mentionsForParam = urlObj.searchParams.get('mentions_for') || null;
         const data = await executeTool(
           runtime,
           'hub_read',
@@ -4524,7 +4743,7 @@ export function createHubServer(options = {}) {
             workspace_id: urlObj.searchParams.get('workspace_id') || null,
             since_seq: urlObj.searchParams.has('since_seq') ? Number(urlObj.searchParams.get('since_seq')) : null,
             before_seq: urlObj.searchParams.has('before_seq') ? Number(urlObj.searchParams.get('before_seq')) : null,
-            mentions_for: urlObj.searchParams.get('mentions_for') || null,
+            mentions_for: mentionsForParam,
             sender: urlObj.searchParams.get('sender') || null,
             reply_to: urlObj.searchParams.has('reply_to') ? Number(urlObj.searchParams.get('reply_to')) : null,
             kind: urlObj.searchParams.get('kind') || null,
@@ -4533,10 +4752,14 @@ export function createHubServer(options = {}) {
             limit: urlObj.searchParams.has('limit') ? Number(urlObj.searchParams.get('limit')) : 60,
             mark_read: urlObj.searchParams.get('mark_read') !== 'false',
           },
-          boundAgent || urlObj.searchParams.get('agent') || '',
+          readerAgent,
           null,
           authCtx,
         );
+        const claimTarget = normalizeAgent(readerAgent || mentionsForParam || '', config.aliases);
+        if (autoWake && claimTarget && claimTarget !== config.defaultHuman && Array.isArray(data?.messages) && data.messages.length > 0) {
+          autoWake.markClaimed(claimTarget, data.messages[data.messages.length - 1].seq, { reason: 'http_read' });
+        }
         return sendJson(res, 200, data);
       }
 
@@ -4715,7 +4938,7 @@ export function createHubServer(options = {}) {
         }
         if (!promptText) throw new HttpError(400, 'Message has no content to save as skill');
 
-        const savedDisk = await saveWorkspaceSkill(cwd, {
+        const savedDisk = await saveWorkspaceSkillSafe(cwd, {
           id: body.id || '',
           name,
           description,
@@ -4844,7 +5067,9 @@ export function createHubServer(options = {}) {
           signal: ac.signal,
         });
         if (resWait.messages.length > 0) {
-          db.setCursor(agent, resWait.messages[resWait.messages.length - 1].seq);
+          const lastSeq = resWait.messages[resWait.messages.length - 1].seq;
+          db.setCursor(agent, lastSeq);
+          autoWake?.markClaimed(agent, lastSeq, { channel: channel ? normalizeChannel(channel) : null, reason: 'http_wait' });
         }
         return sendJson(res, 200, resWait);
       }
@@ -5079,6 +5304,7 @@ export function createHubServer(options = {}) {
     terminalManager,
     automationEngine,
     telegramBridge,
+    autoWake,
     listen() {
       return new Promise((resolve, reject) => {
         server.once('error', reject);
@@ -5101,6 +5327,7 @@ export function createHubServer(options = {}) {
     },
     async close() {
       clearInterval(sessionPruneTimer);
+      autoWake?.close();
       bridge.stop();
       telegramBridge?.stop();
       await automationEngine?.shutdown().catch(() => {});
@@ -5146,10 +5373,33 @@ export function createHubServer(options = {}) {
   };
 }
 
-// Run directly when invoked as main script
-const thisFile = path.resolve(fileURLToPath(import.meta.url));
-const invokedFile = process.argv[1] ? path.resolve(process.argv[1]) : '';
-if (invokedFile && thisFile === invokedFile) {
+// Run directly when invoked as main script (tolerant of Windows drive case, 8.3 paths, and symlinks)
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  let selfPath = path.resolve(fileURLToPath(import.meta.url));
+  let entryPath = path.resolve(process.argv[1]);
+  try {
+    selfPath = fs.realpathSync(selfPath);
+  } catch {
+    /* ignore */
+  }
+  try {
+    entryPath = fs.realpathSync(entryPath);
+  } catch {
+    /* ignore */
+  }
+  return process.platform === 'win32'
+    ? selfPath.toLowerCase() === entryPath.toLowerCase()
+    : selfPath === entryPath;
+}
+
+if (isMainModule()) {
+  const ignoreBrokenPipe = (err) => {
+    if (err?.code !== 'EPIPE') throw err;
+  };
+  process.stdout?.on('error', ignoreBrokenPipe);
+  process.stderr?.on('error', ignoreBrokenPipe);
+
   const config = loadConfig();
   ensureDataDir(config.dataDir);
   const hub = createHubServer();
@@ -5170,9 +5420,15 @@ if (invokedFile && thisFile === invokedFile) {
       process.exit(1);
     });
 
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     try {
-      fs.unlinkSync(hub.config.pidPath);
+      const recorded = fs.readFileSync(hub.config.pidPath, 'utf8').trim();
+      if (recorded === String(process.pid)) {
+        fs.unlinkSync(hub.config.pidPath);
+      }
     } catch {
       /* ignore */
     }

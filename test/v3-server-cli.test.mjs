@@ -14,6 +14,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -168,7 +169,7 @@ test('v3.0 Desktop 5ms HMAC proof, synchronous hub.pid write, and EADDRINUSE exi
     assert.equal(healthRes.status, 200);
     const health = await healthRes.json();
     assert.equal(health.ok, true);
-    assert.equal(health.version, '3.0.0');
+    assert.equal(health.version, '3.0.1');
     assert.equal(health.pid, process.pid);
     assert.ok(typeof health.instance_id === 'string' && health.instance_id.length >= 16);
     assert.equal(health.proof, expectedProof);
@@ -1321,5 +1322,197 @@ test('v3.0 CLI: --version zero stderr, setup hermes, mcp-config hermes, doctor &
   } finally {
     fs.rmSync(fakeHome, { recursive: true, force: true });
     fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 12. Bundled Desktop Runtime: Separate Read-Only Runtime + AGENT_HUB_DATA_DIR
+// ---------------------------------------------------------------------------
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function listTreeRelative(dir, base = dir) {
+  const out = [];
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    const rel = path.relative(base, full).replace(/\\/g, '/');
+    out.push(ent.isDirectory() ? `${rel}/` : rel);
+    if (ent.isDirectory()) out.push(...listTreeRelative(full, base));
+  }
+  return out.sort();
+}
+
+test('v3.0.1 Bundled Desktop runtime: AGENT_HUB_DATA_DIR auto-creates data/token/sqlite, survives closed stdin, returns HMAC proof, zero runtime writes', async () => {
+  const sandbox = makeTempDir('ahub-v301-bundled-');
+  const runtimeDir = path.join(sandbox, 'resources', 'runtime');
+  const dataDir = path.join(sandbox, 'appdata', 'room', 'data'); // intentionally does not exist yet
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  fs.cpSync(path.join(ROOT_DIR, 'src'), path.join(runtimeDir, 'src'), { recursive: true });
+  fs.copyFileSync(path.join(ROOT_DIR, 'package.json'), path.join(runtimeDir, 'package.json'));
+  fs.copyFileSync(path.join(ROOT_DIR, 'mcp-stdio.mjs'), path.join(runtimeDir, 'mcp-stdio.mjs'));
+
+  const runtimeSnapshotBefore = listTreeRelative(runtimeDir);
+  const port = await getFreePort();
+  const childEnv = { ...process.env };
+  delete childEnv.AGENT_HUB_TOKEN;
+  delete childEnv.AGENT_HUB_CONFIG;
+  delete childEnv.AGENT_HUB_URL;
+  childEnv.AGENT_HUB_DATA_DIR = dataDir;
+  childEnv.AGENT_HUB_HOST = '127.0.0.1';
+  childEnv.AGENT_HUB_PORT = String(port);
+  childEnv.AGENT_HUB_RUNNERS = '0';
+
+  const bundledServerPath = path.join(runtimeDir, 'src', 'server.mjs');
+  // Exercise Windows case-insensitive main-module detection by lowercasing drive letter when on win32
+  const invokedServerPath =
+    process.platform === 'win32'
+      ? bundledServerPath.replace(/^([A-Z]):/, (_, d) => `${d.toLowerCase()}:`)
+      : bundledServerPath;
+
+  const child = spawn(process.execPath, ['--no-warnings', invokedServerPath], {
+    cwd: runtimeDir,
+    env: childEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk.toString('utf8');
+  });
+  // Immediately close stdin to prove server.mjs never exits on EOF / /dev/null
+  child.stdin.end();
+
+  try {
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const nonce = crypto.randomBytes(16).toString('hex');
+    let health = null;
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) {
+        throw new Error(`Bundled server exited early with code ${child.exitCode}: ${stderr}`);
+      }
+      try {
+        const res = await fetch(`${baseUrl}/health?nonce=${nonce}`);
+        if (res.status === 200) {
+          health = await res.json();
+          break;
+        }
+      } catch {
+        /* still starting */
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    assert.ok(health, `Bundled server failed to answer /health within 10s (stderr=${stderr})`);
+    assert.equal(health.ok, true);
+    assert.equal(health.version, VERSION);
+    assert.equal(health.pid, child.pid);
+
+    // Verify AGENT_HUB_DATA_DIR was auto-created with secret.token, hub.sqlite, and hub.pid
+    const tokenPath = path.join(dataDir, 'secret.token');
+    const dbPath = path.join(dataDir, 'hub.sqlite');
+    const pidPath = path.join(dataDir, 'hub.pid');
+    assert.ok(fs.existsSync(tokenPath), 'secret.token must be auto-generated in AGENT_HUB_DATA_DIR');
+    assert.ok(fs.existsSync(dbPath), 'hub.sqlite must be created in AGENT_HUB_DATA_DIR');
+    assert.ok(fs.existsSync(pidPath), 'hub.pid must be written in AGENT_HUB_DATA_DIR');
+
+    const token = fs.readFileSync(tokenPath, 'utf8').trim();
+    assert.ok(token.length >= 16, 'auto-generated secret.token must be non-empty');
+    const expectedProof = crypto.createHmac('sha256', token).update(nonce).digest('hex');
+    assert.equal(health.proof, expectedProof, '/health?nonce= proof must match HMAC-SHA256(secret.token, nonce)');
+
+    // Authenticate and exercise write endpoints (attachments, USER.md, MEMORY.md, skills, backups)
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+
+    const attRes = await fetch(`${baseUrl}/api/attachments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ filename: 'hello.txt', mime: 'text/plain', content: 'bundled ok' }),
+    });
+    assert.equal(attRes.status, 201);
+
+    const userMdRes = await fetch(`${baseUrl}/api/memory/profiles`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ scope: 'user', content: 'Bundled user profile', syncDisk: true }),
+    });
+    assert.equal(userMdRes.status, 200);
+    assert.ok(fs.existsSync(path.join(dataDir, 'USER.md')));
+
+    const memMdRes = await fetch(`${baseUrl}/api/memory/profiles`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ scope: 'workspace', content: 'Bundled workspace notes', syncDisk: true }),
+    });
+    assert.equal(memMdRes.status, 200);
+    assert.ok(fs.existsSync(path.join(dataDir, '.agent-hub', 'MEMORY.md')));
+
+    const skillRes = await fetch(`${baseUrl}/api/skills`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        name: 'bundled-skill',
+        description: 'Stored strictly in data dir',
+        prompt: 'Check status cleanly.',
+      }),
+    });
+    assert.equal(skillRes.status, 201);
+    const skillJson = await skillRes.json();
+    assert.ok(
+      path.resolve(skillJson.file_path).toLowerCase().startsWith(path.resolve(dataDir).toLowerCase()),
+      `Expected skill file under AGENT_HUB_DATA_DIR, got ${skillJson.file_path}`,
+    );
+
+    const backupRes = await fetch(`${baseUrl}/api/backups`, {
+      method: 'POST',
+      headers: { Cookie: cookie },
+    });
+    assert.equal(backupRes.status, 201);
+    assert.ok(fs.existsSync(path.join(dataDir, 'backups')));
+
+    // Confirm server stayed alive after closed stdin with zero stderr, and ZERO writes touched runtimeDir
+    assert.equal(child.exitCode, null, 'server.mjs must remain alive with closed stdin');
+    assert.equal(stderr, '', `Expected empty stderr, got: ${stderr}`);
+    const runtimeSnapshotAfter = listTreeRelative(runtimeDir);
+    assert.deepEqual(
+      runtimeSnapshotAfter,
+      runtimeSnapshotBefore,
+      'Bundled runtime directory must remain completely untouched (zero writes)',
+    );
+  } finally {
+    if (child.exitCode === null) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => {
+        const t = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            /* ignore */
+          }
+          resolve();
+        }, 3000);
+        child.once('exit', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+    }
+    rmSafe(sandbox);
   }
 });

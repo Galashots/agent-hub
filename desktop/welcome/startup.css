@@ -138,6 +138,7 @@ h1 {
 }
 .startup-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 8px;
@@ -222,6 +223,7 @@ h1 {
 }
 .room-form-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .room-form-actions .startup-retry {

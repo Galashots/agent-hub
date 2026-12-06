@@ -2171,7 +2171,7 @@ test('v2.2 Presets: 28 MODEL_PRESETS pass checkTerms() with valid groups, 10 ACP
 
 test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dockerfile & README.md Glama + zh-CN links', () => {
   const serverJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'server.json'), 'utf8'));
-  assert.equal(serverJson.version, '3.0.0');
+  assert.equal(serverJson.version, '3.0.1');
   assert.equal(serverJson.version, VERSION);
   assert.ok(
     typeof serverJson.description === 'string' && serverJson.description.length > 0 && serverJson.description.length <= 100,
@@ -2179,10 +2179,10 @@ test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dock
   );
   assert.equal(serverJson.repository?.id, '1472760710');
   assert.equal(serverJson.packages?.[0]?.registryType, 'oci');
-  assert.match(serverJson.packages?.[0]?.identifier || '', /:3\.0\.0$/);
+  assert.match(serverJson.packages?.[0]?.identifier || '', /:3\.0\.1$/);
 
   const geminiExt = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'gemini-extension.json'), 'utf8'));
-  assert.equal(geminiExt.version, '3.0.0');
+  assert.equal(geminiExt.version, '3.0.1');
   assert.equal(geminiExt.version, VERSION);
   assert.equal(geminiExt.mcpServers?.['agent-hub']?.cwd, '${extensionPath}');
 

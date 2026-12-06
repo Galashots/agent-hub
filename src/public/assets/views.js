@@ -1,7 +1,7 @@
 import { iconSvg } from './icons.js';
 import { MAX_SCREENSHOTS, screenshotUrl } from './chat-images.js';
 import { escHtml, renderMarkdown } from './markdown.js';
-import { getChannelDraft, isChannelMuted } from './ux.js';
+import { findUnansweredWakeTargets, getChannelDraft, isChannelMuted } from './ux.js';
 
 const QUICK_REACTIONS = ['ack', 'approved', 'done', 'blocked', 'eyes'];
 
@@ -243,7 +243,28 @@ export function renderRoomStage(state, managed, runs) {
   return `<div class="participant-list">${chips}</div><span class="room-counts">${counts}</span>`;
 }
 
-export function renderRosterList(agents, managed = {}, defaultHuman = 'human', { uiMode = 'full' } = {}) {
+function reachBadgeInfo(reach) {
+  if (!reach || !reach.state) return null;
+  if (reach.state === 'listening') {
+    return { cls: 'listening', label: 'Listening', tip: reach.detail || 'Listening now — receives @mentions immediately' };
+  }
+  if (reach.state === 'push') {
+    return { cls: 'push', label: 'Live Push', tip: reach.detail || 'Live push active in open window' };
+  }
+  if (reach.state === 'auto_wake') {
+    return { cls: 'auto_wake', label: 'Auto-Wake', tip: reach.detail || 'Idle right now — wakes automatically on @mention' };
+  }
+  if (reach.state === 'manual') {
+    return {
+      cls: 'manual',
+      label: reach.circuit_open ? 'Wake paused' : 'Manual',
+      tip: reach.detail || (reach.circuit_open ? 'Auto-Wake paused after repeated errors — click Wake to retry' : 'Manual IDE — check Agent Hub in its app window'),
+    };
+  }
+  return null;
+}
+
+export function renderRosterList(agents, managed = {}, defaultHuman = 'human', { uiMode = 'full', reachability = null } = {}) {
   const emptyCtaHtml = `<div class="roster-empty-cta">
     <p class="roster-empty-copy">No AIs connected yet.</p>
     <div class="roster-empty-actions">
@@ -251,7 +272,12 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human', {
       <button type="button" class="btn-secondary btn-xs" data-roster-action="agents">${iconSvg('plus')}<span>Add Built-in AI</span></button>
     </div>
   </div>`;
-  if (!agents.length) {
+
+  const reachAgents = Array.isArray(reachability?.agents) ? reachability.agents : [];
+  const reachById = new Map(reachAgents.filter((r) => r?.id).map((r) => [String(r.id).toLowerCase(), r]));
+  const masterAutoWakeOff = reachability != null && reachability.auto_wake_enabled === false;
+
+  if (!agents.length && !reachAgents.some((r) => r && (r.state === 'auto_wake' || r.cli_id))) {
     return emptyCtaHtml;
   }
   const order = { waiting: 0, working: 1, online: 2, idle: 3, offline: 4 };
@@ -269,17 +295,27 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human', {
   const card = (a) => {
       const m = managed[a.id];
       const status = presence(a, m);
-      const statusLabel = rosterStatusLabel(status, uiMode);
+      const reach = reachById.get(String(a.id).toLowerCase()) || null;
       const hue = agentHueClass(a.id);
       const removableExternal = !isManaged(a) && a.id !== defaultHuman && a.id !== 'system';
       const removed = isRemoved(a);
+      const retired = isRetired(a);
+      const isActiveOp = ['working', 'running', 'awaiting_approval', 'budget_paused'].includes(status);
+      const rb = !isActiveOp && a.id !== defaultHuman && !removed && !retired ? reachBadgeInfo(reach) : null;
+      const pillClass = rb ? rb.cls : status;
+      const statusLabel = rb ? rb.label : rosterStatusLabel(status, uiMode);
+      const pillTip = rb
+        ? `${rb.tip}${a.last_seen ? ` · Last seen ${formatTime(a.last_seen)}` : ''}`
+        : !isManaged(a) && a.id !== defaultHuman && status === 'offline'
+          ? `Offline — reopen ${a.client || 'host app'} or add a built-in Managed agent · Last seen ${formatTime(a.last_seen)}`
+          : `Last seen ${formatTime(a.last_seen)}`;
       const excludedChs = Array.isArray(a.metadata?.excluded_channels) ? a.metadata.excluded_channels : [];
       const excludedBadge = !removed && excludedChs.length
         ? `<span class="roster-meta-flag" title="Removed from ${escHtml(excludedChs.map((ch) => '#' + ch).join(', '))}">-${excludedChs.length} ch</span>`
         : '';
       const stateFlag = !m && removed
         ? '<span class="roster-meta-flag is-danger">Removed</span>'
-        : !m && isRetired(a)
+        : !m && retired
           ? '<span class="roster-meta-flag">Retired</span>'
           : '';
       const originTip = a.id === defaultHuman
@@ -290,6 +326,18 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human', {
       const clientAndModel = !isManaged(a) && a.client && a.model && a.client !== a.model
         ? `${a.client} · ${a.model}`
         : a.model || a.client || 'agent';
+      const canQuickWake = Boolean(
+        !isActiveOp &&
+        !removed &&
+        !retired &&
+        a.id !== defaultHuman &&
+        reach &&
+        (reach.cli_id || reach.managed_id) &&
+        ['auto_wake', 'manual'].includes(reach.state),
+      );
+      const wakeBtn = canQuickWake
+        ? `<button type="button" class="btn-secondary btn-xs roster-wake-btn" data-wake-agent="${escHtml(a.id)}" title="Wake @${escHtml(a.id)} now">Wake</button>`
+        : '';
       const configBtn = m
         ? `<button type="button" class="ghost-icon-btn agent-config-btn" data-config-agent="${escHtml(a.id)}" title="Configure @${escHtml(a.id)}" aria-label="Configure @${escHtml(a.id)}">${iconSvg('edit')}</button>`
         : '';
@@ -299,15 +347,15 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human', {
           : `<button type="button" class="ghost-icon-btn agent-remove-btn" data-remove-agent="${escHtml(a.id)}" title="Remove @${escHtml(a.id)} from Hub" aria-label="Remove @${escHtml(a.id)} from Hub">${iconSvg('close')}</button>`
         : '';
       const badgesHtml = `${stateFlag}${excludedBadge}`;
-      const actionBtnsHtml = `${a.id !== defaultHuman ? `<button type="button" class="ghost-icon-btn agent-inspect-btn" data-inspect-agent="${escHtml(a.id)}" title="Inspect @${escHtml(a.id)} runner &amp; session" aria-label="Inspect @${escHtml(a.id)}">${iconSvg('sliders')}</button>` : ''}${a.id !== defaultHuman && !removed ? `<button type="button" class="ghost-icon-btn agent-mention-btn" data-insert-mention="${escHtml(a.id)}" title="Mention @${escHtml(a.id)}" aria-label="Mention @${escHtml(a.id)}">@</button>` : ''}${externalActionBtn}${configBtn}`;
+      const actionBtnsHtml = `${wakeBtn}${a.id !== defaultHuman ? `<button type="button" class="ghost-icon-btn agent-inspect-btn" data-inspect-agent="${escHtml(a.id)}" title="Inspect @${escHtml(a.id)} runner &amp; session" aria-label="Inspect @${escHtml(a.id)}">${iconSvg('sliders')}</button>` : ''}${a.id !== defaultHuman && !removed ? `<button type="button" class="ghost-icon-btn agent-mention-btn" data-insert-mention="${escHtml(a.id)}" title="Mention @${escHtml(a.id)}" aria-label="Mention @${escHtml(a.id)}">@</button>` : ''}${externalActionBtn}${configBtn}`;
       return `
-        <article class="agent-card ${hue} ${status === 'offline' ? 'is-offline' : ''}" data-agent-id="${escHtml(a.id)}" title="${escHtml(originTip)}">
+        <article class="agent-card ${hue} ${status === 'offline' && !rb ? 'is-offline' : ''}" data-agent-id="${escHtml(a.id)}" title="${escHtml(originTip)}">
           <div class="agent-top">
             <div class="agent-id-row">
               ${avatar(a, m?.config, status, defaultHuman)}
               <span class="agent-display">${escHtml(a.display_name || a.id)}</span>
             </div>
-            <span class="presence-pill presence-${escHtml(status)}" title="${escHtml(!isManaged(a) && a.id !== defaultHuman && status === 'offline' ? `Offline — reopen ${a.client || 'host app'} or add a built-in Managed agent · Last seen ${formatTime(a.last_seen)}` : `Last seen ${formatTime(a.last_seen)}`)}">
+            <span class="presence-pill presence-${escHtml(pillClass)}" title="${escHtml(pillTip)}">
               <span class="p-dot" aria-hidden="true"></span>
               <span>${escHtml(statusLabel)}</span>
             </span>
@@ -324,15 +372,148 @@ export function renderRosterList(agents, managed = {}, defaultHuman = 'human', {
         </article>
       `;
   };
+
   const inApp = sorted.filter(isManaged);
   const external = sorted.filter((a) => !isManaged(a) && a.id !== defaultHuman && !a.metadata?.instance_uid && !isRemoved(a) && !isRetired(a));
   const others = sorted.filter((a) => !inApp.includes(a) && !external.includes(a));
+
+  const activeIds = new Set([...inApp, ...external].map((a) => String(a.id).toLowerCase()));
+  const readyOnMention = reachAgents
+    .filter((r) => {
+      if (!r || !r.id) return false;
+      const low = String(r.id).toLowerCase();
+      if (low === 'system' || low === String(defaultHuman || 'human').toLowerCase()) return false;
+      if (activeIds.has(low)) return false;
+      return r.state === 'auto_wake' || Boolean(r.cli_id);
+    })
+    .sort((a, b) => {
+      const rankA = a.state === 'auto_wake' ? 0 : 1;
+      const rankB = b.state === 'auto_wake' ? 0 : 1;
+      if (rankA !== rankB) return rankA - rankB;
+      return String(a.id).localeCompare(String(b.id));
+    });
+
+  const renderReadyCliCard = (r) => {
+    const rb = reachBadgeInfo(r) || { cls: 'auto_wake', label: 'Auto-Wake', tip: 'Idle right now — wakes automatically on @mention' };
+    const hue = agentHueClass(r.id);
+    const perAgentOn = r.auto_wake !== false;
+    const isAutoWake = r.state === 'auto_wake';
+    const labelText = r.label && r.label.toLowerCase() !== String(r.id).toLowerCase() ? r.label : r.id;
+    return `
+      <article class="agent-card roster-cli-card ${hue}${isAutoWake ? ' is-autowake' : ' is-manual-cli'}" data-reach-agent="${escHtml(r.id)}">
+        <div class="agent-top">
+          <div class="agent-id-row">
+            <button type="button" class="roster-cli-mention" data-insert-mention="${escHtml(r.id)}" title="Insert @${escHtml(r.id)} in composer">
+              <span class="reach-dot reach-dot-${escHtml(rb.cls)}" aria-hidden="true"></span>
+              <span class="agent-display">${escHtml(labelText)}</span>
+              <span class="mono-meta">@${escHtml(r.id)}</span>
+            </button>
+          </div>
+          <span class="presence-pill presence-${escHtml(rb.cls)}" title="${escHtml(rb.tip)}">
+            <span>${escHtml(rb.label)}</span>
+          </span>
+        </div>
+        <div class="agent-foot roster-cli-foot">
+          <label class="cli-autowake-check" title="Automatically wake @${escHtml(r.id)} when mentioned">
+            <input type="checkbox" data-toggle-agent-autowake="${escHtml(r.id)}"${perAgentOn ? ' checked' : ''}${masterAutoWakeOff ? ' disabled' : ''} />
+            <span>Auto-Wake</span>
+          </label>
+          <div class="agent-foot-actions">
+            <button type="button" class="btn-secondary btn-xs roster-wake-btn" data-wake-agent="${escHtml(r.id)}" title="Wake @${escHtml(r.id)} in this room now">Wake</button>
+          </div>
+        </div>
+      </article>
+    `;
+  };
+
   const group = (title, list) => (list.length ? `<h3 class="roster-group">${title} <span class="mono-meta">${list.length}</span></h3>${list.map(card).join('')}` : '');
+  const readyBlock = readyOnMention.length
+    ? `<h3 class="roster-group">Ready on @mention <span class="mono-meta">${readyOnMention.length}</span></h3>${readyOnMention.map(renderReadyCliCard).join('')}`
+    : '';
   const othersBlock = others.length
     ? `<details class="roster-collapsed"><summary class="roster-group">You and retired agents <span class="mono-meta">${others.length}</span></summary>${others.map(card).join('')}</details>`
     : '';
-  const leadEmpty = !inApp.length && !external.length ? emptyCtaHtml : '';
-  return leadEmpty + group('In this app', inApp) + group('Connected apps', external) + othersBlock;
+  const leadEmpty = !inApp.length && !external.length && !readyOnMention.length ? emptyCtaHtml : '';
+  const secondaryConnectCta =
+    !inApp.length && !external.length && readyOnMention.length
+      ? `<div class="roster-empty-actions roster-ready-cta">
+           <button type="button" class="btn-secondary btn-xs" data-roster-action="connect">${iconSvg('plug')}<span>Connect an App</span></button>
+           <button type="button" class="btn-secondary btn-xs" data-roster-action="agents">${iconSvg('plus')}<span>Add Built-in AI</span></button>
+         </div>`
+      : '';
+  return leadEmpty + group('In this app', inApp) + group('Connected apps', external) + readyBlock + secondaryConnectCta + othersBlock;
+}
+
+function wakeStatusEntriesForSeq(state, seq) {
+  const raw = state?.wakeStatusBySeq instanceof Map
+    ? state.wakeStatusBySeq.get(Number(seq))
+    : state?.wakeStatusBySeq?.[seq];
+  if (!raw) return [];
+  const entries = raw instanceof Map ? [...raw.values()] : Object.values(raw);
+  return entries.filter((e) => e && e.agent && ['grace', 'waking', 'failed'].includes(String(e.phase || '').toLowerCase()));
+}
+
+export function computeMessageWakeState(m, state) {
+  if (!m || m.deleted_at) return { entries: [], nudgeTargets: [] };
+  const entries = wakeStatusEntriesForSeq(state, m.seq);
+  const rawMap = state?.wakeStatusBySeq instanceof Map
+    ? state.wakeStatusBySeq.get(Number(m.seq))
+    : state?.wakeStatusBySeq?.[m.seq];
+  const nudgeTargets = findUnansweredWakeTargets(m, {
+    messages: state?.messages || [],
+    liveRuns: state?.liveRuns || [],
+    wakeStatusForSeq: rawMap || null,
+    reachability: state?.reachability || null,
+    managed: state?.managed || {},
+    defaultHuman: state?.publicConfig?.defaultHuman || 'human',
+    currentSender: state?.currentSender || '',
+    nowMs: state?._nowMs ?? Date.now(),
+  });
+  return { entries, nudgeTargets };
+}
+
+export function renderMessageWakeStrip(m, state) {
+  const { entries, nudgeTargets } = computeMessageWakeState(m, state);
+  if (!entries.length && !nudgeTargets.length) return '';
+  const ch = m.channel || '';
+  const chips = [];
+  for (const entry of entries) {
+    const phase = String(entry.phase || '').toLowerCase();
+    const agentId = String(entry.agent || '');
+    const targetCh = entry.channel || ch;
+    if (phase === 'grace') {
+      chips.push(
+        `<div class="msg-wake-chip is-grace" data-wake-phase="grace" data-wake-chip-agent="${escHtml(agentId)}">
+          <span class="reach-dot reach-dot-auto_wake" aria-hidden="true"></span>
+          <span class="msg-wake-text">Waiting for open session, then waking <strong>@${escHtml(agentId)}</strong>…</span>
+          <button type="button" class="btn-secondary btn-xs msg-wake-btn" data-wake-agent="${escHtml(agentId)}" data-wake-seq="${Number(m.seq)}" data-wake-channel="${escHtml(targetCh)}">Wake now</button>
+        </div>`,
+      );
+    } else if (phase === 'waking') {
+      chips.push(
+        `<div class="msg-wake-chip is-waking" data-wake-phase="waking" data-wake-chip-agent="${escHtml(agentId)}">
+          <span class="reach-dot reach-dot-auto_wake" aria-hidden="true"></span>
+          <span class="msg-wake-text">Waking <strong>@${escHtml(agentId)}</strong>…</span>
+        </div>`,
+      );
+    } else if (phase === 'failed') {
+      chips.push(
+        `<div class="msg-wake-chip is-failed" data-wake-phase="failed" data-wake-chip-agent="${escHtml(agentId)}">
+          <span class="reach-dot reach-dot-failed" aria-hidden="true"></span>
+          <span class="msg-wake-text">Could not wake <strong>@${escHtml(agentId)}</strong>${entry.reason ? ` · ${escHtml(entry.reason)}` : ''}</span>
+          <button type="button" class="btn-secondary btn-xs msg-wake-btn" data-wake-agent="${escHtml(agentId)}" data-wake-seq="${Number(m.seq)}" data-wake-channel="${escHtml(targetCh)}">Retry wake</button>
+        </div>`,
+      );
+    }
+  }
+  for (const agentId of nudgeTargets) {
+    chips.push(
+      `<div class="msg-wake-chip is-nudge" data-wake-phase="nudge" data-wake-chip-agent="${escHtml(agentId)}">
+        <button type="button" class="btn-secondary btn-xs msg-wake-now-btn" data-wake-agent="${escHtml(agentId)}" data-wake-seq="${Number(m.seq)}" data-wake-channel="${escHtml(ch)}" title="Wake @${escHtml(agentId)} to reply to this message">${iconSvg('zap')}<span>Wake @${escHtml(agentId)} now</span></button>
+      </div>`,
+    );
+  }
+  return `<div class="msg-wake-strip" data-wake-strip-seq="${Number(m.seq)}" role="status" aria-live="polite">${chips.join('')}</div>`;
 }
 
 export function renderMessageHtml(m, state, { grouped = false, inThread = false } = {}) {
@@ -438,6 +619,16 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
   );
   const runMetaHtml = hasRunMeta ? renderRunMeta(m.meta, { uiMode: state.uiMode || 'full', seq: m.seq }) : '';
   const turnActionsHtml = !inThread && !m.deleted_at ? renderTurnActionsBar(m) : '';
+  const wakeState = !inThread && !m.deleted_at ? computeMessageWakeState(m, state) : { entries: [], nudgeTargets: [] };
+  const wakeStripHtml = !inThread && !m.deleted_at ? renderMessageWakeStrip(m, state) : '';
+  const wakeActionBtnsHtml = !inThread && wakeState.nudgeTargets.length
+    ? wakeState.nudgeTargets
+        .map(
+          (aid) =>
+            `<button type="button" class="msg-act-btn msg-act-wake" data-wake-agent="${escHtml(aid)}" data-wake-seq="${Number(m.seq)}" data-wake-channel="${escHtml(m.channel || '')}" title="Wake @${escHtml(aid)} now">${iconSvg('zap')}<span>Wake @${escHtml(aid)} now</span></button>`,
+        )
+        .join('')
+    : '';
 
   const isEditing = state.editingSeq === m.seq;
   const bodyBlock = isEditing
@@ -509,11 +700,12 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
         ${runMetaHtml}
         ${screenshotHtml}${attachmentsHtml}${filesHtml}
         ${turnActionsHtml}
+        ${wakeStripHtml}
         ${footerHtml}
       </div>
 
       <div class="msg-actions" role="toolbar" aria-label="Message actions">
-        ${QUICK_REACTIONS.slice(0, 3)
+        ${wakeActionBtnsHtml}${QUICK_REACTIONS.slice(0, 3)
           .map(
             (rx) =>
               `<button type="button" class="msg-act-btn" data-react-seq="${m.seq}" data-reaction="${rx}" title="React: ${rx}">${rx}</button>`,
@@ -2100,6 +2292,11 @@ export function renderConnectDetails(
     applying = false,
     applyResult = null,
     manualOpen = null,
+    hooksStatus = null,
+    hooksAvailable = true,
+    hooksBusy = false,
+    hooksResult = null,
+    includeAsyncRewake = true,
   } = {},
 ) {
   if (!snippet) return '';
@@ -2242,7 +2439,59 @@ export function renderConnectDetails(
       }
     }
 
-    autoSectionHtml = `${stepsHtml}${actionBarHtml}${previewOrResultHtml}`;
+    let hooksSectionHtml = '';
+    const isHooksClient = snippet.id === 'claude' || snippet.id === 'antigravity';
+    if (isHooksClient && localSetupAvailable && hooksAvailable !== false) {
+      const hookKey = snippet.id === 'claude' ? 'claude-code' : 'antigravity';
+      const hookAppLabel = snippet.id === 'claude' ? 'Claude Code' : 'Antigravity';
+      const hookInfo = hooksStatus?.clients?.[hookKey] || hooksStatus?.clients?.[snippet.id] || null;
+      const hooksInstalled = Boolean(hookInfo?.installed);
+      const rewakeChecked = includeAsyncRewake !== false;
+      const rewakeHtml =
+        snippet.id === 'claude'
+          ? `<label class="connect-hooks-check" for="connectHooksAsyncRewake">
+               <input id="connectHooksAsyncRewake" type="checkbox" data-hooks-rewake="1"${rewakeChecked ? ' checked' : ''}${hooksBusy ? ' disabled' : ''} />
+               <span>Wake completely idle sessions (<code>asyncRewake</code>)</span>
+             </label>`
+          : '';
+      const hookBtnHtml = hooksInstalled
+        ? `<button type="button" class="btn-secondary btn-sm connect-hooks-active-btn" data-setup-hooks-action="uninstall" data-hooks-client="${escHtml(hookKey)}"${hooksBusy ? ' disabled' : ''}>
+             <span class="status-dot status-dot-green" aria-hidden="true"></span><span>${hooksBusy ? 'Removing…' : 'Hooks Active · Remove'}</span>
+           </button>`
+        : `<button type="button" class="btn-secondary btn-sm" data-setup-hooks-action="install" data-hooks-client="${escHtml(hookKey)}"${hooksBusy ? ' disabled' : ''}>
+             ${iconSvg('zap')}<span>${hooksBusy ? 'Enabling…' : 'Enable Auto-Push Hooks'}</span>
+           </button>`;
+      let hookFeedbackHtml = '';
+      if (hooksResult && hooksResult.client === hookKey) {
+        if (hooksResult.ok) {
+          const msg =
+            hooksResult.action === 'uninstall'
+              ? `Removed ${hookAppLabel} auto-push hooks.`
+              : `Enabled ${hookAppLabel} auto-push hooks.`;
+          hookFeedbackHtml = `<div class="connect-hooks-feedback is-ok" role="status" aria-live="polite">
+            <span>${escHtml(msg)}</span>${hooksResult.backup ? ` <span class="mono-meta">Backup: <code>${escHtml(hooksResult.backup)}</code></span>` : ''}
+          </div>`;
+        } else {
+          hookFeedbackHtml = `<div class="connect-hooks-feedback is-err" role="alert">${escHtml(hooksResult.error || 'Could not update hooks.')}</div>`;
+        }
+      } else if (hooksInstalled && hookInfo?.path) {
+        hookFeedbackHtml = `<div class="connect-hooks-feedback mono-meta">Installed in <code>${escHtml(hookInfo.path)}</code></div>`;
+      }
+      hooksSectionHtml = `<section class="connect-hooks-box" aria-label="Keep open sessions listening">
+        <div class="connect-hooks-head">
+          <strong>Keep open sessions listening (Hooks)</strong>
+          ${hooksInstalled ? '<span class="connect-hooks-pill"><span class="status-dot status-dot-green" aria-hidden="true"></span>Active</span>' : ''}
+        </div>
+        <p class="connect-hooks-desc">Pushes new <code>@mentions</code> straight into your open ${escHtml(hookAppLabel)} window so you don't have to ask it to check Agent Hub. Saves a <code>.bak</code> backup first.</p>
+        <div class="connect-hooks-controls">
+          ${hookBtnHtml}
+          ${rewakeHtml}
+        </div>
+        ${hookFeedbackHtml}
+      </section>`;
+    }
+
+    autoSectionHtml = `${stepsHtml}${actionBarHtml}${previewOrResultHtml}${hooksSectionHtml}`;
   }
 
   const manualDetailsHtml = `<details id="connectManualDetails" class="connect-advanced-details"${shouldOpenManual ? ' open' : ''}>

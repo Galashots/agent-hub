@@ -8,7 +8,7 @@ import { getPreset } from './presets.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..');
 export const PUBLIC_DIR = path.join(__dirname, 'public');
-export const VERSION = '3.0.0';
+export const VERSION = '3.0.1';
 
 export const SUPPORTED_SETUP_CLIENTS = [
   // Core (9)
@@ -202,19 +202,22 @@ export function parseAllowedOrigins(raw) {
  *   defaults -> preset -> hub.config.json -> environment variables -> programmatic options
  */
 export function loadConfig(options = {}) {
-  const dataDir = path.resolve(
-    options.dataDir ||
-      process.env.AGENT_HUB_DATA_DIR ||
-      resolveDefaultDataDir(),
-  );
+  const rawDataDir = String(options.dataDir || process.env.AGENT_HUB_DATA_DIR || '').trim();
+  const hasExplicitDataDir = Boolean(rawDataDir);
+  const dataDir = path.resolve(rawDataDir || resolveDefaultDataDir());
 
-  const explicitConfigPath = options.configPath || process.env.AGENT_HUB_CONFIG || '';
+  const explicitConfigPath = String(options.configPath || process.env.AGENT_HUB_CONFIG || '').trim();
   const candidateConfigPaths = explicitConfigPath
     ? [path.resolve(explicitConfigPath)]
-    : [
-        path.join(ROOT_DIR, 'hub.config.json'),
-        path.join(dataDir, 'hub.config.json'),
-      ];
+    : hasExplicitDataDir
+      ? [
+          path.join(dataDir, 'hub.config.json'),
+          path.join(ROOT_DIR, 'hub.config.json'),
+        ]
+      : [
+          path.join(ROOT_DIR, 'hub.config.json'),
+          path.join(dataDir, 'hub.config.json'),
+        ];
 
   let loadedFilePath = null;
   let fileConfig = {};
@@ -233,7 +236,7 @@ export function loadConfig(options = {}) {
     'general';
   const preset = getPreset(presetName);
 
-  const host = options.host || process.env.AGENT_HUB_HOST || fileConfig.host || '127.0.0.1';
+  const host = String(options.host || process.env.AGENT_HUB_HOST || fileConfig.host || '').trim() || '127.0.0.1';
   const envPortRaw = process.env.AGENT_HUB_PORT !== undefined ? String(process.env.AGENT_HUB_PORT).trim() : '';
   const port =
     options.port !== undefined && options.port !== ''

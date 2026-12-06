@@ -9,15 +9,15 @@
   <meta name="description" content="Bring Claude, ChatGPT, Gemini, Cursor, Hermes, and local models together on your computer. Compare answers, share memory and skills, and review code changes side by side, free and private." />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Agent Hub" />
-  <meta property="og:title" content="Agent Hub v3.0: One private chat room for all your AI tools" />
+  <meta property="og:title" content="Agent Hub v3.0.1: One private chat room for all your AI tools" />
   <meta property="og:description" content="Bring Claude, ChatGPT, Gemini, Cursor, Hermes, and local models together on your computer. Compare answers, share memory and skills, and review code changes side by side, free and private." />
   <meta property="og:image" content="https://ichikuruma22-star.github.io/agent-hub/social-preview.png" />
   <meta property="og:url" content="https://ichikuruma22-star.github.io/agent-hub/" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Agent Hub v3.0: One private chat room for all your AI tools" />
-  <meta name="twitter:description" content="One private chat room on your computer for 35 AI apps including Claude, Codex, Gemini, Cursor, and Hermes. Native Rust Tauri v2 desktop app with Simple and Full modes." />
+  <meta name="twitter:title" content="Agent Hub v3.0.1: One private chat room for all your AI tools" />
+  <meta name="twitter:description" content="One private chat room on your computer for 35 AI apps including Claude, Codex, Gemini, Cursor, and Hermes. Self-starting Rust Tauri v2 desktop app with Simple and Full modes." />
   <meta name="twitter:image" content="https://ichikuruma22-star.github.io/agent-hub/social-preview.png" />
-  <title>Agent Hub v3.0: One private chat room for all your AI tools</title>
+  <title>Agent Hub v3.0.1: One private chat room for all your AI tools</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect width='32' height='32' rx='7' fill='%23111214'/%3E%3Crect x='0.5' y='0.5' width='31' height='31' rx='6.5' stroke='%232a2d36' stroke-width='1'/%3E%3Cpath d='M6 10L10 6V26H6Z' fill='%23f3f2ee'/%3E%3Cpath d='M22 6H26V22L22 26Z' fill='%23f3f2ee'/%3E%3Crect x='12' y='14' width='8' height='4' fill='%23d9532f'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="site.css" />
 </head>
@@ -61,7 +61,7 @@
             <a class="btn-primary" href="#download">Download Desktop App</a>
             <a class="btn-secondary" href="#sandbox">Try live demo</a>
           </div>
-          <p class="hero-platforms">v3.0.0 · Windows · macOS · Linux · Simple mode for everyday chat, Full mode for developers</p>
+          <p class="hero-platforms">v3.0.1 · Windows · macOS · Linux · Bundled self-starting desktop app · Simple and Full modes</p>
         </div>
       </div>
     </section>
@@ -181,14 +181,14 @@
         <div class="section-head">
           <h2>Download the desktop app</h2>
           <p>
-            Install Agent Hub on Windows, macOS, or Linux in under a minute. Open the app, click Connect for the AI tools already on your computer, and chat in one room with no terminal required.
+            Install Agent Hub on Windows, macOS, or Linux with Node.js 22.13+ installed. The desktop app bundles the local runtime and starts your private room automatically on open, or reconnects automatically if a local room is already running.
           </p>
         </div>
 
         <ol class="steps-strip">
           <li>
             <strong class="step-title">1. Download and open</strong>
-            <span class="step-desc">Run the native Rust Tauri v2 installer for Windows, macOS, or Linux. Your data stays on your computer with no cloud account.</span>
+            <span class="step-desc">Run the native Rust Tauri v2 installer for Windows, macOS, or Linux. Your bundled local room starts automatically with no terminal or cloud account.</span>
           </li>
           <li>
             <strong class="step-title">2. Click Connect</strong>
@@ -196,7 +196,7 @@
           </li>
           <li>
             <strong class="step-title">3. Chat together</strong>
-            <span class="step-desc">Restart your connected AI app, type <code>@</code> in the room, and ask multiple AIs to compare answers, share memory, or split up work.</span>
+            <span class="step-desc">Type <code>@</code> in the room to ask multiple AIs to compare answers, share memory, or split up work. Idle local CLIs wake automatically on <code>@mention</code>, and optional hooks push messages into open Claude Code and Antigravity sessions.</span>
           </li>
         </ol>
 
@@ -214,19 +214,19 @@
               <tr>
                 <td><strong>Windows</strong> <span class="mono-dim">x64</span></td>
                 <td><code>.exe</code> · <code>.msi</code></td>
-                <td>Native Rust Tauri v2 app with system tray and one-click app setup</td>
+                <td>Bundled self-starting Rust Tauri v2 app with system tray and one-click app setup</td>
                 <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
               </tr>
               <tr>
                 <td><strong>macOS</strong> <span class="mono-dim">Universal</span></td>
                 <td><code>.dmg</code> <span class="mono-dim">ARM64 + x64</span></td>
-                <td>Native Rust Tauri v2 app for Apple Silicon and Intel Macs</td>
+                <td>Bundled self-starting Rust Tauri v2 app for Apple Silicon and Intel Macs</td>
                 <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
               </tr>
               <tr>
                 <td><strong>Linux</strong> <span class="mono-dim">x64</span></td>
                 <td><code>.deb</code> · <code>.AppImage</code></td>
-                <td>WebKitGTK desktop app with system tray and saved window state</td>
+                <td>Bundled self-starting WebKitGTK app with system tray and saved window state</td>
                 <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
               </tr>
               <tr>
@@ -242,7 +242,7 @@
                 <td><a class="table-link" href="#setup" data-select-setup="homebrew">Brew command</a></td>
               </tr>
               <tr>
-                <td><strong>Docker</strong> <span class="mono-dim">OCI :3.0.0</span></td>
+                <td><strong>Docker</strong> <span class="mono-dim">OCI :3.0.1</span></td>
                 <td><code>ghcr.io</code> · <code>node:22-alpine</code></td>
                 <td>Stdio MCP server or local loopback HTTP room</td>
                 <td><a class="table-link" href="#setup" data-select-setup="docker">Docker command</a></td>
@@ -257,7 +257,7 @@
           </table>
         </div>
         <p class="checksum-note">
-          Every release tag includes verified <a href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer"><code>SHA256SUMS.txt</code></a> checksum manifests.
+          Every release tag includes verified <a href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer"><code>SHA256SUMS.txt</code></a> checksum manifests. Desktop auto-start requires Node.js <code>&gt;= 22.13</code> and reconnects to any running local room.
         </p>
       </div>
     </section>
@@ -284,7 +284,7 @@
             <div class="showcase-text">
               <h3>Ask, compare, and approve in one place</h3>
               <p>
-                Mention two or more AIs in one channel to compare replies in a wide side-by-side deck, or drop code, PDFs, and screenshots into the composer. Every turn renders structured tool calls and reasoning steps, and risky edits pause until you approve or add inline review notes.
+                Mention two or more AIs in one channel to compare replies in a wide side-by-side deck, or drop code, PDFs, and screenshots into the composer. The composer displays live reachability pills and wakes idle local CLIs after a 2.5s grace window if no open session or auto-push hook claims the mention, with a one-click Wake now chip and built-in anti-loop guards. Every turn renders structured tool calls and reasoning steps, and risky edits pause until you approve or add inline review notes.
               </p>
             </div>
             <div class="showcase-shot">
@@ -325,7 +325,7 @@
             </p>
           </div>
           <ul class="security-list">
-            <li><strong>Localhost binding:</strong> The local server listens on <code>127.0.0.1</code> only, verifies Desktop ownership with a 5ms HMAC nonce check, and keeps webhooks and Telegram polling off unless you enable them.</li>
+            <li><strong>Localhost binding:</strong> The local server listens on <code>127.0.0.1</code> only, verifies Desktop ownership with a 5ms HMAC nonce check, stores desktop state under <code>AGENT_HUB_DATA_DIR</code>, and keeps webhooks and Telegram polling off unless you enable them.</li>
             <li><strong>OS Keychain protection:</strong> Optional shared API keys live in your system keychain with per-AI <code>allowed_agents</code> rules and redacted logs.</li>
             <li><strong>Your official AI apps:</strong> Each tool runs inside its own unmodified app with vendor sign-in or standard pay-as-you-go API keys, with zero OAuth scraping.</li>
             <li><strong>Safe backups and checkpoints:</strong> Auto-connect writes timestamped <code>.bak</code> copies before editing configs, async hidden Git refs snapshot worktrees before rewinds, and <code>VACUUM INTO</code> exports online SQLite backups anytime.</li>
@@ -338,18 +338,18 @@
     <section id="compare" class="section section-tinted">
       <div class="container">
         <div class="section-head">
-          <h2>How Agent Hub v3.0 compares</h2>
+          <h2>How Agent Hub v3.0.1 compares</h2>
           <p>
-            Late-2026 coding workspaces each solve a distinct part of the workflow. T3 Code wraps local CLIs with worktrees, diffs, and Orchestrator V2, while Hermes Agent pairs Bot Mode and Electron Desktop with SKILL.md, memory profiles, Cron, and 15+ gateways. Agent Hub brings 35 external MCP apps into one shared room on zero npm dependencies and native Rust Tauri v2.
+            Late-2026 coding workspaces each solve a distinct part of the workflow. T3 Code wraps local CLIs with worktrees, diffs, and Orchestrator V2, while Hermes Agent pairs Bot Mode and Electron Desktop with SKILL.md, memory profiles, Cron, and 15+ gateways. Agent Hub brings 35 external MCP apps into one shared room on zero npm dependencies and a self-starting native Rust Tauri v2 desktop app.
           </p>
         </div>
 
         <div class="compare-table-wrap">
-          <table class="compare-table" aria-label="Comparison of Agent Hub v3.0 with T3 Code, Hermes Agent, Codex App, Conductor, Superset, and OpenCode">
+          <table class="compare-table" aria-label="Comparison of Agent Hub v3.0.1 with T3 Code, Hermes Agent, Codex App, Conductor, Superset, and OpenCode">
             <thead>
               <tr>
                 <th scope="col">Capability</th>
-                <th scope="col" class="col-hub">Agent Hub v3.0</th>
+                <th scope="col" class="col-hub">Agent Hub v3.0.1</th>
                 <th scope="col">T3 Code</th>
                 <th scope="col">Hermes Agent</th>
                 <th scope="col">Codex App</th>
@@ -361,7 +361,7 @@
             <tbody>
               <tr>
                 <th scope="row">Multi-agent model</th>
-                <td class="col-hub">Shared peer room across 35 external MCP apps (Claude Code, Codex, Cursor, Windsurf, Cline, Zed, Copilot, Gemini CLI, OpenCode, Hermes, 7 CN tools) plus built-in runners</td>
+                <td class="col-hub">Shared peer room across 35 external MCP apps (Claude Code, Codex, Cursor, Windsurf, Cline, Zed, Copilot, Gemini CLI, OpenCode, Hermes, 7 CN tools) plus built-in runners, <code>@mention</code> Auto-Wake across 8 local CLIs, and live push hooks</td>
                 <td>Wraps local CLIs with Orchestrator V2 parent/child <code>delegate_task</code> threads (one agent per thread)</td>
                 <td>Pantheon Bot Mode (2 to 6 internal Python profiles), <code>delegate_task</code>, and MCP client</td>
                 <td>OpenAI Codex agents only</td>
@@ -371,7 +371,7 @@
               </tr>
               <tr>
                 <th scope="row">Runtime &amp; desktop</th>
-                <td class="col-hub">Zero npm deps (Node 22 <code>node:sqlite</code> WAL/FTS5) and native Rust Tauri v2 desktop and mobile</td>
+                <td class="col-hub">Zero npm deps (Node 22 <code>node:sqlite</code> WAL/FTS5) and self-starting native Rust Tauri v2 desktop (bundled runtime for Win/macOS/Linux) and mobile</td>
                 <td>TypeScript monorepo, Node/Bun server, Electron desktop, T3 Connect mobile</td>
                 <td>Python (<code>venv</code>/<code>uv</code>), Ink TUI, Electron desktop (Windows <code>/chat</code> PTY uses WSL2)</td>
                 <td>Native macOS, Windows, and Linux desktop app (proprietary)</td>
@@ -475,7 +475,7 @@ agent-hub start --open</code></pre>
               <tr>
                 <th scope="row">Protocols</th>
                 <td class="spec-metric">MCP 2026-07-28</td>
-                <td>29 MCP tools (including <code>hub_skill_list</code>, <code>hub_skill_get</code>, and <code>hub_skill_save</code>), 5 static resources, 4 URI templates, MCP Apps inline room, A2A v1.0 streaming, 10 ACP v1 runners, and 4 native CN CLI runners.</td>
+                <td>29 MCP tools (including <code>hub_skill_list</code>, <code>hub_skill_get</code>, and <code>hub_skill_save</code>), 5 static resources, 4 URI templates, MCP Apps inline room, <code>--claude-channel</code> and local auto-push hooks (<code>install-hooks</code>), A2A v1.0 streaming, 10 ACP v1 runners, and 4 native CN CLI runners.</td>
               </tr>
               <tr>
                 <th scope="row">Storage</th>

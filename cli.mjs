@@ -7,6 +7,8 @@
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,12 +21,15 @@ import {
 import {
   CLIENT_ALIASES,
   CLIENT_GROUPS,
+  SUPPORTED_HOOK_CLIENTS,
   SUPPORTED_SETUP_CLIENTS,
+  applyHooksConfig,
   backupFile,
   buildClientDefinitions,
   buildStdioArgs,
   computeClientMutation,
   getClientRestartHint,
+  getHooksStatus,
   isClientConfigured,
   listSetupClients,
   readJsonObject,
@@ -35,6 +40,7 @@ import {
   renderContinueYaml,
   renderGooseExtensionLines,
   renderHermesMcpLines,
+  resolveHooksClientId,
   setupClients,
   stripJsonc,
   upsertGooseExtension,
@@ -45,12 +51,15 @@ import {
 export {
   CLIENT_ALIASES,
   CLIENT_GROUPS,
+  SUPPORTED_HOOK_CLIENTS,
   SUPPORTED_SETUP_CLIENTS,
+  applyHooksConfig,
   backupFile,
   buildClientDefinitions,
   buildStdioArgs,
   computeClientMutation,
   getClientRestartHint,
+  getHooksStatus,
   isClientConfigured,
   listSetupClients,
   readJsonObject,
@@ -60,6 +69,7 @@ export {
   removeTomlSection,
   renderContinueYaml,
   renderHermesMcpLines,
+  resolveHooksClientId,
   setupClients,
   stripJsonc,
   upsertGooseExtension,
@@ -99,6 +109,8 @@ const BOOLEAN_FLAGS = new Set([
   'wait',
   'ack-required',
   'remove-after',
+  'no-rewake',
+  'claude-channel',
 ]);
 
 export function parseFlags(args) {
@@ -470,11 +482,17 @@ Lifecycle & Setup:
   stop                                      Stop running daemon via PID file
   status                                    Show server health, PID, and preset
   url                                       Print one-click authenticated browser URL
-  mcp [--agent <name>] [--url <url>] [--token <tok>] [--data-dir <dir>]
-                                            Run zero-warning stdio MCP proxy (for npx / MCP clients)
+  mcp [--agent <name>] [--url <url>] [--token <tok>] [--data-dir <dir>] [--claude-channel]
+                                            Run zero-warning stdio MCP proxy (supports Claude Code live channels)
   demo [--no-open] [--port <n>] [--static]  Launch disposable zero-setup interactive demo
   setup [--list] [--dry-run] [--client <csv>] [--scope user|project] [--agent <name>] [--all] [--uninstall]
                                             Auto-detect & configure MCP across ${SUPPORTED_SETUP_CLIENTS.length} AI coding apps (safe .bak backups)
+  install-hooks [--client claude-code|antigravity] [--uninstall] [--no-rewake] [--url <url>] [--json]
+                                            Install/remove open-session auto-push hooks (with .bak backups)
+  hook-check [--event <name>] [--client claude|antigravity] [--agent <id>] [--url <url>]
+                                            Fail-open turn-boundary hook bridge (reads JSON stdin, writes JSON stdout)
+  hook-watch [--agent <id>] [--session <id>] [--url <url>] [--timeout <sec>]
+                                            Background asyncRewake SSE watcher (exits 2 on unread @mention)
   init [--preset general|security] [--force] Create a starter gitignored hub.config.json
   init-rules [--file AGENTS.md|CLAUDE.md|GEMINI.md|QWEN.md|CODEBUDDY.md] [--all] [--client <id>] [--force]
                                             Write universal multi-agent coordination rules block
@@ -1128,6 +1146,307 @@ async function runDoctor(rt) {
   }
 }
 
+async function readStdinWithTimeout(timeoutMs = 300) {
+  if (process.stdin.isTTY) return '';
+  return new Promise((resolve) => {
+    const chunks = [];
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.off('data', onData);
+      process.stdin.off('end', onEnd);
+      process.stdin.off('error', onEnd);
+      try {
+        process.stdin.pause();
+      } catch {
+        /* ignore */
+      }
+      resolve(Buffer.concat(chunks).toString('utf8').trim());
+    };
+    const onData = (c) => chunks.push(c);
+    const onEnd = () => finish();
+    const timer = setTimeout(finish, timeoutMs);
+    timer.unref?.();
+    process.stdin.on('data', onData);
+    process.stdin.once('end', onEnd);
+    process.stdin.once('error', onEnd);
+    process.stdin.resume();
+  });
+}
+
+function isPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function acquireHookWatchLock(agent, sessionId) {
+  const key = crypto.createHash('sha256').update(`${agent}:${sessionId}`).digest('hex').slice(0, 16);
+  const lockPath = path.join(os.tmpdir(), `agent-hub-hook-watch-${key}.lock`);
+
+  const tryCreate = () => {
+    fs.writeFileSync(lockPath, `${process.pid}\n`, { encoding: 'utf8', flag: 'wx' });
+    return true;
+  };
+
+  try {
+    tryCreate();
+    return lockPath;
+  } catch (err) {
+    if (err?.code !== 'EEXIST') return null;
+  }
+
+  // Existing lockfile: check if holder PID is still alive
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8').trim();
+    const existingPid = Number(raw);
+    if (existingPid && existingPid !== process.pid && isPidAlive(existingPid)) {
+      return null;
+    }
+    fs.unlinkSync(lockPath);
+  } catch {
+    /* race on unlink; try once more */
+  }
+
+  try {
+    tryCreate();
+    return lockPath;
+  } catch {
+    return null;
+  }
+}
+
+function releaseHookWatchLock(lockPath) {
+  if (!lockPath) return;
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8').trim();
+    if (Number(raw) === process.pid) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+async function runHookCheck(rt, flags) {
+  const rawClient = String(flags.client || 'claude').trim().toLowerCase();
+  const isAntigravity = rawClient === 'antigravity' || rawClient === 'agy';
+  const endpoint = isAntigravity ? '/api/hooks/antigravity' : '/api/hooks/claude';
+  const defaultAgent = isAntigravity ? 'gemini' : 'claude';
+  const agent = String(flags.agent || process.env.AGENT_HUB_AGENT || defaultAgent).trim().toLowerCase().replace(/^@/, '');
+  const event = String(flags.event || '').trim();
+
+  let payload = {};
+  try {
+    const rawStdin = await readStdinWithTimeout(400);
+    if (rawStdin) {
+      const parsed = JSON.parse(rawStdin);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        payload = parsed;
+      }
+    }
+  } catch {
+    payload = {};
+  }
+  if (event && !payload.hook_event_name && !payload.hookEventName) {
+    payload.hook_event_name = event;
+  }
+
+  const qs = new URLSearchParams();
+  if (agent) qs.set('agent', agent);
+  if (event) qs.set('event', event);
+  const query = qs.toString() ? `?${qs.toString()}` : '';
+  const token = readExistingToken(rt.config);
+
+  try {
+    const res = await fetch(`${rt.baseUrl}${endpoint}${query}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) {
+      console.log('{}');
+      return;
+    }
+    const text = (await res.text()).trim();
+    console.log(text || '{}');
+  } catch {
+    // Fail open (exit 0) if Hub is offline or unreachable
+    console.log('{}');
+  }
+}
+
+async function runHookWatch(rt, flags) {
+  let stdinData = {};
+  if (!flags.session) {
+    try {
+      const rawStdin = await readStdinWithTimeout(150);
+      if (rawStdin) {
+        const parsed = JSON.parse(rawStdin);
+        if (parsed && typeof parsed === 'object') stdinData = parsed;
+      }
+    } catch {
+      stdinData = {};
+    }
+  }
+
+  const agent = String(flags.agent || process.env.AGENT_HUB_AGENT || 'claude').trim().toLowerCase().replace(/^@/, '') || 'claude';
+  const sessionId = String(flags.session || stdinData.session_id || stdinData.sessionId || `ppid-${process.ppid}`).trim();
+  const timeoutSec = Math.max(1, Math.min(Number(flags.timeout || 550) || 550, 3600));
+  const explicitSince = flags.since !== undefined ? Number(flags.since) : null;
+
+  const lockPath = acquireHookWatchLock(agent, sessionId);
+  if (!lockPath) {
+    // Another watcher is already active for this (agent, sessionId) — exit 0 cleanly
+    return;
+  }
+
+  const token = readExistingToken(rt.config);
+  const qs = new URLSearchParams({
+    push_agent: agent,
+    push_kind: 'hook_watch',
+    session_id: sessionId,
+  });
+  if (Number.isFinite(explicitSince) && explicitSince >= 0) {
+    qs.set('since_seq', String(explicitSince));
+  }
+
+  let u;
+  try {
+    u = new URL(`${rt.baseUrl}/events?${qs.toString()}`);
+  } catch {
+    releaseHookWatchLock(lockPath);
+    return;
+  }
+  const lib = u.protocol === 'https:' ? https : http;
+
+  await new Promise((resolve) => {
+    let settled = false;
+    let lastSeq = Number.isFinite(explicitSince) && explicitSince >= 0 ? explicitSince : -1;
+    let sseBuf = '';
+    let req = null;
+
+    const cleanup = (exitCode = 0) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.off('SIGINT', onSig);
+      process.off('SIGTERM', onSig);
+      if (req) {
+        try {
+          req.destroy();
+        } catch {
+          /* ignore */
+        }
+      }
+      releaseHookWatchLock(lockPath);
+      if (exitCode !== 0) process.exitCode = exitCode;
+      resolve();
+    };
+
+    const onSig = () => cleanup(0);
+    process.on('SIGINT', onSig);
+    process.on('SIGTERM', onSig);
+
+    const timer = setTimeout(() => cleanup(0), timeoutSec * 1000);
+    timer.unref?.();
+
+    const handleBlock = (block) => {
+      let eventName = 'message';
+      const dataLines = [];
+      for (const rawLine of block.split(/\r?\n/)) {
+        if (!rawLine || rawLine.startsWith(':')) continue;
+        if (rawLine.startsWith('event:')) eventName = rawLine.slice(6).trim();
+        else if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).trimStart());
+      }
+      if (!dataLines.length) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(dataLines.join('\n'));
+      } catch {
+        return;
+      }
+      if (eventName === 'ready') {
+        if (lastSeq < 0) {
+          lastSeq = Number(parsed?.latest_seq || 0);
+        }
+        return;
+      }
+      if (eventName === 'message') {
+        const seq = Number(parsed?.seq || 0);
+        if (!seq || (lastSeq >= 0 && seq <= lastSeq)) return;
+        if (parsed.sender === agent || parsed.sender === 'system' || parsed.meta?.managed_notice) return;
+        if (parsed.kind === 'status' || parsed.kind === 'alert') return;
+        const mentions = Array.isArray(parsed.mentions) ? parsed.mentions : [];
+        const to = Array.isArray(parsed.to) ? parsed.to : [];
+        const addressed = mentions.includes(agent) || to.includes(agent) || parsed.meta?.mention_all === true;
+        if (!addressed) return;
+
+        const subj = parsed.subject ? ` (${parsed.subject})` : '';
+        const snippet = String(parsed.body || '').replace(/\s+/g, ' ').trim().slice(0, 600);
+        process.stderr.write(
+          `[Agent Hub] Unread @mention #${seq} in #${parsed.channel || 'general'} from @${parsed.sender || 'unknown'}${subj}: ${snippet}\n` +
+            `Reply via hub_post(channel="${parsed.channel || 'general'}", reply_to=${seq}).\n`,
+        );
+        cleanup(2);
+      }
+    };
+
+    try {
+      req = lib.request(
+        {
+          hostname: u.hostname,
+          port: u.port || (u.protocol === 'https:' ? 443 : 80),
+          path: `${u.pathname}${u.search}`,
+          method: 'GET',
+          headers: {
+            Accept: 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          agent: false,
+        },
+        (res) => {
+          if ((res.statusCode || 0) < 200 || (res.statusCode || 0) >= 300) {
+            res.resume();
+            return cleanup(0);
+          }
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            if (settled) return;
+            sseBuf += chunk;
+            let sepIdx;
+            while ((sepIdx = sseBuf.search(/\r?\n\r?\n/)) !== -1) {
+              const block = sseBuf.slice(0, sepIdx);
+              const sepLen = sseBuf.slice(sepIdx).startsWith('\r\n\r\n') ? 4 : 2;
+              sseBuf = sseBuf.slice(sepIdx + sepLen);
+              if (block.trim()) handleBlock(block);
+              if (settled) break;
+            }
+          });
+          res.on('end', () => cleanup(0));
+          res.on('error', () => cleanup(0));
+        },
+      );
+      req.on('error', () => cleanup(0));
+      req.end();
+    } catch {
+      cleanup(0);
+    }
+  });
+}
+
 export async function main(argv = process.argv.slice(2)) {
   const [cmd, ...rest] = argv;
   const { flags, pos } = parseFlags(rest);
@@ -1311,6 +1630,60 @@ export async function main(argv = process.argv.slice(2)) {
     }
     console.log(`Git pre-commit lease guard ${res.status}: ${res.path}`);
     if (res.backup) console.log(`Previous hook backed up to: ${res.backup}`);
+    return;
+  }
+
+  if (cmd === 'hook-check') {
+    await runHookCheck(rt, flags);
+    return;
+  }
+
+  if (cmd === 'hook-watch') {
+    await runHookWatch(rt, flags);
+    return;
+  }
+
+  if (cmd === 'install-hooks') {
+    const action = flags.uninstall ? 'uninstall' : 'install';
+    const includeAsyncRewake = !flags['no-rewake'];
+    const homeDir = flags.home ? path.resolve(flags.home) : os.homedir();
+    const rawClients = flags.client || flags.clients || '';
+    const requested = rawClients
+      ? String(rawClients)
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [...SUPPORTED_HOOK_CLIENTS];
+
+    const results = [];
+    for (const rawClient of requested) {
+      const resolved = resolveHooksClientId(rawClient);
+      if (!resolved) {
+        throw new Error(`Unknown hooks client "${rawClient}". Supported: ${SUPPORTED_HOOK_CLIENTS.join(', ')}`);
+      }
+      const res = applyHooksConfig({
+        client: resolved,
+        action,
+        hubUrl: rt.baseUrl,
+        cliPath: path.join(__dirname, 'cli.mjs'),
+        homeDir,
+        includeAsyncRewake,
+        nodePath: process.execPath,
+        agent: flags.agent || '',
+      });
+      results.push(res);
+    }
+
+    if (asJson) {
+      console.log(JSON.stringify(results.length === 1 ? results[0] : { ok: true, action, results }, null, 2));
+      return;
+    }
+    for (const r of results) {
+      const tag = r.installed ? 'INSTALLED' : 'REMOVED';
+      const rewakeNote = r.client === 'claude-code' && r.installed ? (r.includeAsyncRewake ? ' (+ asyncRewake)' : ' (http only)') : '';
+      console.log(`[${tag}] ${r.client}${rewakeNote} -> ${r.path}`);
+      if (r.backup) console.log(`           backup: ${r.backup}`);
+    }
     return;
   }
 

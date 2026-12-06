@@ -29,12 +29,14 @@ const REVEAL_SAFETY_TIMEOUT: Duration = Duration::from_millis(1200);
 
 struct DesktopState {
     config_dir: PathBuf,
+    runtime_paths: room::RuntimePaths,
     sandbox: bool,
     offscreen: bool,
     current_port: Arc<AtomicU16>,
     close_to_tray: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
     starting: Arc<AtomicBool>,
+    pending_restart: Arc<AtomicBool>,
     revealed: Arc<AtomicBool>,
     initial_maximized: Arc<AtomicBool>,
     welcome_url: Arc<Mutex<Option<tauri::Url>>>,
@@ -45,10 +47,12 @@ struct DesktopState {
 #[derive(Clone, Debug, Serialize)]
 struct RoomConfigView {
     port: u16,
+    default_port: u16,
     directory: Option<String>,
     close_to_tray: bool,
     sandbox: bool,
     config_file: String,
+    builtin_data_dir: Option<String>,
     version: &'static str,
 }
 
@@ -184,7 +188,30 @@ fn push_status_to_welcome(window: &WebviewWindow, status: &room::ConnectStatus) 
     }
 }
 
-fn start_connect_worker(app: AppHandle, window: WebviewWindow) {
+fn build_config_view(state: &DesktopState, settings: &Settings) -> RoomConfigView {
+    RoomConfigView {
+        port: settings.port,
+        default_port: Settings::default_port(state.sandbox),
+        directory: settings
+            .directory
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        close_to_tray: settings.close_to_tray,
+        sandbox: state.sandbox,
+        config_file: state
+            .config_dir
+            .join(Settings::config_file_name(state.sandbox))
+            .to_string_lossy()
+            .into_owned(),
+        builtin_data_dir: state
+            .runtime_paths
+            .builtin_data_dir()
+            .map(|p| p.to_string_lossy().into_owned()),
+        version: env!("CARGO_PKG_VERSION"),
+    }
+}
+
+fn start_connect_worker(app: AppHandle, window: WebviewWindow, restart_hub: bool) {
     let Some(state) = app.try_state::<DesktopState>() else {
         return;
     };
@@ -193,6 +220,7 @@ fn start_connect_worker(app: AppHandle, window: WebviewWindow) {
     }
 
     let config_dir = state.config_dir.clone();
+    let runtime_paths = state.runtime_paths.clone();
     let sandbox = state.sandbox;
     let current_port = state.current_port.clone();
     let close_to_tray = state.close_to_tray.clone();
@@ -203,14 +231,20 @@ fn start_connect_worker(app: AppHandle, window: WebviewWindow) {
     std::thread::spawn(move || {
         let app_for_status = app.clone();
         let win_for_status = window.clone();
-        let outcome = room::connect_with_retry(&config_dir, sandbox, move |status| {
+        let on_status = move |status: room::ConnectStatus| {
             push_status_to_welcome(&win_for_status, &status);
             // If cold-starting the hub or retrying/failing, reveal the dark welcome card
             // immediately so the user sees live progress rather than waiting blind.
             if status.phase == "starting" || status.phase == "error" || status.attempt > 1 {
                 reveal_main_window(&app_for_status);
             }
-        });
+        };
+
+        let outcome = if restart_hub {
+            room::restart_and_connect(&config_dir, sandbox, &runtime_paths, on_status)
+        } else {
+            room::connect_with_retry(&config_dir, sandbox, &runtime_paths, on_status)
+        };
 
         match outcome {
             Ok(connected) => {
@@ -239,9 +273,9 @@ fn start_connect_worker(app: AppHandle, window: WebviewWindow) {
                     reveal_main_window(&app);
                 }
             }
-            Err(message) => {
+            Err(failure) => {
                 tray::set_connection_state(&app, tray::ConnectionState::Disconnected, None);
-                push_status_to_welcome(&window, &room::ConnectStatus::error(message, 1));
+                push_status_to_welcome(&window, &room::ConnectStatus::from_failure(&failure, 1));
                 reveal_main_window(&app);
             }
         }
@@ -256,19 +290,26 @@ fn handle_tray_action(app: &AppHandle, action: tray::TrayAction) {
     };
     match action {
         tray::TrayAction::RestartHub => {
+            reveal_main_window(app);
             tray::show_room(app, state.offscreen);
             if let Some(window) = app.get_webview_window("main") {
-                if window.url().is_ok_and(|u| welcome(&u) && !is_welcome_switch_mode(&u)) {
-                    start_connect_worker(app.clone(), window);
+                if window
+                    .url()
+                    .is_ok_and(|u| welcome(&u) && !is_welcome_switch_mode(&u))
+                {
+                    start_connect_worker(app.clone(), window, true);
                 } else {
+                    state.pending_restart.store(true, Ordering::Release);
                     let target = resolve_welcome_url(&state, false);
                     let _ = window.navigate(target);
                 }
             }
         }
         tray::TrayAction::SwitchRoom => {
+            reveal_main_window(app);
             tray::show_room(app, state.offscreen);
             if let Some(window) = app.get_webview_window("main") {
+                state.pending_restart.store(false, Ordering::Release);
                 let target = resolve_welcome_url(&state, true);
                 let _ = window.navigate(target);
             }
@@ -342,20 +383,7 @@ fn get_room_config(state: State<'_, DesktopState>) -> RoomConfigView {
         directory: None,
         close_to_tray: true,
     });
-    RoomConfigView {
-        port: loaded.port,
-        directory: loaded
-            .directory
-            .map(|p| p.to_string_lossy().into_owned()),
-        close_to_tray: loaded.close_to_tray,
-        sandbox: state.sandbox,
-        config_file: state
-            .config_dir
-            .join(Settings::config_file_name(state.sandbox))
-            .to_string_lossy()
-            .into_owned(),
-        version: env!("CARGO_PKG_VERSION"),
-    }
+    build_config_view(&state, &loaded)
 }
 
 #[tauri::command]
@@ -382,23 +410,43 @@ fn save_room_config(
         .close_to_tray
         .store(next.close_to_tray, Ordering::Release);
     tray::set_connection_state(&app, tray::ConnectionState::Connecting, Some(next.port));
-    Ok(RoomConfigView {
-        port: next.port,
-        directory: next.directory.map(|p| p.to_string_lossy().into_owned()),
-        close_to_tray: next.close_to_tray,
-        sandbox: state.sandbox,
-        config_file: state
-            .config_dir
-            .join(Settings::config_file_name(state.sandbox))
-            .to_string_lossy()
-            .into_owned(),
-        version: env!("CARGO_PKG_VERSION"),
-    })
+    Ok(build_config_view(&state, &next))
+}
+
+#[tauri::command]
+fn use_builtin_room(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopState>,
+) -> Result<RoomConfigView, String> {
+    let close_to_tray = Settings::load(&state.config_dir, state.sandbox)
+        .map(|s| s.close_to_tray)
+        .unwrap_or(true);
+    let next = Settings {
+        port: Settings::default_port(state.sandbox),
+        directory: None,
+        close_to_tray,
+    };
+    next.save(&state.config_dir, state.sandbox)
+        .map_err(str::to_owned)?;
+    state.current_port.store(next.port, Ordering::Release);
+    state
+        .close_to_tray
+        .store(next.close_to_tray, Ordering::Release);
+    let view = build_config_view(&state, &next);
+    start_connect_worker(app, window, false);
+    Ok(view)
 }
 
 #[tauri::command]
 fn reconnect_room(app: AppHandle, window: WebviewWindow) {
-    start_connect_worker(app, window);
+    start_connect_worker(app, window, false);
+}
+
+#[tauri::command]
+fn open_node_download() -> Result<(), String> {
+    tray::open_url_in_browser(room::NODE_DOWNLOAD_URL)
+        .map_err(|err| format!("Could not open Node.js download page: {err}"))
 }
 
 fn main() {
@@ -420,7 +468,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_room_config,
             save_room_config,
-            reconnect_room
+            use_builtin_room,
+            reconnect_room,
+            open_node_download
         ])
         .setup(move |app| {
             let config = app.path().app_config_dir()?;
@@ -437,11 +487,14 @@ fn main() {
                 config
             };
 
+            let local_data_dir = app.path().app_local_data_dir()?;
+            let runtime_paths = room::RuntimePaths {
+                resource_dir: app.path().resource_dir().ok(),
+                local_data_dir: Some(local_data_dir.clone()),
+            };
+
             let initial_settings = Settings::load(&config, sandbox);
-            let initial_port = initial_settings
-                .as_ref()
-                .map(|s| s.port)
-                .unwrap_or(0);
+            let initial_port = initial_settings.as_ref().map(|s| s.port).unwrap_or(0);
             let initial_close_to_tray = initial_settings
                 .as_ref()
                 .map(|s| s.close_to_tray)
@@ -451,6 +504,7 @@ fn main() {
             let close_to_tray = Arc::new(AtomicBool::new(initial_close_to_tray));
             let quitting = Arc::new(AtomicBool::new(false));
             let starting = Arc::new(AtomicBool::new(false));
+            let pending_restart = Arc::new(AtomicBool::new(false));
             let revealed = Arc::new(AtomicBool::new(false));
             let initial_maximized = Arc::new(AtomicBool::new(false));
             let welcome_url = Arc::new(Mutex::new(None));
@@ -459,12 +513,14 @@ fn main() {
 
             app.manage(DesktopState {
                 config_dir: config.clone(),
+                runtime_paths,
                 sandbox,
                 offscreen,
                 current_port: current_port.clone(),
                 close_to_tray: close_to_tray.clone(),
                 quitting: quitting.clone(),
                 starting,
+                pending_restart,
                 revealed: revealed.clone(),
                 initial_maximized: initial_maximized.clone(),
                 welcome_url: welcome_url.clone(),
@@ -483,7 +539,10 @@ fn main() {
             let mut builder =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .title(label)
-                    .inner_size(f64::from(DEFAULT_WINDOW_WIDTH), f64::from(DEFAULT_WINDOW_HEIGHT))
+                    .inner_size(
+                        f64::from(DEFAULT_WINDOW_WIDTH),
+                        f64::from(DEFAULT_WINDOW_HEIGHT),
+                    )
                     .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
                     .visible(false)
                     .background_color(OBSIDIAN_BG)
@@ -527,6 +586,7 @@ fn main() {
                         let app_handle = window.app_handle().clone();
                         let url = page.url();
                         if welcome(url) {
+                            let mut should_restart = false;
                             if let Some(state) = app_handle.try_state::<DesktopState>() {
                                 if let Ok(mut guard) = state.welcome_url.lock() {
                                     if guard.is_none() {
@@ -536,12 +596,16 @@ fn main() {
                                         *guard = Some(base);
                                     }
                                 }
+                                if !is_welcome_switch_mode(url) {
+                                    should_restart =
+                                        state.pending_restart.swap(false, Ordering::AcqRel);
+                                }
                             }
                             if is_welcome_switch_mode(url) {
                                 reveal_main_window(&app_handle);
                                 return;
                             }
-                            start_connect_worker(app_handle, window);
+                            start_connect_worker(app_handle, window, should_restart);
                             return;
                         }
                         let port = app_handle
@@ -555,7 +619,7 @@ fn main() {
 
             if sandbox {
                 builder = builder
-                    .data_directory(app.path().app_local_data_dir()?.join("sandbox-webview"))
+                    .data_directory(local_data_dir.join("sandbox-webview"))
                     .incognito(true);
             }
             // UI automation exercises the real window without interrupting the user's desktop.
@@ -590,8 +654,8 @@ fn main() {
                         })
                         .collect();
                     if let Some(resolved) = saved.resolve_for_monitors(&monitors) {
-                        let _ = window
-                            .set_size(PhysicalSize::new(resolved.width, resolved.height));
+                        let _ =
+                            window.set_size(PhysicalSize::new(resolved.width, resolved.height));
                         let _ =
                             window.set_position(PhysicalPosition::new(resolved.x, resolved.y));
                         initial_maximized.store(resolved.maximized, Ordering::Release);

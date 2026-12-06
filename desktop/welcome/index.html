@@ -13,12 +13,14 @@
     <p class="startup-tagline">One local room for every AI app you already use</p>
 
     <div class="startup-live">
-      <p id="status" class="startup-status" role="status" aria-live="polite">Checking local hub...</p>
+      <p id="status" class="startup-status" role="status" aria-live="polite">Opening your room…</p>
       <p id="detail" class="startup-detail" hidden></p>
     </div>
 
     <div id="actions" class="startup-actions" hidden>
-      <button id="retry" type="button" class="startup-retry">Try again</button>
+      <button id="installNodeBtn" type="button" class="startup-retry" hidden>Download Node.js</button>
+      <button id="retry" type="button" class="startup-retry">Start room again</button>
+      <button id="useBuiltinBtn" type="button" class="startup-secondary">Use built-in local room</button>
       <button id="settingsToggle" type="button" class="startup-secondary">Room settings</button>
     </div>
 
@@ -28,8 +30,8 @@
         <input id="roomPort" type="number" min="1" max="65535" inputmode="numeric" required />
       </label>
       <label class="room-field">
-        <span>Room Directory <small>(optional — enables auto-start &amp; instant sign-in)</small></span>
-        <input id="roomDir" type="text" placeholder="C:\path\to\agent-hub" />
+        <span>Custom Room Folder <small>(optional — leave blank for built-in local room)</small></span>
+        <input id="roomDir" type="text" placeholder="Auto-managed built-in local room" />
       </label>
       <label class="room-check">
         <input id="closeToTray" type="checkbox" checked />
@@ -38,12 +40,13 @@
       <p id="formError" class="form-error" role="alert" hidden></p>
       <div class="room-form-actions">
         <button id="saveConnectBtn" type="submit" class="startup-retry">Save &amp; Connect</button>
+        <button id="formBuiltinBtn" type="button" class="startup-secondary">Built-in room</button>
         <button id="cancelSettingsBtn" type="button" class="startup-secondary">Cancel</button>
       </div>
       <p id="configPath" class="config-path" hidden></p>
     </form>
 
-    <p class="startup-version">v3.0.0 · Local · Private</p>
+    <p id="versionLabel" class="startup-version">v3.0.1 · Local · Private</p>
   </main>
   <script src="startup.js"></script>
 </body>

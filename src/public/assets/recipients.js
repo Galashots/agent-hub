@@ -39,16 +39,22 @@ export function describeParticipant(agent) {
 }
 
 /**
- * Mirrors server delivery (extractMentions + RunnerManager.onMessage) so the preview never promises a wake
- * the server won't make, and tells an inbox mention apart from starting a managed run.
- * @returns {{ recipients: Array<{id,name,kind,label,via,run,note}>, problems: Array<{token,message,fix}>, everyone: boolean, everyoneRuns: number }}
+ * Mirrors server delivery (extractMentions + RunnerManager.onMessage + AutoWakeEngine) so the preview
+ * never promises a wake the server won't make, and tells an inbox mention apart from starting a managed run
+ * or auto-waking an idle local CLI.
+ * @returns {{ recipients: Array<{id,name,kind,label,via,run,note,reachState,reachDetail,cliId,managedId,autoWake,circuitOpen}>, problems: Array<{token,message,fix}>, everyone: boolean, everyoneRuns: number }}
  *   run: true = a managed agent will start a run; false = managed, but only reaches its inbox (see note);
- *   null = external participant (woken only if it is listening).
+ *   null = external or auto-wake CLI participant.
  */
-export function resolveRecipients(text, { agents = [], managed = {}, aliases = {}, defaultHuman = 'human', sender = '', channel = 'general' }) {
+export function resolveRecipients(
+  text,
+  { agents = [], managed = {}, aliases = {}, defaultHuman = 'human', sender = '', channel = 'general', reachability = null },
+) {
   const byId = new Map(agents.map((a) => [a.id, a]));
   const uidToId = new Map();
   for (const a of agents) if (a.metadata?.instance_uid) uidToId.set(String(a.metadata.instance_uid).toLowerCase(), a.id);
+  const reachAgents = Array.isArray(reachability?.agents) ? reachability.agents : [];
+  const reachById = new Map(reachAgents.filter((r) => r?.id).map((r) => [String(r.id).toLowerCase(), r]));
   const listensHere = (m) => !m.config.noChannels && (!m.config.channels?.length || m.config.channels.includes(channel));
   // Same eligibility as the server: enabled, not the sender, and listening in this channel.
   const eligible = (m) => m.config.enabled && m.config.id !== sender && listensHere(m);
@@ -69,11 +75,45 @@ export function resolveRecipients(text, { agents = [], managed = {}, aliases = {
   const add = (id, via = '', runHint = undefined) => {
     if (!id || id === sender || id === 'system' || recipients.has(id)) return;
     const a = byId.get(id);
-    const d = describeParticipant(a);
+    const reach = reachById.get(String(id).toLowerCase()) || null;
+    const d = a
+      ? describeParticipant(a)
+      : reach
+        ? { kind: reach.cli_id ? 'auto_wake' : 'external', label: reach.label || reach.cli_id || 'Local CLI' }
+        : { kind: 'unknown', label: '' };
     const m = managed[id];
     const run = m ? (runHint !== undefined ? runHint : eligible(m)) : null;
     const note = m && run === false ? whyNoRun(m) : '';
-    recipients.set(id, { id, name: a?.display_name && a.display_name !== id ? a.display_name : '', kind: d.kind, label: d.label, via, run, note });
+    let reachState = null;
+    if (run !== false) {
+      if (reach && ['listening', 'push', 'auto_wake', 'manual'].includes(reach.state)) {
+        reachState = reach.state;
+      } else if (reachability) {
+        if (m && run === true) reachState = 'listening';
+        else if (a?.status === 'waiting') reachState = 'listening';
+        else if (a && a.id !== defaultHuman && !m) reachState = 'manual';
+      }
+    }
+    const displayName = a?.display_name && a.display_name !== id
+      ? a.display_name
+      : !a && reach?.label && reach.label.toLowerCase() !== id.toLowerCase()
+        ? reach.label
+        : '';
+    recipients.set(id, {
+      id,
+      name: displayName,
+      kind: d.kind,
+      label: d.label,
+      via,
+      run,
+      note,
+      reachState,
+      reachDetail: reach?.detail || '',
+      cliId: reach?.cli_id || null,
+      managedId: reach?.managed_id || null,
+      autoWake: reach ? reach.auto_wake !== false : null,
+      circuitOpen: Boolean(reach?.circuit_open),
+    });
   };
   const roleProblem = (token, role) => {
     const all = rolesAll.get(role) || [];
@@ -139,7 +179,14 @@ export function resolveRecipients(text, { agents = [], managed = {}, aliases = {
       else roleProblem(`@${name}`, name);
       continue;
     }
-    const fix = closest(name, [...byId.keys(), ...rolesAll.keys()].filter((x) => x !== 'system'));
+    const reachMatch = reachById.get(resolved);
+    if (reachMatch) {
+      add(reachMatch.id);
+      continue;
+    }
+    const candidateIds = new Set([...byId.keys(), ...rolesAll.keys(), ...reachById.keys()]);
+    candidateIds.delete('system');
+    const fix = closest(name, [...candidateIds]);
     problems.push({ token: `@${m[1]}${star ? '*' : ''}`, message: `@${m[1]} isn't anyone here, so it notifies nobody`, fix: fix ? `@${fix}` : null });
   }
 
@@ -153,12 +200,71 @@ export function resolveRecipients(text, { agents = [], managed = {}, aliases = {
   return { recipients: [...recipients.values()], problems, everyone, everyoneRuns };
 }
 
-export function renderNotifyBar(result) {
+function reachabilityPresentation(r) {
+  const st = r.reachState;
+  if (st === 'listening') {
+    return {
+      dot: 'listening',
+      text: 'listening',
+      tip: r.reachDetail || 'Listening now — receives @mentions immediately',
+    };
+  }
+  if (st === 'push') {
+    return {
+      dot: 'push',
+      text: 'live push',
+      tip: r.reachDetail || 'Connected with live push — receives @mentions in its open window',
+    };
+  }
+  if (st === 'auto_wake') {
+    return {
+      dot: 'auto_wake',
+      text: 'auto-wake',
+      tip: 'Idle right now — wakes automatically on @mention',
+    };
+  }
+  if (st === 'manual') {
+    if (r.circuitOpen) {
+      return {
+        dot: 'manual',
+        text: 'wake paused',
+        tip: r.reachDetail || 'Auto-Wake paused after repeated errors — click Wake now to retry',
+      };
+    }
+    if (r.cliId && r.autoWake === false) {
+      return {
+        dot: 'manual',
+        text: 'manual',
+        tip: r.reachDetail || 'Auto-Wake is off for this AI — turn on Auto-Wake or click Wake after sending',
+      };
+    }
+    return {
+      dot: 'manual',
+      text: 'manual IDE',
+      tip: r.reachDetail || 'Manual IDE — check Agent Hub inside its own app window to reply',
+    };
+  }
+  return null;
+}
+
+export function renderNotifyBar(result, { uiMode = 'full' } = {}) {
   const { recipients, problems, everyone, everyoneRuns = 0 } = result;
   if (!recipients.length && !problems.length && !everyone) return '';
   const outcome = (r) => (r.run === true ? 'starts a run' : r.run === false ? 'inbox only' : '');
+  const isSimple = uiMode === 'simple';
   const chips = recipients
     .map((r) => {
+      if (r.run !== false) {
+        const rp = reachabilityPresentation(r);
+        if (rp) {
+          const tip = [rp.tip, r.via, !isSimple ? r.label : ''].filter(Boolean).join(' · ');
+          const viaHtml = !isSimple && r.via ? `<span class="notify-via">${escHtml(r.via)}</span>` : '';
+          return `<span class="notify-chip notify-reach-${escHtml(rp.dot)}" title="${escHtml(tip)}">
+            <span class="reach-dot reach-dot-${escHtml(rp.dot)}" aria-hidden="true"></span>
+            <span class="notify-reach-main"><span class="mono-meta">@${escHtml(r.id)}</span> <span class="notify-reach-sep" aria-hidden="true">·</span> <span class="notify-reach-state">${escHtml(rp.text)}</span></span>${viaHtml}
+          </span>`;
+        }
+      }
       const cls = r.run === false ? 'notify-inbox' : `notify-${escHtml(r.kind)}`;
       const tip = [r.note, r.via, r.label].filter(Boolean).join(' · ');
       return `<span class="notify-chip ${cls}" title="${escHtml(tip)}">

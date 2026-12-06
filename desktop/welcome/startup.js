@@ -3,7 +3,9 @@
   const statusEl = document.getElementById('status');
   const detailEl = document.getElementById('detail');
   const actionsEl = document.getElementById('actions');
+  const installNodeBtn = document.getElementById('installNodeBtn');
   const retryBtn = document.getElementById('retry');
+  const useBuiltinBtn = document.getElementById('useBuiltinBtn');
   const settingsToggleBtn = document.getElementById('settingsToggle');
   const roomForm = document.getElementById('roomForm');
   const roomPortInput = document.getElementById('roomPort');
@@ -11,8 +13,10 @@
   const closeToTrayInput = document.getElementById('closeToTray');
   const formErrorEl = document.getElementById('formError');
   const saveConnectBtn = document.getElementById('saveConnectBtn');
+  const formBuiltinBtn = document.getElementById('formBuiltinBtn');
   const cancelSettingsBtn = document.getElementById('cancelSettingsBtn');
   const configPathEl = document.getElementById('configPath');
+  const versionLabelEl = document.getElementById('versionLabel');
 
   const params = new URLSearchParams(window.location.search);
   const isSwitchMode = params.get('switch') === '1';
@@ -24,16 +28,19 @@
   function applyStatus(detail) {
     if (!detail || typeof detail !== 'object') return;
     const phase = String(detail.phase || 'checking');
-    const message = String(detail.message || 'Checking local hub...');
+    const message = String(detail.message || 'Opening your room…');
     const attempt = Number(detail.attempt || 1);
+    const action = detail.action ? String(detail.action) : '';
+    const extraDetail = detail.detail ? String(detail.detail) : '';
 
     if (card) card.dataset.phase = phase;
     if (statusEl) statusEl.textContent = message;
 
     if (detailEl) {
       if (phase === 'error') {
-        detailEl.textContent = attempt > 1 ? `Stopped after ${attempt} attempts` : '';
-        detailEl.hidden = attempt <= 1;
+        const text = extraDetail || (attempt > 1 ? `Stopped after ${attempt} attempts` : '');
+        detailEl.textContent = text;
+        detailEl.hidden = !text;
       } else if (phase !== 'connected' && phase !== 'idle' && attempt > 1) {
         detailEl.textContent = `Attempt ${attempt} · Retrying automatically…`;
         detailEl.hidden = false;
@@ -43,12 +50,24 @@
       }
     }
 
+    const isError = phase === 'error';
+    const needsNode = isError && action === 'install_node';
+
     if (actionsEl) {
-      actionsEl.hidden = phase !== 'error';
+      actionsEl.hidden = !isError;
+    }
+    if (installNodeBtn) {
+      installNodeBtn.hidden = !needsNode;
+      installNodeBtn.disabled = false;
     }
     if (retryBtn) {
-      retryBtn.hidden = phase !== 'error';
+      retryBtn.hidden = !isError;
       retryBtn.disabled = false;
+      retryBtn.className = needsNode ? 'startup-secondary' : 'startup-retry';
+    }
+    if (useBuiltinBtn) {
+      useBuiltinBtn.hidden = !isError || needsNode;
+      useBuiltinBtn.disabled = false;
     }
   }
 
@@ -59,25 +78,29 @@
 
   async function loadRoomConfig() {
     const tauri = getTauri();
-    if (!tauri?.core?.invoke) return;
+    if (!tauri?.core?.invoke) return null;
     try {
       const cfg = await tauri.core.invoke('get_room_config');
-      if (roomPortInput) roomPortInput.value = String(cfg.port || 18790);
+      if (roomPortInput) roomPortInput.value = String(cfg.port || cfg.default_port || 18790);
       if (roomDirInput) roomDirInput.value = cfg.directory || '';
       if (closeToTrayInput) closeToTrayInput.checked = cfg.close_to_tray !== false;
       if (configPathEl && cfg.config_file) {
         configPathEl.textContent = cfg.config_file;
         configPathEl.hidden = false;
       }
+      if (versionLabelEl && cfg.version) {
+        versionLabelEl.textContent = `v${cfg.version} · Local · Private`;
+      }
+      return cfg;
     } catch {
-      /* optional in non-Tauri preview */
+      return null;
     }
   }
 
   function triggerReconnect() {
     if (formErrorEl) formErrorEl.hidden = true;
     if (roomForm) roomForm.hidden = true;
-    applyStatus({ phase: 'checking', message: 'Checking local hub...', attempt: 1 });
+    applyStatus({ phase: 'checking', message: 'Opening your room…', attempt: 1 });
     const tauri = getTauri();
     if (tauri?.core?.invoke) {
       tauri.core.invoke('reconnect_room').catch(() => {
@@ -88,10 +111,62 @@
     }
   }
 
+  async function switchToBuiltinRoom() {
+    if (formErrorEl) formErrorEl.hidden = true;
+    if (roomForm) roomForm.hidden = true;
+    applyStatus({ phase: 'starting', message: 'Starting your local room…', attempt: 1 });
+    const tauri = getTauri();
+    if (tauri?.core?.invoke) {
+      try {
+        await tauri.core.invoke('use_builtin_room');
+      } catch (err) {
+        applyStatus({
+          phase: 'error',
+          message: String(err || 'Could not switch to the built-in local room.'),
+          attempt: 1,
+        });
+      }
+    } else {
+      window.location.replace('index.html');
+    }
+  }
+
+  if (installNodeBtn) {
+    installNodeBtn.addEventListener('click', async () => {
+      const tauri = getTauri();
+      if (tauri?.core?.invoke) {
+        try {
+          await tauri.core.invoke('open_node_download');
+        } catch (err) {
+          if (detailEl) {
+            detailEl.textContent = String(err || 'Open https://nodejs.org/en/download in your browser.');
+            detailEl.hidden = false;
+          }
+        }
+      }
+    });
+  }
+
   if (retryBtn) {
     retryBtn.addEventListener('click', () => {
       retryBtn.disabled = true;
       triggerReconnect();
+    });
+  }
+
+  if (useBuiltinBtn) {
+    useBuiltinBtn.addEventListener('click', () => {
+      useBuiltinBtn.disabled = true;
+      switchToBuiltinRoom();
+    });
+  }
+
+  if (formBuiltinBtn) {
+    formBuiltinBtn.addEventListener('click', () => {
+      formBuiltinBtn.disabled = true;
+      switchToBuiltinRoom().finally(() => {
+        formBuiltinBtn.disabled = false;
+      });
     });
   }
 
@@ -157,6 +232,8 @@
       applyStatus(ev.payload);
     }).catch(() => {});
   }
+
+  loadRoomConfig();
 
   if (isSwitchMode) {
     applyStatus({ phase: 'idle', message: 'Switch or configure your local room', attempt: 1 });

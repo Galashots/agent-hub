@@ -62,6 +62,7 @@ jobs:
       - name: Prepare desktop & mobile assets
         run: |
           node scripts/prepare-desktop.mjs
+          node scripts/stage-desktop-runtime.mjs
           node scripts/prepare-mobile.mjs
       - name: Run Rust unit tests and Clippy lints (desktop)
         working-directory: desktop

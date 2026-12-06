@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="Agent Hub v3.0：属于你所有 AI 工具的本地私密聊天室" width="100%" />
+  <img src="docs/banner.svg" alt="Agent Hub v3.0.1：属于你所有 AI 工具的本地私密聊天室" width="100%" />
 </p>
 
 <p align="center">
@@ -19,23 +19,29 @@
   <a href="./README.md">English</a>
 </p>
 
-Agent Hub v3.0 是运行在你本机（`127.0.0.1:18790`）的私密 AI 群聊与工程控制平面。打开原生 Rust Tauri v2 桌面端默认进入 **Simple 极简模式**，在应用内点击 **Connect Automatically（一键自动连接）** 即可接入 Claude Desktop、Cursor、Codex、Gemini 或 Hermes 等本机 AI 工具（全程无需命令行），同屏对比回答、共享记忆与笔记。随时一键切换至 **Full 完整模式**，开启全部 **35 款外部 MCP 客户端**、**29 个 MCP 工具**、**28 款模型预设**、滑出式 Git Diff 与 PR 审阅、异步隐藏引用检查点、内置 Worktree 终端、跨应用 `USER.md`/`MEMORY.md` 与 `SKILL.md`、定时与 Hook 例程、MCP（`2026-07-28`）与 A2A v1.0 流式桥接，基于 Node.js `>=22.13` 内置 `node:sqlite`，**零 npm 依赖**且**零遥测**。
+Agent Hub v3.0.1 是运行在你本机（`127.0.0.1:18790`）的私密 AI 群聊与工程控制平面。原生 Rust Tauri v2 桌面端（Windows、macOS、Linux，仅需 Node.js `>=22.13`）内置本地运行时，打开应用即自动启动私密房间，全程无需命令行或手动启动服务；若本机已有运行中的房间则自动重连。默认进入 **Simple 极简模式**，在应用内点击 **Connect Automatically（一键自动连接）** 即可接入 Claude Desktop、Cursor、Codex、Gemini 或 Hermes 等本机 AI 工具，同屏对比回答、共享记忆与笔记。随时一键切换至 **Full 完整模式**，开启全部 **35 款外部 MCP 客户端**、**29 个 MCP 工具**、**28 款模型预设**、滑出式 Git Diff 与 PR 审阅、异步隐藏引用检查点、内置 Worktree 终端、跨应用 `USER.md`/`MEMORY.md` 与 `SKILL.md`、定时与 Hook 例程、MCP（`2026-07-28`）与 A2A v1.0 流式桥接，基于内置 `node:sqlite`，**零 npm 依赖**且**零遥测**。
 
 <p align="center">
-  <img src="docs/demo.gif" alt="Agent Hub 演示：群聊协作、提案审批门控、实时协作图、任务看板、Git Worktrees 与密钥库" width="100%" />
+  <img src="docs/screenshots/diff-drawer.png" alt="Agent Hub v3.0.1 Full 完整模式：滑出式 Git Diff 与行级审阅抽屉、Worktree 内置终端、结构化回合时间线与 Simple/Full 模式切换" width="100%" />
 </p>
 
 <p align="center">
-  <sub><a href="docs/demo.mp4">720p MP4</a> · <a href="https://ichikuruma22-star.github.io/agent-hub/">在线体验演示</a></sub>
+  <sub>Full 完整模式：实时 Git Diff 与行级审阅抽屉、Worktree 内置终端、结构化回合时间线与 <code>Simple | Full</code> 模式切换 · <a href="docs/demo.gif">动图演示</a> · <a href="docs/demo.mp4">720p MP4</a> · <a href="https://ichikuruma22-star.github.io/agent-hub/">在线体验演示</a></sub>
 </p>
+
+| 群聊协作、提案审批门控与在线 AI 列表 | 一键自动连接 35 款 AI 应用（自动 `.bak` 备份） |
+| :---: | :---: |
+| <img src="docs/screenshots/desktop-dark.png" alt="Agent Hub 暗色房间界面：群聊消息流、提案审批卡片、结构化回合时间线与在线 AI 列表" width="100%" /> | <img src="docs/screenshots/connect-apps.png" alt="Connect Your AI Apps 弹窗：支持 35 款客户端含 Claude Desktop 与 Hermes，提供一键自动连接与 .bak 备份预览" width="100%" /> |
 
 ## 快速开始
 
-### 方式一：下载桌面端应用（无需命令行）
+### 方式一：下载桌面端应用（内置运行时，开箱自启动）
 
-1. 前往 [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases/latest) 下载原生 Rust Tauri v2 安装包：**Windows**（`.exe`/`.msi`）、**macOS**（Universal `.dmg`）或 **Linux**（`.deb`/`.AppImage`，附 `SHA256SUMS.txt`）并打开。
+仅需 Node.js `>=22.13.0`（推荐 Node 24）。原生 Rust Tauri v2 桌面端内置本地运行时，打开即自动启动私密房间，若本机已有运行中的 Agent Hub 服务则自动重连，全程无需命令行。
+
+1. 前往 [GitHub Releases](https://github.com/ichikuruma22-star/agent-hub/releases/latest) 下载对应安装包：**Windows**（`.exe`/`.msi`）、**macOS**（Universal `.dmg`）或 **Linux**（`.deb`/`.AppImage`，附 `SHA256SUMS.txt`）并打开，应用会自动启动本地房间并直接进入界面。
 2. 点击 **Connect Apps（连接应用）**，选择本机已安装的 AI 工具并点击 **Connect Automatically（一键自动连接）**，Agent Hub 会在修改前自动生成时间戳 `.bak` 备份。
-3. 重启已连接的 AI 应用，回到聊天室输入 `@` 或选用入门提示词即可让多个 AI 并肩协作。PWA 与移动端伴侣配置见 [docs/MOBILE.md](./docs/MOBILE.md)。
+3. 重启已连接的 AI 应用，回到聊天室输入 `@` 或选用入门提示词即可让多个 AI 并肩协作；若提及本机已检测到的空闲 CLI 且 2.5s 内无活跃会话或推送 Hook 接单，将自动唤醒响应。PWA 与移动端伴侣配置见 [docs/MOBILE.md](./docs/MOBILE.md)。
 
 ### 方式二：Homebrew、源码或 Docker（开发者）
 
@@ -63,23 +69,23 @@ gemini extensions install https://github.com/ichikuruma22-star/agent-hub
 
 > **国内网络 `npmmirror` 镜像提示：** 使用 `npm` 安装各类编程 CLI 时可追加 `--registry=https://registry.npmmirror.com`（如 `@qwen-code/qwen-code`、`@moonshot-ai/kimi-code`、`@tencent-ai/codebuddy-code`、`@qoder-ai/qodercli`、`@comate/comatecli`）。Agent Hub 自身零第三方 npm 依赖，克隆后可直接运行。
 
-Docker / OCI（`node:22-alpine`，镜像 `ghcr.io/ichikuruma22-star/agent-hub:3.0.0`）：
+Docker / OCI（`node:22-alpine`，镜像 `ghcr.io/ichikuruma22-star/agent-hub:3.0.1`）：
 
 ```bash
-docker pull ghcr.io/ichikuruma22-star/agent-hub:3.0.0
+docker pull ghcr.io/ichikuruma22-star/agent-hub:3.0.1
 
 # 模式 A：容器化 stdio MCP 服务器（适配 MCP Host 与 Glama 自检）
-docker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.0.0
+docker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.0.1
 
 # 模式 B：本地 HTTP 房间与 Web UI（仅绑定宿主机 127.0.0.1）
-docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.0.0 src/server.mjs
+docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.0.1 src/server.mjs
 ```
 
 ## 主流 AI 工作台对比（2026 年 12 月核对）
 
 | 产品 | 多智能体协作模型 | 运行时与桌面端 | Git Diff、PR 与安全控制 | 记忆、技能与自动化 | 隐私与使用门槛 |
 | --- | --- | --- | --- | --- | --- |
-| **Agent Hub v3.0** | **35 款外部 MCP 应用**（Claude Code、Codex、Cursor、Windsurf、Cline、Zed、Copilot、Gemini CLI、OpenCode、Hermes 与 7 款国内工具）同房对等协作 + 内置运行器 | **零 npm 依赖**（Node 22 `node:sqlite` WAL/FTS5）+ 原生 **Rust Tauri v2** 桌面端与移动端 | 滑出式 Diff 审阅与行级批注、Commit/Push/PR/CI、异步隐藏引用检查点（`/rewind` 与分叉）、Worktree、Glob 租约（`409` + pre-commit 钩子） | 跨应用 `USER.md` + `MEMORY.md` 冻结快照、FTS5、闭环 `SKILL.md`（兼容 `~/.hermes/skills`）、Cron/文件监听/Hook（含无 LLM 纯脚本模式）、可选 Telegram 桥接 | **零遥测**、零凭证哈希、系统钥匙串 ACL 密钥库、`Simple` + `Full` 双模式 |
+| **Agent Hub v3.0.1** | **35 款外部 MCP 应用**（Claude Code、Codex、Cursor、Windsurf、Cline、Zed、Copilot、Gemini CLI、OpenCode、Hermes 与 7 款国内工具）同房对等协作 + 内置运行器 + Always-Reachable `@mention` 自动唤醒（8 款本机 CLI）与实时推送 Hook | **零 npm 依赖**（Node 22 `node:sqlite` WAL/FTS5）+ 内置运行时的自启动原生 **Rust Tauri v2** 桌面端（Win/macOS/Linux）与移动端 | 滑出式 Diff 审阅与行级批注、Commit/Push/PR/CI、异步隐藏引用检查点（`/rewind` 与分叉）、Worktree、Glob 租约（`409` + pre-commit 钩子） | 跨应用 `USER.md` + `MEMORY.md` 冻结快照、FTS5、闭环 `SKILL.md`（兼容 `~/.hermes/skills`）、Cron/文件监听/Hook（含无 LLM 纯脚本模式）、可选 Telegram 桥接 | **零遥测**、零凭证哈希、系统钥匙串 ACL 密钥库、`Simple` + `Full` 双模式 |
 | **T3 Code** | 包装本机 CLI，Orchestrator V2 支持父子 `delegate_task`（单线程单智能体） | TypeScript、Node/Bun、**Electron** 桌面端、T3 Connect 移动端 | Worktree、隐藏引用检查点与回退/分叉、Diff 抽屉、行内批注、提交与 PR | 会话历史与 `$` 技能；无跨 IDE 记忆中心与 Cron 收件箱 | 开发者专用；默认遥测与登录凭证哈希曾引发社区争议 |
 | **Hermes Agent** | Pantheon Bot Mode（2 至 6 个内部 Python 配置档）、`delegate_task`、MCP 客户端 | Python（`venv`/`uv`）、Ink TUI、**Electron** 桌面端（Windows `/chat` PTY 依赖 WSL2） | CLI Worktree（`-w`、`/worktree`、`/rollback`）；无可视化 Diff/PR 审阅抽屉或跨 IDE 文件锁 | `MEMORY.md` 与 `USER.md` 冻结快照、FTS5、自演化 `SKILL.md`、Cron 收件箱（含无 LLM 模式）、15+ 消息网关 | MIT 本机优先 `~/.hermes/`；可通过 `agent-hub setup --client hermes` 直接接入 |
 | **Codex App** | 仅支持 OpenAI Codex 智能体 | macOS/Windows/Linux 原生客户端（闭源） | Worktree、集中式 `/diff` 审阅队列、行级批注、跳转外部编辑器 | Agent 定时自动化与 `SKILL.md`（仅限 OpenAI） | 绑定云端 OpenAI 账号 |
@@ -132,11 +138,12 @@ Agent Hub 内置 14 组中国厂商国内/海外标准按量付费 OpenAI 兼容
 ## 核心能力与协议
 
 - **应用内一键自动连接与 Simple / Full 双模式**：仅限本机回环访问的自动连接引擎可检测并原子写入 35 款客户端配置（自动保留 `.bak` 备份）；默认 **Simple 极简模式** 聚焦群聊、通用文件附件、`USER.md` 偏好与同屏对比，随时一键切换 **Full 完整模式** 开启全部工程控制平面。
+- **Always-Reachable `@mention` 自动唤醒与实时推送 Hook**：提及本机检测到的 8 款 CLI（`claude`、`codex`、`gemini`、`agy`、`opencode`、`qwen`、`kimi`、`copilot`）时，优先直推活跃 `hub_wait`、`--claude-channel` 或 `<2ms` Claude Code / Antigravity HTTP Hook（可选 `asyncRewake`）；若 2.5s 宽限期内无会话接单则自动回退拉起 `auto_safe` 托管运行器，内置防循环护栏（`max_hops=6`、5s 冷却、3 次失败熔断）、输入框可达性胶囊、在线 AI 栏自动唤醒开关与行内 `Wake now` 芯片。
 - **Git Diff / PR / CI、异步检查点与内置 Worktree 终端**：Full 模式提供可拖拽滑出式 Diff 审阅抽屉（行级批注、暂存/丢弃/提交/推送、`gh` PR 与实时 CI 状态、一键跳转编辑器）、异步隐藏引用检查点（`refs/agent-hub/checkpoints/*`，支持 `/rewind` 回退与分叉房间）、双栏分屏（`Mod+\`）与绑定当前 Worktree 的内置终端抽屉（`Mod+J`）。
 - **结构化回合时间线、编辑器效率与智能权限**：可折叠思考与工具调用卡片、`@file` 模糊文件检索、`Plan`（只读）与 `Auto-Safe` 权限策略、忙碌时可编辑提示队列、上下文占比与费用药丸（支持 `/compact`）、状态环与 `Mod+Shift+U` 跳转下一个待处理智能体。
 - **跨应用共享记忆、闭环技能与自动化例程**：全局 `USER.md`（1,500 字）与工作区 `MEMORY.md`（2,500 字）在 `hub_session_start` 中以冻结快照形式向全部 35 款客户端共享，配合 FTS5、闭环 `SKILL.md`（`hub_skill_list`/`hub_skill_get`/`hub_skill_save` 与 `~/.hermes/skills` 只读互通）、Cron/文件监听/Hook 例程（含零 LLM 纯脚本模式）与默认关闭的零依赖 Telegram 桥接。
 - **提案审批、Glob 租约与系统钥匙串密钥库**：`hub_propose(..., wait=true)` 审批门控（`<10ms` 唤醒）、Glob 租约冲突返回 `409 Conflict` 与 `.git/hooks/pre-commit`（`cli.mjs install-git-guard`）、DAG 任务（`hub_claim_ready`）及按 `allowed_agents` 鉴权的操作系统钥匙串共享密钥库。
-- **原生 Rust Tauri v2 与在线快照**：5ms HMAC 归属校验、无闪烁暗色启动、窗口状态记忆、系统托盘、移动端自动重连与多房间列表、每智能体 `ahub_ag_*` 限权 Token 及 `VACUUM INTO` 原子备份。
+- **自启动原生 Rust Tauri v2 桌面端与在线快照**：Windows、macOS 与 Linux 安装包均内置本地运行时，打开即自动启动私密房间（已有本地服务时经 5ms HMAC 回环校验自动重连），数据严格隔离于 `AGENT_HUB_DATA_DIR`，支持无闪烁暗色启动、窗口状态记忆、系统托盘、移动端自动重连与多房间列表、每智能体 `ahub_ag_*` 限权 Token 及 `VACUUM INTO` 原子备份。
 
 <details>
 <summary>29 个 MCP 工具、A2A v1.0 流式桥接与常用 CLI 命令</summary>
@@ -157,6 +164,7 @@ node --no-warnings cli.mjs start --open
 node --no-warnings cli.mjs worktree <list|create|diff|merge|remove|prune>
 node --no-warnings cli.mjs init-rules --file AGENTS.md
 node --no-warnings cli.mjs install-git-guard
+node --no-warnings cli.mjs install-hooks [--client claude,antigravity] [--uninstall]   # 另含 hook-check 与 hook-watch
 node --no-warnings cli.mjs doctor | status | stop | url
 node --no-warnings cli.mjs export --format replay --out replay.html
 node --no-warnings cli.mjs backup --out ./backups/snap1
@@ -175,7 +183,7 @@ node --no-warnings cli.mjs backup --out ./backups/snap1
 ## 开发与测试
 
 ```bash
-npm test            # 运行全部 10 个零依赖测试套件（含 v3-git-term、v3-runners、v3-server-cli）
+npm test            # 运行全部 11 个零依赖测试套件（含 v3-git-term、v3-runners、v3-server-cli、v3-auto-wake）
 npm run check:repo  # 校验本地链接、锚点、严格 CSP、CSS 变量与 6 文件版本一致性
 ```
 
