@@ -4,7 +4,7 @@
   "version": "3.0.1",
   "identifier": "dev.agenthub.desktop",
   "build": {
-    "beforeBuildCommand": "node ../scripts/stage-desktop-runtime.mjs",
+    "beforeBuildCommand": "node scripts/stage-desktop-runtime.mjs",
     "frontendDist": "welcome"
   },
   "app": {

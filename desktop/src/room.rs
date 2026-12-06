@@ -999,9 +999,7 @@ fn launch_and_wait_for_health(
         // session so the local hub survives closing or restarting the Desktop window.
         unsafe {
             cmd.pre_exec(|| {
-                unsafe {
-                    let _ = setsid();
-                }
+                let _ = setsid();
                 Ok(())
             });
         }
