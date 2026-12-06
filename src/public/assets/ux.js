@@ -518,6 +518,7 @@ export function findUnansweredWakeTargets(
     liveRuns = [],
     wakeStatusForSeq = null,
     reachability = null,
+    channelRoster = null,
     managed = {},
     defaultHuman = 'human',
     currentSender = '',
@@ -578,8 +579,121 @@ export function findUnansweredWakeTargets(
     }
   }
 
+  const effectiveRosterRaw =
+    channelRoster && (!channel || !channelRoster.channel || channelRoster.channel === channel)
+      ? channelRoster
+      : reachability?.channel_roster && (!channel || !reachability.channel_roster.channel || reachability.channel_roster.channel === channel)
+        ? reachability.channel_roster
+        : null;
+  const rosterRestricted = Boolean(effectiveRosterRaw?.restricted);
+
   return targets.filter((id) => {
     const low = String(id).toLowerCase();
-    return !repliedAgents.has(low) && !runningAgents.has(low) && !activeWakeSet.has(low);
+    if (repliedAgents.has(low) || runningAgents.has(low) || activeWakeSet.has(low)) return false;
+    if (effectiveRosterRaw || reachability) {
+      const mEntry = managed && typeof managed === 'object' ? managed[id] || managed[low] : null;
+      const mem = getAgentChannelMembership(id, {
+        channelRoster: effectiveRosterRaw,
+        reachability,
+        channel,
+        role: mEntry?.config?.role || '',
+      });
+      if (mem === 'kicked') return false;
+      if (rosterRestricted && mem !== 'member') return false;
+    }
+    return true;
   });
+}
+
+/**
+ * Normalize a per-channel AI roster payload (from GET /api/channels/:ch/members,
+ * SSE channel_members_updated, or GET /api/agents/reachability?channel=).
+ */
+export function normalizeChannelRoster(raw, fallbackChannel = '') {
+  const ch = String(raw?.channel || fallbackChannel || '').trim();
+  const normList = (arr) => {
+    if (!Array.isArray(arr)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of arr) {
+      const id = String(item || '').trim().replace(/^@/, '').toLowerCase();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    return out;
+  };
+  return {
+    channel: ch,
+    workspace_id: String(raw?.workspace_id || '').trim() || 'default',
+    restricted: Boolean(raw?.restricted),
+    members: normList(raw?.members),
+    kicked: normList(raw?.kicked),
+    effective_all: Array.isArray(raw?.effective_all) ? normList(raw.effective_all) : null,
+    available: Array.isArray(raw?.available) ? normList(raw.available) : null,
+  };
+}
+
+/**
+ * Resolve an agent's membership state ('kicked' | 'member' | 'default') in a channel.
+ * Matches backend channel_members semantics (checking role alias when provided and legacy excluded_channels).
+ */
+export function getAgentChannelMembership(
+  agentId,
+  { channelRoster = null, reachability = null, channel = '', agent = null, role = '' } = {},
+) {
+  const low = String(agentId || '').trim().replace(/^@/, '').toLowerCase();
+  if (!low) return 'default';
+  const roleLow = String(role || agent?.metadata?.role || '').trim().toLowerCase();
+  const ch = String(channel || channelRoster?.channel || reachability?.channel_roster?.channel || '').trim();
+
+  const effectiveRaw =
+    channelRoster && (!ch || !channelRoster.channel || channelRoster.channel === ch)
+      ? channelRoster
+      : reachability?.channel_roster && (!ch || !reachability.channel_roster.channel || reachability.channel_roster.channel === ch)
+        ? reachability.channel_roster
+        : null;
+  const roster = effectiveRaw ? normalizeChannelRoster(effectiveRaw, ch) : null;
+
+  if (ch && Array.isArray(agent?.metadata?.excluded_channels) && agent.metadata.excluded_channels.includes(ch)) {
+    return 'kicked';
+  }
+  if (roster) {
+    // Exact-ID overrides always win over role aliases (matches server & RunnerManager).
+    if (roster.kicked.includes(low)) return 'kicked';
+    if (roster.members.includes(low)) return 'member';
+    // Only inherit role-level kick when the instance has no explicit override;
+    // never auto-invite a separate managed instance via role alias under restricted=true.
+    if (roleLow && roleLow !== low && roster.kicked.includes(roleLow)) return 'kicked';
+    return 'default';
+  }
+  const reachAgents = Array.isArray(reachability?.agents) ? reachability.agents : [];
+  const reachEntry = reachAgents.find((r) => r?.id && String(r.id).toLowerCase() === low) || null;
+  if (reachEntry?.membership === 'kicked') return 'kicked';
+  if (reachEntry?.membership === 'member') return 'member';
+  return 'default';
+}
+
+/**
+ * Determine whether an agent is active in a room under the active channel roster policy.
+ * Cold local CLIs (detected via Auto-Wake but not connected/managed) only count as "in room"
+ * once explicitly added, matching backend safe-@all enforcement.
+ */
+export function isAgentInChannelRoom(
+  agentId,
+  { channelRoster = null, reachability = null, channel = '', agent = null, role = '', isColdCli = false } = {},
+) {
+  const ch = String(channel || channelRoster?.channel || reachability?.channel_roster?.channel || '').trim();
+  const effectiveRaw =
+    channelRoster && (!ch || !channelRoster.channel || channelRoster.channel === ch)
+      ? channelRoster
+      : reachability?.channel_roster && (!ch || !reachability.channel_roster.channel || reachability.channel_roster.channel === ch)
+        ? reachability.channel_roster
+        : null;
+  const restricted = Boolean(effectiveRaw?.restricted);
+  const membership = getAgentChannelMembership(agentId, { channelRoster: effectiveRaw, reachability, channel: ch, agent, role });
+  if (membership === 'kicked') return false;
+  if (restricted) return membership === 'member';
+  if (isColdCli) return membership === 'member';
+  return true;
 }

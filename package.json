@@ -1,7 +1,7 @@
 {
   "name": "agent-hub",
   "mcpName": "io.github.ichikuruma22-star/agent-hub",
-  "version": "3.0.1",
+  "version": "3.0.2",
   "description": "One private, zero-dependency local room, MCP 2026-07-28 + MCP Apps server, A2A v1.0 streaming card, OS-keychain secrets vault, git worktrees, checkpoints, skills, routines, and live Web UI connecting 35 AI coding apps and 28 frontier, Chinese & local models.",
   "license": "MIT",
   "type": "module",
@@ -46,7 +46,7 @@
     "start": "node --no-warnings src/server.mjs",
     "demo": "node --no-warnings scripts/demo.mjs",
     "cli": "node --no-warnings cli.mjs",
-    "test": "node --no-warnings --test test/unit.test.mjs test/cli.test.mjs test/e2e.test.mjs test/runners.test.mjs test/conformance.test.mjs test/ui.test.mjs test/v2.test.mjs test/v3-git-term.test.mjs test/v3-runners.test.mjs test/v3-server-cli.test.mjs test/v3-auto-wake.test.mjs",
+    "test": "node --no-warnings --test test/unit.test.mjs test/cli.test.mjs test/e2e.test.mjs test/runners.test.mjs test/conformance.test.mjs test/ui.test.mjs test/v2.test.mjs test/v3-git-term.test.mjs test/v3-runners.test.mjs test/v3-server-cli.test.mjs test/v3-auto-wake.test.mjs test/v3-channel-roster.test.mjs",
     "test:unit": "node --no-warnings --test test/unit.test.mjs test/cli.test.mjs test/ui.test.mjs",
     "test:e2e": "node --no-warnings --test test/e2e.test.mjs",
     "test:v2": "node --no-warnings --test test/v2.test.mjs",

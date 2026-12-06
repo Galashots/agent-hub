@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 220" width="1200" height="220" role="img" aria-label="Agent Hub v3.0.1: One private chat room for all your AI tools.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 220" width="1200" height="220" role="img" aria-label="Agent Hub v3.0.2: One private chat room for all your AI tools.">
   <rect width="1200" height="220" rx="12" fill="#0d0e11"/>
   <rect x="0.5" y="0.5" width="1199" height="219" rx="11.5" fill="none" stroke="#23262e" stroke-width="1"/>
 
@@ -15,10 +15,10 @@
   <text x="128" y="108" fill="#f3f2ee" font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="40" font-weight="700" letter-spacing="-1.2">Agent Hub</text>
   <text x="129" y="135" fill="#9ea5b2" font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="16" font-weight="400" letter-spacing="-0.1">One private chat room for all your AI tools.</text>
 
-  <!-- Right-Aligned Plain-English + v3.0.1 Control Plane Block with Flush-Right Accent Spine -->
+  <!-- Right-Aligned Plain-English + v3.0.2 Control Plane Block with Flush-Right Accent Spine -->
   <g font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14" text-anchor="end">
     <text x="1126" y="88" fill="#f3f2ee" font-weight="600">Claude · Codex · Gemini · Cursor · Hermes</text>
-    <text x="1126" y="116" fill="#9ea5b2">Self-starting desktop app · Win · macOS · Linux · v3.0.1</text>
+    <text x="1126" y="116" fill="#9ea5b2">Self-starting desktop app · Win · macOS · Linux · v3.0.2</text>
     <text x="1126" y="144" fill="#828a99">Simple chat · Full Git, MCP &amp; memory control plane</text>
   </g>
   <line x1="1144" y1="73" x2="1144" y2="147" stroke="#23262e" stroke-width="1"/>

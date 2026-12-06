@@ -52,6 +52,7 @@ import {
   PLAYBOOK_TEMPLATES,
   buildConnectSnippet,
   computeMessageWakeState,
+  computeRoomRosterBuckets,
   defaultConnectHandle,
   filterConnectApps,
   formatCompactSpend,
@@ -106,6 +107,7 @@ import {
   findFirstUnreadSeq,
   findLastEditableSeq,
   formatWindowTitle,
+  getAgentChannelMembership,
   getChannelDraft,
   getLastRead,
   isChannelMuted,
@@ -118,6 +120,7 @@ import {
   loadSplitMode,
   loadWorkspaceMode,
   messageMentionsActor,
+  normalizeChannelRoster,
   parseSeqJumpQuery,
   saveActiveWorkspace,
   saveChannelDraft,
@@ -228,6 +231,10 @@ const state = {
   hooksIncludeAsyncRewake: true,
   reachability: null,
   reachabilityUnavailable: false,
+  channelRoster: null,
+  channelRosterUnavailable: false,
+  channelRosterBusy: false,
+  rosterAddSectionOpen: false,
   autoWakePerAgent: {},
   autoWakeConfigLoaded: false,
   autoWakeBusy: false,
@@ -450,6 +457,13 @@ function openRightDrawer() {
   $('drawerBackdrop').classList.remove('hidden');
 }
 
+function closeMobileOverflowMenu() {
+  const menu = $('mobileOverflowMenu');
+  const btn = $('mobileMoreBtn');
+  if (menu) menu.classList.add('hidden');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
 function showAuthDialog() {
   const dlg = $('authDialog');
   const desc = $('authOsDesc');
@@ -512,12 +526,23 @@ function populateAgentControls() {
   }
 
   const room = state.channel;
+  const activeRoster = room && room !== 'all' ? activeChannelRoster(room) : null;
   const mentionableIds = ids.filter((id) => {
     if (id === state.currentSender) return false;
     const a = state.agents.find((x) => x.id === id);
     if (a?.metadata?.retired_at || a?.metadata?.removed_at) return false;
     if (room && room !== 'all' && Array.isArray(a?.metadata?.excluded_channels) && a.metadata.excluded_channels.includes(room)) {
       return false;
+    }
+    if (activeRoster) {
+      const mem = getAgentChannelMembership(id, {
+        channelRoster: activeRoster,
+        reachability: state.reachability,
+        channel: room,
+        agent: a || null,
+      });
+      if (mem === 'kicked') return false;
+      if (activeRoster.restricted && mem !== 'member') return false;
     }
     return true;
   });
@@ -635,7 +660,13 @@ async function selectWorkspace(nextWsId, { load = true } = {}) {
       else await loadClaims();
     } else if (state.view === 'findings') await loadFindings();
     else await loadMessages();
-    await Promise.all([loadOverview(), loadAttention(), loadUsageData(), loadReachability().catch(() => {})]);
+    await Promise.all([
+      loadOverview(),
+      loadAttention(),
+      loadUsageData(),
+      loadReachability().catch(() => {}),
+      loadChannelMembers().catch(() => {}),
+    ]);
   }
 }
 
@@ -1389,6 +1420,7 @@ function selectChannel(nextChannel, { resetPinned = true } = {}) {
     persistCurrentDraft(prevChannel);
   }
   state.channel = nextChannel;
+  state.rosterAddSectionOpen = false;
   if (resetPinned) {
     state.pinnedOnly = false;
     $('pinnedToggleBtn').setAttribute('aria-pressed', 'false');
@@ -1399,6 +1431,7 @@ function selectChannel(nextChannel, { resetPinned = true } = {}) {
   restoreChannelDraft(composerChannel());
   loadMessages();
   loadReachability().catch(() => {});
+  loadChannelMembers().catch(() => {});
   loadGitStatus().catch(() => {});
   if (state.diffOpen || state.splitMode === 'diff') refreshDiffDrawer().catch(() => {});
   if (state.terminalOpen || state.splitMode === 'terminal') loadTerminalData().catch(() => {});
@@ -1743,6 +1776,208 @@ function messageRenderState() {
   };
 }
 
+function activeChannelRoster(channel = composerChannel()) {
+  const ch = String(channel || '').trim();
+  if (state.channelRoster && (!ch || !state.channelRoster.channel || state.channelRoster.channel === ch)) {
+    return state.channelRoster;
+  }
+  if (state.reachability?.channel_roster && (!ch || !state.reachability.channel_roster.channel || state.reachability.channel_roster.channel === ch)) {
+    return normalizeChannelRoster(state.reachability.channel_roster, ch);
+  }
+  return normalizeChannelRoster(null, ch);
+}
+
+function syncRoomRosterControls() {
+  const bar = $('roomRosterBar');
+  const toggle = $('roomRestrictedToggle');
+  const hint = $('roomPolicyHint');
+  const addBtn = $('roomAddAiBtn');
+  if (bar) bar.classList.toggle('hidden', Boolean(state.channelRosterUnavailable));
+  const ch = composerChannel();
+  const chDisplay = channelLabel(ch);
+  const roster = activeChannelRoster(ch);
+  if (toggle) {
+    toggle.checked = Boolean(roster.restricted);
+    toggle.disabled = Boolean(state.channelRosterBusy);
+  }
+  if (hint) {
+    if (roster.restricted) {
+      hint.textContent = `In #${chDisplay} · only invited AIs`;
+    } else {
+      hint.textContent = state.uiMode === 'simple'
+        ? `In #${chDisplay} · open to connected AIs`
+        : `In #${chDisplay} · connected AIs + invited`;
+    }
+  }
+  if (addBtn) {
+    addBtn.title = `Choose AIs to add to #${chDisplay}`;
+  }
+}
+
+let channelMembersReqId = 0;
+async function loadChannelMembers(channel = composerChannel()) {
+  const ch = String(channel || composerChannel() || 'general').trim();
+  if (!ch || ch === 'all') return null;
+  const reqId = ++channelMembersReqId;
+  try {
+    const ws = encodeURIComponent(state.workspaceId || 'default');
+    const data = await api(`/api/channels/${encodeURIComponent(ch)}/members?workspace_id=${ws}`);
+    if (reqId !== channelMembersReqId) return null;
+    if (data && data.ok !== false) {
+      state.channelRoster = normalizeChannelRoster(data, ch);
+      state.channelRosterUnavailable = false;
+      syncRoomRosterControls();
+      renderRoster();
+      populateAgentControls();
+      updateNotifyBar();
+      syncVisibleMessageWakeBars();
+      return state.channelRoster;
+    }
+  } catch (err) {
+    if (reqId !== channelMembersReqId) return null;
+    if (err?.status === 404) {
+      state.channelRosterUnavailable = true;
+      syncRoomRosterControls();
+    }
+  }
+  return null;
+}
+
+async function setChannelMember(agentId, action, channel = composerChannel(), { triggerBtn = null } = {}) {
+  const cleanId = String(agentId || '').trim().replace(/^@/, '').toLowerCase();
+  const ch = String(channel || composerChannel() || 'general').trim();
+  if (!cleanId || !ch || ch === 'all') return false;
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    const res = await api(`/api/channels/${encodeURIComponent(ch)}/members`, {
+      method: 'POST',
+      body: JSON.stringify({
+        agent_id: cleanId,
+        action,
+        stop_active_run: true,
+        workspace_id: state.workspaceId || 'default',
+      }),
+    });
+    const payload = res?.roster && typeof res.roster === 'object' ? { ...res, ...res.roster } : res;
+    if (payload && (Array.isArray(payload.members) || Array.isArray(payload.kicked) || typeof payload.restricted === 'boolean')) {
+      state.channelRoster = normalizeChannelRoster(payload, ch);
+      state.channelRosterUnavailable = false;
+    }
+    syncRoomRosterControls();
+    renderRoster();
+    populateAgentControls();
+    updateNotifyBar();
+    syncVisibleMessageWakeBars();
+    Promise.all([loadChannelMembers(ch), loadReachability()]).catch(() => {});
+    const chDisplay = channelLabel(ch);
+    if (action === 'add') {
+      showToast(`Added @${cleanId} to #${chDisplay}`, 'success', 2400);
+    } else if (action === 'kick') {
+      const verb = state.uiMode === 'simple' ? 'Removed' : 'Kicked';
+      showToast(`${verb} @${cleanId} from #${chDisplay}`, 'info', 2600);
+    } else {
+      showToast(`Reset @${cleanId} in #${chDisplay}`, 'info', 2200);
+    }
+    return true;
+  } catch (err) {
+    showToast(err?.message || `Could not update @${cleanId} in #${channelLabel(ch)}`, 'error', 3600);
+    return false;
+  } finally {
+    if (triggerBtn && triggerBtn.isConnected) triggerBtn.disabled = false;
+  }
+}
+
+async function setChannelRestrictedPolicy(restricted, channel = composerChannel()) {
+  const ch = String(channel || composerChannel() || 'general').trim();
+  if (!ch || ch === 'all' || state.channelRosterBusy) return false;
+  const prevRoster = state.channelRoster;
+  const nextRestricted = Boolean(restricted);
+  state.channelRosterBusy = true;
+  state.channelRoster = normalizeChannelRoster({ ...(activeChannelRoster(ch) || {}), restricted: nextRestricted }, ch);
+  syncRoomRosterControls();
+  try {
+    const res = await api(`/api/channels/${encodeURIComponent(ch)}/members/policy`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        restricted: nextRestricted,
+        workspace_id: state.workspaceId || 'default',
+      }),
+    });
+    const payload = res?.roster && typeof res.roster === 'object' ? { ...res, ...res.roster } : res;
+    if (payload && (typeof payload.restricted === 'boolean' || Array.isArray(payload.members))) {
+      state.channelRoster = normalizeChannelRoster(payload, ch);
+    }
+    const chDisplay = channelLabel(ch);
+    showToast(
+      nextRestricted
+        ? `#${chDisplay} now only reaches invited AIs`
+        : `#${chDisplay} is open to connected AIs`,
+      'info',
+      2600,
+    );
+    await Promise.all([loadChannelMembers(ch), loadReachability()]).catch(() => {});
+    return true;
+  } catch (err) {
+    state.channelRoster = prevRoster;
+    showToast(err?.message || 'Could not update room policy', 'error', 3500);
+    return false;
+  } finally {
+    state.channelRosterBusy = false;
+    syncRoomRosterControls();
+    renderRoster();
+    populateAgentControls();
+    updateNotifyBar();
+  }
+}
+
+async function deleteManagedRunner(agentId, { triggerBtn = null } = {}) {
+  const cleanId = String(agentId || '').trim();
+  if (!cleanId) return false;
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    await api(`/api/runner/agents/${encodeURIComponent(cleanId)}`, { method: 'DELETE' });
+    showToast(`Deleted built-in runner @${cleanId}`, 'info', 2600);
+    await Promise.all([
+      loadOverview().catch(() => {}),
+      loadChannelMembers().catch(() => {}),
+      loadReachability().catch(() => {}),
+    ]);
+    return true;
+  } catch (err) {
+    showToast(err?.message || `Could not delete @${cleanId}`, 'error', 3600);
+    return false;
+  } finally {
+    if (triggerBtn && triggerBtn.isConnected) triggerBtn.disabled = false;
+  }
+}
+
+function openRoomRoster({ expandAdd = false } = {}) {
+  closeMobileOverflowMenu();
+  if (state.threadData) closeThread();
+  if (state.inspectedAgentId) closeKitchenInspector();
+  if (state.diffOpen) closeDiffDrawer();
+  $('rosterMode')?.classList.remove('hidden');
+  if (window.innerWidth <= 1120) {
+    openRightDrawer();
+  } else {
+    setDesktopRosterVisible(true);
+  }
+  if (expandAdd) {
+    state.rosterAddSectionOpen = true;
+    renderRoster();
+    const details = $('rosterAddSection');
+    if (details) {
+      details.open = true;
+      details.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      const firstAdd = details.querySelector('[data-add-agent]');
+      if (firstAdd) firstAdd.focus({ preventScroll: true });
+    } else {
+      const connectCta = $('rosterList')?.querySelector('[data-roster-action]');
+      if (connectCta) connectCta.focus({ preventScroll: true });
+    }
+  }
+}
+
 function syncAutoWakeRailControls() {
   const bar = $('autoWakeRailBar');
   const toggle = $('autoWakeMasterToggle');
@@ -1777,6 +2012,23 @@ async function loadReachability({ refreshConfig = false } = {}) {
     if (data && data.ok !== false && Array.isArray(data.agents)) {
       state.reachability = data;
       state.reachabilityUnavailable = false;
+      if (data.channel_roster && (!ch || !data.channel_roster.channel || data.channel_roster.channel === ch)) {
+        const prev = state.channelRoster && state.channelRoster.channel === ch ? state.channelRoster : null;
+        state.channelRoster = normalizeChannelRoster(
+          {
+            ...(prev || {}),
+            ...data.channel_roster,
+            effective_all: Array.isArray(data.channel_roster.effective_all)
+              ? data.channel_roster.effective_all
+              : prev?.effective_all || null,
+            available: Array.isArray(data.channel_roster.available)
+              ? data.channel_roster.available
+              : prev?.available || null,
+          },
+          ch,
+        );
+        state.channelRosterUnavailable = false;
+      }
       const nextPer = { ...(state.autoWakePerAgent || {}) };
       for (const a of data.agents) {
         if (a?.id && typeof a.auto_wake === 'boolean') {
@@ -2054,29 +2306,47 @@ async function wakeAgentNow(agentId, { channel = '', seq = 0, text = '', trigger
 }
 
 function renderRoster() {
-  $('rosterList').innerHTML = renderRosterList(state.agents, managedAgentStates(), state.publicConfig.defaultHuman, {
+  const ch = composerChannel();
+  const chDisplay = channelLabel(ch);
+  const managed = managedAgentStates();
+  const roster = activeChannelRoster(ch);
+  $('rosterList').innerHTML = renderRosterList(state.agents, managed, state.publicConfig.defaultHuman, {
     uiMode: state.uiMode,
     reachability: state.reachability,
+    channel: ch,
+    channelLabel: chDisplay,
+    channelRoster: roster,
+    addSectionOpen: state.rosterAddSectionOpen,
   });
   syncAutoWakeRailControls();
+  syncRoomRosterControls();
   renderRoomIndicators();
   updateNotifyBar();
-  const visible = state.agents.filter((a) => a.id !== 'system' && !a.metadata?.removed_at && !a.metadata?.retired_at);
-  const readyCount = visible.filter((a) => ['waiting', 'online', 'working'].includes(a.status)).length;
-  const listeningCount = visible.filter((a) => a.status === 'waiting').length;
-  const reachAgents = Array.isArray(state.reachability?.agents) ? state.reachability.agents : [];
-  const autoWakeCount = reachAgents.filter((a) => a && a.state === 'auto_wake').length;
-  const liveReachCount = reachAgents.filter((a) => a && (a.state === 'listening' || a.state === 'push')).length;
-  const pillCount = Math.max(readyCount, liveReachCount) + autoWakeCount;
-  $('onlineCountPill').textContent = String(pillCount);
-  if (autoWakeCount > 0 && (liveReachCount > 0 || readyCount > 0)) {
-    $('rosterSummary').textContent = `${Math.max(readyCount, liveReachCount)} ready · ${autoWakeCount} auto-wake`;
-  } else if (autoWakeCount > 0) {
-    $('rosterSummary').textContent = `${autoWakeCount} ready on @mention`;
+  const buckets = computeRoomRosterBuckets(state.agents, managed, state.publicConfig.defaultHuman, {
+    reachability: state.reachability,
+    channel: ch,
+    channelRoster: roster,
+  });
+  const inRoomCount = buckets.inRoomCount;
+  $('onlineCountPill').textContent = String(inRoomCount);
+  const rosterToggleBtn = $('rosterToggleBtn');
+  if (rosterToggleBtn) {
+    rosterToggleBtn.title = `${inRoomCount} ${inRoomCount === 1 ? 'AI' : 'AIs'} in #${chDisplay} — show or hide room roster`;
+  }
+  const titleEl = $('rosterPanelTitle');
+  if (titleEl) {
+    titleEl.textContent = `In #${chDisplay}`;
+  }
+  if (inRoomCount === 0) {
+    $('rosterSummary').textContent = buckets.notInRoomCount > 0
+      ? `No AIs in #${chDisplay} · ${buckets.notInRoomCount} ready to add`
+      : 'No AIs connected yet';
+  } else if (buckets.restricted) {
+    $('rosterSummary').textContent = `${inRoomCount} invited in #${chDisplay}`;
+  } else if (buckets.notInRoomCount > 0) {
+    $('rosterSummary').textContent = `${inRoomCount} in #${chDisplay} · ${buckets.notInRoomCount} ready to add`;
   } else {
-    $('rosterSummary').textContent = listeningCount
-      ? `${readyCount} ready · ${listeningCount} listening`
-      : `${visible.length} connected`;
+    $('rosterSummary').textContent = `${inRoomCount} ${inRoomCount === 1 ? 'AI' : 'AIs'} in #${chDisplay}`;
   }
 }
 
@@ -5029,10 +5299,29 @@ function connectSSE() {
   es.addEventListener('reachability_updated', (ev) => {
     try {
       const d = ev.data ? JSON.parse(ev.data) : null;
-      if (d && Array.isArray(d.agents) && (!d.channel || d.channel === composerChannel())) {
+      const activeCh = composerChannel();
+      if (d && Array.isArray(d.agents) && (!d.channel || d.channel === activeCh)) {
         state.reachability = d;
         state.reachabilityUnavailable = false;
+        if (d.channel_roster && (!d.channel_roster.channel || d.channel_roster.channel === activeCh)) {
+          const prev = state.channelRoster && state.channelRoster.channel === activeCh ? state.channelRoster : null;
+          state.channelRoster = normalizeChannelRoster(
+            {
+              ...(prev || {}),
+              ...d.channel_roster,
+              effective_all: Array.isArray(d.channel_roster.effective_all)
+                ? d.channel_roster.effective_all
+                : prev?.effective_all || null,
+              available: Array.isArray(d.channel_roster.available)
+                ? d.channel_roster.available
+                : prev?.available || null,
+            },
+            activeCh,
+          );
+          state.channelRosterUnavailable = false;
+        }
         syncAutoWakeRailControls();
+        syncRoomRosterControls();
         renderRoster();
         updateNotifyBar();
         syncVisibleMessageWakeBars();
@@ -5042,6 +5331,34 @@ function connectSSE() {
       /* fall through to fresh fetch */
     }
     loadReachability().catch(() => {});
+  });
+
+  es.addEventListener('channel_members_updated', (ev) => {
+    try {
+      const d = ev.data ? JSON.parse(ev.data) : null;
+      const activeCh = composerChannel();
+      if (d && (!d.channel || d.channel === activeCh)) {
+        const prev = state.channelRoster && state.channelRoster.channel === activeCh ? state.channelRoster : null;
+        state.channelRoster = normalizeChannelRoster(
+          {
+            ...(prev || {}),
+            ...d,
+            effective_all: Array.isArray(d.effective_all) ? d.effective_all : null,
+            available: Array.isArray(d.available) ? d.available : prev?.available || null,
+          },
+          activeCh,
+        );
+        state.channelRosterUnavailable = false;
+        syncRoomRosterControls();
+        renderRoster();
+        populateAgentControls();
+        updateNotifyBar();
+        syncVisibleMessageWakeBars();
+      }
+    } catch {
+      /* fall through to fresh fetch */
+    }
+    loadChannelMembers().catch(() => {});
   });
 
   es.addEventListener('auto_wake_status', (ev) => {
@@ -5367,7 +5684,33 @@ async function executeSlashCommand(parsed) {
     return false;
   }
   if (parsed.command === 'help') {
-    showToast('Commands: /model, /effort, /speed, /context, /mode, /compare, /diff, /terminal, /compact, /rewind, /fork, /automations, /skills, /new, /stop, /inspect, /board, /secrets, /worktrees, /usage, /claim, /memory, /keys, /about', 'info', 6500);
+    showToast('Commands: /add, /kick, /members, /model, /effort, /speed, /context, /mode, /compare, /diff, /terminal, /compact, /rewind, /fork, /automations, /skills, /new, /stop, /inspect, /board, /secrets, /worktrees, /usage, /claim, /memory, /keys, /about', 'info', 6500);
+    return true;
+  }
+  if (parsed.command === 'add' || parsed.command === 'invite') {
+    return setChannelMember(parsed.agentId, 'add', composerChannel());
+  }
+  if (parsed.command === 'kick' || parsed.command === 'remove') {
+    return setChannelMember(parsed.agentId, 'kick', composerChannel());
+  }
+  if (parsed.command === 'members') {
+    const ch = composerChannel();
+    const chDisplay = channelLabel(ch);
+    openRoomRoster({ expandAdd: false });
+    const fresh = await loadChannelMembers(ch);
+    const roster = fresh || activeChannelRoster(ch);
+    const buckets = computeRoomRosterBuckets(state.agents, managedAgentStates(), state.publicConfig.defaultHuman, {
+      reachability: state.reachability,
+      channel: ch,
+      channelRoster: roster,
+    });
+    const list = Array.isArray(roster.effective_all) && roster.effective_all.length ? roster.effective_all : buckets.inRoomIds;
+    const policyTag = roster.restricted ? ' · Only invited' : '';
+    if (list.length) {
+      showToast(`#${chDisplay} (${list.length}${policyTag}): ${list.map((id) => `@${id}`).join(', ')}`, 'info', 4500);
+    } else {
+      showToast(`No AIs in #${chDisplay} yet${policyTag} — use /add @agent or + Add AI`, 'info', 4000);
+    }
     return true;
   }
   if (parsed.command === 'diff') {
@@ -5645,19 +5988,24 @@ function composerChannel() {
 function updateNotifyBar() {
   const bar = $('notifyBar');
   if (!bar) return;
+  const ch = composerChannel();
   const result = resolveRecipients($('msgInput').value, {
     agents: state.agents,
     managed: managedAgentStates(),
     aliases: state.publicConfig.aliases || {},
     defaultHuman: state.publicConfig.defaultHuman || 'human',
     sender: state.currentSender,
-    channel: composerChannel(),
+    channel: ch,
+    channelLabel: channelLabel(ch),
     reachability: state.reachability,
+    channelRoster: activeChannelRoster(ch),
   });
   const html = renderNotifyBar(result, { uiMode: state.uiMode });
   bar.innerHTML = html;
   bar.classList.toggle('hidden', !html);
-  bar.classList.toggle('has-problem', result.problems.length > 0);
+  const hasBlocked = result.recipients.some((r) => r.blockedInChannel);
+  const emptyAll = Boolean(result.everyone && (!result.everyoneTargets || result.everyoneTargets.length === 0));
+  bar.classList.toggle('has-problem', result.problems.length > 0 || hasBlocked || emptyAll);
 }
 
 function setComposerOptionsOpen(open) {
@@ -5774,33 +6122,47 @@ function updateMentionAutocomplete() {
   const roleNames = [...new Set(Object.values(managedAgentStates()).map((m) => m.config.role))].filter(
     (r) => r && !state.agents.some((a) => a.id === r),
   );
-  const activeChannel = state.channel;
+  const activeChannel = composerChannel();
+  const activeChDisplay = channelLabel(activeChannel);
+  const activeRoster = activeChannelRoster(activeChannel);
   const reachAgents = Array.isArray(state.reachability?.agents) ? state.reachability.agents : [];
   const reachById = new Map(reachAgents.filter((r) => r?.id).map((r) => [String(r.id).toLowerCase(), r]));
   const reachStatusText = (r) =>
     !r ? '' : r.state === 'listening' ? 'listening' : r.state === 'push' ? 'live push' : r.state === 'auto_wake' ? 'auto-wake' : r.cli_id ? 'manual' : 'manual IDE';
   const registeredIds = new Set(state.agents.map((a) => String(a.id).toLowerCase()));
+  const memberHint = (id, agentObj = null) => {
+    const mem = getAgentChannelMembership(id, {
+      channelRoster: activeRoster,
+      reachability: state.reachability,
+      channel: activeChannel,
+      agent: agentObj,
+    });
+    if (mem === 'kicked' || (activeRoster.restricted && mem !== 'member')) return `not in #${activeChDisplay}`;
+    return '';
+  };
   const autoWakeExtras = reachAgents
     .filter((r) => r?.id && !registeredIds.has(String(r.id).toLowerCase()) && (r.state === 'auto_wake' || r.cli_id))
     .map((r) => ({
       id: r.id,
       label: r.label && r.label.toLowerCase() !== String(r.id).toLowerCase() ? r.label : '',
-      status: reachStatusText(r) || 'auto-wake',
+      status: memberHint(r.id) || reachStatusText(r) || 'auto-wake',
     }));
+  const allPreviewCount = Array.isArray(activeRoster.effective_all)
+    ? activeRoster.effective_all.filter((id) => id !== String(state.currentSender || '').toLowerCase() && id !== String(state.publicConfig.defaultHuman || 'human').toLowerCase()).length
+    : computeRoomRosterBuckets(state.agents, managedAgentStates(), state.publicConfig.defaultHuman, {
+        reachability: state.reachability,
+        channel: activeChannel,
+        channelRoster: activeRoster,
+      }).inRoomCount;
   const candidates = [
     ...state.agents
-      .filter((a) => {
-        if (a.metadata?.removed_at || a.metadata?.retired_at) return false;
-        if (activeChannel && activeChannel !== 'all' && Array.isArray(a.metadata?.excluded_channels) && a.metadata.excluded_channels.includes(activeChannel)) {
-          return false;
-        }
-        return true;
-      })
+      .filter((a) => !a.metadata?.removed_at && !a.metadata?.retired_at)
       .map((a) => {
         const d = describeParticipant(a);
         const reach = reachById.get(String(a.id).toLowerCase()) || null;
         const who = a.id === state.publicConfig.defaultHuman ? 'You' : state.uiMode === 'simple' ? '' : d.label;
-        const st = a.id === state.publicConfig.defaultHuman ? '' : reachStatusText(reach) || a.status;
+        const notInRoom = a.id === state.publicConfig.defaultHuman ? '' : memberHint(a.id, a);
+        const st = a.id === state.publicConfig.defaultHuman ? '' : notInRoom || reachStatusText(reach) || a.status;
         return { id: a.id, label: a.display_name && a.display_name !== a.id ? a.display_name : '', status: [who, st].filter(Boolean).join(' · ') };
       }),
     ...autoWakeExtras,
@@ -5808,7 +6170,13 @@ function updateMentionAutocomplete() {
       { id: r, label: 'role', status: 'role · least busy' },
       { id: `${r}*`, label: 'role', status: 'role · all instances' },
     ]),
-    { id: 'all', label: 'Notify all connected agents', status: 'broadcast' },
+    {
+      id: 'all',
+      label: allPreviewCount > 0
+        ? `Notify ${allPreviewCount} ${allPreviewCount === 1 ? 'AI' : 'AIs'} in #${activeChDisplay}`
+        : `No AIs in #${activeChDisplay} yet`,
+      status: 'room',
+    },
   ].filter((c) => c.id !== 'system' && !query.includes('/') && !query.includes('.') && c.id.toLowerCase().startsWith(query));
 
   const exactIndex = candidates.findIndex((candidate) => candidate.id.toLowerCase() === query);
@@ -7204,12 +7572,6 @@ function bindEvents() {
   });
 
   // Topbar controls & mobile overflow menu
-  function closeMobileOverflowMenu() {
-    const menu = $('mobileOverflowMenu');
-    const btn = $('mobileMoreBtn');
-    if (menu) menu.classList.add('hidden');
-    if (btn) btn.setAttribute('aria-expanded', 'false');
-  }
   $('mobileMenuBtn').addEventListener('click', () => {
     closeMobileOverflowMenu();
     openLeftDrawer();
@@ -8000,8 +8362,10 @@ function bindEvents() {
     renderKitchenBarUI();
   });
   $('postChannelSelect').addEventListener('change', () => {
+    state.rosterAddSectionOpen = false;
     updateNotifyBar();
     loadReachability().catch(() => {});
+    loadChannelMembers().catch(() => {});
   });
 
   // Inline Composer Kitchen Bar interactions
@@ -8521,7 +8885,18 @@ function bindEvents() {
       showToast(err.message, 'error');
     }
   });
-  $('notifyBar').addEventListener('click', (e) => {
+  $('notifyBar').addEventListener('click', async (e) => {
+    const addBtn = e.target.closest('[data-add-agent]');
+    if (addBtn) {
+      await setChannelMember(addBtn.dataset.addAgent, 'add', addBtn.dataset.addChannel || composerChannel(), { triggerBtn: addBtn });
+      $('msgInput')?.focus();
+      return;
+    }
+    const openRosterBtn = e.target.closest('[data-open-room-roster]');
+    if (openRosterBtn) {
+      openRoomRoster({ expandAdd: openRosterBtn.dataset.openRoomRoster === 'add' });
+      return;
+    }
     const btn = e.target.closest('[data-fix-token]');
     if (!btn) return;
     const box = $('msgInput');
@@ -8550,6 +8925,21 @@ function bindEvents() {
   $('autoWakeMasterToggle')?.addEventListener('change', async (e) => {
     await updateAutoWakeConfig({ enabled: Boolean(e.target.checked) });
   });
+  $('roomRestrictedToggle')?.addEventListener('change', async (e) => {
+    await setChannelRestrictedPolicy(Boolean(e.target.checked), composerChannel());
+  });
+  $('roomAddAiBtn')?.addEventListener('click', () => {
+    const details = $('rosterAddSection');
+    if (details) {
+      state.rosterAddSectionOpen = true;
+      details.open = true;
+      details.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      const firstAdd = details.querySelector('[data-add-agent]');
+      if (firstAdd) firstAdd.focus({ preventScroll: true });
+      return;
+    }
+    openAgentsModal();
+  });
   $('rosterList').addEventListener('change', async (e) => {
     const toggle = e.target.closest('[data-toggle-agent-autowake]');
     if (!toggle) return;
@@ -8559,6 +8949,28 @@ function bindEvents() {
     await updateAutoWakeConfig({ per_agent: nextPer });
   });
   $('rosterList').addEventListener('click', async (e) => {
+    const addSummary = e.target.closest('#rosterAddSection > summary');
+    if (addSummary) {
+      const details = $('rosterAddSection');
+      if (details) state.rosterAddSectionOpen = !details.open;
+      return;
+    }
+    const kickBtn = e.target.closest('[data-kick-agent]');
+    if (kickBtn) {
+      await setChannelMember(kickBtn.dataset.kickAgent, 'kick', composerChannel(), { triggerBtn: kickBtn });
+      return;
+    }
+    const addBtn = e.target.closest('[data-add-agent]');
+    if (addBtn) {
+      await setChannelMember(addBtn.dataset.addAgent, 'add', composerChannel(), { triggerBtn: addBtn });
+      return;
+    }
+    const delRunnerBtn = e.target.closest('[data-delete-runner]');
+    if (delRunnerBtn) {
+      if (!armDestructiveButton(delRunnerBtn)) return;
+      await deleteManagedRunner(delRunnerBtn.dataset.deleteRunner, { triggerBtn: delRunnerBtn });
+      return;
+    }
     const wakeBtn = e.target.closest('[data-wake-agent]');
     if (wakeBtn) {
       await wakeAgentNow(wakeBtn.dataset.wakeAgent, { channel: composerChannel(), triggerBtn: wakeBtn });
@@ -9872,6 +10284,7 @@ async function bootstrap(attempt = 1) {
     loadGitStatus().catch(() => {});
     loadWorkspaceSkills().catch(() => {});
     loadReachability().catch(() => {});
+    loadChannelMembers().catch(() => {});
     connectSSE();
   } catch (err) {
     if (err?.status === 401) {

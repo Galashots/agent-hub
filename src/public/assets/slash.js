@@ -2,6 +2,11 @@
 // Keeps common chef/kitchen actions one keystroke away without opening modals.
 
 export const SLASH_COMMANDS = [
+  { name: 'add', usage: '/add @agent', desc: 'Add an AI to this room' },
+  { name: 'invite', usage: '/invite @agent', desc: 'Alias for /add — add an AI to this room' },
+  { name: 'kick', usage: '/kick @agent', desc: 'Remove an AI from this room and stop its active run here' },
+  { name: 'remove', usage: '/remove @agent', desc: 'Alias for /kick — remove an AI from this room' },
+  { name: 'members', usage: '/members', desc: 'Show AIs in this room and open the room roster', zeroArg: true },
   { name: 'model', usage: '/model [@agent] <model-id>', desc: 'Switch the active runner’s model (or "default")' },
   { name: 'effort', usage: '/effort [@agent] <low|medium|high|xhigh|ultra|max>', desc: 'Change reasoning effort', devOnly: true },
   { name: 'speed', usage: '/speed [@agent] <standard|fast>', desc: 'Toggle standard vs fast speed', devOnly: true },
@@ -123,6 +128,7 @@ export function parseSlashCommand(rawInput, { defaultAgentId = null, managedIds 
   const tokens = rawArgs ? rawArgs.split(/\s+/) : [];
 
   if (
+    command === 'members' ||
     command === 'board' ||
     command === 'secrets' ||
     command === 'worktrees' ||
@@ -138,6 +144,14 @@ export function parseSlashCommand(rawInput, { defaultAgentId = null, managedIds 
     command === 'version'
   ) {
     return { command, agentId: null, value: '', args: rawArgs };
+  }
+  if (command === 'add' || command === 'invite' || command === 'kick' || command === 'remove') {
+    const rawTarget = tokens[0] || '';
+    const targetId = rawTarget.replace(/^@/, '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    if (!targetId) {
+      return { command, error: `Usage: /${command} @agent` };
+    }
+    return { command, agentId: targetId, value: targetId, args: rawArgs };
   }
   if (command === 'fork') {
     return { command, agentId: null, value: rawArgs, args: rawArgs };

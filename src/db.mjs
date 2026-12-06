@@ -252,7 +252,8 @@ export class HubDB {
         created_at TEXT NOT NULL,
         archived INTEGER NOT NULL DEFAULT 0,
         workspace_id TEXT NOT NULL DEFAULT 'default',
-        display_name TEXT NOT NULL DEFAULT ''
+        display_name TEXT NOT NULL DEFAULT '',
+        members_restricted INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS messages (
@@ -432,6 +433,7 @@ export class HubDB {
     this.addColumnIfMissing('channels', 'archived', 'INTEGER NOT NULL DEFAULT 0');
     this.addColumnIfMissing('channels', 'workspace_id', "TEXT NOT NULL DEFAULT 'default'");
     this.addColumnIfMissing('channels', 'display_name', "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing('channels', 'members_restricted', 'INTEGER NOT NULL DEFAULT 0');
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_channels_workspace ON channels(workspace_id, name);');
     this.addColumnIfMissing('messages', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
     this.addColumnIfMissing('messages', 'edited_at', 'TEXT');
@@ -649,6 +651,18 @@ export class HubDB {
         updated_at TEXT,
         PRIMARY KEY (workspace_id, channel)
       );
+
+      CREATE TABLE IF NOT EXISTS channel_members (
+        workspace_id TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('member','kicked')),
+        added_by TEXT DEFAULT 'human',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_id, channel, agent_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_channel_members_ws_ch ON channel_members(workspace_id, channel, state);
+      CREATE INDEX IF NOT EXISTS idx_channel_members_agent ON channel_members(agent_id, channel);
 
       CREATE TABLE IF NOT EXISTS attachments (
         id TEXT PRIMARY KEY,
@@ -1311,7 +1325,17 @@ export class HubDB {
     `).run(ch, String(topic || '').slice(0, 240), normalizeAgent(createdBy, this.aliases) || 'system', ts, wsId, displayName);
     // An archived channel stays archived here: posting or "creating" it again never un-archives it.
     const row = this.db.prepare('SELECT * FROM channels WHERE name = ?').get(ch);
-    return row ? { ...row, archived: Boolean(row.archived), workspace_id: row.workspace_id || 'default', display_name: row.display_name || row.name } : null;
+    if (!row) return null;
+    const counts = this.getChannelMemberCounts(ch, row.workspace_id || 'default');
+    return {
+      ...row,
+      archived: Boolean(row.archived),
+      workspace_id: row.workspace_id || 'default',
+      display_name: row.display_name || row.name,
+      members_restricted: Boolean(row.members_restricted),
+      member_count: counts.member_count,
+      kicked_count: counts.kicked_count,
+    };
   }
 
   /**
@@ -1479,14 +1503,166 @@ export class HubDB {
     return rows.map((r) => ({ ...r, tags: safeJson(r.tags_json, []), archived: Boolean(r.archived_at) }));
   }
 
+  normalizeRosterAgentId(raw) {
+    return String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^@/, '')
+      .replace(/[^a-z0-9_-]/g, '');
+  }
+
+  getChannelMemberCounts(channel, workspaceId = null) {
+    const ch = normalizeChannel(channel);
+    const rawWs =
+      workspaceId && String(workspaceId).trim() && String(workspaceId).trim().toLowerCase() !== 'all'
+        ? String(workspaceId).trim().toLowerCase()
+        : '';
+    const wsId = rawWs || 'default';
+    if (!this.hasTable('channel_members')) return { member_count: 0, kicked_count: 0 };
+    const row = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN state = 'member' THEN 1 ELSE 0 END), 0) AS member_count,
+           COALESCE(SUM(CASE WHEN state = 'kicked' THEN 1 ELSE 0 END), 0) AS kicked_count
+         FROM channel_members
+         WHERE workspace_id = ? AND channel = ?`,
+      )
+      .get(wsId, ch);
+    return {
+      member_count: Number(row?.member_count || 0),
+      kicked_count: Number(row?.kicked_count || 0),
+    };
+  }
+
+  getChannelRoster(channel, workspaceId = null) {
+    const ch = normalizeChannel(channel);
+    const chRow = this.db.prepare('SELECT name, workspace_id, members_restricted FROM channels WHERE name = ?').get(ch);
+    const rawWs =
+      workspaceId && String(workspaceId).trim() && String(workspaceId).trim().toLowerCase() !== 'all'
+        ? String(workspaceId).trim().toLowerCase()
+        : '';
+    const wsId = rawWs || chRow?.workspace_id || 'default';
+    const restricted = Boolean(chRow?.members_restricted);
+    const members = [];
+    const kicked = [];
+    if (this.hasTable('channel_members')) {
+      const rows = this.db
+        .prepare('SELECT agent_id, state FROM channel_members WHERE workspace_id = ? AND channel = ? ORDER BY agent_id ASC')
+        .all(wsId, ch);
+      for (const r of rows) {
+        const aid = this.normalizeRosterAgentId(r.agent_id);
+        if (!aid) continue;
+        if (r.state === 'member') members.push(aid);
+        else if (r.state === 'kicked') kicked.push(aid);
+      }
+    }
+    return {
+      channel: ch,
+      workspace_id: wsId,
+      restricted,
+      members,
+      kicked,
+    };
+  }
+
+  setChannelMember(channel, agentId, action, { workspaceId = null, actor = this.defaultHuman } = {}) {
+    const ch = normalizeChannel(channel);
+    const cleanAgent = this.normalizeRosterAgentId(agentId);
+    if (
+      !cleanAgent ||
+      cleanAgent === 'system' ||
+      cleanAgent === 'all' ||
+      cleanAgent === 'everyone' ||
+      cleanAgent === 'team' ||
+      cleanAgent === this.defaultHuman
+    ) {
+      throw statusError(400, `Invalid channel member agent_id '${agentId || ''}'`);
+    }
+    const act = String(action || '').trim().toLowerCase();
+    if (act !== 'add' && act !== 'kick' && act !== 'reset') {
+      throw statusError(400, "action must be 'add', 'kick', or 'reset'");
+    }
+    const chRow = this.db.prepare('SELECT name, workspace_id FROM channels WHERE name = ?').get(ch);
+    const rawWs =
+      workspaceId && String(workspaceId).trim() && String(workspaceId).trim().toLowerCase() !== 'all'
+        ? String(workspaceId).trim().toLowerCase()
+        : '';
+    const wsId = rawWs || chRow?.workspace_id || 'default';
+
+    if (act === 'reset') {
+      this.db
+        .prepare('DELETE FROM channel_members WHERE workspace_id = ? AND channel = ? AND agent_id = ?')
+        .run(wsId, ch, cleanAgent);
+    } else {
+      const state = act === 'add' ? 'member' : 'kicked';
+      const cleanActor = normalizeAgent(actor || this.defaultHuman, this.aliases) || this.defaultHuman;
+      this.db
+        .prepare(
+          `INSERT INTO channel_members (workspace_id, channel, agent_id, state, added_by, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(workspace_id, channel, agent_id) DO UPDATE SET
+             state = excluded.state,
+             added_by = excluded.added_by,
+             updated_at = excluded.updated_at`,
+        )
+        .run(wsId, ch, cleanAgent, state, cleanActor, nowIso());
+      if (act === 'add') {
+        const existingAgent = this.getAgent(cleanAgent);
+        if (Array.isArray(existingAgent?.metadata?.excluded_channels) && existingAgent.metadata.excluded_channels.includes(ch)) {
+          this.restoreAgent(cleanAgent, { channel: ch });
+        }
+      }
+    }
+    return this.getChannelRoster(ch, wsId);
+  }
+
+  setChannelMembersRestricted(channel, restricted, workspaceId = null) {
+    const ch = normalizeChannel(channel);
+    const chRow = this.db.prepare('SELECT name, workspace_id FROM channels WHERE name = ?').get(ch);
+    if (!chRow) return null;
+    const rawWs =
+      workspaceId && String(workspaceId).trim() && String(workspaceId).trim().toLowerCase() !== 'all'
+        ? String(workspaceId).trim().toLowerCase()
+        : '';
+    const wsId = rawWs || chRow.workspace_id || 'default';
+    this.db.prepare('UPDATE channels SET members_restricted = ? WHERE name = ?').run(restricted ? 1 : 0, ch);
+    return this.getChannelRoster(ch, wsId);
+  }
+
+  isAgentAllowedInChannel(channel, agentId, { workspaceId = null, isBroadcastAll = false, isAutoWakePool = false } = {}) {
+    const id = this.normalizeRosterAgentId(agentId);
+    if (!id) return false;
+    if (id === 'system' || id === this.defaultHuman) return true;
+    if (this.isAgentRemoved(id)) return false;
+    const existing = this.getAgent(id);
+    if (existing?.metadata?.retired_at) return false;
+    const ch = normalizeChannel(channel);
+    if (this.getAgentExcludedChannels(id).has(ch)) return false;
+    const roster = this.getChannelRoster(ch, workspaceId);
+    if (roster.kicked.includes(id)) return false;
+    const isExplicitMember = roster.members.includes(id);
+    if (roster.restricted) {
+      return isExplicitMember;
+    }
+    if (isBroadcastAll && isAutoWakePool && !isExplicitMember) {
+      return false;
+    }
+    return true;
+  }
+
   getChannel(name) {
     const row = this.db.prepare('SELECT * FROM channels WHERE name = ?').get(normalizeChannel(name));
     if (!row) return null;
+    const wsId = row.workspace_id || 'default';
+    const counts = this.getChannelMemberCounts(row.name, wsId);
     return {
       ...row,
       archived: Boolean(row.archived),
-      workspace_id: row.workspace_id || 'default',
+      workspace_id: wsId,
       display_name: row.display_name || row.name,
+      members_restricted: Boolean(row.members_restricted),
+      member_count: counts.member_count,
+      kicked_count: counts.kicked_count,
     };
   }
 
@@ -1508,9 +1684,10 @@ export class HubDB {
     if (this.getChannel(b)) throw statusError(409, `#${nextDisplay || b} already exists`);
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db.prepare('INSERT INTO channels (name, topic, created_by, created_at, archived, workspace_id, display_name) SELECT ?, topic, created_by, created_at, archived, workspace_id, ? FROM channels WHERE name = ?').run(b, nextDisplay, a);
+      this.db.prepare('INSERT INTO channels (name, topic, created_by, created_at, archived, workspace_id, display_name, members_restricted) SELECT ?, topic, created_by, created_at, archived, workspace_id, ?, members_restricted FROM channels WHERE name = ?').run(b, nextDisplay, a);
       this.db.prepare('UPDATE messages SET channel = ? WHERE channel = ?').run(b, a);
       this.db.prepare('UPDATE channel_cursors SET channel = ? WHERE channel = ?').run(b, a);
+      if (this.hasTable('channel_members')) this.db.prepare('UPDATE channel_members SET channel = ? WHERE channel = ?').run(b, a);
       if (this.hasTable('channel_worktrees')) this.db.prepare('UPDATE channel_worktrees SET channel = ? WHERE channel = ?').run(b, a);
       if (this.hasTable('runner_runs')) this.db.prepare('UPDATE runner_runs SET channel = ? WHERE channel = ?').run(b, a);
       this.db.prepare('DELETE FROM channels WHERE name = ?').run(a);
@@ -1591,6 +1768,7 @@ export class HubDB {
         this.db.prepare('DELETE FROM runner_runs WHERE channel = ?').run(ch);
       }
       this.db.prepare('DELETE FROM channel_cursors WHERE channel = ?').run(ch);
+      if (this.hasTable('channel_members')) this.db.prepare('DELETE FROM channel_members WHERE channel = ?').run(ch);
       if (this.hasTable('channel_worktrees')) this.db.prepare('DELETE FROM channel_worktrees WHERE channel = ?').run(ch);
       messages = this.db.prepare('DELETE FROM messages WHERE channel = ?').run(ch).changes;
       this.db.prepare('DELETE FROM channels WHERE name = ?').run(ch);
@@ -1612,13 +1790,22 @@ export class HubDB {
     }
     const whereSql = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
     const rows = this.db.prepare(`
-      SELECT c.name, c.topic, c.created_by, c.created_at, c.archived, c.workspace_id, c.display_name,
+      SELECT c.name, c.topic, c.created_by, c.created_at, c.archived, c.workspace_id, c.display_name, c.members_restricted,
+             COALESCE(cm.member_count, 0) AS member_count,
+             COALESCE(cm.kicked_count, 0) AS kicked_count,
              COUNT(CASE WHEN m.deleted_at IS NULL THEN m.seq END) AS message_count,
              COALESCE(MAX(CASE WHEN m.deleted_at IS NULL THEN m.seq END), 0) AS last_seq,
              MAX(CASE WHEN m.deleted_at IS NULL THEN m.created_at END) AS last_message_at,
              SUM(CASE WHEN m.pinned = 1 AND m.deleted_at IS NULL THEN 1 ELSE 0 END) AS pinned_count
       FROM channels c
       LEFT JOIN messages m ON m.channel = c.name
+      LEFT JOIN (
+        SELECT workspace_id, channel,
+               SUM(CASE WHEN state = 'member' THEN 1 ELSE 0 END) AS member_count,
+               SUM(CASE WHEN state = 'kicked' THEN 1 ELSE 0 END) AS kicked_count
+        FROM channel_members
+        GROUP BY workspace_id, channel
+      ) cm ON cm.workspace_id = c.workspace_id AND cm.channel = c.name
       ${whereSql}
       GROUP BY c.name
       ORDER BY CASE WHEN c.name = 'general' OR c.display_name = 'general' THEN 0 ELSE 1 END,
@@ -1629,6 +1816,9 @@ export class HubDB {
       workspace_id: r.workspace_id || 'default',
       display_name: r.display_name || r.name,
       archived: Boolean(r.archived),
+      members_restricted: Boolean(r.members_restricted),
+      member_count: Number(r.member_count || 0),
+      kicked_count: Number(r.kicked_count || 0),
       message_count: Number(r.message_count || 0),
       last_seq: Number(r.last_seq || 0),
       pinned_count: Number(r.pinned_count || 0),
@@ -1834,19 +2024,63 @@ export class HubDB {
     }
     this.assertAgentAllowed(from, ch);
 
-    this.ensureChannel(ch, '', from);
+    const chRow = this.ensureChannel(ch, '', from);
+    const wsId = chRow?.workspace_id || 'default';
     if (from !== 'system') {
       this.touchAgent(from, 'online', client);
     }
 
     const ctx = this.mentionParseContext();
+    const rawToList = Array.isArray(to) ? to : typeof to === 'string' && to ? to.split(/[,\s]+/) : [];
+    const toHasAll = rawToList.some((t) => {
+      const raw = String(t || '').trim().toLowerCase().replace(/^@/, '');
+      return raw === 'all' || raw === 'everyone' || raw === 'team';
+    });
     // `mentions` describes the text only; the explicit To list is kept separately (and both are delivered).
-    const { mentions, mentionAll, unresolved } = extractMentions(`${subject}\n${text}`, [], ctx);
-    const explicitTo = (Array.isArray(to) ? to : typeof to === 'string' && to ? to.split(/[,\s]+/) : [])
+    const { mentions: rawTextMentions, mentionAll: textMentionAll, unresolved } = extractMentions(`${subject}\n${text}`, [], ctx);
+    const mentionAll = Boolean(textMentionAll || toHasAll);
+    const explicitTo = rawToList
       .map((t) => normalizeAgent(t, this.aliases))
       .filter((t) => t && t !== 'all' && t !== 'everyone' && t !== 'team');
 
-    const finalMentions = mentions.filter((m) => m !== from);
+    const roster = this.getChannelRoster(ch, wsId);
+    const knownMetaById = new Map();
+    const uids = new Map();
+    const blockedRecipients = new Set();
+    for (const a of ctx.knownAgents) {
+      const ameta = safeJsonParse(a.metadata_json, {});
+      knownMetaById.set(a.id, ameta);
+      if (ameta?.instance_uid) uids.set(a.id, String(ameta.instance_uid));
+      const ex = Array.isArray(ameta?.excluded_channels) ? ameta.excluded_channels.map((c) => normalizeChannel(c)) : [];
+      if (ameta?.removed_at || ameta?.retired_at || ex.includes(ch)) blockedRecipients.add(a.id);
+    }
+
+    let finalMentions;
+    let directMentionSet;
+    if (mentionAll) {
+      const strippedText = `${subject}\n${text}`.replace(/(^|[^a-zA-Z0-9_.-])@(?:all|everyone|team)\b/gi, '$1 ');
+      const directRes = extractMentions(strippedText, [], ctx);
+      directMentionSet = new Set(directRes.mentions.filter((m) => m !== from));
+
+      const expanded = new Set(directMentionSet);
+      const allCandidates = new Set([...knownMetaById.keys(), ...roster.members]);
+      for (const id of allCandidates) {
+        if (!id || id === 'system' || id === this.defaultHuman || id === from) continue;
+        if (blockedRecipients.has(id)) continue;
+        const ameta = knownMetaById.get(id);
+        const isExplicitMember = roster.members.includes(id);
+        if (ameta?.placeholder && !isExplicitMember) continue;
+        const role = ameta?.managed && ameta?.role ? String(ameta.role).toLowerCase() : '';
+        if (role && role !== id && !isExplicitMember && roster.kicked.includes(role)) continue;
+        if (this.isAgentAllowedInChannel(ch, id, { workspaceId: wsId, isBroadcastAll: true })) {
+          expanded.add(id);
+        }
+      }
+      finalMentions = [...expanded];
+    } else {
+      finalMentions = rawTextMentions.filter((m) => m !== from);
+      directMentionSet = new Set(finalMentions);
+    }
     const cleanFiles = (Array.isArray(files) ? files : []).map((f) => String(f).trim()).filter(Boolean);
     const id = crypto.randomUUID();
     const ts = created_at || nowIso();
@@ -1920,21 +2154,20 @@ export class HubDB {
       }
     }
 
-    // Original audience, snapshotted now (an @all expands to the members known at send time; later signups
-    // gain nothing). One row per recipient, deduplicated across text and To, with the instance identity.
-    const uids = new Map();
-    const blockedRecipients = new Set();
-    for (const a of ctx.knownAgents) {
-      const ameta = safeJsonParse(a.metadata_json, {});
-      if (ameta?.instance_uid) uids.set(a.id, String(ameta.instance_uid));
-      const ex = Array.isArray(ameta?.excluded_channels) ? ameta.excluded_channels.map((c) => normalizeChannel(c)) : [];
-      if (ameta?.removed_at || ex.includes(ch)) blockedRecipients.add(a.id);
-    }
+    // Original audience, snapshotted now (an @all expands to the members allowed in this channel at send time;
+    // later signups gain nothing). One row per recipient, deduplicated across text and To, with the instance identity.
     const deliver = this.db.prepare(
       "INSERT OR IGNORE INTO message_deliveries (seq, agent_id, instance_uid, delivered_at, origin) VALUES (?, ?, ?, ?, 'send')",
     );
     for (const target of new Set([...finalMentions, ...explicitTo])) {
-      if (target && target !== from && target !== '*' && !blockedRecipients.has(target)) {
+      if (!target || target === from || target === '*' || blockedRecipients.has(target)) continue;
+      const ameta = knownMetaById.get(target);
+      const isExplicitMember = roster.members.includes(target);
+      const role = ameta?.managed && ameta?.role ? String(ameta.role).toLowerCase() : '';
+      const roleKicked = Boolean(role && role !== target && !isExplicitMember && roster.kicked.includes(role));
+      if (roleKicked) continue;
+      const isBroadcastTarget = mentionAll && !directMentionSet.has(target) && !explicitTo.includes(target);
+      if (this.isAgentAllowedInChannel(ch, target, { workspaceId: wsId, isBroadcastAll: isBroadcastTarget })) {
         deliver.run(seq, target, uids.get(target) || '', ts);
       }
     }
@@ -2380,7 +2613,22 @@ export class HubDB {
       rows = runQuery(baseJoinSql, fallbackConds.length ? `WHERE ${fallbackConds.join(' AND ')}` : '', fallbackParams);
     }
 
-    return this.hydrateMessages(rows);
+    const hydrated = this.hydrateMessages(rows);
+    if (mentions_for) {
+      const target = this.normalizeRosterAgentId(mentions_for);
+      const normTarget = normalizeAgent(mentions_for, this.aliases);
+      return hydrated.filter((m) => {
+        if (m.meta?.mention_all !== true) return true;
+        const directHit =
+          (m.mentions || []).includes(normTarget) ||
+          (m.to || []).includes(normTarget) ||
+          (m.mentions || []).includes(target) ||
+          (m.to || []).includes(target);
+        if (directHit) return true;
+        return this.isAgentAllowedInChannel(m.channel, target, { isBroadcastAll: true });
+      });
+    }
+    return hydrated;
   }
 
   getCursor(agentId) {

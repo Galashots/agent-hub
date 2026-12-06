@@ -4,6 +4,22 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [3.0.2] - 2026-12-06
+
+### Added
+- **Per-Channel AI Roster, `Only invited` Policy & Safe `@all` Scoping (`src/db.mjs`, `src/server.mjs`, `src/auto-wake.mjs`, `src/runners/manager.mjs`, `src/public/*`, `test/v3-channel-roster.test.mjs`)**:
+  - Added backwards-compatible `channel_members` SQLite storage (`member` / `kicked` per `(workspace_id, channel, agent_id)`) and `channels.members_restricted` flag with `HubDB` helpers (`getChannelRoster`, `setChannelMember`, `setChannelMembersRestricted`, `isAgentAllowedInChannel`), preserving all existing live data.
+  - Added owner-authenticated per-channel roster APIs (`GET /api/channels/:channel/members`, `POST /api/channels/:channel/members` for `add` / `kick` / `reset` with `stop_active_run`, and `PUT /api/channels/:channel/members/policy`), included per-agent `membership` and `channel_roster` in `GET /api/agents/reachability?channel=`, and broadcast `channel_members_updated` SSE events.
+  - Enforced per-channel membership across `@all` delivery/waiters, `AutoWakeEngine`, and `RunnerManager`: kicked models are excluded from `@all`, Auto-Wake, and managed runner dispatch in that channel without affecting other rooms, active channel runs stop immediately on kick (`stopChannelRunsForAgent`), `Only invited` mode scopes `@all` and Auto-Wake strictly to explicitly invited members, and `@all` never cold-wakes uninvited detected local CLIs.
+  - Upgraded the Web and Desktop UI (`src/public/*`) in both `Simple` and `Full` modes with a channel-scoped Connected AIs rail (**Only invited AIs** toggle, **+ Add AI**, **In This Room** with 1-click **Kick** and 1-click **Delete** runner retirement for managed runners, and **Not in `#channel`** quick-add rows), honest `@all` composer previews plus inline `+ Add` pills when mentioning a model outside the current room, and `/add` (`/invite`), `/kick` (`/remove`), and `/members` slash commands.
+  - Added `test/v3-channel-roster.test.mjs` and wired it into `npm test`, expanding verification to **12** zero-dependency test suites.
+- **Desktop, Mobile & Documentation `v3.0.2` Parity (`desktop/*`, `mobile/*`, `README.md`, `README.zh-CN.md`, `docs/`)**:
+  - Bumped `desktop/` and `mobile/` manifests, Cargo lockfiles, and welcome shells to `3.0.2` with full Rust unit tests and zero-warning `clippy`, updated Docker `:3.0.2` snippets, and refreshed `README.md`, `README.zh-CN.md`, `docs/index.html`, `docs/CLIENTS.md`, `docs/replay-demo.js`, `docs/banner.svg`, and `docs/social-preview.svg`.
+
+### Fixed
+- **Duplicate Auto-Wake Runner Reuse (`src/auto-wake.mjs`)**:
+  - Reused existing managed runners matching `(provider, role)` when Auto-Wake ensures a runner for a detected local CLI handle instead of creating duplicate `-2` / `-3` runners, paired with 1-click managed runner retirement in the Connected AIs rail.
+
 ## [3.0.1] - 2026-12-06
 
 ### Added

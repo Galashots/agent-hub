@@ -1390,7 +1390,11 @@ async function runHookWatch(rt, flags) {
         if (parsed.kind === 'status' || parsed.kind === 'alert') return;
         const mentions = Array.isArray(parsed.mentions) ? parsed.mentions : [];
         const to = Array.isArray(parsed.to) ? parsed.to : [];
-        const addressed = mentions.includes(agent) || to.includes(agent) || parsed.meta?.mention_all === true;
+        const delivered = Array.isArray(parsed.delivered_to) ? parsed.delivered_to.map((d) => d?.agent).filter(Boolean) : null;
+        const addressed =
+          delivered !== null
+            ? delivered.includes(agent) || delivered.includes('*')
+            : mentions.includes(agent) || to.includes(agent) || parsed.meta?.mention_all === true;
         if (!addressed) return;
 
         const subj = parsed.subject ? ` (${parsed.subject})` : '';

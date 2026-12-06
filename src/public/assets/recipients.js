@@ -2,6 +2,7 @@
 // (extractMentions + RunnerManager.onMessage): exact handle wins, @role -> least-busy instance,
 // @role* -> every instance, @role#instance / @role#ins_uid -> that instance only, unknown -> nobody.
 import { escHtml } from './markdown.js';
+import { getAgentChannelMembership, normalizeChannelRoster } from './ux.js';
 
 const PROVIDER_LABEL = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', 'openai-compat': 'BYO' };
 
@@ -48,17 +49,58 @@ export function describeParticipant(agent) {
  */
 export function resolveRecipients(
   text,
-  { agents = [], managed = {}, aliases = {}, defaultHuman = 'human', sender = '', channel = 'general', reachability = null },
+  {
+    agents = [],
+    managed = {},
+    aliases = {},
+    defaultHuman = 'human',
+    sender = '',
+    channel = 'general',
+    channelLabel = '',
+    reachability = null,
+    channelRoster = null,
+  } = {},
 ) {
   const byId = new Map(agents.map((a) => [a.id, a]));
+  const byIdLower = new Map(agents.map((a) => [String(a.id).toLowerCase(), a]));
   const uidToId = new Map();
   for (const a of agents) if (a.metadata?.instance_uid) uidToId.set(String(a.metadata.instance_uid).toLowerCase(), a.id);
   const reachAgents = Array.isArray(reachability?.agents) ? reachability.agents : [];
   const reachById = new Map(reachAgents.filter((r) => r?.id).map((r) => [String(r.id).toLowerCase(), r]));
+  const rawRoster =
+    channelRoster && (!channel || !channelRoster.channel || channelRoster.channel === channel)
+      ? channelRoster
+      : reachability?.channel_roster && (!channel || !reachability.channel_roster.channel || reachability.channel_roster.channel === channel)
+        ? reachability.channel_roster
+        : null;
+  const roster = rawRoster ? normalizeChannelRoster(rawRoster, channel) : null;
+  const restricted = Boolean(roster?.restricted);
+  const displayChannel = channelLabel || channel || 'general';
+  const humanLower = String(defaultHuman || 'human').toLowerCase();
+  const senderLower = String(sender || '').toLowerCase();
+
+  const blockedReasonFor = (id) => {
+    const low = String(id || '').trim().toLowerCase();
+    if (!low || low === 'system' || low === humanLower) return null;
+    const a = byId.get(id) || byIdLower.get(low) || null;
+    const m = managed[id] || managed[low] || null;
+    const mem = getAgentChannelMembership(id, {
+      channelRoster: roster,
+      reachability,
+      channel,
+      agent: a,
+      role: m?.config?.role || a?.metadata?.role || '',
+    });
+    if (mem === 'kicked') return 'kicked';
+    if (restricted && mem !== 'member') return 'uninvited';
+    return null;
+  };
+
   const listensHere = (m) => !m.config.noChannels && (!m.config.channels?.length || m.config.channels.includes(channel));
-  // Same eligibility as the server: enabled, not the sender, and listening in this channel.
-  const eligible = (m) => m.config.enabled && m.config.id !== sender && listensHere(m);
+  // Same eligibility as the server: enabled, not the sender, listening in this channel, and allowed by channel roster.
+  const eligible = (m) => m.config.enabled && m.config.id !== sender && listensHere(m) && !blockedReasonFor(m.config.id);
   const whyNoRun = (m) => {
+    if (blockedReasonFor(m.config.id)) return `not in #${displayChannel}: will not start a run here`;
     if (!m.config.enabled) return 'disabled: reaches its inbox, will not start a run';
     if (m.config.noChannels) return 'listens in no channels: reaches its inbox, will not start a run';
     if (!listensHere(m)) return `only listens in ${m.config.channels.map((c) => `#${c}`).join(', ')}: reaches its inbox, will not start a run here`;
@@ -72,35 +114,42 @@ export function resolveRecipients(
   const recipients = new Map();
   const problems = [];
   let everyone = false;
-  const add = (id, via = '', runHint = undefined) => {
-    if (!id || id === sender || id === 'system' || recipients.has(id)) return;
-    const a = byId.get(id);
-    const reach = reachById.get(String(id).toLowerCase()) || null;
+
+  const describeRecipient = (id, via = '', runHint = undefined) => {
+    const low = String(id || '').toLowerCase();
+    const a = byId.get(id) || byIdLower.get(low) || null;
+    const canonicalId = a?.id || reachById.get(low)?.id || id;
+    const reach = reachById.get(low) || null;
     const d = a
       ? describeParticipant(a)
       : reach
         ? { kind: reach.cli_id ? 'auto_wake' : 'external', label: reach.label || reach.cli_id || 'Local CLI' }
         : { kind: 'unknown', label: '' };
-    const m = managed[id];
-    const run = m ? (runHint !== undefined ? runHint : eligible(m)) : null;
+    const m = managed[canonicalId] || managed[low] || null;
+    const blockedInChannel = blockedReasonFor(canonicalId);
+    const run = m ? (blockedInChannel ? false : runHint !== undefined ? runHint : eligible(m)) : null;
     const note = m && run === false ? whyNoRun(m) : '';
     let reachState = null;
-    if (run !== false) {
+    if (run !== false && !blockedInChannel) {
       if (reach && ['listening', 'push', 'auto_wake', 'manual'].includes(reach.state)) {
         reachState = reach.state;
       } else if (reachability) {
         if (m && run === true) reachState = 'listening';
         else if (a?.status === 'waiting') reachState = 'listening';
         else if (a && a.id !== defaultHuman && !m) reachState = 'manual';
+      } else if (m && run === true) {
+        reachState = 'listening';
+      } else if (a?.status === 'waiting') {
+        reachState = 'listening';
       }
     }
-    const displayName = a?.display_name && a.display_name !== id
+    const displayName = a?.display_name && a.display_name !== canonicalId
       ? a.display_name
-      : !a && reach?.label && reach.label.toLowerCase() !== id.toLowerCase()
+      : !a && reach?.label && reach.label.toLowerCase() !== canonicalId.toLowerCase()
         ? reach.label
         : '';
-    recipients.set(id, {
-      id,
+    return {
+      id: canonicalId,
       name: displayName,
       kind: d.kind,
       label: d.label,
@@ -113,11 +162,22 @@ export function resolveRecipients(
       managedId: reach?.managed_id || null,
       autoWake: reach ? reach.auto_wake !== false : null,
       circuitOpen: Boolean(reach?.circuit_open),
-    });
+      blockedInChannel,
+      blockedChannel: blockedInChannel ? channel : '',
+      blockedChannelLabel: blockedInChannel ? displayChannel : '',
+    };
+  };
+
+  const add = (id, via = '', runHint = undefined) => {
+    if (!id || String(id).toLowerCase() === senderLower || id === 'system') return;
+    const entry = describeRecipient(id, via, runHint);
+    if (recipients.has(entry.id)) return;
+    recipients.set(entry.id, entry);
   };
   const roleProblem = (token, role) => {
     const all = rolesAll.get(role) || [];
     const reasons = all.map((m) => {
+      if (blockedReasonFor(m.config.id)) return `@${m.config.id} is not in #${displayChannel}`;
       if (!m.config.enabled) return `@${m.config.id} is disabled`;
       if (m.config.noChannels) return `@${m.config.id} listens in no channels`;
       if (m.config.id === sender) return `@${m.config.id} sent this message`;
@@ -160,7 +220,7 @@ export function resolveRecipients(
       continue;
     }
     const resolved = aliases[name] || name;
-    const exact = byId.get(resolved);
+    const exact = byId.get(resolved) || byIdLower.get(resolved);
     if (star && rolesAll.has(name)) {
       if (exact) add(exact.id);
       const running = rolesAll.get(name).filter(eligible);
@@ -184,7 +244,24 @@ export function resolveRecipients(
       add(reachMatch.id);
       continue;
     }
-    const candidateIds = new Set([...byId.keys(), ...rolesAll.keys(), ...reachById.keys()]);
+    const inRosterLists = Boolean(
+      roster &&
+        (roster.kicked.includes(resolved) ||
+          roster.members.includes(resolved) ||
+          (Array.isArray(roster.available) && roster.available.includes(resolved))),
+    );
+    if (inRosterLists) {
+      add(resolved);
+      continue;
+    }
+    const candidateIds = new Set([
+      ...byId.keys(),
+      ...rolesAll.keys(),
+      ...reachById.keys(),
+      ...(roster?.members || []),
+      ...(roster?.kicked || []),
+      ...(Array.isArray(roster?.available) ? roster.available : []),
+    ]);
     candidateIds.delete('system');
     const fix = closest(name, [...candidateIds]);
     problems.push({ token: `@${m[1]}${star ? '*' : ''}`, message: `@${m[1]} isn't anyone here, so it notifies nobody`, fix: fix ? `@${fix}` : null });
@@ -196,8 +273,65 @@ export function resolveRecipients(
       if (inst.config.trigger === 'channel' && eligible(inst)) add(inst.config.id, `listens in #${channel}`, true);
     }
   }
+
   const everyoneRuns = everyone ? Object.values(managed).filter(eligible).length : 0;
-  return { recipients: [...recipients.values()], problems, everyone, everyoneRuns };
+  const everyoneTargets = [];
+  if (everyone) {
+    const seenAll = new Set();
+    const pushTarget = (rawId) => {
+      const clean = String(rawId || '').trim();
+      const low = clean.toLowerCase();
+      if (!clean || low === 'system' || low === senderLower || low === humanLower || seenAll.has(low)) return;
+      const agentObj = byId.get(clean) || byIdLower.get(low) || null;
+      if (agentObj?.metadata?.removed_at || agentObj?.metadata?.retired_at) return;
+      seenAll.add(low);
+      everyoneTargets.push(describeRecipient(clean, '', undefined));
+    };
+
+    if (Array.isArray(roster?.effective_all)) {
+      for (const id of roster.effective_all) pushTarget(id);
+    } else {
+      const ids = [];
+      for (const a of agents) {
+        if (!a?.id) continue;
+        const low = String(a.id).toLowerCase();
+        if (low === 'system' || low === senderLower || low === humanLower) continue;
+        if (a.metadata?.removed_at || a.metadata?.retired_at) continue;
+        if (!managed[a.id] && !a.metadata?.managed && a.metadata?.instance_uid) continue;
+        if (blockedReasonFor(a.id)) continue;
+        const mInst = managed[a.id];
+        if (mInst && !eligible(mInst)) continue;
+        ids.push(a.id);
+      }
+      for (const r of reachAgents) {
+        if (!r?.id) continue;
+        const low = String(r.id).toLowerCase();
+        if (low === 'system' || low === senderLower || low === humanLower) continue;
+        if (blockedReasonFor(r.id)) continue;
+        const mem = getAgentChannelMembership(r.id, { channelRoster: roster, reachability, channel });
+        // Safe @all: cold local CLIs are only included in @all when explicitly added as room members.
+        if (mem === 'member') ids.push(r.id);
+      }
+      if (roster?.members?.length) {
+        for (const mid of roster.members) {
+          if (!blockedReasonFor(mid)) ids.push(mid);
+        }
+      }
+      ids.sort((a, b) => String(a).localeCompare(String(b)));
+      for (const id of ids) pushTarget(id);
+    }
+  }
+
+  return {
+    recipients: [...recipients.values()],
+    problems,
+    everyone,
+    everyoneRuns,
+    everyoneTargets,
+    channel,
+    channelLabel: displayChannel,
+    restricted,
+  };
 }
 
 function reachabilityPresentation(r) {
@@ -248,38 +382,54 @@ function reachabilityPresentation(r) {
 }
 
 export function renderNotifyBar(result, { uiMode = 'full' } = {}) {
-  const { recipients, problems, everyone, everyoneRuns = 0 } = result;
+  const {
+    recipients = [],
+    problems = [],
+    everyone = false,
+    everyoneTargets = [],
+    channel = 'general',
+    channelLabel = '',
+  } = result || {};
   if (!recipients.length && !problems.length && !everyone) return '';
+  const chDisplay = channelLabel || channel || 'general';
   const outcome = (r) => (r.run === true ? 'starts a run' : r.run === false ? 'inbox only' : '');
   const isSimple = uiMode === 'simple';
-  const chips = recipients
-    .map((r) => {
-      if (r.run !== false) {
-        const rp = reachabilityPresentation(r);
-        if (rp) {
-          const tip = [rp.tip, r.via, !isSimple ? r.label : ''].filter(Boolean).join(' · ');
-          const viaHtml = !isSimple && r.via ? `<span class="notify-via">${escHtml(r.via)}</span>` : '';
-          return `<span class="notify-chip notify-reach-${escHtml(rp.dot)}" title="${escHtml(tip)}">
-            <span class="reach-dot reach-dot-${escHtml(rp.dot)}" aria-hidden="true"></span>
-            <span class="notify-reach-main"><span class="mono-meta">@${escHtml(r.id)}</span> <span class="notify-reach-sep" aria-hidden="true">·</span> <span class="notify-reach-state">${escHtml(rp.text)}</span></span>${viaHtml}
-          </span>`;
-        }
-      }
-      const cls = r.run === false ? 'notify-inbox' : `notify-${escHtml(r.kind)}`;
-      const tip = [r.note, r.via, r.label].filter(Boolean).join(' · ');
-      return `<span class="notify-chip ${cls}" title="${escHtml(tip)}">
-        ${r.name ? `<strong>${escHtml(r.name)}</strong> ` : ''}<span class="mono-meta">@${escHtml(r.id)}</span>
-        <span class="notify-kind">${escHtml([r.label, outcome(r)].filter(Boolean).join(' · '))}</span>${
-          r.note ? `<span class="notify-note">${escHtml(r.note)}</span>` : r.via ? `<span class="notify-via">${escHtml(r.via)}</span>` : ''
-        }
+
+  const renderChip = (r) => {
+    if (r.blockedInChannel) {
+      const targetCh = r.blockedChannel || channel || 'general';
+      const targetChLabel = r.blockedChannelLabel || chDisplay;
+      const tip =
+        r.blockedInChannel === 'kicked'
+          ? `@${r.id} is not in #${targetChLabel} — click + Add to invite it back`
+          : `#${targetChLabel} only reaches invited AIs — click + Add to include @${r.id}`;
+      return `<span class="notify-chip notify-blocked" title="${escHtml(tip)}">
+        <span class="reach-dot reach-dot-blocked" aria-hidden="true"></span>
+        <span class="notify-reach-main"><span class="mono-meta">@${escHtml(r.id)}</span> <span class="notify-reach-sep" aria-hidden="true">·</span> <span class="notify-reach-state">not in #${escHtml(targetChLabel)}</span></span>
+        <button type="button" class="btn-secondary btn-xs notify-inline-add-btn" data-add-agent="${escHtml(r.id)}" data-add-channel="${escHtml(targetCh)}">+ Add</button>
       </span>`;
-    })
-    .join('');
-  const all = everyone
-    ? `<span class="notify-chip notify-all"><strong>Everyone</strong> <span class="mono-meta">@all</span>${
-        everyoneRuns ? ` <span class="notify-kind">starts ${everyoneRuns} managed ${everyoneRuns === 1 ? 'run' : 'runs'}</span>` : ''
-      }</span>`
-    : '';
+    }
+    if (r.run !== false) {
+      const rp = reachabilityPresentation(r);
+      if (rp) {
+        const tip = [rp.tip, r.via, !isSimple ? r.label : ''].filter(Boolean).join(' · ');
+        const viaHtml = !isSimple && r.via ? `<span class="notify-via">${escHtml(r.via)}</span>` : '';
+        return `<span class="notify-chip notify-reach-${escHtml(rp.dot)}" title="${escHtml(tip)}">
+          <span class="reach-dot reach-dot-${escHtml(rp.dot)}" aria-hidden="true"></span>
+          <span class="notify-reach-main"><span class="mono-meta">@${escHtml(r.id)}</span> <span class="notify-reach-sep" aria-hidden="true">·</span> <span class="notify-reach-state">${escHtml(rp.text)}</span></span>${viaHtml}
+        </span>`;
+      }
+    }
+    const cls = r.run === false ? 'notify-inbox' : `notify-${escHtml(r.kind)}`;
+    const tip = [r.note, r.via, r.label].filter(Boolean).join(' · ');
+    return `<span class="notify-chip ${cls}" title="${escHtml(tip)}">
+      ${r.name ? `<strong>${escHtml(r.name)}</strong> ` : ''}<span class="mono-meta">@${escHtml(r.id)}</span>
+      <span class="notify-kind">${escHtml([r.label, outcome(r)].filter(Boolean).join(' · '))}</span>${
+        r.note ? `<span class="notify-note">${escHtml(r.note)}</span>` : r.via ? `<span class="notify-via">${escHtml(r.via)}</span>` : ''
+      }
+    </span>`;
+  };
+
   const warn = problems
     .map(
       (p) => `<span class="notify-problem" role="alert">⚠ ${escHtml(p.message)}${
@@ -289,5 +439,22 @@ export function renderNotifyBar(result, { uiMode = 'full' } = {}) {
       }</span>`,
     )
     .join('');
-  return `${recipients.length || everyone ? `<span class="notify-label">Will notify:</span>${all}${chips}` : ''}${warn}`;
+
+  if (everyone) {
+    const allIds = new Set(everyoneTargets.map((t) => String(t.id).toLowerCase()));
+    const extraRecipients = recipients.filter(
+      (r) => r.blockedInChannel || r.run === false || !allIds.has(String(r.id).toLowerCase()),
+    );
+    const extraChips = extraRecipients.map(renderChip).join('');
+    if (everyoneTargets.length > 0) {
+      const targetChips = everyoneTargets.map(renderChip).join('');
+      const manageLink = `<button type="button" class="notify-manage-link" data-open-room-roster="1">Manage room</button>`;
+      return `<span class="notify-label">Will notify (${everyoneTargets.length} in #${escHtml(chDisplay)}):</span>${targetChips}${extraChips}${manageLink}${warn}`;
+    }
+    const emptyNotice = `<span class="notify-empty-room" role="status">No AIs in #${escHtml(chDisplay)} yet — <button type="button" class="notify-manage-link is-cta" data-open-room-roster="add">click + Add AI</button></span>`;
+    return `${emptyNotice}${extraChips}${warn}`;
+  }
+
+  const chips = recipients.map(renderChip).join('');
+  return `${recipients.length ? `<span class="notify-label">Will notify:</span>${chips}` : ''}${warn}`;
 }

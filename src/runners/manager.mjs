@@ -265,6 +265,20 @@ export class RunnerManager {
     const p = PROVIDERS[config.provider];
     const existing = this.db.getAgent(config.id);
     const budgetPaused = Boolean(st ? st.budgetPaused : this.agents.get(config.id)?.budgetPaused);
+    const nextMeta = {
+      ...(existing?.metadata || {}),
+      placeholder: false,
+      managed: true,
+      instance_uid: config.uid,
+      role: config.role,
+      provider: config.provider,
+      approvalMode: config.approvalMode,
+      yoloExpiresAt: config.yoloExpiresAt || null,
+      maxBudgetUsd: config.maxBudgetUsd ?? null,
+      budget_paused: budgetPaused,
+    };
+    delete nextMeta.retired_at;
+    delete nextMeta.removed_at;
     this.db.upsertAgent({
       id: config.id,
       display_name: config.display_name,
@@ -273,18 +287,7 @@ export class RunnerManager {
       client: 'agent-hub',
       status: config.enabled && !budgetPaused ? status : 'offline',
       focus: existing?.focus || '',
-      metadata: {
-        ...(existing?.metadata || {}),
-        placeholder: false,
-        managed: true,
-        instance_uid: config.uid,
-        role: config.role,
-        provider: config.provider,
-        approvalMode: config.approvalMode,
-        yoloExpiresAt: config.yoloExpiresAt || null,
-        maxBudgetUsd: config.maxBudgetUsd ?? null,
-        budget_paused: budgetPaused,
-      },
+      metadata: nextMeta,
     });
   }
 
@@ -748,6 +751,9 @@ export class RunnerManager {
         .catch(() => {});
     }
     this.#retireParticipantState(id, `owner ${id} (${st.config.uid}) was deleted`);
+    if (this.db.hasTable?.('channel_members')) {
+      this.db.db.prepare('DELETE FROM channel_members WHERE agent_id = ?').run(id);
+    }
     const row = this.db.getAgent(id);
     if (row) this.db.upsertAgent({ id, status: 'offline', metadata: { ...row.metadata, managed: false, retired_at: nowIso() } });
     this.#broadcastAgents();
@@ -773,6 +779,71 @@ export class RunnerManager {
       }
     }, 6000).unref?.();
     return { ok: true, interrupted: sent, dropped };
+  }
+
+  /**
+   * Interrupt any active run and drop any queued runs for `agentId` (or managed runners sharing its role)
+   * strictly inside `channel`, leaving active/queued runs in all other channels untouched.
+   */
+  stopChannelRunsForAgent(agentId, channel) {
+    const cleanId = String(agentId || '').trim().toLowerCase().replace(/^@/, '');
+    const cleanCh = String(channel || '').trim().toLowerCase().replace(/^#/, '');
+    if (!cleanId || !cleanCh) return { ok: true, interrupted: false, dropped: 0, affected: [] };
+
+    const chRow = this.db.getChannel(cleanCh);
+    const workspaceId = chRow?.workspace_id || 'default';
+    const roster = typeof this.db.getChannelRoster === 'function' ? this.db.getChannelRoster(cleanCh, workspaceId) : null;
+
+    let interruptedAny = false;
+    let totalDropped = 0;
+    const affected = [];
+
+    for (const st of this.agents.values()) {
+      const id = st.config.id;
+      const role = st.config.role;
+      const matches = id === cleanId || (role === cleanId && !(roster?.members || []).includes(id));
+      if (!matches) continue;
+
+      const kept = [];
+      let dropped = 0;
+      for (const item of st.queue) {
+        if (item.msg?.channel === cleanCh) {
+          this.store.updateRun(item.run.id, { status: 'cancelled', error: `Removed from #${cleanCh}`, ended_at: nowIso() });
+          dropped += 1;
+        } else {
+          kept.push(item);
+        }
+      }
+      if (dropped > 0) {
+        st.queue = kept;
+        totalDropped += dropped;
+        this.#broadcastQueue(st);
+      }
+
+      let interrupted = false;
+      if (st.current && (st.current.channel === cleanCh || st.current.msg?.channel === cleanCh)) {
+        st.current.interrupted = true;
+        st.current.kickedFromChannel = cleanCh;
+        const activeSession = st.current.session || st.sessionsByChannel?.get(cleanCh)?.session || st.session;
+        interrupted = Boolean(activeSession?.interrupt?.());
+        const ctx = st.current;
+        setTimeout(() => {
+          if (st.current === ctx && activeSession) {
+            Promise.resolve(activeSession.stop?.()).catch(() => {});
+          }
+        }, 6000).unref?.();
+        interruptedAny = true;
+      }
+
+      if (dropped > 0 || interrupted) {
+        affected.push(id);
+      }
+    }
+
+    if (affected.length > 0) {
+      this.#broadcastAgents();
+    }
+    return { ok: true, interrupted: interruptedAny, dropped: totalDropped, affected };
   }
 
   resetSession(id, channel = null) {
@@ -1256,6 +1327,34 @@ export class RunnerManager {
 
   // ---------------- Routing ----------------
 
+  #isAllowedByChannelRoster(st, channel, { isBroadcastAll = false, autoWakeTarget = '' } = {}) {
+    if (typeof this.db.isAgentAllowedInChannel !== 'function') return true;
+    const chRow = this.db.getChannel(channel);
+    const workspaceId = chRow?.workspace_id || 'default';
+    const id = st.config.id;
+    const role = st.config.role;
+    const roster = typeof this.db.getChannelRoster === 'function' ? this.db.getChannelRoster(channel, workspaceId) : null;
+
+    // Explicit override on the runner's exact ID always wins
+    if (roster?.kicked?.includes(id)) return false;
+    if (roster?.members?.includes(id)) {
+      return this.db.isAgentAllowedInChannel(channel, id, { workspaceId, isBroadcastAll });
+    }
+
+    // In Only-invited (restricted) mode, an uninvited managed runner NEVER fires via role alias
+    // (keeps RunnerManager 100% in sync with effective_all when e.g. external `codex` is invited but `codex-2` is not).
+    if (roster?.restricted) {
+      return false;
+    }
+
+    // In unrestricted channels, kicking a role alias (e.g. 'codex') also blocks runners with that role (e.g. 'codex-2')
+    if (role && role !== id && roster?.kicked?.includes(role)) {
+      return false;
+    }
+
+    return this.db.isAgentAllowedInChannel(channel, id, { workspaceId, isBroadcastAll });
+  }
+
   /** Called for every message posted through postAndBroadcast. */
   onMessage(msg) {
     if (this.closed || !msg || msg.deleted_at) return;
@@ -1274,20 +1373,26 @@ export class RunnerManager {
     const fromManaged = Boolean(senderState) || msg.meta?.managed === true;
     // Only the owner, posting from the web UI session, counts as a human (actor set by the server).
     const fromHuman = msg.meta?.actor === 'human' && msg.sender === this.config.defaultHuman;
-    const eligible = (st) =>
+    const autoWakeTarget = String(msg.meta?.auto_wake_target || '').trim().toLowerCase();
+    const eligible = (st, isBroadcastAll = false) =>
       st.config.enabled &&
       !st.config.noChannels &&
       msg.sender !== st.config.id &&
-      (!st.config.channels.length || st.config.channels.includes(msg.channel));
+      (!st.config.channels.length || st.config.channels.includes(msg.channel)) &&
+      this.#isAllowedByChannelRoster(st, msg.channel, { isBroadcastAll, autoWakeTarget });
     const targets = new Set();
 
     // 1. Exact handles (@instance, to: [instance]) and @all from a non-agent sender.
     for (const st of this.agents.values()) {
-      if (!eligible(st)) continue;
       const c = st.config;
-      if ((msg.mentions || []).includes(c.id) || (msg.to || []).includes(c.id)) targets.add(st);
-      else if (msg.meta?.mention_all === true && !fromManaged) targets.add(st);
-      else if (c.trigger === 'channel' && fromHuman) targets.add(st);
+      const directMention = (msg.mentions || []).includes(c.id) || (msg.to || []).includes(c.id);
+      if (directMention) {
+        if (eligible(st, Boolean(msg.meta?.mention_all))) targets.add(st);
+      } else if (msg.meta?.mention_all === true && !fromManaged) {
+        if (eligible(st, true)) targets.add(st);
+      } else if (c.trigger === 'channel' && fromHuman) {
+        if (eligible(st, false)) targets.add(st);
+      }
     }
 
     // 2. Roles: @role -> one instance (least busy), @role* -> every instance. An external participant that
@@ -1977,6 +2082,17 @@ export class RunnerManager {
       setImmediate(() => this.#runNext(st));
       return;
     }
+    if (
+      !this.#isAllowedByChannelRoster(st, msg.channel, {
+        isBroadcastAll: Boolean(msg.meta?.mention_all),
+        autoWakeTarget: String(msg.meta?.auto_wake_target || '').trim().toLowerCase(),
+      })
+    ) {
+      this.store.updateRun(run.id, { status: 'not_started', error: `Removed from #${msg.channel} before this run started`, ended_at: nowIso() });
+      this.#broadcastAgents();
+      setImmediate(() => this.#runNext(st));
+      return;
+    }
     if (st.budgetPaused || (st.config.maxBudgetUsd != null && st.config.maxBudgetUsd > 0)) {
       const spentUsd = typeof this.db.getAgentTotalSpend === 'function' ? this.db.getAgentTotalSpend(st.config.id).cost_usd : 0;
       if (st.budgetPaused || (st.config.maxBudgetUsd != null && spentUsd >= st.config.maxBudgetUsd)) {
@@ -2138,6 +2254,13 @@ export class RunnerManager {
       const { images, textExcerpts, tempImageFiles } = await this.#collectTurnAttachments(st, msg, ctx.effectiveCwd);
       ctx.tempImageFiles = tempImageFiles;
       if (st.current !== ctx || this.closed || st.deleted) return;
+      if (ctx.kickedFromChannel) {
+        st.current = null;
+        this.#closeOutRun(st, ctx, `removed from #${ctx.kickedFromChannel} mid-run`);
+        this.#broadcastAgents();
+        setImmediate(() => this.#runNext(st));
+        return;
+      }
 
       const promptText = this.#composeTurn(st, msg, { planMode, textExcerpts });
       const turnOpts = {
@@ -2640,10 +2763,18 @@ export class RunnerManager {
       if (!pending) continue;
       clearTimeout(pending.timer);
       this.pendingApprovals.delete(a.id);
-      const resolved = this.store.resolveApproval(a.id, { status: 'expired', decided_by: 'system', note: reason });
-      if (resolved && !this.closed) this.#broadcast('approval_resolved', { approval: resolved });
+      try {
+        const resolved = this.store.resolveApproval(a.id, { status: 'expired', decided_by: 'system', note: reason });
+        if (resolved && !this.closed) this.#broadcast('approval_resolved', { approval: resolved });
+      } catch {
+        /* ignore if SQLite closed during shutdown */
+      }
     }
-    this.store.updateRun(ctx.run_id, { status: 'interrupted', error: reason, ended_at: nowIso() });
+    try {
+      this.store.updateRun(ctx.run_id, { status: 'interrupted', error: reason, ended_at: nowIso() });
+    } catch {
+      /* ignore if SQLite closed during shutdown */
+    }
     this.live.delete(ctx.run_id);
     if (!this.closed) this.#broadcast('run_finished', { run_id: ctx.run_id, agent: st.config.id, status: 'interrupted', message_seq: null });
   }
@@ -2661,9 +2792,14 @@ export class RunnerManager {
           fs.promises.unlink(f).catch(() => {});
         }
       }
-      if (this.closed || st.deleted) {
-        // Hub stopping or agent deleted mid-run: record it for inspection; never post as (or revive) the handle.
-        this.#closeOutRun(st, ctx, this.closed ? 'hub stopped mid-run; check its work before retrying' : 'agent deleted mid-run; check its work');
+      if (this.closed || st.deleted || ctx.kickedFromChannel) {
+        // Hub stopping, agent deleted, or kicked from channel mid-run: record it for inspection; never post.
+        const reason = this.closed
+          ? 'hub stopped mid-run; check its work before retrying'
+          : st.deleted
+            ? 'agent deleted mid-run; check its work'
+            : `removed from #${ctx.kickedFromChannel} mid-run`;
+        this.#closeOutRun(st, ctx, reason);
         return;
       }
       // Any approval still open for this run can no longer be answered.
