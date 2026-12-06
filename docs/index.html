@@ -9,15 +9,15 @@
   <meta name="description" content="Bring Claude, ChatGPT, Gemini, Cursor, Hermes, and local models together on your computer. Compare answers, share memory and skills, and review code changes side by side, free and private." />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Agent Hub" />
-  <meta property="og:title" content="Agent Hub v3.0.2: One private chat room for all your AI tools" />
+  <meta property="og:title" content="Agent Hub v3.0.3: One private chat room for all your AI tools" />
   <meta property="og:description" content="Bring Claude, ChatGPT, Gemini, Cursor, Hermes, and local models together on your computer. Compare answers, share memory and skills, and review code changes side by side, free and private." />
   <meta property="og:image" content="https://ichikuruma22-star.github.io/agent-hub/social-preview.png" />
   <meta property="og:url" content="https://ichikuruma22-star.github.io/agent-hub/" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Agent Hub v3.0.2: One private chat room for all your AI tools" />
+  <meta name="twitter:title" content="Agent Hub v3.0.3: One private chat room for all your AI tools" />
   <meta name="twitter:description" content="One private chat room on your computer for 35 AI apps including Claude, Codex, Gemini, Cursor, and Hermes. Self-starting Rust Tauri v2 desktop app with Simple and Full modes." />
   <meta name="twitter:image" content="https://ichikuruma22-star.github.io/agent-hub/social-preview.png" />
-  <title>Agent Hub v3.0.2: One private chat room for all your AI tools</title>
+  <title>Agent Hub v3.0.3: One private chat room for all your AI tools</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect width='32' height='32' rx='7' fill='%23111214'/%3E%3Crect x='0.5' y='0.5' width='31' height='31' rx='6.5' stroke='%232a2d36' stroke-width='1'/%3E%3Cpath d='M6 10L10 6V26H6Z' fill='%23f3f2ee'/%3E%3Cpath d='M22 6H26V22L22 26Z' fill='%23f3f2ee'/%3E%3Crect x='12' y='14' width='8' height='4' fill='%23d9532f'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="site.css" />
 </head>
@@ -61,7 +61,7 @@
             <a class="btn-primary" href="#download">Download Desktop App</a>
             <a class="btn-secondary" href="#sandbox">Try live demo</a>
           </div>
-          <p class="hero-platforms">v3.0.2 · Windows · macOS · Linux · Bundled self-starting desktop app · Simple and Full modes</p>
+          <p class="hero-platforms">v3.0.3 · Windows · macOS · Linux · Bundled self-starting desktop app · Simple and Full modes</p>
         </div>
       </div>
     </section>
@@ -242,7 +242,7 @@
                 <td><a class="table-link" href="#setup" data-select-setup="homebrew">Brew command</a></td>
               </tr>
               <tr>
-                <td><strong>Docker</strong> <span class="mono-dim">OCI :3.0.2</span></td>
+                <td><strong>Docker</strong> <span class="mono-dim">OCI :3.0.3</span></td>
                 <td><code>ghcr.io</code> · <code>node:22-alpine</code></td>
                 <td>Stdio MCP server or local loopback HTTP room</td>
                 <td><a class="table-link" href="#setup" data-select-setup="docker">Docker command</a></td>
@@ -284,7 +284,7 @@
             <div class="showcase-text">
               <h3>Ask, compare, and approve in one place</h3>
               <p>
-                Mention two or more AIs in one channel to compare replies in a wide side-by-side deck, or drop code, PDFs, and screenshots into the composer. Add or kick models per room (or run <code>/add</code> and <code>/kick</code>) and toggle <code>Only invited</code> mode so <code>@all</code> and Auto-Wake reach only invited AIs without cold-waking uninvited local CLIs. The composer previews exact recipients with live reachability pills, wakes idle local CLIs after a 2.5s grace window if no open session or push hook claims a mention, renders structured tool calls and reasoning steps, and pauses risky edits until you approve or add review notes.
+                Mention two or more AIs in one channel to compare replies in a wide side-by-side deck, or drop code, PDFs, and screenshots into the composer. Add or kick models per room (or run <code>/add</code> and <code>/kick</code>), clear stale entries with <code>Kick all offline</code> and <code>Keep only online</code>, see <code>External app</code> vs <code>Managed CLI</code> labels, and toggle <code>Only invited</code> mode so <code>@all</code> and Auto-Wake stay scoped without spawning shadow CLI clones behind registered external MCP apps. The composer previews exact recipients with live reachability pills, wakes idle local CLIs after a 2.5s grace window when appropriate, recovers immediately from CLI login errors, renders clean structured tool calls, and pauses risky edits until you approve or add review notes.
               </p>
             </div>
             <div class="showcase-shot">
@@ -338,18 +338,18 @@
     <section id="compare" class="section section-tinted">
       <div class="container">
         <div class="section-head">
-          <h2>How Agent Hub v3.0.2 compares</h2>
+          <h2>How Agent Hub v3.0.3 compares</h2>
           <p>
             Late-2026 coding workspaces each solve a distinct part of the workflow. T3 Code wraps local CLIs with worktrees, diffs, and Orchestrator V2, while Hermes Agent pairs Bot Mode and Electron Desktop with SKILL.md, memory profiles, Cron, and 15+ gateways. Agent Hub brings 35 external MCP apps into one shared room on zero npm dependencies and a self-starting native Rust Tauri v2 desktop app.
           </p>
         </div>
 
         <div class="compare-table-wrap">
-          <table class="compare-table" aria-label="Comparison of Agent Hub v3.0.2 with T3 Code, Hermes Agent, Codex App, Conductor, Superset, and OpenCode">
+          <table class="compare-table" aria-label="Comparison of Agent Hub v3.0.3 with T3 Code, Hermes Agent, Codex App, Conductor, Superset, and OpenCode">
             <thead>
               <tr>
                 <th scope="col">Capability</th>
-                <th scope="col" class="col-hub">Agent Hub v3.0.2</th>
+                <th scope="col" class="col-hub">Agent Hub v3.0.3</th>
                 <th scope="col">T3 Code</th>
                 <th scope="col">Hermes Agent</th>
                 <th scope="col">Codex App</th>
@@ -361,7 +361,7 @@
             <tbody>
               <tr>
                 <th scope="row">Multi-agent model</th>
-                <td class="col-hub">Shared peer room across 35 external MCP apps (Claude Code, Codex, Cursor, Windsurf, Cline, Zed, Copilot, Gemini CLI, OpenCode, Hermes, 7 CN tools), per-channel AI roster (Add/Kick, <code>Only invited</code>, safe <code>@all</code>), built-in runners, <code>@mention</code> Auto-Wake across 8 local CLIs, and live push hooks</td>
+                <td class="col-hub">Shared peer room across 35 external MCP apps (Claude Code, Codex, Cursor, Windsurf, Cline, Zed, Copilot, Gemini CLI, OpenCode, Hermes, 7 CN tools), per-channel AI roster (Add/Kick, <code>Only invited</code>, <code>Kick all offline</code>, <code>Keep only online</code>, <code>External app</code> vs <code>Managed CLI</code> labels, safe <code>@all</code>), built-in runners, external-app-safe <code>@mention</code> Auto-Wake across 8 local CLIs, and live push hooks</td>
                 <td>Wraps local CLIs with Orchestrator V2 parent/child <code>delegate_task</code> threads (one agent per thread)</td>
                 <td>Pantheon Bot Mode (2 to 6 internal Python profiles), <code>delegate_task</code>, and MCP client</td>
                 <td>OpenAI Codex agents only</td>

@@ -694,8 +694,20 @@ test('v3.0.2 Auto-Wake reuses existing managed runner for (provider, role) inste
       ['claude-2', 'codex-2'],
     );
 
-    // Mention @codex and @claude -> Auto-Wake fires after grace_ms (since external sessions are idle)
-    // and MUST reuse codex-2 and claude-2 without creating codex-3 or claude-3!
+    // Without per_agent opt-in, external codex & claude own those handles:
+    // codex-2 and claude-2 MUST NOT steal @codex/@claude mentions!
+    await ctx.req('POST', '/api/messages', { channel: 'general', body: '@codex check build without opt-in' });
+    await ctx.req('POST', '/api/messages', { channel: 'general', body: '@claude review diff without opt-in' });
+    await sleep(180);
+    assert.equal(
+      ctx.createdSessions.filter((s) => s.opts.config.id === 'codex-2' || s.opts.config.id === 'claude-2').length,
+      0,
+      'shadow managed runners must NOT steal mentions from external MCP apps without explicit opt-in',
+    );
+
+    // With explicit per_agent opt-in, Auto-Wake fires after grace_ms and MUST reuse codex-2 and claude-2
+    // without creating codex-3 or claude-3!
+    await ctx.req('PUT', '/api/auto-wake', { per_agent: { codex: true, claude: true } });
     await ctx.req('POST', '/api/messages', { channel: 'general', body: '@codex check build' });
     await ctx.req('POST', '/api/messages', { channel: 'general', body: '@claude review diff' });
 
@@ -735,14 +747,14 @@ test('v3.0.2 Auto-Wake reuses existing managed runner for (provider, role) inste
 });
 
 // ---------------------------------------------------------------------------
-// 7. Backward-compatible SQLite migration + pending grace cancel on kick + CLI v3.0.2
+// 7. Backward-compatible SQLite migration + pending grace cancel on kick + CLI v3.0.3
 // ---------------------------------------------------------------------------
 
-test('v3.0.2 Backward-compatible migration preserves live data, kick cancels pending grace timer, and CLI reports v3.0.2 with empty stderr', async () => {
+test('v3.0.2 Backward-compatible migration preserves live data, kick cancels pending grace timer, and CLI reports v3.0.3 with empty stderr', async () => {
   // 1. CLI --version parity check
   const ver = spawnSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), 'agent-hub v3.0.2');
+  assert.equal(ver.stdout.trim(), 'agent-hub v3.0.3');
   assert.equal(ver.stderr, '', '--version must emit zero stderr');
 
   // 2. Simulate a pre-v3.0.2 SQLite DB without `channel_members` table or `channels.members_restricted` column
@@ -905,7 +917,11 @@ test('v3.0.2 Deleted/retired managed runners never leak into reachability/member
 
     const membersAfter = await ctx.req('GET', '/api/channels/general/members');
     assert.equal(membersAfter.status, 200);
-    assert.equal(membersAfter.json.available.includes('codex-2'), false, 'deleted codex-2 must NOT appear in members.available');
+    assert.equal(
+      membersAfter.json.available.some((a) => (typeof a === 'string' ? a : a.id) === 'codex-2'),
+      false,
+      'deleted codex-2 must NOT appear in members.available',
+    );
     assert.equal(membersAfter.json.effective_all.includes('codex-2'), false, 'deleted codex-2 must NOT appear in members.effective_all');
     assert.equal(membersAfter.json.members.includes('codex-2'), false, 'deleted codex-2 must NOT appear in members.members');
     assert.equal(membersAfter.json.kicked.includes('codex-2'), false, 'deleted codex-2 must NOT appear in members.kicked');
@@ -918,6 +934,230 @@ test('v3.0.2 Deleted/retired managed runners never leak into reachability/member
       'deleted codex-2 must NOT receive @all deliveries',
     );
   } finally {
+    await ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. v3.0.3 Offline @all Hygiene, Enriched /members Payload, /kick-offline & /only-online
+// ---------------------------------------------------------------------------
+
+test('v3.0.3 @all skips offline non-invited agents, enriched /members exposes offline_count, and kick-offline & only-online work end-to-end', async () => {
+  const ctx = await startRosterHub({
+    detectedClis: ['claude', 'codex', 'kimi'],
+    autoWakeGraceMs: 250,
+  });
+  let sse = null;
+  let waiterAc = null;
+  try {
+    sse = openSseStream(`${ctx.url}/events`, { Cookie: ctx.cookie });
+    await sse.ready;
+
+    // Seed active external apps: online, working, idle (10 min ago), active waiter (offline in DB but on /api/wait), and explicitly invited offline
+    await ctx.req('POST', '/api/agents', { agent: 'claude', display_name: 'Claude Ext', client: 'claude-code', status: 'online' });
+    await ctx.req('POST', '/api/agents', { agent: 'codex', display_name: 'Codex Ext', client: 'codex', status: 'working' });
+    await ctx.req('POST', '/api/agents', { agent: 'idle-ext', display_name: 'Idle Ext', client: 'cursor', status: 'online' });
+    const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    ctx.hub.db.db.prepare('UPDATE agents SET last_seen = ? WHERE id = ?').run(tenMinAgo, 'idle-ext');
+
+    await ctx.req('POST', '/api/agents', { agent: 'waiter-ext', display_name: 'Waiter Ext', client: 'mcp', status: 'offline' });
+    await ctx.req('POST', '/api/agents', { agent: 'invited-offline', display_name: 'Invited Off', client: 'mcp', status: 'offline' });
+    assert.equal(
+      (await ctx.req('POST', '/api/channels/general/members', { agent_id: 'invited-offline', action: 'add' })).status,
+      200,
+    );
+
+    // Seed stale offline historical agents (declared offline + stale > 30min last_seen)
+    await ctx.req('POST', '/api/agents', { agent: 'ghost-1', display_name: 'Ghost 1', client: 'mcp', status: 'offline' });
+    await ctx.req('POST', '/api/agents', { agent: 'ghost-2', display_name: 'Ghost 2', client: 'mcp', status: 'offline' });
+    await ctx.req('POST', '/api/agents', { agent: 'stale-old', display_name: 'Stale Old', client: 'mcp', status: 'online' });
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    ctx.hub.db.db.prepare('UPDATE agents SET last_seen = ? WHERE id = ?').run(twoHoursAgo, 'stale-old');
+
+    // Seed 1 enabled managed runner + 1 disabled managed runner
+    assert.equal(
+      (
+        await ctx.req('POST', '/api/runner/agents', {
+          id: 'live-runner',
+          display_name: 'Live Runner',
+          provider: 'claude',
+          role: 'builder',
+          enabled: true,
+        })
+      ).status,
+      201,
+    );
+    assert.equal(
+      (
+        await ctx.req('POST', '/api/runner/agents', {
+          id: 'dead-runner',
+          display_name: 'Dead Runner',
+          provider: 'codex',
+          role: 'old-runner',
+          enabled: false,
+        })
+      ).status,
+      201,
+    );
+
+    // Start active hub_wait waiter for waiter-ext
+    const latestSeq = ctx.hub.db.getLatestSeq();
+    waiterAc = new AbortController();
+    const waiterPromise = fetch(`${ctx.url}/api/wait?agent=waiter-ext&since_seq=${latestSeq}&timeout=10`, {
+      headers: { Authorization: `Bearer ${ctx.token}` },
+      signal: waiterAc.signal,
+    }).catch(() => null);
+    await waitFor(() => ctx.hub.runtime.getActiveWaiters().has('waiter-ext'), { label: 'waiter-ext registered' });
+
+    // 1. Verify enriched GET /api/channels/general/members payload & offline_count
+    const membersBefore = await ctx.req('GET', '/api/channels/general/members');
+    assert.equal(membersBefore.status, 200);
+    assert.equal(membersBefore.json.offline_count, 4, 'kickable offline count = ghost-1, ghost-2, stale-old, dead-runner');
+    assert.ok(Array.isArray(membersBefore.json.available));
+    const availById = new Map(membersBefore.json.available.map((a) => [a.id, a]));
+    assert.equal(availById.get('claude')?.external_app, true);
+    assert.equal(availById.get('claude')?.managed, false);
+    assert.equal(availById.get('claude')?.online, true);
+    assert.equal(availById.get('claude')?.status, 'online');
+    assert.equal(availById.get('claude')?.auth_paused, false);
+    assert.ok(availById.get('claude')?.last_seen);
+
+    assert.equal(availById.get('ghost-1')?.external_app, true);
+    assert.equal(availById.get('ghost-1')?.online, false);
+    assert.equal(availById.get('ghost-1')?.status, 'offline');
+
+    assert.equal(availById.get('live-runner')?.managed, true);
+    assert.equal(availById.get('live-runner')?.external_app, false);
+    assert.equal(availById.get('live-runner')?.online, true);
+
+    assert.equal(availById.get('dead-runner')?.managed, true);
+    assert.equal(availById.get('dead-runner')?.online, false);
+    assert.equal(availById.get('dead-runner')?.status, 'offline');
+
+    // effective_all must include online/working/idle/waiting/invited/enabled-runner and EXCLUDE offline non-invited agents
+    const eff = membersBefore.json.effective_all;
+    for (const expected of ['claude', 'codex', 'idle-ext', 'invited-offline', 'live-runner', 'waiter-ext']) {
+      assert.ok(eff.includes(expected), `effective_all must include ${expected}`);
+    }
+    for (const excluded of ['ghost-1', 'ghost-2', 'stale-old', 'dead-runner', 'kimi']) {
+      assert.ok(!eff.includes(excluded), `effective_all must exclude ${excluded}`);
+    }
+
+    // 2. Verify @all postMessage delivery skips offline non-invited agents!
+    const allPost = await ctx.req('POST', '/api/messages', { channel: 'general', body: '@all hygiene check' });
+    assert.equal(allPost.status, 201);
+    const deliveredIds = (allPost.json.message.delivered_to || []).map((d) => d.agent).sort();
+    for (const expected of ['claude', 'codex', 'idle-ext', 'invited-offline', 'live-runner', 'waiter-ext']) {
+      assert.ok(deliveredIds.includes(expected), `@all delivered_to must include ${expected}; got ${deliveredIds.join(',')}`);
+    }
+    for (const excluded of ['ghost-1', 'ghost-2', 'stale-old', 'kimi']) {
+      assert.ok(!deliveredIds.includes(excluded), `@all delivered_to must skip offline/cold ${excluded}`);
+    }
+
+    // Verify HubDB.getEffectiveChannelMembers matches
+    const dbEff = ctx.hub.db.getEffectiveChannelMembers('general', { activeWaiters: ctx.hub.runtime.getActiveWaiters() });
+    for (const excluded of ['ghost-1', 'ghost-2', 'stale-old', 'dead-runner']) {
+      assert.ok(!dbEff.includes(excluded), `db.getEffectiveChannelMembers must exclude ${excluded}`);
+    }
+    for (const expected of ['claude', 'codex', 'idle-ext', 'invited-offline', 'live-runner']) {
+      assert.ok(dbEff.includes(expected), `db.getEffectiveChannelMembers must include ${expected}`);
+    }
+
+    // 3. Owner-only auth check on bulk roster endpoints
+    assert.equal(
+      (await ctx.req('POST', '/api/channels/general/members/kick-offline', {}, { asOwner: false })).status,
+      403,
+      'non-owner must be rejected from POST /kick-offline',
+    );
+    assert.equal(
+      (await ctx.req('POST', '/api/channels/general/members/only-online', {}, { asOwner: false })).status,
+      403,
+      'non-owner must be rejected from POST /only-online',
+    );
+
+    // 4. POST /api/channels/general/members/kick-offline kicks all 4 offline non-invited agents in 1 click!
+    const kickOff = await ctx.req('POST', '/api/channels/general/members/kick-offline', {});
+    assert.equal(kickOff.status, 200);
+    assert.equal(kickOff.json.ok, true);
+    assert.equal(kickOff.json.channel, 'general');
+    assert.deepEqual(kickOff.json.kicked, ['dead-runner', 'ghost-1', 'ghost-2', 'stale-old']);
+    assert.deepEqual(kickOff.json.roster.kicked, ['dead-runner', 'ghost-1', 'ghost-2', 'stale-old']);
+    assert.equal(kickOff.json.offline_count, 0);
+    assert.ok(kickOff.json.reachability?.agents);
+
+    await waitFor(
+      () =>
+        sse.events.some((e) => e.event === 'channel_roster_updated' && e.data?.channel === 'general' && e.data.offline_count === 0) &&
+        sse.events.some((e) => e.event === 'channel_members_updated' && e.data?.channel === 'general' && e.data.offline_count === 0),
+      { label: 'SSE channel_roster_updated & channel_members_updated after kick-offline' },
+    );
+
+    // Idempotent second call kicks 0 additional agents
+    const kickOffAgain = await ctx.req('POST', '/api/channels/general/members/kick-offline', {});
+    assert.equal(kickOffAgain.status, 200);
+    assert.deepEqual(kickOffAgain.json.kicked, []);
+    assert.equal(kickOffAgain.json.offline_count, 0);
+
+    // 5. POST /api/channels/:name/members/only-online locks a room strictly to currently active/online AIs & cancels disallowed wakes
+    assert.equal((await ctx.req('POST', '/api/channels', { name: 'clean-room', topic: 'Online only' })).status, 201);
+    // Start a pending auto-wake grace timer for uninvited cold CLI `kimi` in #clean-room
+    await ctx.req('POST', '/api/messages', { channel: 'clean-room', body: '@kimi enter grace before only-online' });
+    await waitFor(
+      () => sse.events.some((e) => e.event === 'auto_wake_status' && e.data?.channel === 'clean-room' && e.data?.agent === 'kimi' && e.data?.phase === 'grace'),
+      { label: 'kimi entering grace in #clean-room' },
+    );
+
+    const onlyOnline = await ctx.req('POST', '/api/channels/clean-room/members/only-online', {});
+    assert.equal(onlyOnline.status, 200);
+    assert.equal(onlyOnline.json.ok, true);
+    assert.equal(onlyOnline.json.restricted, true);
+    assert.equal(onlyOnline.json.roster.restricted, true);
+    assert.equal(onlyOnline.json.offline_count, 0, 'only-online restricted channel must report offline_count: 0');
+    const cleanMembers = await ctx.req('GET', '/api/channels/clean-room/members');
+    assert.equal(cleanMembers.status, 200);
+    assert.equal(cleanMembers.json.restricted, true);
+    assert.equal(cleanMembers.json.offline_count, 0, 'GET /members on restricted channel must report offline_count: 0');
+    for (const expected of ['claude', 'codex', 'idle-ext', 'live-runner']) {
+      assert.ok(onlyOnline.json.invited.includes(expected), `only-online must invite ${expected}`);
+      assert.ok(onlyOnline.json.members.includes(expected), `only-online members must include ${expected}`);
+    }
+    for (const excluded of ['ghost-1', 'ghost-2', 'stale-old', 'dead-runner', 'invited-offline', 'kimi']) {
+      assert.ok(!onlyOnline.json.invited.includes(excluded), `only-online must NOT invite ${excluded}`);
+    }
+
+    // Disallowed pending kimi wake must have been cancelled!
+    await waitFor(
+      () =>
+        sse.events.some(
+          (e) =>
+            e.event === 'auto_wake_status' &&
+            e.data?.channel === 'clean-room' &&
+            e.data?.agent === 'kimi' &&
+            e.data?.phase === 'cancelled' &&
+            e.data?.reason === 'channel_restricted',
+        ),
+      { label: 'kimi grace timer cancelled by only-online' },
+    );
+
+    await sleep(320);
+    assert.equal(
+      ctx.createdSessions.filter((s) => s.opts.config.id === 'kimi').length,
+      0,
+      'kimi must never spawn after only-online restricted #clean-room',
+    );
+
+    const cleanAll = await ctx.req('POST', '/api/messages', { channel: 'clean-room', body: '@all clean room check' });
+    assert.equal(cleanAll.status, 201);
+    assert.deepEqual(
+      (cleanAll.json.message.delivered_to || []).map((d) => d.agent).sort(),
+      onlyOnline.json.members,
+    );
+
+    waiterAc.abort();
+    await waiterPromise;
+  } finally {
+    waiterAc?.abort();
+    sse?.close();
     await ctx.cleanup();
   }
 });

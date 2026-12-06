@@ -607,22 +607,67 @@ export function findUnansweredWakeTargets(
 
 /**
  * Normalize a per-channel AI roster payload (from GET /api/channels/:ch/members,
- * SSE channel_members_updated, or GET /api/agents/reachability?channel=).
+ * SSE channel_members_updated / channel_roster_updated, or GET /api/agents/reachability?channel=).
+ * Supports both legacy string[] and v3.0.3 enriched object[] entries in `available`.
  */
 export function normalizeChannelRoster(raw, fallbackChannel = '') {
   const ch = String(raw?.channel || fallbackChannel || '').trim();
+  const normId = (item) => {
+    const val = item && typeof item === 'object' ? (item.id ?? item.agent_id ?? item.agent ?? '') : item;
+    return String(val || '').trim().replace(/^@/, '').toLowerCase();
+  };
   const normList = (arr) => {
     if (!Array.isArray(arr)) return [];
     const seen = new Set();
     const out = [];
     for (const item of arr) {
-      const id = String(item || '').trim().replace(/^@/, '').toLowerCase();
+      const id = normId(item);
       if (!id || seen.has(id)) continue;
       seen.add(id);
       out.push(id);
     }
     return out;
   };
+  const extractAvailableDetails = (arr) => {
+    if (!Array.isArray(arr)) return null;
+    const byId = {};
+    for (const item of arr) {
+      if (!item || typeof item !== 'object') continue;
+      const id = normId(item);
+      if (!id || byId[id]) continue;
+      byId[id] = {
+        id,
+        label: String(item.label || item.display_name || id),
+        state: String(item.state || ''),
+        membership: String(item.membership || 'default'),
+        online: typeof item.online === 'boolean' ? item.online : null,
+        status: String(item.status || ''),
+        external_app: Boolean(item.external_app),
+        managed: Boolean(item.managed),
+        auth_paused: Boolean(item.auth_paused),
+        last_seen: item.last_seen || null,
+      };
+    }
+    return Object.keys(byId).length ? byId : null;
+  };
+  const availableIds = Array.isArray(raw?.available) ? normList(raw.available) : null;
+  let availableDetails = extractAvailableDetails(raw?.available);
+  if (!availableDetails && raw?.available_details && typeof raw.available_details === 'object') {
+    const allowed = availableIds ? new Set(availableIds) : null;
+    const carried = {};
+    for (const [k, v] of Object.entries(raw.available_details)) {
+      if (!v || typeof v !== 'object') continue;
+      const id = normId(k);
+      if (!id || (allowed && !allowed.has(id))) continue;
+      carried[id] = { ...v, id };
+    }
+    if (Object.keys(carried).length) availableDetails = carried;
+  }
+  const rawOffline = raw?.offline_count;
+  const offlineCount =
+    typeof rawOffline === 'number' && Number.isFinite(rawOffline) && rawOffline >= 0
+      ? Math.floor(rawOffline)
+      : null;
   return {
     channel: ch,
     workspace_id: String(raw?.workspace_id || '').trim() || 'default',
@@ -630,7 +675,9 @@ export function normalizeChannelRoster(raw, fallbackChannel = '') {
     members: normList(raw?.members),
     kicked: normList(raw?.kicked),
     effective_all: Array.isArray(raw?.effective_all) ? normList(raw.effective_all) : null,
-    available: Array.isArray(raw?.available) ? normList(raw.available) : null,
+    available: availableIds,
+    available_details: availableDetails,
+    offline_count: offlineCount,
   };
 }
 

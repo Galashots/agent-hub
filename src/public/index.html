@@ -741,17 +741,23 @@
         </div>
 
         <div id="roomRosterBar" class="room-roster-bar">
-          <label class="room-policy-row" for="roomRestrictedToggle" title="When on, @all and Auto-Wake only reach AIs you added to this room.">
-            <span class="room-policy-copy">
-              <span class="room-policy-label">Only invited AIs</span>
-              <span id="roomPolicyHint" class="room-policy-hint">In #general</span>
-            </span>
-            <span class="toggle-pill-wrap">
-              <input id="roomRestrictedToggle" class="toggle-pill-input" type="checkbox" />
-              <span class="toggle-pill-track" aria-hidden="true"></span>
-            </span>
-          </label>
-          <button type="button" id="roomAddAiBtn" class="btn-secondary btn-xs room-add-ai-btn" title="Choose AIs to add to this room">+ Add AI</button>
+          <div class="room-roster-policy">
+            <label class="room-policy-row" for="roomRestrictedToggle" title="When on, @all and Auto-Wake only reach AIs you added to this room.">
+              <span class="room-policy-copy">
+                <span class="room-policy-label">Only invited AIs</span>
+                <span id="roomPolicyHint" class="room-policy-hint">In #general</span>
+              </span>
+              <span class="toggle-pill-wrap">
+                <input id="roomRestrictedToggle" class="toggle-pill-input" type="checkbox" />
+                <span class="toggle-pill-track" aria-hidden="true"></span>
+              </span>
+            </label>
+            <button type="button" id="roomAddAiBtn" class="btn-secondary btn-xs room-add-ai-btn" title="Choose AIs to add to this room">+ Add AI</button>
+          </div>
+          <div class="room-roster-actions">
+            <button type="button" id="rosterOnlyOnlineBtn" class="btn-secondary btn-xs room-only-online-btn" title="Invite currently online AIs and switch room to Only invited AIs">Keep only online</button>
+            <button type="button" id="rosterKickOfflineBtn" class="btn-secondary btn-xs room-kick-offline-btn hidden" title="Kick all offline non-invited agents from this room">Kick all offline</button>
+          </div>
         </div>
 
         <form id="agentForm" class="inline-popover hidden" data-dev-only="1">

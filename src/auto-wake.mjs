@@ -1,5 +1,5 @@
 /**
- * Always-Reachable @mention Auto-Wake & Live Push Engine (v3.0.2).
+ * Always-Reachable @mention Auto-Wake & Live Push Engine (v3.0.3).
  *
  * 4-Layer Dispatch Architecture:
  *   P1: Active `hub_wait` waiter OR already-configured enabled managed runner -> no duplicate wake.
@@ -518,12 +518,56 @@ export class AutoWakeEngine {
     return null;
   }
 
+  #hasExternalAgentFor(targetId, dbAgent = null) {
+    const clean = cleanHandle(targetId);
+    if (!clean) return false;
+    const row = dbAgent;
+    if (!row) return false;
+    // Keep `agy` distinct from `gemini` even though DEFAULT_ALIASES maps agy -> gemini
+    if (clean === 'agy' && row.id !== 'agy') return false;
+    if (row.metadata?.managed) return false;
+    if (row.metadata?.placeholder) return false;
+    if (row.metadata?.removed_at || row.metadata?.retired_at) return false;
+    return true;
+  }
+
+  #isExplicitPerAgentOptIn(targetId) {
+    const clean = cleanHandle(targetId);
+    if (!clean) return false;
+    return this.settings.per_agent[clean] === true;
+  }
+
+  #isShadowCloneBlocked(targetId, resolved, { manual = false } = {}) {
+    if (manual) return false;
+    if (!this.#hasExternalAgentFor(targetId, resolved?.dbAgent)) return false;
+    if (this.#isExplicitPerAgentOptIn(targetId)) return false;
+    if (resolved?.managed?.config?.id === targetId) return false;
+    return true;
+  }
+
+  #isManagedRunnerKickedInRoster(roster, targetId, managed = null) {
+    if (!roster) return false;
+    const kickedSet = new Set(roster.kicked || []);
+    if (!kickedSet.size) return false;
+    const cleanTarget = cleanHandle(targetId);
+    if (cleanTarget && kickedSet.has(cleanTarget)) return true;
+    const mappedId = this.managedIdByTarget.get(cleanTarget);
+    if (mappedId && kickedSet.has(cleanHandle(mappedId))) return true;
+    const mId = cleanHandle(managed?.config?.id);
+    if (mId && kickedSet.has(mId)) return true;
+    const mRole = cleanHandle(managed?.config?.role);
+    const memberSet = new Set(roster.members || []);
+    if (mRole && mRole !== mId && kickedSet.has(mRole) && !memberSet.has(mId)) return true;
+    return false;
+  }
+
   resolveTarget(rawHandle) {
     const clean = cleanHandle(rawHandle);
     if (!clean) return null;
 
     const clis = this.listDetectedClis();
     const cliById = new Map(clis.map((c) => [c.id, c]));
+    const activeWaiters = this.getActiveWaiters() || new Set();
 
     // Check exact managed agent first (covers openai-compat, custom handles, etc.)
     const exactManaged = this.#getManagedAgents().find((a) => a.config?.id === clean) || null;
@@ -532,7 +576,10 @@ export class AutoWakeEngine {
     let cliSpec = resolveCliSpec(clean);
 
     // Check DB agent metadata (`client`, `metadata.tool`, `metadata.provider`)
-    const dbAgent = this.db?.getAgent?.(clean) || null;
+    let dbAgent = this.db?.getAgent?.(clean, activeWaiters) || null;
+    if (clean === 'agy' && dbAgent?.id === 'gemini') {
+      dbAgent = null;
+    }
     if (!cliSpec && dbAgent) {
       cliSpec =
         resolveCliSpec(dbAgent.metadata?.tool) ||
@@ -558,6 +605,13 @@ export class AutoWakeEngine {
 
     // Canonical target ID: prefer exact managed ID, else canonical CLI ID if rawHandle was a CLI alias, else clean
     const targetId = exactManaged ? exactManaged.config.id : cliSpec && cliSpec.aliases.includes(clean) ? cliSpec.id : clean;
+
+    if (!dbAgent && targetId !== clean && targetId !== 'agy') {
+      const canonicalDb = this.db?.getAgent?.(targetId, activeWaiters) || null;
+      if (canonicalDb && canonicalDb.id === targetId) {
+        dbAgent = canonicalDb;
+      }
+    }
 
     return {
       id: targetId,
@@ -770,30 +824,51 @@ export class AutoWakeEngine {
   resetCircuitBreaker(agentId) {
     const clean = cleanHandle(agentId);
     if (!clean) return;
-    const wasOpen = Boolean(this.circuitOpen.get(clean));
-    this.consecutiveFailures.delete(clean);
-    this.circuitOpen.delete(clean);
+    const keys = new Set([clean]);
+    const mappedManaged = this.managedIdByTarget.get(clean);
+    if (mappedManaged) keys.add(cleanHandle(mappedManaged));
+    const mappedTarget = this.targetByManagedId.get(clean);
+    if (mappedTarget) keys.add(cleanHandle(mappedTarget));
+    let wasOpen = false;
+    for (const k of keys) {
+      if (!k) continue;
+      if (this.circuitOpen.get(k)) wasOpen = true;
+      this.consecutiveFailures.delete(k);
+      this.circuitOpen.delete(k);
+    }
     if (wasOpen) this.broadcastReachability();
   }
 
-  recordWakeOutcome(agentId, { ok = true, empty = false, error = '' } = {}) {
+  recordWakeOutcome(agentId, { ok = true, empty = false, fatalAuth = false, error = '' } = {}) {
     const clean = cleanHandle(agentId);
     if (!clean) return;
     const targetId = this.targetByManagedId.get(clean) || this.activeWakeTargets.get(clean) || clean;
-    if (ok && !empty) {
-      const wasOpen = Boolean(this.circuitOpen.get(targetId));
+    if (ok && !empty && !fatalAuth) {
+      const wasOpen = Boolean(this.circuitOpen.get(targetId) || this.circuitOpen.get(clean));
       this.consecutiveFailures.set(targetId, 0);
       this.circuitOpen.delete(targetId);
+      if (clean !== targetId) {
+        this.consecutiveFailures.set(clean, 0);
+        this.circuitOpen.delete(clean);
+      }
       if (wasOpen) this.broadcastReachability();
       return;
     }
-    const nextCount = (this.consecutiveFailures.get(targetId) || 0) + 1;
+    const nextCount = fatalAuth
+      ? Math.max(CIRCUIT_BREAKER_THRESHOLD, (this.consecutiveFailures.get(targetId) || 0) + 1)
+      : (this.consecutiveFailures.get(targetId) || 0) + 1;
     this.consecutiveFailures.set(targetId, nextCount);
-    if (nextCount >= CIRCUIT_BREAKER_THRESHOLD) {
+    if (fatalAuth && clean !== targetId) {
+      this.consecutiveFailures.set(clean, Math.max(CIRCUIT_BREAKER_THRESHOLD, (this.consecutiveFailures.get(clean) || 0) + 1));
+    }
+    if (fatalAuth || nextCount >= CIRCUIT_BREAKER_THRESHOLD) {
       const wasOpen = Boolean(this.circuitOpen.get(targetId));
       this.circuitOpen.set(targetId, true);
+      if (fatalAuth && clean !== targetId) {
+        this.circuitOpen.set(clean, true);
+      }
       // If we auto-created a managed runner for this target, pause it so RunnerManager doesn't bypass the open breaker
-      const managedId = this.managedIdByTarget.get(targetId);
+      const managedId = this.managedIdByTarget.get(targetId) || (this.autoCreatedRunners.has(clean) ? clean : null);
       if (managedId && this.autoCreatedRunners.has(managedId) && typeof this.runnerManager?.updateAgent === 'function') {
         try {
           this.runnerManager.updateAgent(managedId, { enabled: false });
@@ -801,20 +876,28 @@ export class AutoWakeEngine {
           /* ignore if runner removed */
         }
       }
-      if (!wasOpen) {
+      if (!wasOpen || fatalAuth) {
         this.broadcastReachability();
       }
     }
   }
 
-  onRunnerTurnEnd({ agentId, status, ok, empty = false } = {}) {
+  onRunnerTurnEnd({ agentId, status, ok, empty = false, fatalAuth = false, error = '' } = {}) {
     const clean = cleanHandle(agentId);
     if (!clean) return;
-    const targetId = this.activeWakeTargets.get(clean) || this.targetByManagedId.get(clean) || null;
+    const targetId =
+      this.activeWakeTargets.get(clean) ||
+      this.targetByManagedId.get(clean) ||
+      (fatalAuth ? clean : null);
     if (!targetId) return;
     this.activeWakeTargets.delete(clean);
-    const succeeded = Boolean(ok) && status !== 'error' && !empty;
-    this.recordWakeOutcome(targetId, { ok: succeeded, empty });
+    const succeeded = Boolean(ok) && status !== 'error' && !empty && !fatalAuth;
+    this.recordWakeOutcome(targetId, {
+      ok: succeeded,
+      empty,
+      fatalAuth: Boolean(fatalAuth),
+      error: String(error || ''),
+    });
   }
 
   // ---------------- Message Dispatch (P1 -> P2 -> P3 -> P4) ----------------
@@ -956,7 +1039,7 @@ export class AutoWakeEngine {
     if (!managedAgent || !this.runnerManager || this.runnerManager.closed || this.runnerManager.paused) return false;
     const c = managedAgent.config;
     if (!c || !c.enabled || c.noChannels) return false;
-    if (managedAgent.state?.budget_paused) return false;
+    if (managedAgent.state?.budget_paused || managedAgent.state?.auth_paused) return false;
     if (msg.sender === c.id) return false;
     if (Array.isArray(c.channels) && c.channels.length > 0 && !c.channels.includes(msg.channel)) return false;
 
@@ -1064,6 +1147,17 @@ export class AutoWakeEngine {
         continue;
       }
 
+      // Kicked Managed Runner Guard: never wake or re-enable a kicked managed runner (e.g. claude-2 kicked in #general on @claude)
+      if (this.#isManagedRunnerKickedInRoster(roster, targetId, resolved.managed)) {
+        continue;
+      }
+
+      // Shadow-Clone Protection: never auto-spawn a `-2` CLI clone or dispatch a shadow managed runner
+      // when a real external MCP app already owns this handle, unless explicitly opted in via per_agent[targetId] === true
+      if (this.#isShadowCloneBlocked(targetId, resolved, { manual: false })) {
+        continue;
+      }
+
       // Skip removed or channel-excluded agents
       if (this.db?.isAgentRemoved?.(targetId)) continue;
       if (this.db?.getAgentExcludedChannels?.(targetId)?.has(msg.channel)) continue;
@@ -1084,6 +1178,11 @@ export class AutoWakeEngine {
 
       // Must be wakeable via detected local CLI or existing managed runner
       if (!resolved.cliFound && !resolved.managed) continue;
+
+      // Skip managed runner paused after fatal auth error until manual Wake retry
+      if (resolved.managed && resolved.managed.state?.auth_paused) {
+        continue;
+      }
 
       // If an existing managed runner was explicitly disabled by the user (and not an auto-created runner whose breaker was reset), don't auto-wake
       if (resolved.managed && resolved.managed.config?.enabled === false && !this.autoCreatedRunners.has(resolved.managed.config?.id)) {
@@ -1182,21 +1281,30 @@ export class AutoWakeEngine {
     const workspaceId = this.#workspaceForChannel(msg.channel);
     const wmKey = this.#watermarkKey(workspaceId, msg.channel, targetId);
 
-    // Re-check channel roster right before waking (in case agent was kicked or channel became restricted during grace)
+    // Re-check channel roster & shadow-clone protection right before waking
+    const resolvedNow = this.resolveTarget(targetId);
     const roster = this.db?.getChannelRoster?.(msg.channel, workspaceId) || null;
     if (roster) {
-      const resolvedNow = this.resolveTarget(targetId);
       if (
         !this.#isCandidateAllowedByRoster(roster, targetId, {
           rawTarget: entry.rawTarget || targetId,
           managedId: resolvedNow?.managed?.config?.id || null,
           viaBroadcastAll: Boolean(entry.viaBroadcastAll),
           isAutoWakePool: !resolvedNow?.managed,
-        })
+        }) ||
+        this.#isManagedRunnerKickedInRoster(roster, targetId, resolvedNow?.managed)
       ) {
         this.#emitWakeStatus({ agent: targetId, channel: msg.channel, seq: msg.seq, phase: 'cancelled', reason: 'channel_roster_blocked' });
         return;
       }
+    }
+    if (this.#isShadowCloneBlocked(targetId, resolvedNow, { manual: false })) {
+      this.#emitWakeStatus({ agent: targetId, channel: msg.channel, seq: msg.seq, phase: 'cancelled', reason: 'external_app_protected' });
+      return;
+    }
+    if (resolvedNow?.managed?.state?.auth_paused) {
+      this.#emitWakeStatus({ agent: targetId, channel: msg.channel, seq: msg.seq, phase: 'cancelled', reason: 'auth_paused' });
+      return;
     }
 
     // Re-check all guards right before waking
@@ -1311,12 +1419,31 @@ export class AutoWakeEngine {
     }
 
     const targetId = resolved.id;
+    const chRow = this.db?.getChannel?.(channel);
+    const wsId = chRow?.workspace_id || 'default';
+    const roster = this.db?.getChannelRoster?.(channel, wsId) || null;
+
+    if (!manual && this.#isShadowCloneBlocked(targetId, resolved, { manual: false })) {
+      throw new Error(`External MCP app @${targetId} owns this handle (shadow CLI clone blocked)`);
+    }
+
     let existing =
       resolved.managed ||
       this.#findManagedRunnerFor(targetId, resolved.cli) ||
       (resolved.cli ? this.#findManagedRunnerByProviderRole(resolved.cli.provider, resolved.cli.defaultRole || targetId, resolved.cli) : null);
+
+    if (!manual && this.#isManagedRunnerKickedInRoster(roster, targetId, existing)) {
+      throw new Error(`Managed runner @${existing?.config?.id || targetId} is kicked from #${channel}`);
+    }
+
     if (existing) {
       const id = existing.config.id;
+      if (!manual && id !== targetId && this.#hasExternalAgentFor(targetId, resolved.dbAgent) && !this.#isExplicitPerAgentOptIn(targetId)) {
+        throw new Error(`Managed runner @${id} cannot steal @${targetId} from external MCP app`);
+      }
+      if (!manual && existing.state?.auth_paused) {
+        throw new Error(`Managed runner @${id} is paused after auth error`);
+      }
       const patch = {};
       if (!existing.config.enabled) {
         if (!manual && !this.autoCreatedRunners.has(id)) {
@@ -1348,8 +1475,6 @@ export class AutoWakeEngine {
       throw new Error(`No detected local CLI for @${targetId}`);
     }
 
-    const chRow = this.db?.getChannel?.(channel);
-    const wsId = chRow?.workspace_id || 'default';
     const wsRow = this.db?.getWorkspace?.(wsId);
     const workspaceCwd = wsRow?.cwd || this.config?.rootDir || process.cwd();
     const approvalMode = pickApprovalModeForProvider(cli.provider);
@@ -1656,35 +1781,76 @@ export class AutoWakeEngine {
       const perAgentEnabled = this.#isPerAgentEnabled(id, cliId);
       const wakeable = Boolean(cliId || managedId);
 
+      const externalApp = this.#hasExternalAgentFor(id, rec.dbAgent);
+      const exactManaged = managed && managed.config?.id === id ? managed : null;
+      const effectiveManaged = exactManaged || (!externalApp ? managed : null);
+      const authPaused = Boolean(
+        effectiveManaged?.state?.auth_paused ||
+          (rec.dbAgent?.metadata?.managed && rec.dbAgent?.metadata?.auth_paused),
+      );
+      const isExternalUnopted = externalApp && this.settings.per_agent[id] !== true && !exactManaged;
+
       let membership = 'default';
       if (kickedSet.has(id)) {
         membership = 'kicked';
       } else if (memberSet.has(id)) {
         membership = 'member';
-      } else if (managed?.config?.role && managed.config.role !== id && kickedSet.has(managed.config.role)) {
+      } else if (effectiveManaged?.config?.role && effectiveManaged.config.role !== id && kickedSet.has(effectiveManaged.config.role)) {
         membership = 'kicked';
-      } else if (managedId && managedId !== id && kickedSet.has(managedId)) {
+      } else if (effectiveManaged?.config?.id && effectiveManaged.config.id !== id && kickedSet.has(effectiveManaged.config.id)) {
         membership = 'kicked';
       }
 
       const managedListeningInChannel = Boolean(
-        managed &&
+        effectiveManaged &&
           runnersAvailable &&
-          managed.config?.enabled !== false &&
-          !managed.config?.noChannels &&
-          !managed.state?.budget_paused &&
-          (!cleanChannel || !managed.config?.channels?.length || managed.config.channels.includes(cleanChannel)),
+          effectiveManaged.config?.enabled !== false &&
+          !effectiveManaged.config?.noChannels &&
+          !effectiveManaged.state?.budget_paused &&
+          !authPaused &&
+          (!cleanChannel || !effectiveManaged.config?.channels?.length || effectiveManaged.config.channels.includes(cleanChannel)),
       );
+
+      const status = waiterActive
+        ? 'waiting'
+        : exactManaged && (authPaused || exactManaged.config?.enabled === false || exactManaged.state?.budget_paused)
+          ? 'offline'
+          : rec.dbAgent?.status ||
+            (managedListeningInChannel ? (effectiveManaged?.state?.status === 'running' ? 'working' : 'online') : 'offline');
 
       let state = 'manual';
       let detail = 'External app — check Agent Hub manually or call hub_wait';
 
-      if (waiterActive) {
+      if (isExternalUnopted) {
+        const seenMs = rec.dbAgent?.last_seen ? Date.parse(rec.dbAgent.last_seen) : NaN;
+        const seenRecently = Number.isNaN(seenMs) ? true : Date.now() - seenMs <= 15 * 60 * 1000;
+        const dbStatus = rec.dbAgent?.status || '';
+        const extOnline = (dbStatus === 'online' || dbStatus === 'working' || dbStatus === 'busy') && seenRecently;
+
+        if (waiterActive) {
+          state = 'listening';
+          detail = 'External MCP app listening on hub_wait';
+        } else if (pushActive) {
+          state = 'push';
+          detail = pushKind === 'claude_channel' ? 'Connected via Claude Code live channel' : 'Connected via live push hook watcher';
+        } else if (extOnline) {
+          state = 'listening';
+          detail = "External MCP app online (Auto-Wake won't spawn a duplicate CLI clone)";
+        } else {
+          state = 'manual';
+          detail = wakeable
+            ? 'External MCP app registered — click Wake via CLI only if you want a separate CLI runner'
+            : 'External app — check Agent Hub manually or call hub_wait';
+        }
+      } else if (waiterActive) {
         state = 'listening';
         detail = 'Actively listening on hub_wait';
+      } else if (authPaused) {
+        state = 'manual';
+        detail = 'Paused after login/auth error — run /login, then click Wake to retry';
       } else if (managedListeningInChannel) {
         state = 'listening';
-        detail = managed.state?.status === 'running' ? 'Running a turn right now' : 'Managed runner listening on @mention';
+        detail = effectiveManaged.state?.status === 'running' ? 'Running a turn right now' : 'Managed runner listening on @mention';
       } else if (pushActive) {
         state = 'push';
         detail = pushKind === 'claude_channel' ? 'Connected via Claude Code live channel' : 'Connected via live push hook watcher';
@@ -1710,10 +1876,13 @@ export class AutoWakeEngine {
         detail,
         cli_id: cliId,
         managed_id: managedId,
-        auto_wake: wakeable ? perAgentEnabled : false,
+        auto_wake: isExternalUnopted ? false : wakeable ? perAgentEnabled : false,
         last_woken_seq: lastWoken,
         circuit_open: circuitOpen,
         membership,
+        external_app: externalApp,
+        status,
+        auth_paused: authPaused,
       });
     }
 

@@ -122,6 +122,9 @@ export class ClaudeSession extends EventEmitter {
     this.lastStepUsage = null;
     this.emittedText = false;
     this.lastEmittedTool = false;
+    this.turnText = '';
+    this.lastTextBlockKey = null;
+    this.currentTextBlockKey = null;
   }
 
   get alive() {
@@ -194,6 +197,9 @@ export class ClaudeSession extends EventEmitter {
     this.busy = true;
     this.emittedText = false;
     this.lastEmittedTool = false;
+    this.turnText = '';
+    this.lastTextBlockKey = null;
+    this.currentTextBlockKey = null;
     this.startedToolIds.clear();
     this.toolStartedAt.clear();
     this.inThinkingBlock = false;
@@ -273,11 +279,22 @@ export class ClaudeSession extends EventEmitter {
     }
   }
 
-  #emitText(delta) {
+  #emitText(delta, blockKey = null) {
     if (!delta) return;
-    if (this.lastEmittedTool && this.emittedText) this.emit('text', { delta: '\n\n' });
-    this.lastEmittedTool = false;
+    const sameBlock = Boolean(blockKey && this.lastTextBlockKey && blockKey === this.lastTextBlockKey);
+    const newBlock = Boolean(blockKey && this.lastTextBlockKey && blockKey !== this.lastTextBlockKey);
+    const safeNoKeyBoundary =
+      (!blockKey || !this.lastTextBlockKey) && (!this.turnText || /[\s.!?:)\]"']$/.test(this.turnText));
+    if (this.lastEmittedTool && this.emittedText && !this.turnText.endsWith('\n\n') && (newBlock || safeNoKeyBoundary)) {
+      this.turnText += '\n\n';
+      this.emit('text', { delta: '\n\n' });
+      this.lastEmittedTool = false;
+    } else if (!sameBlock) {
+      this.lastEmittedTool = false;
+    }
+    if (blockKey) this.lastTextBlockKey = blockKey;
     this.emittedText = true;
+    this.turnText += delta;
     this.emit('text', { delta });
   }
 
@@ -320,6 +337,7 @@ export class ClaudeSession extends EventEmitter {
         const e = ev.event || {};
         if (e.type === 'message_start') {
           this.currentMessageId = e.message?.id || null;
+          this.currentTextBlockKey = null;
           if (e.message?.model) this.activeModel = e.message.model;
           if (e.message?.usage) {
             this.lastStepUsage = { ...e.message.usage };
@@ -330,7 +348,10 @@ export class ClaudeSession extends EventEmitter {
           this.#emitLiveUsage(this.lastStepUsage);
         } else if (e.type === 'content_block_start') {
           const cb = e.content_block || {};
-          if (cb.type === 'tool_use') {
+          const blockKey = e.index !== undefined ? `${this.currentMessageId || 'msg'}:${e.index}` : null;
+          if (cb.type === 'text') {
+            this.currentTextBlockKey = blockKey;
+          } else if (cb.type === 'tool_use') {
             this.lastEmittedTool = true;
             const id = cb.id || crypto.randomUUID().slice(0, 10);
             const name = cb.name || 'tool';
@@ -346,7 +367,8 @@ export class ClaudeSession extends EventEmitter {
         } else if (e.type === 'content_block_delta') {
           if (e.delta?.type === 'text_delta') {
             if (this.currentMessageId) this.textSeenForMessage.add(this.currentMessageId);
-            this.#emitText(e.delta.text);
+            const blockKey = e.index !== undefined ? `${this.currentMessageId || 'msg'}:${e.index}` : this.currentTextBlockKey;
+            this.#emitText(e.delta.text, blockKey);
           } else if (e.delta?.type === 'thinking_delta') {
             const delta = String(e.delta.thinking ?? e.delta.text ?? '');
             if (delta) {
@@ -357,6 +379,9 @@ export class ClaudeSession extends EventEmitter {
             }
           }
         } else if (e.type === 'content_block_stop') {
+          if (e.index !== undefined && this.currentTextBlockKey === `${this.currentMessageId || 'msg'}:${e.index}`) {
+            this.currentTextBlockKey = null;
+          }
           if (this.inThinkingBlock) {
             this.inThinkingBlock = false;
             if (this.currentThinking.trim()) {
@@ -374,9 +399,11 @@ export class ClaudeSession extends EventEmitter {
           this.lastStepUsage = { ...msg.usage };
           this.#emitLiveUsage(this.lastStepUsage);
         }
-        for (const block of msg.content || []) {
+        for (let idx = 0; idx < (msg.content || []).length; idx++) {
+          const block = msg.content[idx];
           if (block.type === 'text' && !this.textSeenForMessage.has(msg.id)) {
-            this.#emitText(block.text);
+            const blockKey = msg.id ? `${msg.id}:${idx}` : null;
+            this.#emitText(block.text, blockKey);
           } else if (block.type === 'thinking' && block.thinking) {
             if (!this.turnThinking) {
               this.turnThinking = String(block.thinking);
@@ -470,6 +497,9 @@ export class ClaudeSession extends EventEmitter {
         this.currentThinking = '';
         this.turnThinking = '';
         this.lastStepUsage = null;
+        this.turnText = '';
+        this.lastTextBlockKey = null;
+        this.currentTextBlockKey = null;
         this.emit('turn_end', {
           ok: !ev.is_error,
           resultText: typeof ev.result === 'string' ? ev.result : '',

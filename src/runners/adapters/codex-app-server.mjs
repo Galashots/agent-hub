@@ -101,6 +101,7 @@ export class CodexAppServerSession extends EventEmitter {
     this.turnThinking = '';
     this.emittedText = false;
     this.lastEmittedTool = false;
+    this.lastTextItemId = null;
     this.turnText = '';
     this.initInfo = null;
     this.startPromise = null;
@@ -159,6 +160,7 @@ export class CodexAppServerSession extends EventEmitter {
     this.turnThinking = '';
     this.emittedText = false;
     this.lastEmittedTool = false;
+    this.lastTextItemId = null;
     this.turnText = '';
 
     const overrides = turnOpts?.overrides && typeof turnOpts.overrides === 'object' ? turnOpts.overrides : {};
@@ -197,6 +199,8 @@ export class CodexAppServerSession extends EventEmitter {
         sandboxPolicy,
       });
       if (turnRes?.turn?.id) this.activeTurnId = turnRes.turn.id;
+      const turnResModel = turnRes?.turn?.model || turnRes?.model || turnRes?.thread?.model || '';
+      if (turnResModel) this.activeModel = turnResModel;
       // Some fast responses finish inline on turn/start; normally turn/completed notification ends the turn.
       if (turnRes?.turn?.status && turnRes.turn.status !== 'inProgress') {
         this.#finishTurn(turnRes.turn);
@@ -263,14 +267,16 @@ export class CodexAppServerSession extends EventEmitter {
           });
         }
         this.sessionId = res?.thread?.id || this.sessionId;
-        if (res?.model) this.activeModel = res.model;
+        const discoveredModel = res?.model || res?.thread?.model || '';
+        if (discoveredModel) this.activeModel = discoveredModel;
+        const sessionModel = this.activeModel || this.config.model || '';
         this.threadReady = true;
         this.emit('session', {
           sessionId: this.sessionId,
-          model: res?.model || this.config.model || '',
+          model: sessionModel,
           inventory: {
             version: this.initInfo?.userAgent || res?.thread?.cliVersion || '',
-            model: res?.model || this.config.model || '',
+            model: sessionModel,
             cwd: res?.cwd || this.cwd,
             permissionMode: typeof res?.approvalPolicy === 'string' ? res.approvalPolicy : approvalPolicy,
             transport: 'codex-app-server',
@@ -375,13 +381,20 @@ export class CodexAppServerSession extends EventEmitter {
     });
   }
 
-  #emitText(delta) {
+  #emitText(delta, itemId = null) {
     if (!delta) return;
-    if (this.lastEmittedTool && this.emittedText) {
+    const sameItem = Boolean(itemId && this.lastTextItemId && itemId === this.lastTextItemId);
+    const newItem = Boolean(itemId && this.lastTextItemId && itemId !== this.lastTextItemId);
+    const safeNoIdBoundary =
+      (!itemId || !this.lastTextItemId) && (!this.turnText || /[\s.!?:)\]"']$/.test(this.turnText));
+    if (this.lastEmittedTool && this.emittedText && !this.turnText.endsWith('\n\n') && (newItem || safeNoIdBoundary)) {
       this.turnText += '\n\n';
       this.emit('text', { delta: '\n\n' });
+      this.lastEmittedTool = false;
+    } else if (!sameItem) {
+      this.lastEmittedTool = false;
     }
-    this.lastEmittedTool = false;
+    if (itemId) this.lastTextItemId = itemId;
     this.emittedText = true;
     this.turnText += delta;
     this.emit('text', { delta });
@@ -506,15 +519,21 @@ export class CodexAppServerSession extends EventEmitter {
 
   #onNotification(method, params) {
     switch (method) {
-      case 'thread/started':
+      case 'thread/started': {
         if (params.thread?.id) this.sessionId = params.thread.id;
+        const model = params.model || params.thread?.model || '';
+        if (model) this.activeModel = model;
         return;
-      case 'turn/started':
+      }
+      case 'turn/started': {
         if (params.turn?.id) this.activeTurnId = params.turn.id;
+        const model = params.turn?.model || params.model || params.thread?.model || '';
+        if (model) this.activeModel = model;
         return;
+      }
       case 'item/agentMessage/delta':
         if (params.itemId) this.streamedItems.add(params.itemId);
-        if (params.delta) this.#emitText(params.delta);
+        if (params.delta) this.#emitText(params.delta, params.itemId || null);
         return;
       case 'item/reasoning/summaryTextDelta':
       case 'item/reasoning/textDelta':
@@ -599,7 +618,7 @@ export class CodexAppServerSession extends EventEmitter {
         const startedAt = item.id ? this.itemStartedAt.get(item.id) : null;
         const durationMs = startedAt ? Math.max(0, Date.now() - startedAt) : undefined;
         if (item.type === 'agentMessage') {
-          if (!this.streamedItems.has(item.id) && item.text) this.#emitText(item.text);
+          if (!this.streamedItems.has(item.id) && item.text) this.#emitText(item.text, item.id || null);
         } else if (item.type === 'reasoning') {
           const text = Array.isArray(item.summary)
             ? item.summary.map((s) => (typeof s === 'string' ? s : s?.text || '')).join('\n')
@@ -664,6 +683,8 @@ export class CodexAppServerSession extends EventEmitter {
         if (this.lastTurnDiff) this.emit('diff', { diff: this.lastTurnDiff, source: 'codex-app-server' });
         return;
       case 'thread/tokenUsage/updated': {
+        const usageModel = params.turn?.model || params.model || params.thread?.model || params.tokenUsage?.model || '';
+        if (usageModel) this.activeModel = usageModel;
         const last = params.tokenUsage?.last || params.tokenUsage?.total || null;
         if (last) this.lastUsage = last;
         const ctxWin = Number(params.tokenUsage?.modelContextWindow || params.modelContextWindow || 0);
@@ -706,6 +727,7 @@ export class CodexAppServerSession extends EventEmitter {
     if (!this.busy) return;
     this.busy = false;
     this.activeTurnId = null;
+    if (turn?.model) this.activeModel = turn.model;
     const status = turn.status || 'completed';
     const ok = status === 'completed';
     const errText = !ok
@@ -743,11 +765,18 @@ export class CodexAppServerSession extends EventEmitter {
     }
     if (this.busy) {
       this.busy = false;
+      this.activeTurnId = null;
+      const model = this.activeModel || this.config.model || '';
+      const costUsd = estimateTurnCost(model, this.lastUsage, { provider: 'codex' });
+      const contextWindow = this.modelContextWindow || getContextWindow(model, { provider: 'codex' });
       this.emit('turn_end', {
         ok: false,
         resultText: this.turnText,
-        costUsd: 0,
+        costUsd,
         usage: this.lastUsage,
+        lastStepUsage: this.lastUsage,
+        contextWindow,
+        model,
         sessionId: this.sessionId,
         diff: this.lastTurnDiff,
         error: exitErr.message,

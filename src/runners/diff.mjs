@@ -3,6 +3,7 @@
 // diff snapshots after a managed agent completes a run. Display previews pass through redactSecrets();
 // raw revert patches are preserved unredacted so `git apply --reverse` never fails on secret-shaped lines.
 import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { killTree } from './env.mjs';
 import { redactSecrets } from './schema.mjs';
@@ -183,11 +184,57 @@ export function summarizeUnifiedDiff(rawDiff, { source = 'adapter', maxBytes = D
   };
 }
 
+function sha256(text) {
+  return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
+}
+
+function parseUntrackedFromStatus(statusOut) {
+  const untracked = [];
+  if (!statusOut) return untracked;
+  const entries = statusOut.split('\0');
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!entry) continue;
+    if (entry.startsWith('?? ')) {
+      const p = entry.slice(3);
+      if (p) untracked.push(p);
+    } else if (/^[RC]/.test(entry) || /^.[RC]/.test(entry)) {
+      // Rename/copy in -z format consumes an extra NUL-terminated path entry
+      i++;
+    }
+  }
+  return untracked;
+}
+
+/**
+ * Capture a lightweight read-only baseline of the git working tree before a turn starts,
+ * so pre-existing untracked files or unchanged dirty diffs are never falsely attributed to a run.
+ */
+export async function captureGitBaseline(cwd, { env = process.env } = {}) {
+  if (!cwd || !fs.existsSync(cwd)) return null;
+  const inside = await runGit(['rev-parse', '--is-inside-work-tree'], cwd, env);
+  if (!inside || inside.trim() !== 'true') return null;
+
+  const hasHead = (await runGit(['rev-parse', '--verify', 'HEAD'], cwd, env)) !== null;
+  const diffArgs = hasHead
+    ? ['-c', 'core.quotepath=false', 'diff', '--no-color', 'HEAD']
+    : ['-c', 'core.quotepath=false', 'diff', '--no-color'];
+  const [patchOut, statusOut] = await Promise.all([
+    runGit(diffArgs, cwd, env),
+    runGit(['-c', 'core.quotepath=false', 'status', '--porcelain', '-z'], cwd, env),
+  ]);
+  if (patchOut === null && statusOut === null) return null;
+  return {
+    untracked: new Set(parseUntrackedFromStatus(statusOut)),
+    patchHash: sha256(patchOut || ''),
+  };
+}
+
 /**
  * Read-only git working-tree diff snapshot for `cwd`. Returns null if `cwd` is not a git repo
- * or has no changes. Never modifies the repository.
+ * or has no changes relative to `baseline` (when provided). Never modifies the repository.
  */
-export async function captureGitDiff(cwd, { maxBytes = DEFAULT_MAX_BYTES, env = process.env, redact = true } = {}) {
+export async function captureGitDiff(cwd, { maxBytes = DEFAULT_MAX_BYTES, env = process.env, redact = true, baseline = null } = {}) {
   if (!cwd || !fs.existsSync(cwd)) return null;
   const inside = await runGit(['rev-parse', '--is-inside-work-tree'], cwd, env);
   if (!inside || inside.trim() !== 'true') return null;
@@ -201,23 +248,20 @@ export async function captureGitDiff(cwd, { maxBytes = DEFAULT_MAX_BYTES, env = 
     runGit(['-c', 'core.quotepath=false', 'status', '--porcelain', '-z'], cwd, env),
   ]);
 
-  const untracked = [];
-  if (statusOut) {
-    const entries = statusOut.split('\0');
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i];
-      if (!entry) continue;
-      if (entry.startsWith('?? ')) {
-        const p = entry.slice(3);
-        if (p) untracked.push(p);
-      } else if (/^[RC]/.test(entry) || /^.[RC]/.test(entry)) {
-        // Rename/copy in -z format consumes an extra NUL-terminated path entry
-        i++;
-      }
-    }
-  }
+  const allUntracked = parseUntrackedFromStatus(statusOut);
+  const baselineUntracked =
+    baseline?.untracked instanceof Set
+      ? baseline.untracked
+      : Array.isArray(baseline?.untracked)
+        ? new Set(baseline.untracked)
+        : null;
+  const untracked = baselineUntracked ? allUntracked.filter((p) => !baselineUntracked.has(p)) : allUntracked;
 
-  const summary = summarizeUnifiedDiff(patchOut || '', { source: 'git', maxBytes, redact });
+  const patchText = patchOut || '';
+  const patchUnchanged = Boolean(baseline && typeof baseline.patchHash === 'string' && sha256(patchText) === baseline.patchHash);
+  if (patchUnchanged && untracked.length === 0) return null;
+
+  const summary = patchUnchanged ? null : summarizeUnifiedDiff(patchText, { source: 'git', maxBytes, redact });
   if (!summary && !untracked.length) return null;
 
   if (!summary) {

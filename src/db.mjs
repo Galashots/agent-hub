@@ -881,7 +881,7 @@ export class HubDB {
   mentionParseContext() {
     return {
       aliases: this.aliases,
-      knownAgents: this.db.prepare('SELECT id, metadata_json FROM agents').all(),
+      knownAgents: this.db.prepare('SELECT id, status, last_seen, metadata_json FROM agents').all(),
       defaultHuman: this.defaultHuman,
     };
   }
@@ -1650,6 +1650,296 @@ export class HubDB {
     return true;
   }
 
+  getEffectiveChannelMembers(channel, { workspaceId = null, activeWaiters = new Set() } = {}) {
+    const ch = normalizeChannel(channel);
+    const roster = this.getChannelRoster(ch, workspaceId);
+    const wsId = roster.workspace_id;
+    const waiters = activeWaiters instanceof Set ? activeWaiters : new Set(activeWaiters || []);
+    const memberSet = new Set(roster.members || []);
+    const kickedSet = new Set(roster.kicked || []);
+
+    const rows = this.db.prepare('SELECT id, status, last_seen, metadata_json FROM agents ORDER BY id ASC').all();
+    const rowById = new Map();
+    const metaById = new Map();
+    const blocked = new Set();
+    for (const r of rows) {
+      const ameta = safeJsonParse(r.metadata_json, {});
+      rowById.set(r.id, r);
+      metaById.set(r.id, ameta);
+      const ex = Array.isArray(ameta?.excluded_channels) ? ameta.excluded_channels.map((c) => normalizeChannel(c)) : [];
+      if (ameta?.removed_at || ameta?.retired_at || ex.includes(ch)) blocked.add(r.id);
+    }
+
+    const effective = new Set();
+    if (roster.restricted) {
+      for (const id of memberSet) {
+        if (!id || id === 'system' || id === this.defaultHuman) continue;
+        if (kickedSet.has(id) || blocked.has(id)) continue;
+        effective.add(id);
+      }
+      return [...effective].sort();
+    }
+
+    const candidates = new Set([...rowById.keys(), ...memberSet, ...waiters]);
+    for (const id of candidates) {
+      if (!id || id === 'system' || id === this.defaultHuman) continue;
+      if (kickedSet.has(id) || blocked.has(id)) continue;
+      const isExplicitMember = memberSet.has(id);
+      if (isExplicitMember) {
+        effective.add(id);
+        continue;
+      }
+      const row = rowById.get(id);
+      const ameta = metaById.get(id) || {};
+      if (ameta?.placeholder) continue;
+      if (ameta?.managed) {
+        const role = ameta?.role ? String(ameta.role).toLowerCase() : '';
+        if (role && role !== id && kickedSet.has(role)) continue;
+        if (ameta?.budget_paused || ameta?.auth_paused) continue;
+        const effStatus = row ? this.computeEffectiveStatus(row, waiters) : 'offline';
+        if (effStatus === 'offline') continue;
+        if (this.isAgentAllowedInChannel(ch, id, { workspaceId: wsId, isBroadcastAll: true })) {
+          effective.add(id);
+        }
+        continue;
+      }
+      if (waiters.has(id)) {
+        if (this.isAgentAllowedInChannel(ch, id, { workspaceId: wsId, isBroadcastAll: true })) {
+          effective.add(id);
+        }
+        continue;
+      }
+      if (!row) continue;
+      const effStatus = this.computeEffectiveStatus(row, waiters);
+      if (effStatus === 'offline') continue;
+      if (this.isAgentAllowedInChannel(ch, id, { workspaceId: wsId, isBroadcastAll: true })) {
+        effective.add(id);
+      }
+    }
+    return [...effective].sort();
+  }
+
+  kickOfflineChannelMembers(
+    channel,
+    { workspaceId = null, actor = this.defaultHuman, activeWaiters = new Set(), offlineManagedIds = new Set() } = {},
+  ) {
+    const ch = normalizeChannel(channel);
+    const chRow = this.db.prepare('SELECT name, workspace_id FROM channels WHERE name = ?').get(ch);
+    const rawWs =
+      workspaceId && String(workspaceId).trim() && String(workspaceId).trim().toLowerCase() !== 'all'
+        ? String(workspaceId).trim().toLowerCase()
+        : '';
+    const wsId = rawWs || chRow?.workspace_id || 'default';
+    const waiters = activeWaiters instanceof Set ? activeWaiters : new Set(activeWaiters || []);
+    const offlineManaged = offlineManagedIds instanceof Set ? offlineManagedIds : new Set(offlineManagedIds || []);
+    const cleanActor = normalizeAgent(actor || this.defaultHuman, this.aliases) || this.defaultHuman;
+    const ts = nowIso();
+    const newlyKicked = [];
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const roster = this.getChannelRoster(ch, wsId);
+      const memberSet = new Set(roster.members || []);
+      const kickedSet = new Set(roster.kicked || []);
+      const rows = this.db.prepare('SELECT * FROM agents ORDER BY id ASC').all();
+      const upsert = this.db.prepare(
+        `INSERT INTO channel_members (workspace_id, channel, agent_id, state, added_by, updated_at)
+         VALUES (?, ?, ?, 'kicked', ?, ?)
+         ON CONFLICT(workspace_id, channel, agent_id) DO UPDATE SET
+           state = 'kicked',
+           added_by = excluded.added_by,
+           updated_at = excluded.updated_at`,
+      );
+
+      const seen = new Set();
+      for (const r of rows) {
+        const id = this.normalizeRosterAgentId(r.id);
+        if (
+          !id ||
+          id === 'system' ||
+          id === 'all' ||
+          id === 'everyone' ||
+          id === 'team' ||
+          id === this.defaultHuman
+        ) {
+          continue;
+        }
+        seen.add(id);
+        const meta = safeJsonParse(r.metadata_json, {});
+        if (meta.removed_at || meta.retired_at || meta.placeholder) continue;
+        if (kickedSet.has(id) || memberSet.has(id)) continue;
+        const excluded = Array.isArray(meta.excluded_channels)
+          ? meta.excluded_channels.map((c) => normalizeChannel(c))
+          : [];
+        if (excluded.includes(ch)) continue;
+        if (waiters.has(id)) continue;
+
+        const effStatus = this.computeEffectiveStatus(r, waiters);
+        const isKickableOffline = meta.managed
+          ? effStatus === 'offline' || Boolean(meta.budget_paused) || Boolean(meta.auth_paused) || offlineManaged.has(id)
+          : effStatus === 'offline';
+
+        if (isKickableOffline) {
+          upsert.run(wsId, ch, id, cleanActor, ts);
+          newlyKicked.push(id);
+        }
+      }
+
+      // Also catch any disabled/offline managed runner not yet present in `agents`
+      for (const rawId of offlineManaged) {
+        const id = this.normalizeRosterAgentId(rawId);
+        if (
+          !id ||
+          seen.has(id) ||
+          id === 'system' ||
+          id === 'all' ||
+          id === 'everyone' ||
+          id === 'team' ||
+          id === this.defaultHuman ||
+          kickedSet.has(id) ||
+          memberSet.has(id) ||
+          waiters.has(id)
+        ) {
+          continue;
+        }
+        upsert.run(wsId, ch, id, cleanActor, ts);
+        newlyKicked.push(id);
+      }
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return {
+      kicked: newlyKicked.sort(),
+      roster: this.getChannelRoster(ch, wsId),
+    };
+  }
+
+  setOnlyOnlineChannelMembers(
+    channel,
+    {
+      workspaceId = null,
+      actor = this.defaultHuman,
+      activeWaiters = new Set(),
+      extraOnlineIds = new Set(),
+      disabledManagedIds = new Set(),
+    } = {},
+  ) {
+    const ch = normalizeChannel(channel);
+    const chRow = this.db.prepare('SELECT name, workspace_id FROM channels WHERE name = ?').get(ch);
+    if (!chRow) return null;
+    const rawWs =
+      workspaceId && String(workspaceId).trim() && String(workspaceId).trim().toLowerCase() !== 'all'
+        ? String(workspaceId).trim().toLowerCase()
+        : '';
+    const wsId = rawWs || chRow.workspace_id || 'default';
+    const waiters = activeWaiters instanceof Set ? activeWaiters : new Set(activeWaiters || []);
+    const extraOnline = extraOnlineIds instanceof Set ? extraOnlineIds : new Set(extraOnlineIds || []);
+    const disabledManaged = disabledManagedIds instanceof Set ? disabledManagedIds : new Set(disabledManagedIds || []);
+    const cleanActor = normalizeAgent(actor || this.defaultHuman, this.aliases) || this.defaultHuman;
+    const ts = nowIso();
+    const invited = new Set();
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const roster = this.getChannelRoster(ch, wsId);
+      const kickedSet = new Set(roster.kicked || []);
+      const existingMemberSet = new Set(roster.members || []);
+      const rows = this.db.prepare('SELECT * FROM agents ORDER BY id ASC').all();
+      const seenIds = new Set();
+
+      for (const r of rows) {
+        const id = this.normalizeRosterAgentId(r.id);
+        if (
+          !id ||
+          id === 'system' ||
+          id === 'all' ||
+          id === 'everyone' ||
+          id === 'team' ||
+          id === this.defaultHuman
+        ) {
+          continue;
+        }
+        seenIds.add(id);
+        const meta = safeJsonParse(r.metadata_json, {});
+        if (meta.removed_at || meta.retired_at || meta.placeholder) continue;
+        if (kickedSet.has(id)) continue;
+        const excluded = Array.isArray(meta.excluded_channels)
+          ? meta.excluded_channels.map((c) => normalizeChannel(c))
+          : [];
+        if (excluded.includes(ch)) continue;
+
+        if (meta.managed) {
+          const role = meta.role ? String(meta.role).toLowerCase() : '';
+          if (role && role !== id && kickedSet.has(role) && !existingMemberSet.has(id)) continue;
+          if (disabledManaged.has(id) || meta.budget_paused || meta.auth_paused) continue;
+          const effStatus = this.computeEffectiveStatus(r, waiters);
+          if (effStatus !== 'offline' || extraOnline.has(id)) {
+            invited.add(id);
+          }
+          continue;
+        }
+
+        const effStatus = this.computeEffectiveStatus(r, waiters);
+        if (
+          effStatus === 'online' ||
+          effStatus === 'working' ||
+          effStatus === 'idle' ||
+          effStatus === 'waiting' ||
+          extraOnline.has(id)
+        ) {
+          invited.add(id);
+        }
+      }
+
+      for (const rawId of [...waiters, ...extraOnline]) {
+        const id = this.normalizeRosterAgentId(rawId);
+        if (
+          !id ||
+          seenIds.has(id) ||
+          id === 'system' ||
+          id === 'all' ||
+          id === 'everyone' ||
+          id === 'team' ||
+          id === this.defaultHuman ||
+          kickedSet.has(id) ||
+          disabledManaged.has(id)
+        ) {
+          continue;
+        }
+        if (this.isAgentRemoved(id) || this.getAgentExcludedChannels(id).has(ch)) continue;
+        invited.add(id);
+      }
+
+      const upsert = this.db.prepare(
+        `INSERT INTO channel_members (workspace_id, channel, agent_id, state, added_by, updated_at)
+         VALUES (?, ?, ?, 'member', ?, ?)
+         ON CONFLICT(workspace_id, channel, agent_id) DO UPDATE SET
+           state = 'member',
+           added_by = excluded.added_by,
+           updated_at = excluded.updated_at`,
+      );
+      const sortedInvited = [...invited].sort();
+      for (const id of sortedInvited) {
+        upsert.run(wsId, ch, id, cleanActor, ts);
+      }
+
+      this.db.prepare('UPDATE channels SET members_restricted = 1 WHERE name = ?').run(ch);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return {
+      invited: [...invited].sort(),
+      roster: this.getChannelRoster(ch, wsId),
+    };
+  }
+
   getChannel(name) {
     const row = this.db.prepare('SELECT * FROM channels WHERE name = ?').get(normalizeChannel(name));
     if (!row) return null;
@@ -2014,6 +2304,7 @@ export class HubDB {
     ack_required = false,
     delivery_mode = 'steer',
     proposal_status = null,
+    activeWaiters = new Set(),
   }) {
     const ch = normalizeChannel(channel);
     const from = normalizeAgent(sender, this.aliases) || 'system';
@@ -2044,12 +2335,15 @@ export class HubDB {
       .filter((t) => t && t !== 'all' && t !== 'everyone' && t !== 'team');
 
     const roster = this.getChannelRoster(ch, wsId);
+    const waiters = activeWaiters instanceof Set ? activeWaiters : new Set(activeWaiters || []);
     const knownMetaById = new Map();
+    const knownRowById = new Map();
     const uids = new Map();
     const blockedRecipients = new Set();
     for (const a of ctx.knownAgents) {
       const ameta = safeJsonParse(a.metadata_json, {});
       knownMetaById.set(a.id, ameta);
+      knownRowById.set(a.id, a);
       if (ameta?.instance_uid) uids.set(a.id, String(ameta.instance_uid));
       const ex = Array.isArray(ameta?.excluded_channels) ? ameta.excluded_channels.map((c) => normalizeChannel(c)) : [];
       if (ameta?.removed_at || ameta?.retired_at || ex.includes(ch)) blockedRecipients.add(a.id);
@@ -2063,13 +2357,22 @@ export class HubDB {
       directMentionSet = new Set(directRes.mentions.filter((m) => m !== from));
 
       const expanded = new Set(directMentionSet);
-      const allCandidates = new Set([...knownMetaById.keys(), ...roster.members]);
+      const allCandidates = new Set([...knownMetaById.keys(), ...roster.members, ...waiters]);
       for (const id of allCandidates) {
         if (!id || id === 'system' || id === this.defaultHuman || id === from) continue;
         if (blockedRecipients.has(id)) continue;
         const ameta = knownMetaById.get(id);
+        const arow = knownRowById.get(id);
         const isExplicitMember = roster.members.includes(id);
         if (ameta?.placeholder && !isExplicitMember) continue;
+        if (!isExplicitMember) {
+          if (!ameta?.managed) {
+            const effStatus = waiters.has(id) ? 'waiting' : arow ? this.computeEffectiveStatus(arow, waiters) : 'offline';
+            if (effStatus === 'offline') continue;
+          } else if (ameta?.auth_paused) {
+            continue;
+          }
+        }
         const role = ameta?.managed && ameta?.role ? String(ameta.role).toLowerCase() : '';
         if (role && role !== id && !isExplicitMember && roster.kicked.includes(role)) continue;
         if (this.isAgentAllowedInChannel(ch, id, { workspaceId: wsId, isBroadcastAll: true })) {

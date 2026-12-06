@@ -294,9 +294,10 @@ test('v3.0.1 CLI alias mapping & GET /api/agents/reachability truth states', asy
   let pushSse = null;
   let waitAc = null;
   try {
-    // Register a GUI-only external IDE agent (cursor) -> must report state='manual'
+    // Register external GUI-only IDE agents: online cursor -> 'listening', offline windsurf -> 'manual'
     await ctx.req('POST', '/api/agents', { agent: 'cursor', display_name: 'Cursor IDE', client: 'cursor', status: 'online' });
-    // Register a custom handle with client metadata pointing to claude-code -> wakeable via claude CLI
+    await ctx.req('POST', '/api/agents', { agent: 'windsurf', display_name: 'Windsurf IDE', client: 'windsurf', status: 'offline' });
+    // Register a custom external handle with client metadata pointing to claude-code -> protected as external_app (NOT auto_wake unless opted in)
     await ctx.req('POST', '/api/agents', { agent: 'reviewer', display_name: 'Reviewer', client: 'claude-code', status: 'online' });
     // Create an openai-compat managed runner -> must report state='listening'
     const byoRes = await ctx.req('POST', '/api/runner/agents', {
@@ -346,10 +347,33 @@ test('v3.0.1 CLI alias mapping & GET /api/agents/reachability truth states', asy
     assert.equal(byId.get('qwen')?.state, 'auto_wake');
     assert.equal(byId.get('kimi')?.state, 'auto_wake');
     assert.equal(byId.get('copilot')?.state, 'auto_wake');
-    assert.equal(byId.get('reviewer')?.state, 'auto_wake', 'agent mapped via client metadata must be auto_wake');
+    assert.equal(byId.get('reviewer')?.state, 'listening', 'online external app must NOT report auto_wake unless opted in');
+    assert.equal(byId.get('reviewer')?.external_app, true);
+    assert.equal(byId.get('reviewer')?.status, 'online');
+    assert.equal(byId.get('reviewer')?.auth_paused, false);
+    assert.equal(byId.get('reviewer')?.auto_wake, false);
     assert.equal(byId.get('reviewer')?.cli_id, 'claude');
-    assert.equal(byId.get('cursor')?.state, 'manual', 'GUI-only IDE must be manual');
+    assert.equal(byId.get('cursor')?.state, 'listening', 'online external MCP app reports listening');
+    assert.equal(byId.get('cursor')?.external_app, true);
     assert.equal(byId.get('cursor')?.cli_id, null);
+    assert.equal(byId.get('windsurf')?.state, 'manual', 'offline GUI-only IDE must be manual');
+    assert.equal(byId.get('windsurf')?.external_app, true);
+    assert.equal(byId.get('windsurf')?.status, 'offline');
+    assert.equal(byId.get('windsurf')?.cli_id, null);
+    for (const entry of body.agents) {
+      assert.equal(typeof entry.external_app, 'boolean', `entry ${entry.id} must include boolean external_app`);
+      assert.equal(typeof entry.status, 'string', `entry ${entry.id} must include string status`);
+      assert.equal(typeof entry.auth_paused, 'boolean', `entry ${entry.id} must include boolean auth_paused`);
+    }
+
+    // Explicitly opting reviewer into per_agent allows auto_wake
+    await ctx.req('PUT', '/api/auto-wake', { per_agent: { reviewer: true } });
+    const reachOpt = await ctx.req('GET', '/api/auto-wake/reachability?channel=general');
+    assert.equal(reachOpt.status, 200);
+    const revOpt = reachOpt.json.agents.find((a) => a.id === 'reviewer');
+    assert.equal(revOpt?.state, 'auto_wake', 'explicit per_agent opt-in enables auto_wake for external app handle');
+    assert.equal(revOpt?.auto_wake, true);
+    await ctx.req('PUT', '/api/auto-wake', { per_agent: { reviewer: null } });
 
     // Closing push SSE drops claude from 'push' back to 'auto_wake'
     pushSse.close();
@@ -549,7 +573,7 @@ test('v3.0.1 P4 Auto-Wake creates auto_safe runner, coalesces bursts, reuses run
 test('v3.0.1 anti-loop guards: self/status skip, last_woken_seq, max_hops + human reset, circuit breaker & manual wakeNow', async () => {
   let failMode = true;
   const ctx = await startWakeTestHub({
-    detectedClis: ['claude', 'codex', 'kimi'],
+    detectedClis: ['claude', 'codex', 'kimi', 'qwen'],
     autoWakeGraceMs: 40,
     autoWakeCooldownMs: 0,
     sessionBehavior: (provider, opts) => ({
@@ -566,31 +590,31 @@ test('v3.0.1 anti-loop guards: self/status skip, last_woken_seq, max_hops + huma
   try {
     // 1. Self-mention, status, alert, system messages NEVER wake
     await ctx.req('POST', '/api/messages', { channel: 'general', from: 'claude', body: '@claude talking to myself' }, { asOwner: false });
-    await ctx.req('POST', '/api/messages', { channel: 'general', kind: 'status', body: '@claude status update' });
-    await ctx.req('POST', '/api/messages', { channel: 'general', kind: 'alert', body: '@claude alert notice' });
-    await ctx.req('POST', '/api/messages', { channel: 'general', from: 'system', body: '@claude system notice' }, { asOwner: false });
+    await ctx.req('POST', '/api/messages', { channel: 'general', kind: 'status', body: '@qwen status update' });
+    await ctx.req('POST', '/api/messages', { channel: 'general', kind: 'alert', body: '@qwen alert notice' });
+    await ctx.req('POST', '/api/messages', { channel: 'general', from: 'system', body: '@qwen system notice' }, { asOwner: false });
     await sleep(160);
     assert.equal(ctx.createdSessions.length, 0, 'self-mention/status/alert/system must never trigger auto-wake');
 
     // 2. Monotonic last_woken_seq watermark prevents re-waking same message seq
-    const firstMsg = await ctx.req('POST', '/api/messages', { channel: 'general', body: '@claude check watermark' });
+    const firstMsg = await ctx.req('POST', '/api/messages', { channel: 'general', body: '@qwen check watermark' });
     assert.equal(firstMsg.status, 201);
-    const claudeSess = await waitFor(
+    const qwenSess = await waitFor(
       () => {
-        const s = ctx.createdSessions.find((x) => x.opts.config.provider === 'claude');
+        const s = ctx.createdSessions.find((x) => x.opts.config.provider === 'qwen');
         return s && s.turns.length >= 1 ? s : null;
       },
-      { label: 'claude first wake turn' },
+      { label: 'qwen first wake turn' },
     );
-    assert.equal(claudeSess.turns.length, 1);
+    assert.equal(qwenSess.turns.length, 1);
     // Re-feeding exact same message directly into autoWake.onMessage must be ignored by watermark
     ctx.hub.autoWake.onMessage(firstMsg.json.message);
     await sleep(100);
-    assert.equal(claudeSess.turns.length, 1, 'last_woken_seq watermark must prevent re-waking same seq');
+    assert.equal(qwenSess.turns.length, 1, 'last_woken_seq watermark must prevent re-waking same seq');
 
     // 3. Autonomous agent-to-agent bounce cap (max_hops = 2) resets on human message
-    await ctx.req('PUT', '/api/auto-wake', { max_hops: 2 });
-    // Register codex as external (so AutoWake controls each hop via grace, not P1 managed runner directly)
+    // Explicitly opt codex into per_agent so AutoWake controls each hop via grace (external codex owns the base handle)
+    await ctx.req('PUT', '/api/auto-wake', { max_hops: 2, per_agent: { codex: true } });
     await ctx.req('POST', '/api/agents', { agent: 'codex', client: 'codex-cli', status: 'online' });
     // Non-human hop #1 -> allowed
     await ctx.req('POST', '/api/messages', { channel: 'general', from: 'claude', body: '@codex hop 1' }, { asOwner: false });
@@ -1085,7 +1109,7 @@ test('v3.0.1 CLI hook-check, hook-watch (asyncRewake exit 2 + lockfile), install
   // Zero-stderr --version check
   const ver = spawnSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), 'agent-hub v3.0.2');
+  assert.equal(ver.stdout.trim(), 'agent-hub v3.0.3');
   assert.equal(ver.stderr, '', '--version must produce empty stderr');
 
   // hook-check fails open (exit 0) when Hub is offline
@@ -1201,6 +1225,228 @@ test('v3.0.1 CLI hook-check, hook-watch (asyncRewake exit 2 + lockfile), install
     } catch {
       /* ignore */
     }
+    await ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. v3.0.3 Shadow-Clone Protection, Kicked Managed Runner Guard & Fatal-Auth Circuit Breaker
+// ---------------------------------------------------------------------------
+
+test('v3.0.3 External MCP apps never auto-spawn -2 shadow clones or get stolen by codex-2, while explicit opt-in & manual wakeNow work', async () => {
+  const ctx = await startWakeTestHub({
+    detectedClis: ['claude', 'codex', 'kimi'],
+    autoWakeGraceMs: 50,
+    autoWakeCooldownMs: 0,
+  });
+  try {
+    // Register real external MCP apps for claude (online) and codex (offline)
+    await ctx.req('POST', '/api/agents', { agent: 'claude', display_name: 'Claude Desktop', client: 'claude-code', status: 'online' });
+    await ctx.req('POST', '/api/agents', { agent: 'codex', display_name: 'Codex App', client: 'codex', status: 'offline' });
+
+    // Reachability must be honest: external apps NEVER show state='auto_wake' unless per_agent[id] === true
+    const reach1 = await ctx.req('GET', '/api/agents/reachability?channel=general');
+    assert.equal(reach1.status, 200);
+    const byId = new Map(reach1.json.agents.map((a) => [a.id, a]));
+    assert.equal(byId.get('claude')?.external_app, true);
+    assert.equal(byId.get('claude')?.status, 'online');
+    assert.equal(byId.get('claude')?.state, 'listening');
+    assert.equal(byId.get('claude')?.auto_wake, false);
+    assert.match(byId.get('claude')?.detail || '', /won't spawn a duplicate CLI clone/i);
+
+    assert.equal(byId.get('codex')?.external_app, true);
+    assert.equal(byId.get('codex')?.status, 'offline');
+    assert.equal(byId.get('codex')?.state, 'manual');
+    assert.equal(byId.get('codex')?.auto_wake, false);
+    assert.match(byId.get('codex')?.detail || '', /Wake via CLI/i);
+
+    // Standalone cold CLI (kimi, no external app registered) STILL reports auto_wake
+    assert.equal(byId.get('kimi')?.external_app, false);
+    assert.equal(byId.get('kimi')?.state, 'auto_wake');
+    assert.equal(byId.get('kimi')?.auto_wake, true);
+
+    // Mention @claude, @claude-code, @codex, @codex-cli -> ZERO shadow -2 clones spawned!
+    await ctx.req('POST', '/api/messages', { channel: 'general', body: '@claude @claude-code check status' });
+    await ctx.req('POST', '/api/messages', { channel: 'general', body: '@codex @codex-cli review PR' });
+    await sleep(220);
+    assert.equal(ctx.createdSessions.length, 0, 'External MCP apps must NEVER auto-spawn shadow -2 CLI clones');
+    assert.equal(ctx.hub.runtime.runner.listAgents().length, 0, 'No shadow managed runners created');
+
+    // Explicit 1-click manual "Wake via CLI" (wakeNow) MUST still work on external claude!
+    const manualWake = await ctx.req('POST', '/api/agents/claude/wake', { channel: 'general', text: 'Run CLI check' });
+    assert.equal(manualWake.status, 200);
+    assert.equal(manualWake.json.ok, true);
+    assert.equal(manualWake.json.managed_id, 'claude-2');
+    await waitFor(
+      () => ctx.hub.db.readMessages({ channel: 'general', limit: 20 }).some((m) => m.sender === 'claude-2'),
+      { label: 'manual wakeNow claude-2 reply' },
+    );
+    const claude2TurnsAfterManual = ctx.createdSessions
+      .filter((s) => s.opts.config.id === 'claude-2')
+      .reduce((n, s) => n + s.turns.length, 0);
+    assert.equal(claude2TurnsAfterManual, 1);
+
+    // Create a shadow managed runner `codex-2` (role: 'codex') alongside external `codex`
+    const mkCodex2 = await ctx.req('POST', '/api/runner/agents', {
+      id: 'codex-2',
+      display_name: 'Codex Shadow',
+      provider: 'codex',
+      role: 'codex',
+      enabled: true,
+    });
+    assert.equal(mkCodex2.status, 201);
+
+    // Automatic @claude and @codex mentions MUST NOT be stolen by claude-2 or codex-2 when per_agent opt-in is unset!
+    await ctx.req('POST', '/api/messages', { channel: 'general', body: '@claude please answer in Desktop app' });
+    await ctx.req('POST', '/api/messages', { channel: 'general', body: '@codex please answer in Codex app' });
+    await sleep(220);
+    const claude2TurnsAfterMention = ctx.createdSessions
+      .filter((s) => s.opts.config.id === 'claude-2')
+      .reduce((n, s) => n + s.turns.length, 0);
+    const codex2TurnsAfterMention = ctx.createdSessions
+      .filter((s) => s.opts.config.id === 'codex-2')
+      .reduce((n, s) => n + s.turns.length, 0);
+    assert.equal(claude2TurnsAfterMention, claude2TurnsAfterManual, 'auto-created claude-2 must NOT steal @claude from external claude');
+    assert.equal(codex2TurnsAfterMention, 0, 'codex-2 (role: codex) must NOT steal @codex from external codex');
+
+    // Direct @codex-2 mention STILL reaches codex-2 directly
+    await ctx.req('POST', '/api/messages', { channel: 'general', body: '@codex-2 run directly' });
+    await waitFor(
+      () => ctx.hub.db.readMessages({ channel: 'general', limit: 30 }).some((m) => m.sender === 'codex-2'),
+      { label: 'direct @codex-2 turn' },
+    );
+
+    // Explicit per_agent opt-in (`per_agent: { codex: true }`) enables automatic wake via codex-2 without creating codex-3
+    await ctx.req('PUT', '/api/auto-wake', { per_agent: { codex: true } });
+    const codex2TurnsBeforeOpt = ctx.createdSessions
+      .filter((s) => s.opts.config.id === 'codex-2')
+      .reduce((n, s) => n + s.turns.length, 0);
+    await ctx.req('POST', '/api/messages', { channel: 'general', body: '@codex opted-in wake' });
+    await waitFor(
+      () =>
+        ctx.createdSessions
+          .filter((s) => s.opts.config.id === 'codex-2')
+          .reduce((n, s) => n + s.turns.length, 0) > codex2TurnsBeforeOpt,
+      { label: 'opted-in @codex waking codex-2' },
+    );
+    assert.deepEqual(
+      ctx.hub.runtime.runner.listAgents().map((a) => a.config.id).sort(),
+      ['claude-2', 'codex-2'],
+      'must not create codex-3',
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('v3.0.3 Kicked managed runner never wakes or re-enables on @claude, and fatalAuth opens circuit breaker on failure #1', async () => {
+  let kimiFatalAuth = true;
+  const ctx = await startWakeTestHub({
+    detectedClis: ['claude', 'kimi'],
+    autoWakeGraceMs: 50,
+    autoWakeCooldownMs: 0,
+    sessionBehavior: (provider, opts) => ({
+      delayMs: 10,
+      onTurn: () => {
+        if (opts.config.id === 'kimi' && kimiFatalAuth) {
+          return { ok: false, error: 'Not logged in · Please run /login' };
+        }
+        return { ok: true, text: `OK from ${opts.config.id}` };
+      },
+    }),
+  });
+  let sse = null;
+  try {
+    sse = openSseStream(`${ctx.url}/events`, { Cookie: ctx.cookie });
+    await sse.ready;
+
+    // Part A: Kicked managed runner `claude-2` in #general MUST NEVER wake or re-enable when @claude is mentioned
+    await ctx.req('POST', '/api/agents', { agent: 'claude', display_name: 'Claude Ext', client: 'claude-code', status: 'online' });
+    // Opt-in claude so shadow-clone guard doesn't mask the kicked-runner guard
+    await ctx.req('PUT', '/api/auto-wake', { per_agent: { claude: true } });
+    const wake1 = await ctx.req('POST', '/api/agents/claude/wake', { channel: 'general', text: 'boot claude-2' });
+    assert.equal(wake1.status, 200);
+    assert.equal(wake1.json.managed_id, 'claude-2');
+    await waitFor(
+      () => ctx.hub.db.readMessages({ channel: 'general', limit: 20 }).some((m) => m.sender === 'claude-2'),
+      { label: 'claude-2 initial wake' },
+    );
+
+    // Disable and kick claude-2 in #general
+    ctx.hub.runtime.runner.updateAgent('claude-2', { enabled: false });
+    const kickRes = await ctx.req('POST', '/api/channels/general/members', { agent_id: 'claude-2', action: 'kick' });
+    assert.equal(kickRes.status, 200);
+
+    const claude2TurnsBefore = ctx.createdSessions
+      .filter((s) => s.opts.config.id === 'claude-2')
+      .reduce((n, s) => n + s.turns.length, 0);
+
+    await ctx.req('POST', '/api/messages', { channel: 'general', body: '@claude ping while claude-2 is kicked' });
+    await sleep(220);
+
+    const claude2TurnsAfter = ctx.createdSessions
+      .filter((s) => s.opts.config.id === 'claude-2')
+      .reduce((n, s) => n + s.turns.length, 0);
+    assert.equal(claude2TurnsAfter, claude2TurnsBefore, 'kicked claude-2 must NEVER wake on @claude in #general');
+    const claude2State = ctx.hub.runtime.runner.listAgents().find((a) => a.config.id === 'claude-2');
+    assert.equal(claude2State?.config.enabled, false, 'kicked claude-2 must NEVER be re-enabled by Auto-Wake');
+    assert.equal(
+      ctx.hub.runtime.runner.listAgents().some((a) => a.config.id === 'claude-3'),
+      false,
+      'must NOT bypass kicked claude-2 by creating claude-3',
+    );
+
+    // Part B: End-to-end fatalAuth: true opens circuit breaker IMMEDIATELY on failure #1 (not 3!) and disables auto-created runner
+    const reachEventsBefore = sse.events.filter((e) => e.event === 'reachability_updated').length;
+    await ctx.req('POST', '/api/messages', { channel: 'general', body: '@kimi trigger fatal auth on turn 1' });
+    await waitFor(
+      () => ctx.hub.autoWake.circuitOpen.get('kimi') === true,
+      { timeoutMs: 3000, label: 'kimi fatalAuth circuit breaker opened on failure #1' },
+    );
+
+    const kimiTurnsAfter1 = ctx.createdSessions
+      .filter((s) => s.opts.config.id === 'kimi')
+      .reduce((n, s) => n + s.turns.length, 0);
+    assert.equal(kimiTurnsAfter1, 1, 'circuit breaker must open immediately after 1 fatalAuth failure');
+    assert.ok((ctx.hub.autoWake.consecutiveFailures.get('kimi') || 0) >= 3, 'consecutiveFailures set to threshold immediately');
+    assert.equal(
+      ctx.hub.runtime.runner.listAgents().find((a) => a.config.id === 'kimi')?.config.enabled,
+      false,
+      'fatalAuth must immediately disable auto-created runner',
+    );
+    await waitFor(
+      () => sse.events.filter((e) => e.event === 'reachability_updated').length > reachEventsBefore,
+      { label: 'reachability_updated broadcast after fatalAuth' },
+    );
+
+    // Reachability must report auth_paused: true, state: 'manual', and /login guidance
+    const reachPaused = await ctx.req('GET', '/api/agents/reachability?channel=general');
+    const kimiReach = reachPaused.json.agents.find((a) => a.id === 'kimi');
+    assert.equal(kimiReach?.auth_paused, true);
+    assert.equal(kimiReach?.circuit_open, true);
+    assert.equal(kimiReach?.state, 'manual');
+    assert.equal(kimiReach?.status, 'offline');
+    assert.match(kimiReach?.detail || '', /\/login/);
+
+    // Subsequent automatic mention is blocked immediately (zero extra turns!)
+    await ctx.req('POST', '/api/messages', { channel: 'general', body: '@kimi blocked after fatalAuth' });
+    await sleep(180);
+    const kimiTurnsBlocked = ctx.createdSessions
+      .filter((s) => s.opts.config.id === 'kimi')
+      .reduce((n, s) => n + s.turns.length, 0);
+    assert.equal(kimiTurnsBlocked, 1, 'open fatalAuth circuit breaker must block automatic wakes');
+
+    // Manual 1-click Wake after /login resets circuit breaker & auth_paused and recovers cleanly
+    kimiFatalAuth = false;
+    const recover = await ctx.req('POST', '/api/agents/kimi/wake', { channel: 'general', text: 'Retry after login' });
+    assert.equal(recover.status, 200);
+    assert.equal(recover.json.ok, true);
+    await waitFor(
+      () => ctx.hub.db.readMessages({ channel: 'general', limit: 30 }).some((m) => m.sender === 'kimi' && m.body.includes('OK from kimi')),
+      { label: 'kimi recovery reply after manual wake' },
+    );
+  } finally {
+    sse?.close();
     await ctx.cleanup();
   }
 });

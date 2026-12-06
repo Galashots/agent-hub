@@ -12,12 +12,13 @@ import { ClaudeSession } from '../src/runners/adapters/claude.mjs';
 import { CodexAppServerSession } from '../src/runners/adapters/codex-app-server.mjs';
 import { OpenAICompatSession } from '../src/runners/adapters/openai-compat.mjs';
 import { PerTurnSession } from '../src/runners/adapters/per-turn.mjs';
-import { redactDiffForDisplay, revertUnifiedDiff, summarizeUnifiedDiff, truncateUtf8Bytes, unquoteGitPath } from '../src/runners/diff.mjs';
+import { captureGitBaseline, captureGitDiff, redactDiffForDisplay, revertUnifiedDiff, summarizeUnifiedDiff, truncateUtf8Bytes, unquoteGitPath } from '../src/runners/diff.mjs';
 import { killTree, resolveCommand } from '../src/runners/env.mjs';
 import { JobSupervisor, normalizeJobConfig } from '../src/runners/jobs.mjs';
 import { Keychain } from '../src/runners/keychain.mjs';
+import { isDuplicateOfHubPost, isFatalAuthError } from '../src/runners/manager.mjs';
 import { estimateTurnCost, getContextWindow, getModelPricing } from '../src/runners/presets.mjs';
-import { evaluateAutoSafe, planModeBlockReason } from '../src/runners/protected.mjs';
+import { evaluateAutoSafe, planModeBlockReason, unwrapWindowsShellCommand } from '../src/runners/protected.mjs';
 import { normalizeAgentConfig } from '../src/runners/schema.mjs';
 import { RunnerStore } from '../src/runners/store.mjs';
 import { ensureAgentWorktree, removeAgentWorktree } from '../src/runners/workspace.mjs';
@@ -1208,5 +1209,765 @@ rl.on('line', (line) => {
     assert.ok(events.some((e) => e.kind === 'usage' && e.contextUsed === 700));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 12. v3.0.3 Fix #1: Mid-word \n\n streaming corruption (Codex & Claude)
+// ---------------------------------------------------------------------------
+test('v3.0.3 Fix #1: Codex & Claude never insert \\n\\n mid-word on interleaved parallel tool calls, but still separate new items/blocks', async () => {
+  const dir = mkTmp('ahub-v303-stream-');
+  const codexScript = path.join(dir, 'fake-codex-midword.mjs');
+  fs.writeFileSync(
+    codexScript,
+    `
+import readline from 'node:readline';
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const m = JSON.parse(line);
+  if (m.method === 'initialize') return out({ id: m.id, result: { userAgent: 'test/1.0' } });
+  if (m.method === 'thread/start') return out({ id: m.id, result: { thread: { id: 'thr_mw' }, model: 'gpt-5-codex' } });
+  if (m.method === 'turn/start') {
+    const prompt = (m.params?.input || []).map((x) => x.text || '').join('');
+    out({ id: m.id, result: { turn: { id: 't1', status: 'inProgress' } } });
+    if (prompt.includes('CASE_SAME_ITEM')) {
+      // Interleaved tool call while streaming the SAME itemId must NOT split "Clarity",
+      // while a subsequent NEW itemId after the tool DOES get a paragraph break.
+      out({ method: 'item/agentMessage/delta', params: { itemId: 'msg_1', delta: 'Cl' } });
+      out({ method: 'item/started', params: { item: { id: 'cmd_1', type: 'commandExecution', command: 'git status' } } });
+      out({ method: 'item/agentMessage/delta', params: { itemId: 'msg_1', delta: 'arity' } });
+      out({ method: 'item/completed', params: { item: { id: 'cmd_1', type: 'commandExecution', exitCode: 0, status: 'completed' } } });
+      out({ method: 'item/agentMessage/delta', params: { itemId: 'msg_2', delta: 'Next paragraph.' } });
+    } else if (prompt.includes('CASE_NO_ID_MIDWORD')) {
+      // Missing itemId mid-word ("The Stacks swap" + tool + " is merged") must NOT split;
+      // sentence-ending punctuation before tool DOES split.
+      out({ method: 'item/agentMessage/delta', params: { delta: 'The Stacks swap' } });
+      out({ method: 'item/started', params: { item: { id: 'cmd_2', type: 'commandExecution', command: 'git status' } } });
+      out({ method: 'item/agentMessage/delta', params: { delta: ' is merged.' } });
+      out({ method: 'item/started', params: { item: { id: 'cmd_3', type: 'commandExecution', command: 'git diff' } } });
+      out({ method: 'item/agentMessage/delta', params: { delta: 'All checks passed.' } });
+    }
+    out({ method: 'turn/completed', params: { turn: { id: 't1', status: 'completed' } } });
+  }
+});
+`,
+    'utf8',
+  );
+
+  const claudeScript = path.join(dir, 'fake-claude-midword.mjs');
+  fs.writeFileSync(
+    claudeScript,
+    `
+import readline from 'node:readline';
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type === 'user') {
+    out({ type: 'system', subtype: 'init', session_id: 'cl_mw_1', model: 'claude-sonnet-4-6', tools: ['Read'] });
+    out({ type: 'stream_event', event: { type: 'message_start', message: { id: 'm1', model: 'claude-sonnet-4-6' } } });
+    out({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } });
+    out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Cl' } } });
+    // Parallel tool block interleaved with same text block m1:0
+    out({ type: 'stream_event', event: { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'tu_p1', name: 'Read', input: {} } } });
+    out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'arity' } } });
+    out({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } });
+    // New text block after tool call MUST insert \\n\\n
+    out({ type: 'stream_event', event: { type: 'content_block_start', index: 2, content_block: { type: 'text', text: '' } } });
+    out({ type: 'stream_event', event: { type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: 'Done!' } } });
+    out({ type: 'result', is_error: false, result: 'Clarity\\n\\nDone!', session_id: 'cl_mw_1', total_cost_usd: 0.002 });
+  }
+});
+`,
+    'utf8',
+  );
+
+  try {
+    const cx = new CodexAppServerSession({
+      config: normalizeAgentConfig({ id: 'cxmw', provider: 'codex', approvalMode: 'ask', model: 'gpt-5-codex' }),
+      command: { file: process.execPath, prefixArgs: [codexScript] },
+      cwd: dir,
+      env: process.env,
+    });
+    let streamed1 = '';
+    const onText1 = ({ delta }) => (streamed1 += delta);
+    cx.on('text', onText1);
+    let endP = new Promise((r) => cx.once('turn_end', r));
+    await cx.sendTurn('CASE_SAME_ITEM');
+    const end1 = await endP;
+    assert.equal(streamed1, 'Clarity\n\nNext paragraph.');
+    assert.equal(end1.resultText, 'Clarity\n\nNext paragraph.');
+
+    cx.off('text', onText1);
+    let streamed2 = '';
+    cx.on('text', ({ delta }) => (streamed2 += delta));
+    endP = new Promise((r) => cx.once('turn_end', r));
+    await cx.sendTurn('CASE_NO_ID_MIDWORD');
+    const end2 = await endP;
+    assert.equal(streamed2, 'The Stacks swap is merged.\n\nAll checks passed.');
+    assert.equal(end2.resultText, 'The Stacks swap is merged.\n\nAll checks passed.');
+    await cx.stop();
+
+    const cl = new ClaudeSession({
+      config: normalizeAgentConfig({ id: 'clmw', provider: 'claude', model: 'sonnet' }),
+      command: { file: process.execPath, prefixArgs: [claudeScript] },
+      cwd: dir,
+      env: process.env,
+    });
+    let clStreamed = '';
+    cl.on('text', ({ delta }) => (clStreamed += delta));
+    const clEndP = new Promise((r) => cl.once('turn_end', r));
+    cl.sendTurn('test parallel tool');
+    await clEndP;
+    await cl.stop();
+    assert.equal(clStreamed, 'Clarity\n\nDone!');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 13. v3.0.3 Fix #2: Codex app-server #onExit preserves model, costUsd, lastStepUsage, contextWindow
+// ---------------------------------------------------------------------------
+test('v3.0.3 Fix #2: Codex app-server captures activeModel across notifications and preserves costUsd/model/contextWindow on unexpected #onExit', async () => {
+  const dir = mkTmp('ahub-v303-codex-crash-');
+  const crashScript = path.join(dir, 'fake-codex-crash.mjs');
+  fs.writeFileSync(
+    crashScript,
+    `
+import readline from 'node:readline';
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const m = JSON.parse(line);
+  if (m.method === 'initialize') return out({ id: m.id, result: { userAgent: 'test/1.0' } });
+  // Intentionally omit top-level res.model; supply model on turn/started and thread/tokenUsage/updated instead!
+  if (m.method === 'thread/start') return out({ id: m.id, result: { thread: { id: 'thr_crash' } } });
+  if (m.method === 'turn/start') {
+    out({ id: m.id, result: { turn: { id: 't_crash', status: 'inProgress' } } });
+    out({ method: 'turn/started', params: { turn: { id: 't_crash', model: 'gpt-5-codex' } } });
+    out({ method: 'item/agentMessage/delta', params: { itemId: 'm1', delta: 'Partial progress...' } });
+    out({
+      method: 'thread/tokenUsage/updated',
+      params: {
+        tokenUsage: {
+          modelContextWindow: 400000,
+          last: { inputTokens: 100000, cachedInputTokens: 20000, outputTokens: 10000 },
+        },
+      },
+    });
+    setTimeout(() => process.exit(1), 40);
+  }
+});
+`,
+    'utf8',
+  );
+
+  try {
+    const sess = new CodexAppServerSession({
+      // Intentionally leave config.model blank to verify runtime model discovery
+      config: normalizeAgentConfig({ id: 'cxcrash', provider: 'codex', approvalMode: 'ask', model: '' }),
+      command: { file: process.execPath, prefixArgs: [crashScript] },
+      cwd: dir,
+      env: process.env,
+    });
+    const endP = new Promise((r) => sess.once('turn_end', r));
+    await sess.sendTurn('do work then crash');
+    const end = await endP;
+
+    assert.equal(end.ok, false);
+    assert.equal(end.model, 'gpt-5-codex', 'must capture model from turn/started when config.model is blank');
+    assert.ok(end.costUsd > 0, `expected non-zero costUsd on crash exit, got ${end.costUsd}`);
+    assert.equal(end.contextWindow, 400000);
+    assert.deepEqual(end.lastStepUsage, { inputTokens: 100000, cachedInputTokens: 20000, outputTokens: 10000 });
+    assert.equal(end.resultText, 'Partial progress...');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 14. v3.0.3 Fix #3: Fatal Auth Error Recovery, Error Deduplication, Stale Session Eviction & Offline Sync
+// ---------------------------------------------------------------------------
+test('v3.0.3 Fix #3: Fatal auth errors deduplicate error text, evict stale sessions, set auth_paused/offline, notify onAfterTurn, and clear on recovery', async () => {
+  // Unit checks for isFatalAuthError
+  for (const sample of [
+    'Not logged in · Please run /login',
+    'Please run /login to continue',
+    'API Error: authentication_error',
+    'invalid_api_key provided',
+    'Invalid API key',
+    'OAuth token has expired',
+    'HTTP Unauthorized (401)',
+    '401 Unauthorized',
+    'Login required',
+  ]) {
+    assert.equal(isFatalAuthError(sample), true, `expected fatal auth match for: ${sample}`);
+  }
+  assert.equal(isFatalAuthError('Command exited with code 1'), false);
+  assert.equal(isFatalAuthError('Request timed out'), false);
+
+  const createdSessions = [];
+  const afterTurns = [];
+  let failWithAuth = true;
+
+  const { hub, url, owner, cleanup } = await startHub({
+    runnerSessionFactory: (_provider, opts) => {
+      const idx = createdSessions.length + 1;
+      const s = new MockAdapterSession((sess) => {
+        sess.emit('session', { sessionId: `sess_auth_${idx}`, model: 'sonnet' });
+        if (failWithAuth) {
+          const errMsg = 'Not logged in · Please run /login';
+          sess.emit('text', { delta: errMsg });
+          sess.emit('turn_end', {
+            ok: false,
+            resultText: errMsg,
+            costUsd: 0,
+            usage: null,
+            sessionId: `sess_auth_${idx}`,
+            error: errMsg,
+            denials: [],
+          });
+          return;
+        }
+        sess.emit('text', { delta: `Recovered cleanly on session #${idx}` });
+        sess.emit('turn_end', {
+          ok: true,
+          resultText: `Recovered cleanly on session #${idx}`,
+          costUsd: 0.001,
+          usage: { input_tokens: 20, output_tokens: 10 },
+          sessionId: `sess_auth_${idx}`,
+          error: null,
+          denials: [],
+        });
+      });
+      s._resumeArg = opts.resumeSessionId;
+      createdSessions.push(s);
+      return s;
+    },
+  });
+
+  const runner = hub.runtime.runner;
+  const origAfter = runner.onAfterTurn;
+  runner.onAfterTurn = async (info) => {
+    afterTurns.push(info);
+    return origAfter ? origAfter(info) : null;
+  };
+
+  const sse = sseCollector(url);
+  await sse.ready;
+
+  try {
+    const created = await owner('POST', '/api/runner/agents', {
+      id: 'authbot',
+      provider: 'claude',
+      hubTools: false,
+      contextMessages: 0,
+    });
+    assert.equal(created.status, 201);
+
+    // 1. Trigger fatal auth failure
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@authbot check status' });
+    const fin1 = await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'authbot', 8000, 'auth fail finish');
+    assert.equal(fin1.data.status, 'error');
+
+    // Error text must appear ONCE (deduplicated)
+    const errMsg = hub.db.getMessage(fin1.data.message_seq);
+    assert.equal(errMsg.body, '**Run failed:** Not logged in · Please run /login');
+
+    // Stale persistent session must be stopped AND cleared from runner_sessions
+    assert.equal(createdSessions.length, 1);
+    assert.equal(createdSessions[0].stopped, true, 'stale CLI process must be stopped immediately');
+    const uid = runner.agents.get('authbot').config.uid;
+    assert.equal(runner.store.getSession(uid, 'general'), null, 'stale session_id must be evicted from store');
+
+    // Agent state and DB row must reflect auth_paused + offline
+    const agAfterFail = (await owner('GET', '/api/runner/agents/authbot')).json.agent;
+    assert.equal(agAfterFail.state.auth_paused, true);
+    assert.match(agAfterFail.state.auth_paused_reason, /Not logged in/);
+    assert.equal(agAfterFail.state.status, 'auth_paused');
+    const dbRow = hub.db.getAgent('authbot');
+    assert.equal(dbRow.status, 'offline');
+    assert.equal(dbRow.metadata.auth_paused, true);
+
+    // onAfterTurn must receive fatalAuth: true + error string
+    assert.equal(afterTurns.length, 1);
+    assert.equal(afterTurns[0].fatalAuth, true);
+    assert.match(afterTurns[0].error, /Not logged in/);
+
+    // Auto-pausing (enabled: false) must NOT clear auth_paused
+    await owner('PATCH', '/api/runner/agents/authbot', { enabled: false });
+    assert.equal((await owner('GET', '/api/runner/agents/authbot')).json.agent.state.auth_paused, true);
+
+    // Re-enabling via updateAgent({ enabled: true }) clears auth_paused
+    await owner('PATCH', '/api/runner/agents/authbot', { enabled: true });
+    assert.equal((await owner('GET', '/api/runner/agents/authbot')).json.agent.state.auth_paused, false);
+
+    // Trigger fatal auth failure a second time, verify automatic mention is ignored while auth_paused,
+    // then recover via wakeAgent(..., { meta: { manual_wake: true } }) with a brand-new session!
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@authbot second fail' });
+    const fin2 = await sse.waitFor(
+      (e) => e.event === 'run_finished' && e.data.agent === 'authbot' && e.data.run_id !== fin1.data.run_id,
+      8000,
+    );
+    assert.equal((await owner('GET', '/api/runner/agents/authbot')).json.agent.state.auth_paused, true);
+
+    // Ordinary mention while auth_paused must not spawn a 3rd session
+    const countBeforeBlocked = createdSessions.length;
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@authbot ignored while paused' });
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(createdSessions.length, countBeforeBlocked, 'ordinary mention must not fire while auth_paused');
+
+    // User runs /login and triggers manual wake via wakeAgent -> clears auth_paused & spawns fresh session (resumeSessionId: null)
+    failWithAuth = false;
+    const wakeRes = runner.wakeAgent('authbot', {
+      seq: null,
+      channel: 'general',
+      sender: 'human',
+      to: ['authbot'],
+      mentions: ['authbot'],
+      body: '@authbot wake after login',
+      meta: { actor: 'human', manual_wake: true },
+    });
+    assert.equal(wakeRes.ok, true);
+    const fin3 = await sse.waitFor(
+      (e) => e.event === 'run_finished' && e.data.agent === 'authbot' && e.data.run_id !== fin1.data.run_id && e.data.run_id !== fin2.data.run_id,
+      8000,
+    );
+    assert.equal(fin3.data.status, 'done');
+    assert.equal(createdSessions[createdSessions.length - 1]._resumeArg, null, 'recovered session must NOT resume stale session_id');
+    assert.match(hub.db.getMessage(fin3.data.message_seq).body, /Recovered cleanly/);
+    assert.equal((await owner('GET', '/api/runner/agents/authbot')).json.agent.state.auth_paused, false);
+
+    // Also verify resetSession clears auth_paused cleanly
+    runner.agents.get('authbot').authPaused = true;
+    runner.agents.get('authbot').authPausedReason = 'Login required';
+    const resetRes = await owner('POST', '/api/runner/agents/authbot/reset', {});
+    assert.equal(resetRes.status, 200);
+    assert.equal((await owner('GET', '/api/runner/agents/authbot')).json.agent.state.auth_paused, false);
+  } finally {
+    sse.close();
+    await cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 15. v3.0.3 Fix #4 & #5: Suppress empty "_Interrupted._" spam & duplicate hub_post dumps
+// ---------------------------------------------------------------------------
+test('v3.0.3 Fix #4 & #5: Suppress empty _Interrupted._ spam and duplicate hub_post dumps while keeping partial interrupts and status-ACK replies', async () => {
+  // Unit checks for isDuplicateOfHubPost
+  assert.equal(isDuplicateOfHubPost('', { kind: 'status', body: 'working' }), true);
+  assert.equal(isDuplicateOfHubPost('Found the root cause in line 42.', { kind: 'status', body: 'Checking files...' }), false);
+  assert.equal(isDuplicateOfHubPost('Posted my analysis in #general.', { kind: 'chat', body: 'Full analysis of the swap bug...' }), true);
+  assert.equal(
+    isDuplicateOfHubPost(
+      'The Stacks Clarity swap contract had a reentrancy issue in swap-exact-tokens when fee recipient was untrusted and has been fixed and merged cleanly into main.',
+      {
+        kind: 'review',
+        body: 'The Stacks Clarity swap contract had a reentrancy issue in swap-exact-tokens when fee recipient was untrusted and has been fixed and merged cleanly into main with unit tests.',
+      },
+    ),
+    true,
+  );
+
+  let holdSilentInterrupt = null;
+  let markSilentEntered = null;
+  const silentEntered = new Promise((r) => (markSilentEntered = r));
+  let holdPartialInterrupt = null;
+  let capturedSystemPrompt = '';
+
+  const { hub, url, owner, cleanup } = await startHub({
+    runnerSessionFactory: (_provider, opts) => {
+      capturedSystemPrompt = opts.systemPrompt || '';
+      return new MockAdapterSession(async (s, text) => {
+        if (text.includes('SILENT_INTERRUPT')) {
+          await new Promise((resolve) => {
+            holdSilentInterrupt = resolve;
+            s.once('_interrupted', resolve);
+            markSilentEntered();
+          });
+          // Zero streamed text AND zero resultText
+          s.emit('turn_end', {
+            ok: false,
+            resultText: '',
+            costUsd: 0.002,
+            usage: { input_tokens: 50, output_tokens: 0 },
+            sessionId: 's_int_1',
+            error: 'Interrupted by the human.',
+            denials: [],
+          });
+          return;
+        }
+        if (text.includes('PARTIAL_INTERRUPT')) {
+          s.emit('text', { delta: 'Started investigating the issue' });
+          await new Promise((resolve) => {
+            holdPartialInterrupt = resolve;
+            s.once('_interrupted', resolve);
+          });
+          s.emit('turn_end', {
+            ok: false,
+            resultText: '',
+            costUsd: 0.003,
+            usage: { input_tokens: 80, output_tokens: 15 },
+            sessionId: 's_int_1',
+            error: 'Interrupted by the human.',
+            denials: [],
+          });
+          return;
+        }
+        if (text.includes('HUB_POST_DUP_CHAT')) {
+          // Simulate managed agent calling hub_post (non-managed message) then repeating in final text
+          const sharedBody =
+            'Audit complete: verified all three Clarity swap invariants, checked slippage bounds, confirmed arithmetic overflow guards, and verified fee accounting matches spec.';
+          hub.runtime.postAndBroadcast({
+            channel: 'general',
+            sender: 'dedupbot',
+            kind: 'chat',
+            body: sharedBody,
+            meta: {},
+          });
+          s.emit('text', { delta: sharedBody });
+          s.emit('turn_end', { ok: true, resultText: sharedBody, costUsd: 0.004, usage: { input_tokens: 100, output_tokens: 40 }, sessionId: 's_int_1', error: null, denials: [] });
+          return;
+        }
+        if (text.includes('HUB_POST_EMPTY_FINAL')) {
+          hub.runtime.postAndBroadcast({
+            channel: 'general',
+            sender: 'dedupbot',
+            kind: 'decision',
+            body: 'Decision: ship v3.0.3 after all tests pass.',
+            meta: {},
+          });
+          s.emit('turn_end', { ok: true, resultText: '', costUsd: 0.001, usage: { input_tokens: 40, output_tokens: 5 }, sessionId: 's_int_1', error: null, denials: [] });
+          return;
+        }
+        if (text.includes('HUB_POST_STATUS_ONLY')) {
+          // Short early status ACK via hub_post, real answer ONLY in final text -> MUST post final text!
+          hub.runtime.postAndBroadcast({
+            channel: 'general',
+            sender: 'dedupbot',
+            kind: 'status',
+            body: 'On it, checking the build logs...',
+            meta: {},
+          });
+          const realAnswer = 'Build failed because NODE_ENV was unset in step 3; setting NODE_ENV=test fixes it.';
+          s.emit('text', { delta: realAnswer });
+          s.emit('turn_end', { ok: true, resultText: realAnswer, costUsd: 0.002, usage: { input_tokens: 60, output_tokens: 25 }, sessionId: 's_int_1', error: null, denials: [] });
+        }
+      });
+    },
+  });
+
+  const sse = sseCollector(url);
+  await sse.ready;
+
+  try {
+    const created = await owner('POST', '/api/runner/agents', {
+      id: 'dedupbot',
+      provider: 'claude',
+      hubTools: true,
+      contextMessages: 0,
+    });
+    assert.equal(created.status, 201);
+
+    // A. Empty interrupt -> ZERO chat message posted, run still recorded cleanly
+    const msgCountBeforeSilent = hub.db.readMessages({ channel: 'general', sender: 'dedupbot', limit: 50 }).length;
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@dedupbot SILENT_INTERRUPT' });
+    const startSilent = await sse.waitFor((e) => e.event === 'run_started' && e.data.run.agent === 'dedupbot', 8000, 'silent start');
+    await silentEntered;
+    await owner('POST', '/api/runner/agents/dedupbot/interrupt');
+    const finSilent = await sse.waitFor((e) => e.event === 'run_finished' && e.data.run_id === startSilent.data.run.run_id, 8000, 'silent finish');
+    assert.equal(finSilent.data.status, 'interrupted');
+    assert.equal(finSilent.data.message_seq, null, 'empty interrupt must not post a message');
+    assert.equal(hub.db.readMessages({ channel: 'general', sender: 'dedupbot', limit: 50 }).length, msgCountBeforeSilent);
+    const silentRun = hub.runtime.runner.store.getRun(startSilent.data.run.run_id);
+    assert.equal(silentRun.status, 'interrupted');
+    assert.equal(silentRun.reply_seq, null);
+    assert.equal(silentRun.input_tokens, 50);
+    // Also confirm system prompt has the hub_post anti-duplication instruction
+    assert.match(capturedSystemPrompt, /do not repeat your final answer in both hub_post and your final text/i);
+
+    // B. Partial text before interrupt -> posts partial text + _Interrupted._
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@dedupbot PARTIAL_INTERRUPT' });
+    const startPartial = await sse.waitFor(
+      (e) => e.event === 'run_started' && e.data.run.agent === 'dedupbot' && e.data.run.run_id !== startSilent.data.run.run_id,
+      8000,
+    );
+    await sse.waitFor((e) => e.event === 'run_delta' && e.data.run_id === startPartial.data.run.run_id, 8000);
+    await owner('POST', '/api/runner/agents/dedupbot/interrupt');
+    const finPartial = await sse.waitFor((e) => e.event === 'run_finished' && e.data.run_id === startPartial.data.run.run_id, 8000);
+    assert.equal(finPartial.data.status, 'interrupted');
+    assert.ok(finPartial.data.message_seq > 0);
+    assert.equal(hub.db.getMessage(finPartial.data.message_seq).body, 'Started investigating the issue\n\n_Interrupted._');
+
+    // C. Duplicate hub_post (kind: 'chat') + overlapping final text -> suppresses duplicate & links reply_seq
+    const beforeDup = hub.db.readMessages({ channel: 'general', sender: 'dedupbot', limit: 50 }).length;
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@dedupbot HUB_POST_DUP_CHAT' });
+    const finDup = await sse.waitFor(
+      (e) =>
+        e.event === 'run_finished' &&
+        e.data.agent === 'dedupbot' &&
+        e.data.run_id !== startSilent.data.run.run_id &&
+        e.data.run_id !== startPartial.data.run.run_id,
+      8000,
+    );
+    const msgsAfterDup = hub.db.readMessages({ channel: 'general', sender: 'dedupbot', limit: 50 });
+    assert.equal(msgsAfterDup.length, beforeDup + 1, 'must have ONLY the hub_post message, no duplicate managed dump');
+    const hubPostMsg = msgsAfterDup[msgsAfterDup.length - 1];
+    assert.equal(finDup.data.message_seq, hubPostMsg.seq);
+    assert.equal(hub.runtime.runner.store.getRun(finDup.data.run_id).reply_seq, hubPostMsg.seq);
+
+    // D. hub_post + empty final text -> suppresses _(no reply)_ & links reply_seq
+    const beforeEmpty = hub.db.readMessages({ channel: 'general', sender: 'dedupbot', limit: 50 }).length;
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@dedupbot HUB_POST_EMPTY_FINAL' });
+    const finEmpty = await sse.waitFor(
+      (e) => e.event === 'run_finished' && e.data.agent === 'dedupbot' && e.data.message_seq > hubPostMsg.seq,
+      8000,
+    );
+    const msgsAfterEmpty = hub.db.readMessages({ channel: 'general', sender: 'dedupbot', limit: 50 });
+    assert.equal(msgsAfterEmpty.length, beforeEmpty + 1, 'must not post _(no reply)_ after hub_post');
+    assert.equal(finEmpty.data.message_seq, msgsAfterEmpty[msgsAfterEmpty.length - 1].seq);
+
+    // E. hub_post kind='status' ACK + real final answer -> MUST still post the real final answer!
+    const beforeStatus = hub.db.readMessages({ channel: 'general', sender: 'dedupbot', limit: 50 }).length;
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@dedupbot HUB_POST_STATUS_ONLY' });
+    const finStatus = await sse.waitFor(
+      (e) => e.event === 'run_finished' && e.data.agent === 'dedupbot' && e.data.message_seq > finEmpty.data.message_seq,
+      8000,
+    );
+    const msgsAfterStatus = hub.db.readMessages({ channel: 'general', sender: 'dedupbot', limit: 50 });
+    assert.equal(msgsAfterStatus.length, beforeStatus + 2, 'must keep status ACK AND post real final answer');
+    assert.match(hub.db.getMessage(finStatus.data.message_seq).body, /Build failed because NODE_ENV was unset/);
+  } finally {
+    if (holdSilentInterrupt) holdSilentInterrupt();
+    if (holdPartialInterrupt) holdPartialInterrupt();
+    sse.close();
+    await cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 16. v3.0.3 Fix #6: Baseline git diff filtering (no false pre-existing untracked files)
+// ---------------------------------------------------------------------------
+test('v3.0.3 Fix #6: captureGitBaseline suppresses pre-existing untracked/dirty files and RunnerManager skips diff on untouched/failed runs', async () => {
+  const repoDir = mkTmp('ahub-v303-baseline-');
+  try {
+    execFileSync('git', ['init'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@agent-hub.local'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
+    const tracked = path.join(repoDir, 'app.js');
+    fs.writeFileSync(tracked, 'export const v = 1;\n', 'utf8');
+    execFileSync('git', ['add', 'app.js'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+
+    // Create 3 pre-existing untracked files + pre-existing dirty edit on app.js
+    fs.writeFileSync(path.join(repoDir, 'watch_kurt.py'), '# local script\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'watch_base_prs.py'), '# local script 2\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'local_notes.md'), 'notes\n', 'utf8');
+    fs.writeFileSync(tracked, 'export const v = 2;\n', 'utf8');
+
+    const baseline = await captureGitBaseline(repoDir);
+    assert.ok(baseline && baseline.untracked instanceof Set);
+    assert.equal(baseline.untracked.size, 3);
+    assert.ok(baseline.patchHash.length === 64);
+
+    // 1. Untouched repo against baseline -> MUST return null (zero false "4 files changed"!)
+    assert.equal(await captureGitDiff(repoDir, { baseline }), null);
+
+    // 2. Adding a brand-new untracked file -> reports ONLY the newly created file (not the 3 pre-existing ones!)
+    fs.writeFileSync(path.join(repoDir, 'created_in_run.txt'), 'new\n', 'utf8');
+    const diffNewFile = await captureGitDiff(repoDir, { baseline });
+    assert.ok(diffNewFile);
+    assert.deepEqual(
+      diffNewFile.files.map((f) => f.path),
+      ['created_in_run.txt'],
+    );
+
+    // 3. Modifying tracked file after baseline -> reports tracked diff + only new untracked file
+    fs.writeFileSync(tracked, 'export const v = 3;\n', 'utf8');
+    const diffTracked = await captureGitDiff(repoDir, { baseline });
+    assert.ok(diffTracked);
+    const paths = diffTracked.files.map((f) => f.path);
+    assert.ok(paths.includes('app.js'));
+    assert.ok(paths.includes('created_in_run.txt'));
+    assert.ok(!paths.includes('watch_kurt.py'), 'pre-existing untracked files must stay excluded');
+
+    // 4. E2E RunnerManager: untouched run AND 0-tool failed run both record diff: null despite pre-existing untracked files
+    const { url, owner, cleanup } = await startHub({
+      rootDir: repoDir,
+      runnerSessionFactory: () =>
+        new MockAdapterSession(async (s, text) => {
+          // Wait briefly so non-blocking captureGitBaseline completes
+          await new Promise((r) => setTimeout(r, 120));
+          if (text.includes('FAIL_ZERO_TOOLS')) {
+            s.emit('turn_end', { ok: false, resultText: '', costUsd: 0, usage: null, sessionId: 's_b', error: 'API failure', denials: [] });
+            return;
+          }
+          s.emit('text', { delta: 'Read-only answer' });
+          s.emit('turn_end', { ok: true, resultText: 'Read-only answer', costUsd: 0.001, usage: { input_tokens: 10, output_tokens: 5 }, sessionId: 's_b', error: null, denials: [] });
+        }),
+    });
+    const sse = sseCollector(url);
+    await sse.ready;
+    try {
+      assert.equal(
+        (await owner('POST', '/api/runner/agents', { id: 'diffbot', provider: 'claude', cwd: repoDir, hubTools: false, contextMessages: 0 })).status,
+        201,
+      );
+      await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@diffbot inspect only' });
+      const fin1 = await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'diffbot', 8000);
+      await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@diffbot FAIL_ZERO_TOOLS' });
+      const fin2 = await sse.waitFor((e) => e.event === 'run_finished' && e.data.agent === 'diffbot' && e.data.run_id !== fin1.data.run_id, 8000);
+      // Let any pending async diff checks settle
+      await new Promise((r) => setTimeout(r, 250));
+      const d1 = await owner('GET', `/api/runner/runs/${fin1.data.run_id}/diff`);
+      const d2 = await owner('GET', `/api/runner/runs/${fin2.data.run_id}/diff`);
+      assert.equal(d1.json.diff, null, 'untouched read-only run must not attach pre-existing untracked files');
+      assert.equal(d2.json.diff, null, '0-tool failed run must skip captureGitDiff completely');
+    } finally {
+      sse.close();
+      await cleanup();
+    }
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 17. v3.0.3 Fix #7: Windows pwsh/powershell/cmd unwrapping in evaluateAutoSafe
+// ---------------------------------------------------------------------------
+test('v3.0.3 Fix #7: unwrapWindowsShellCommand & evaluateAutoSafe allow safe in-workspace Windows shell reads and block escapes/chaining/mutations', () => {
+  const workDir = mkTmp('ahub-v303-win-');
+  const outsideDir = mkTmp('ahub-v303-win-out-');
+  const roDir = path.join(workDir, 'pinned-ro');
+  fs.mkdirSync(path.join(workDir, 'src'), { recursive: true });
+  fs.mkdirSync(roDir, { recursive: true });
+  const insideFile = path.join(workDir, 'src', 'app.js');
+  const outsideFile = path.join(outsideDir, 'MEMORY.md');
+  fs.writeFileSync(insideFile, 'console.log(1);\n', 'utf8');
+  fs.writeFileSync(outsideFile, 'secret notes\n', 'utf8');
+
+  try {
+    // Direct unwrapWindowsShellCommand unit checks
+    assert.equal(
+      unwrapWindowsShellCommand('"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "git status"'),
+      'git status',
+    );
+    assert.equal(
+      unwrapWindowsShellCommand('pwsh -NoProfile -Command "Get-Content src/app.js"'),
+      'Get-Content src/app.js',
+    );
+    assert.equal(
+      unwrapWindowsShellCommand("powershell.exe -NoLogo -ExecutionPolicy Bypass -Command 'Select-String -Path src/app.js -Pattern foo'"),
+      'Select-String -Path src/app.js -Pattern foo',
+    );
+    assert.equal(
+      unwrapWindowsShellCommand('cmd.exe /c "git diff"'),
+      'git diff',
+    );
+    assert.equal(
+      unwrapWindowsShellCommand('"C:\\Windows\\System32\\cmd.exe" /d /s /c "dir src"'),
+      'dir src',
+    );
+    // Outer chaining must NOT unwrap
+    const chainedOuter = 'pwsh -Command "git status" && rm -rf .';
+    assert.equal(unwrapWindowsShellCommand(chainedOuter), chainedOuter);
+    // EncodedCommand must NOT unwrap
+    const encoded = 'pwsh -EncodedCommand Z2l0IHN0YXR1cw==';
+    assert.equal(unwrapWindowsShellCommand(encoded), encoded);
+
+    const opts = { allowedRoots: [workDir], readOnlyDirs: [roDir], cwd: workDir };
+
+    // ALLOWED: read-only git & PowerShell cmdlets strictly inside workspace
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "git status"' }, opts).allow,
+      true,
+    );
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: 'pwsh -NoProfile -Command "Get-Content src/app.js"' }, opts).allow,
+      true,
+    );
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: "powershell.exe -Command 'Select-String -Path src/app.js -Pattern console'" }, opts).allow,
+      true,
+    );
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: 'pwsh.exe -NoProfile -Command "Get-ChildItem src"' }, opts).allow,
+      true,
+    );
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: 'cmd.exe /c "git log -n 5"' }, opts).allow,
+      true,
+    );
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: `pwsh -Command "Get-Content '${insideFile}'"` }, opts).allow,
+      true,
+    );
+
+    // BLOCKED: outside-workspace reads (Windows absolute path, temp outsideDir, .. traversal, ~, $env:)
+    assert.equal(
+      evaluateAutoSafe(
+        'exec_command',
+        { command: '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "Get-Content C:\\Users\\Administrator\\.claude\\MEMORY.md"' },
+        opts,
+      ).allow,
+      false,
+      'outside Windows path MEMORY.md must be blocked',
+    );
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: `pwsh -Command "Get-Content '${outsideFile}'"` }, opts).allow,
+      false,
+      'outsideFile must be blocked',
+    );
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: 'pwsh -Command "Get-Content ../outside/secret.txt"' }, opts).allow,
+      false,
+    );
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: 'pwsh -Command "Get-Content ~/MEMORY.md"' }, opts).allow,
+      false,
+    );
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: 'pwsh -Command "Get-Content $env:USERPROFILE\\MEMORY.md"' }, opts).allow,
+      false,
+    );
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: 'pwsh -Command "Get-Content -Path:C:\\Users\\Administrator\\MEMORY.md"' }, opts).allow,
+      false,
+    );
+
+    // BLOCKED: chaining (outer or inner), protected actions, mutations, destructive, encoded
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: 'pwsh -Command "git status" && rm -rf .' }, opts).allow,
+      false,
+    );
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: 'pwsh -Command "Get-Content src/app.js; Remove-Item src/app.js"' }, opts).allow,
+      false,
+    );
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "git push origin main"' }, opts).allow,
+      false,
+    );
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: 'powershell.exe -Command "Set-Content src/app.js hi"' }, opts).allow,
+      false,
+    );
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: `pwsh -Command "Set-Content '${path.join(roDir, 'locked.js')}' hi"` }, opts).allow,
+      false,
+    );
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: 'cmd.exe /c "git status && del src\\app.js"' }, opts).allow,
+      false,
+    );
+    assert.equal(
+      evaluateAutoSafe('exec_command', { command: 'pwsh -EncodedCommand Z2l0IHN0YXR1cw==' }, opts).allow,
+      false,
+    );
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
   }
 });

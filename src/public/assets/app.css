@@ -96,9 +96,9 @@
   --green-soft: rgba(12, 102, 70, 0.09);
   --green-border: rgba(12, 102, 70, 0.26);
 
-  --blue: #1664bd;
-  --blue-soft: rgba(22, 100, 189, 0.09);
-  --blue-border: rgba(22, 100, 189, 0.26);
+  --blue: #11529e;
+  --blue-soft: rgba(17, 82, 158, 0.09);
+  --blue-border: rgba(17, 82, 158, 0.26);
 
   --amber: #7c4d00;
   --amber-soft: rgba(124, 77, 0, 0.09);
@@ -1744,7 +1744,7 @@ svg.icon {
   border-radius: 0;
   padding: 9px 6px;
 }
-.agent-card.is-offline { opacity: 0.72; }
+.agent-card.is-offline { background: var(--bg-subtle); }
 
 .agent-top {
   display: flex;
@@ -3984,9 +3984,11 @@ svg.icon {
 
 /* ---------------- Phase 9B: Radical Calm & Visual Restraint Pass ---------------- */
 
-/* Only show #roomParticipants bar when someone is actively working/needs approval OR the right roster is collapsed */
-.app-shell:not(.roster-collapsed) .room-participants:not(:has(.state-working, .state-awaiting_approval)) {
-  display: none;
+/* Only show #roomParticipants bar when someone is actively working/needs approval OR the right roster is collapsed (desktop split view; <= 1120px uses an off-canvas drawer without .roster-collapsed) */
+@media (min-width: 1121px) {
+  .app-shell:not(.roster-collapsed) .room-participants:not(:has(.state-working, .state-awaiting_approval)) {
+    display: none;
+  }
 }
 
 /* Calm left-sidebar footer bus telemetry */
@@ -4048,7 +4050,11 @@ svg.icon {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.agent-card.is-offline { background: transparent; opacity: 0.68; padding: 7px 6px; }
+.agent-card.is-offline { background: var(--bg-subtle); border-bottom-color: var(--border); padding: 7px 6px; }
+.agent-card.is-offline:hover { background: var(--bg-surface); }
+.agent-card.is-offline .avatar-ring,
+.agent-card.is-offline .agent-avatar { opacity: 0.72; }
+.agent-card.is-offline .agent-display { color: var(--text-secondary); }
 .agent-card.is-offline .agent-focus { display: none; }
 .agent-card.is-offline:hover .agent-focus { display: -webkit-box; }
 .agent-card .agent-foot {
@@ -8872,7 +8878,13 @@ body.is-resizing-panel {
   padding: 8px 6px;
 }
 .roster-cli-card.is-manual-cli {
-  opacity: 0.84;
+  background: var(--bg-subtle);
+}
+.roster-cli-card.is-manual-cli:hover {
+  background: var(--bg-surface);
+}
+.roster-cli-card.is-manual-cli .agent-display {
+  color: var(--text-secondary);
 }
 .roster-cli-mention {
   appearance: none;
@@ -9063,17 +9075,67 @@ body.is-resizing-panel {
 }
 
 /* ==========================================================================
-   Per-Channel AI Roster (v3.0.2): Room controls, Kick/Add/Delete, Honest @all
+   Per-Channel AI Roster (v3.0.2–v3.0.3): Room controls, Offline drawer,
+   External vs Managed CLI clarity, Auth-paused badge & Honest @all
    ========================================================================== */
 .room-roster-bar {
   padding: 8px 14px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-rail);
   display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  flex-shrink: 0;
+}
+.room-roster-policy {
+  display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  flex-shrink: 0;
+  min-width: 0;
+}
+.room-roster-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.room-only-online-btn {
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-surface);
+}
+.room-only-online-btn:hover:not(:disabled) {
+  color: var(--green);
+  border-color: var(--green-border);
+  background: var(--green-soft);
+}
+.room-kick-offline-btn,
+.roster-kick-offline-btn {
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--amber);
+  border-color: var(--amber-border);
+  background: var(--amber-soft);
+}
+.room-kick-offline-btn:hover:not(:disabled),
+.roster-kick-offline-btn:hover:not(:disabled) {
+  border-color: var(--amber);
+  background: var(--bg-surface);
+  color: var(--amber);
+}
+.room-only-online-btn:disabled,
+.room-kick-offline-btn:disabled,
+.roster-kick-offline-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 .room-policy-row {
   display: flex;
@@ -9129,13 +9191,15 @@ body.is-resizing-panel {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
   min-height: 22px;
 }
 .agent-room-tags {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  flex-wrap: wrap;
+  gap: 5px;
   min-width: 0;
 }
 .agent-room-btns {
@@ -9143,6 +9207,112 @@ body.is-resizing-panel {
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+.roster-origin-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.roster-origin-tag.is-external {
+  color: var(--blue);
+  border-color: var(--blue-border);
+  background: var(--blue-soft);
+}
+.roster-origin-tag.is-managed {
+  color: var(--iris);
+  border-color: var(--iris-border);
+  background: var(--iris-soft);
+}
+.roster-auth-paused-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--amber-border);
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.presence-auth_paused {
+  color: var(--amber);
+}
+.presence-auth_paused .p-dot,
+.reach-dot-auth_paused {
+  background: var(--amber);
+}
+.avatar-ring.state-auth_paused {
+  border-color: var(--amber);
+}
+.roster-offline-group {
+  margin-top: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+.roster-offline-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+.roster-offline-warn {
+  color: var(--amber);
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.roster-offline-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 6px 7px;
+  border-bottom: 1px solid var(--border);
+}
+.roster-offline-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.roster-offline-empty {
+  margin: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.participant-offline-badge {
+  flex: none;
+  appearance: none;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: 3px 8px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 120ms var(--ease), border-color 120ms var(--ease), background 120ms var(--ease);
+}
+.participant-offline-badge:hover {
+  color: var(--text-primary);
+  border-color: var(--amber-border);
+  background: var(--amber-soft);
 }
 .roster-status-tag {
   display: inline-flex;

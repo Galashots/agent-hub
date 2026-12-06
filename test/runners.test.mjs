@@ -2090,7 +2090,7 @@ test('Phase 3D: Per-run diff revert dry-run verifies, reverts cleanly, blocks do
   const { revertUnifiedDiff } = await import('../src/runners/diff.mjs');
   const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
   const repoDir = fs.mkdtempSync(path.join(base, 'ahub-rev-repo-'));
-  const { url, call, owner, cleanup } = await startHub({ runnerApiAdmin: false });
+  const { hub, url, call, owner, cleanup } = await startHub({ runnerApiAdmin: false });
   const sse = sseCollector(url);
   await sse.ready;
   try {
@@ -2114,11 +2114,14 @@ test('Phase 3D: Per-run diff revert dry-run verifies, reverts cleanly, blocks do
       contextMessages: 0,
     })).status, 201);
 
-    // Apply the edit on disk and run a turn so captureGitDiff snapshots the working-tree patch onto the run
+    // Run a SLOW turn and apply the edit on disk mid-run (after git baseline resolves) so captureGitDiff detects the delta
+    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@revbot SLOW' });
+    const revStart = await sse.waitFor((e) => e.event === 'run_started' && e.data.run.agent === 'revbot', 15000, 'revbot started');
+    const runId = revStart.data.run.run_id;
+    await sse.waitFor((e) => e.event === 'run_delta' && e.data.run_id === runId, 15000, 'revbot delta');
+    await hub.runtime.runner.agents.get('revbot')?.current?.gitBaselinePromise;
     fs.writeFileSync(targetFile, 'line1\nadded by run\n', 'utf8');
-    await owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@revbot hello' });
-    const diffEv = await sse.waitFor((e) => e.event === 'run_diff' && e.data.agent === 'revbot', 15000, 'revbot git diff');
-    const runId = diffEv.data.run_id;
+    await sse.waitFor((e) => e.event === 'run_diff' && e.data.run_id === runId, 15000, 'revbot git diff');
     await sse.waitFor((e) => e.event === 'run_finished' && e.data.run_id === runId, 15000, 'revbot finished');
 
     // Revert safety gates: owner-only (403) and confirm:true required (400)

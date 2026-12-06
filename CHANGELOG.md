@@ -4,6 +4,26 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [3.0.3] - 2026-12-06
+
+### Changed
+- **Auto-Wake External App Protection (`src/auto-wake.mjs`, `src/server.mjs`)**:
+  - Stopped Auto-Wake from auto-spawning shadow `-2` CLI clones behind registered external MCP apps (`claude`, `codex`, etc.) unless explicitly opted in per agent (`per_agent`) or triggered manually via 1-click `Wake`.
+  - Prevented Auto-Wake from re-enabling or waking kicked managed runners in a channel.
+- **Clean Room Roster & Safe `@all` (`src/db.mjs`, `src/server.mjs`, `src/public/*`)**:
+  - Excluded offline non-invited agents from `@all` resolution and delivery.
+  - Collapsed historical offline agents into an `Offline (N)` group in the roster drawer, added 1-click `Kick all offline` (`POST /api/channels/:channel/members/kick-offline`) and `Keep only online` controls, and labeled every participant as `External app` or `Managed CLI`.
+- **Desktop, Mobile & Documentation `v3.0.3` Parity (`desktop/*`, `mobile/*`, `README.md`, `README.zh-CN.md`, `docs/`)**:
+  - Synced `3.0.3` across `package.json`, `src/config.mjs`, `server.json`, `gemini-extension.json`, `desktop/*`, `mobile/*`, Cargo lockfiles, welcome shells, Docker `:3.0.3` snippets, `scripts/demo.mjs`, and docs (`README.md`, `README.zh-CN.md`, `docs/index.html`, `docs/CLIENTS.md`, `docs/replay-demo.js`, `docs/banner.svg`, `docs/social-preview.svg`), and re-staged `desktop/runtime/`.
+
+### Fixed
+- **Immediate Fatal Auth Recovery (`src/auto-wake.mjs`, `src/runners/manager.mjs`, `src/server.mjs`)**:
+  - Stopped and evicted stale persistent CLI processes immediately on login/auth errors (`Not logged in · Please run /login`), deduplicated error alerts, opened the circuit breaker on failure #1, and kept paused or disabled runners marked offline.
+- **Runner Stream & Diff Hygiene (`src/runners/adapters/claude.mjs`, `src/runners/adapters/codex-app-server.mjs`, `src/runners/manager.mjs`, `src/runners/diff.mjs`, `src/runners/protected.mjs`)**:
+  - Fixed mid-word `\n\n` splitting during concurrent tool calls in the Codex and Claude adapters and preserved Codex model and cost metadata on unexpected exit.
+  - Suppressed duplicate raw posts when a runner already answered via `hub_post` and suppressed empty `"_Interrupted._"` chat posts.
+  - Filtered pre-existing untracked files out of per-run `diff_json` and safely unwrapped Windows `pwsh.exe -Command` / `cmd.exe /c` read-only commands in `auto_safe` mode.
+
 ## [3.0.2] - 2026-12-06
 
 ### Added

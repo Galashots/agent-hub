@@ -1164,7 +1164,7 @@ export function createHubServer(options = {}) {
   }
 
   function postAndBroadcast({ wake = true, forceWake = false, skipAutoWake = false, ...msgParams }) {
-    const message = db.postMessage(msgParams);
+    const message = db.postMessage({ ...msgParams, activeWaiters: getActiveWaiters() });
     let bus_delivered = [];
     if (wake && bridge) {
       if (bridge.enabled) {
@@ -1450,7 +1450,7 @@ export function createHubServer(options = {}) {
           return null;
         }
       },
-      onAfterTurn: async ({ agentId, runId, channel, cwd, status, ok, costUsd, checkpointBefore }) => {
+      onAfterTurn: async ({ agentId, runId, channel, cwd, status, ok, costUsd, checkpointBefore, fatalAuth = false, error = '' }) => {
         if (cwd) invalidateFileCache(cwd);
         let checkpointAfter = '';
         if (cwd) {
@@ -1488,7 +1488,14 @@ export function createHubServer(options = {}) {
         if (runnerTurnCounter % 25 === 0) {
           db.pruneRunnerRuns();
         }
-        autoWake?.onRunnerTurnEnd({ agentId, status, ok: Boolean(ok), channel });
+        autoWake?.onRunnerTurnEnd({
+          agentId,
+          status,
+          ok: Boolean(ok),
+          channel,
+          fatalAuth: Boolean(fatalAuth),
+          error: String(error || ''),
+        });
         return checkpointAfter ? { checkpointAfter, ref: checkpointAfter } : null;
       },
     });
@@ -4349,7 +4356,7 @@ export function createHubServer(options = {}) {
         return sendJson(res, 200, { agents: db.listAgents(getActiveWaiters()) });
       }
 
-      if (req.method === 'GET' && pathname === '/api/agents/reachability') {
+      if (req.method === 'GET' && (pathname === '/api/agents/reachability' || pathname === '/api/auto-wake/reachability')) {
         const ch = urlObj.searchParams.get('channel') || null;
         const ws = urlObj.searchParams.get('workspace_id') || null;
         return sendJson(res, 200, autoWake.getReachability({ workspaceId: ws, channel: ch }));
@@ -4525,14 +4532,16 @@ export function createHubServer(options = {}) {
         return sendJson(res, 201, { channel: ch, channels });
       }
 
-      // ---------------- v3.0.2 Per-Channel AI Roster (/api/channels/:channel/members) ----------------
+      // ---------------- v3.0.2/v3.0.3 Per-Channel AI Roster (/api/channels/:channel/members) ----------------
       const buildChannelMembersPayload = (ch) => {
         const roster = db.getChannelRoster(ch.name, ch.workspace_id);
         const reach = autoWake ? autoWake.getReachability({ workspaceId: ch.workspace_id, channel: ch.name }) : { agents: [] };
+        const reachById = new Map((reach.agents || []).map((a) => [a.id, a]));
         const activeWaiters = getActiveWaiters();
         const dbAgents = db.listAgents(activeWaiters);
         const dbAgentById = new Map(dbAgents.map((a) => [a.id, a]));
-        const managedList = runner && !runner.closed && !runner.paused ? runner.listAgents() : [];
+        const runnersActive = Boolean(runner && !runner.closed && !runner.paused);
+        const managedList = runner && !runner.closed ? runner.listAgents() : [];
         const managedById = new Map(managedList.map((m) => [m.config.id, m]));
         const defaultHuman = config.defaultHuman || 'human';
         const memberSet = new Set(roster.members || []);
@@ -4572,9 +4581,11 @@ export function createHubServer(options = {}) {
               const role = managed.config?.role;
               if (role && role !== id && kickedSet.has(role)) continue;
               const listening =
+                runnersActive &&
                 managed.config?.enabled !== false &&
                 !managed.config?.noChannels &&
                 !managed.state?.budget_paused &&
+                !managed.state?.auth_paused &&
                 (!managed.config?.channels?.length || managed.config.channels.includes(ch.name));
               if (listening) effectiveAllSet.add(id);
               continue;
@@ -4584,10 +4595,88 @@ export function createHubServer(options = {}) {
               continue;
             }
             const dbA = dbAgentById.get(id);
-            if (dbA && !dbA.metadata?.placeholder && !dbA.metadata?.removed_at && !dbA.metadata?.retired_at && !dbA.metadata?.managed) {
+            if (
+              dbA &&
+              !dbA.metadata?.placeholder &&
+              !dbA.metadata?.removed_at &&
+              !dbA.metadata?.retired_at &&
+              !dbA.metadata?.managed &&
+              dbA.status !== 'offline'
+            ) {
               effectiveAllSet.add(id);
             }
           }
+        }
+
+        let offlineCount = 0;
+        const available = [];
+        for (const id of [...availableSet].sort()) {
+          const reachEntry = reachById.get(id) || null;
+          const dbA = dbAgentById.get(id) || null;
+          const managed = managedById.get(id) || null;
+          const isManaged = Boolean(managed || dbA?.metadata?.managed);
+          const isExternalApp = Boolean(
+            dbA &&
+              !dbA.metadata?.managed &&
+              !dbA.metadata?.placeholder &&
+              !dbA.metadata?.removed_at &&
+              !dbA.metadata?.retired_at,
+          );
+          const authPaused = Boolean(
+            managed?.state?.auth_paused ||
+              (isManaged && dbA?.metadata?.auth_paused) ||
+              reachEntry?.auth_paused,
+          );
+          const waiterActive = Boolean(activeWaiters.has(id) || autoWake?.hasActiveWaiter?.(id));
+          const pushActive = Boolean(autoWake?.hasActivePushSubscriber?.(id));
+          const managedDisabledOrPaused = Boolean(
+            managed
+              ? managed.config?.enabled === false || managed.state?.budget_paused || managed.state?.auth_paused
+              : isManaged && (dbA?.status === 'offline' || dbA?.metadata?.budget_paused || dbA?.metadata?.auth_paused),
+          );
+
+          let status = 'offline';
+          if (waiterActive) {
+            status = 'waiting';
+          } else if (managed) {
+            if (managedDisabledOrPaused) status = 'offline';
+            else if (managed.state?.status === 'running') status = 'working';
+            else status = dbA?.status && dbA.status !== 'offline' ? dbA.status : 'online';
+          } else if (dbA) {
+            status = dbA.status || 'offline';
+          } else if (pushActive) {
+            status = 'online';
+          }
+          const online = status !== 'offline';
+
+          let membership = reachEntry?.membership || 'default';
+          if (kickedSet.has(id)) membership = 'kicked';
+          else if (memberSet.has(id)) membership = 'member';
+          else if (managed?.config?.role && managed.config.role !== id && kickedSet.has(managed.config.role)) membership = 'kicked';
+
+          const excludedFromCh = db.getAgentExcludedChannels(id).has(ch.name);
+          const isKickableOffline =
+            !roster.restricted &&
+            !kickedSet.has(id) &&
+            !memberSet.has(id) &&
+            !excludedFromCh &&
+            !waiterActive &&
+            !pushActive &&
+            ((isExternalApp && status === 'offline') || (isManaged && managedDisabledOrPaused));
+          if (isKickableOffline) offlineCount += 1;
+
+          available.push({
+            id,
+            label: reachEntry?.label || dbA?.display_name || managed?.config?.display_name || id,
+            state: reachEntry?.state || 'manual',
+            membership,
+            online,
+            status,
+            external_app: isExternalApp,
+            managed: isManaged,
+            auth_paused: authPaused,
+            last_seen: dbA?.last_seen || null,
+          });
         }
 
         return {
@@ -4598,7 +4687,8 @@ export function createHubServer(options = {}) {
           members: [...roster.members].sort(),
           kicked: [...roster.kicked].sort(),
           effective_all: [...effectiveAllSet].sort(),
-          available: [...availableSet].sort(),
+          offline_count: offlineCount,
+          available,
         };
       };
 
@@ -4610,6 +4700,149 @@ export function createHubServer(options = {}) {
         }
         return ch;
       };
+
+      const channelMembersKickOfflineMatch = /^\/api\/channels\/([^/]+)\/members\/kick-offline$/.exec(pathname);
+      if (channelMembersKickOfflineMatch && req.method === 'POST') {
+        requireOwner('Managing channel AI roster is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        let chName;
+        try {
+          chName = decodeURIComponent(channelMembersKickOfflineMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Malformed channel name');
+        }
+        const ch = resolveRosterChannel(chName);
+        if (!ch) throw new HttpError(404, `Channel '${chName}' not found`);
+        await readJsonBody(req).catch(() => ({}));
+
+        const effectiveActive = new Set(getActiveWaiters());
+        if (autoWake?.pushSubscribers) {
+          for (const [pId, subs] of autoWake.pushSubscribers.entries()) {
+            if (subs && subs.size > 0) effectiveActive.add(pId);
+          }
+        }
+        const offlineManagedIds = new Set();
+        const managedList = runner && !runner.closed ? runner.listAgents() : [];
+        for (const m of managedList) {
+          const id = m.config?.id;
+          if (!id) continue;
+          if (m.config?.enabled === false || m.state?.budget_paused || m.state?.auth_paused) {
+            offlineManagedIds.add(id);
+          }
+        }
+
+        const result = db.kickOfflineChannelMembers(ch.name, {
+          workspaceId: ch.workspace_id,
+          actor: config.defaultHuman,
+          activeWaiters: effectiveActive,
+          offlineManagedIds,
+        });
+
+        for (const kickedId of result.kicked) {
+          autoWake?.cancelPendingForAgent?.(kickedId, { channel: ch.name, reason: 'kicked' });
+          if (typeof runner?.stopChannelRunsForAgent === 'function') {
+            runner.stopChannelRunsForAgent(kickedId, ch.name);
+          }
+        }
+
+        const payload = buildChannelMembersPayload(ch);
+        const reachability = autoWake ? autoWake.getReachability({ workspaceId: ch.workspace_id, channel: ch.name }) : null;
+        const eventData = {
+          channel: payload.channel,
+          workspace_id: payload.workspace_id,
+          restricted: payload.restricted,
+          members: payload.members,
+          kicked: payload.kicked,
+          effective_all: payload.effective_all,
+          offline_count: payload.offline_count,
+          available: payload.available,
+        };
+        broadcastEvent('channel_members_updated', eventData);
+        broadcastEvent('channel_roster_updated', eventData);
+        autoWake?.broadcastReachability(ch.name);
+        broadcastEvent('channels_updated', { channels: db.listChannels({ includeArchived: true }) });
+        return sendJson(res, 200, {
+          ...payload,
+          ok: true,
+          channel: payload.channel,
+          kicked: result.kicked,
+          kicked_offline: result.kicked,
+          roster: result.roster,
+          reachability,
+        });
+      }
+
+      const channelMembersOnlyOnlineMatch = /^\/api\/channels\/([^/]+)\/members\/only-online$/.exec(pathname);
+      if (channelMembersOnlyOnlineMatch && req.method === 'POST') {
+        requireOwner('Changing channel AI roster policy is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        let chName;
+        try {
+          chName = decodeURIComponent(channelMembersOnlyOnlineMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Malformed channel name');
+        }
+        const ch = resolveRosterChannel(chName);
+        if (!ch) throw new HttpError(404, `Channel '${chName}' not found`);
+        await readJsonBody(req).catch(() => ({}));
+
+        const activeWaiters = getActiveWaiters();
+        const extraOnlineIds = new Set();
+        if (autoWake?.pushSubscribers) {
+          for (const [pId, subs] of autoWake.pushSubscribers.entries()) {
+            if (subs && subs.size > 0) extraOnlineIds.add(pId);
+          }
+        }
+        const disabledManagedIds = new Set();
+        const runnersActive = Boolean(runner && !runner.closed && !runner.paused);
+        const managedList = runner && !runner.closed ? runner.listAgents() : [];
+        for (const m of managedList) {
+          const id = m.config?.id;
+          if (!id) continue;
+          const listening =
+            runnersActive &&
+            m.config?.enabled !== false &&
+            !m.config?.noChannels &&
+            !m.state?.budget_paused &&
+            !m.state?.auth_paused &&
+            (!m.config?.channels?.length || m.config.channels.includes(ch.name));
+          if (listening) extraOnlineIds.add(id);
+          else disabledManagedIds.add(id);
+        }
+
+        const result = db.setOnlyOnlineChannelMembers(ch.name, {
+          workspaceId: ch.workspace_id,
+          actor: config.defaultHuman,
+          activeWaiters,
+          extraOnlineIds,
+          disabledManagedIds,
+        });
+
+        autoWake?.cancelDisallowedPendingForChannel?.(ch.name, 'channel_restricted');
+
+        const payload = buildChannelMembersPayload(ch);
+        const reachability = autoWake ? autoWake.getReachability({ workspaceId: ch.workspace_id, channel: ch.name }) : null;
+        const eventData = {
+          channel: payload.channel,
+          workspace_id: payload.workspace_id,
+          restricted: payload.restricted,
+          members: payload.members,
+          kicked: payload.kicked,
+          effective_all: payload.effective_all,
+          offline_count: payload.offline_count,
+          available: payload.available,
+        };
+        broadcastEvent('channel_members_updated', eventData);
+        broadcastEvent('channel_roster_updated', eventData);
+        autoWake?.broadcastReachability(ch.name);
+        broadcastEvent('channels_updated', { channels: db.listChannels({ includeArchived: true }) });
+        return sendJson(res, 200, {
+          ...payload,
+          ok: true,
+          channel: payload.channel,
+          invited: result.invited,
+          roster: result.roster,
+          reachability,
+        });
+      }
 
       const channelMembersPolicyMatch = /^\/api\/channels\/([^/]+)\/members\/policy$/.exec(pathname);
       if (channelMembersPolicyMatch && req.method === 'PUT') {
@@ -4638,6 +4871,7 @@ export function createHubServer(options = {}) {
           members: payload.members,
           kicked: payload.kicked,
           effective_all: payload.effective_all,
+          offline_count: payload.offline_count,
           available: payload.available,
         });
         autoWake?.broadcastReachability(ch.name);
@@ -4690,6 +4924,7 @@ export function createHubServer(options = {}) {
             members: payload.members,
             kicked: payload.kicked,
             effective_all: payload.effective_all,
+            offline_count: payload.offline_count,
             available: payload.available,
           });
           autoWake?.broadcastReachability(ch.name);

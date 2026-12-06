@@ -149,19 +149,55 @@ export function avatar(agent, config, status, human) {
   return `<span class="agent-badge avatar-ring state-${escHtml(status)}" aria-hidden="true">${emblem ? iconSvg(emblem) : escHtml(agent.id.slice(0, 2))}</span>`;
 }
 
-function presence(agent, managed) {
+const AUTH_PAUSED_LABEL = 'Auth paused · /login';
+const AUTH_PAUSED_TIP = 'Paused after login/auth error — run /login, then click Wake';
+
+function isAgentAuthPaused(agent, managedEntry, reach, avail) {
+  return Boolean(
+    managedEntry?.state?.auth_paused ||
+    agent?.metadata?.auth_paused ||
+    reach?.auth_paused ||
+    avail?.auth_paused,
+  );
+}
+
+function isAgentExternalApp(agent, managedEntry, reach, avail, defaultHuman = 'human') {
+  const id = agent?.id || reach?.id || avail?.id || '';
+  const low = String(id).toLowerCase();
+  if (!low || low === 'system' || low === String(defaultHuman || 'human').toLowerCase()) return false;
+  if (reach?.external_app === true || avail?.external_app === true) return true;
+  if (managedEntry || agent?.metadata?.managed === true || avail?.managed === true) return false;
+  if (reach && !agent && (reach.cli_id || reach.managed_id)) return false;
+  return Boolean(agent);
+}
+
+function originMicroTagHtml(isExternal) {
+  return isExternal
+    ? '<span class="roster-origin-tag is-external" title="External app — connected over MCP from its own native window">External app</span>'
+    : '<span class="roster-origin-tag is-managed" title="Managed CLI — local runner managed by Agent Hub">Managed CLI</span>';
+}
+
+function presence(agent, managed, reach = null, avail = null) {
+  if (isAgentAuthPaused(agent, managed, reach, avail)) return 'auth_paused';
   if (managed?.state?.budget_paused || managed?.state?.status === 'budget_paused') return 'budget_paused';
-  const status = managed?.state?.status || agent.status || 'offline';
+  const status = managed?.state?.status || avail?.status || reach?.status || agent.status || 'offline';
   if (status === 'running') return 'working';
   if (status === 'waiting') return 'listening';
-  if (status === 'idle' && managed?.config.enabled && !managed.config.noChannels) return 'listening';
+  if (status === 'idle' && managed?.config?.enabled && !managed.config.noChannels) return 'listening';
   return status;
 }
 
 const statusText = (status) =>
-  status === 'awaiting_approval' ? 'needs approval' : status === 'budget_paused' ? 'Budget paused' : status;
+  status === 'awaiting_approval'
+    ? 'needs approval'
+    : status === 'budget_paused'
+      ? 'Budget paused'
+      : status === 'auth_paused'
+        ? AUTH_PAUSED_LABEL
+        : status;
 
 function rosterStatusLabel(status, uiMode = 'full') {
+  if (status === 'auth_paused') return AUTH_PAUSED_LABEL;
   if (status === 'awaiting_approval') return uiMode === 'simple' ? 'Needs OK' : 'Needs approval';
   if (status === 'budget_paused') return uiMode === 'simple' ? 'Paused' : 'Budget paused';
   if (status === 'working' || status === 'running') return 'Working';
@@ -222,7 +258,11 @@ export function renderRoomStage(state, managed, runs) {
   const roster = room && room !== 'all' && state.channelRoster && (!state.channelRoster.channel || state.channelRoster.channel === room)
     ? normalizeChannelRoster(state.channelRoster, room)
     : null;
+  const reachAgents = Array.isArray(state.reachability?.agents) ? state.reachability.agents : [];
+  const reachById = new Map(reachAgents.filter((r) => r?.id).map((r) => [String(r.id).toLowerCase(), r]));
+  const availDetails = roster?.available_details || null;
   const members = [];
+  let collapsedOffline = 0;
   for (const a of state.agents) {
     if (a.id === 'system') continue;
     if (a.metadata?.removed_at) continue;
@@ -230,7 +270,18 @@ export function renderRoomStage(state, managed, runs) {
     const m = managed[a.id];
     const c = m?.config;
     const run = roomRuns.get(a.id);
+    const low = String(a.id).toLowerCase();
+    const reach = reachById.get(low) || null;
+    const avail = availDetails?.[low] || null;
+    let membership = 'default';
     if (roster && a.id !== state.publicConfig.defaultHuman && !run) {
+      membership = getAgentChannelMembership(a.id, {
+        channelRoster: roster,
+        reachability: state.reachability || null,
+        channel: room,
+        agent: a,
+        role: c?.role || a.metadata?.role || '',
+      });
       const allowed = isAgentInChannelRoom(a.id, {
         channelRoster: roster,
         reachability: state.reachability || null,
@@ -240,15 +291,33 @@ export function renderRoomStage(state, managed, runs) {
       });
       if (!allowed) continue;
     }
-    const configured = c?.enabled && !c.noChannels && (room === 'all' || !c.channels?.length || c.channels.includes(room));
+    const authPaused = isAgentAuthPaused(a, m, reach, avail);
+    const configured = Boolean(c?.enabled && !c.noChannels && !m?.state?.budget_paused && !authPaused && (room === 'all' || !c.channels?.length || c.channels.includes(room)));
+    const explicitOffline =
+      !run &&
+      !configured &&
+      a.id !== state.publicConfig.defaultHuman &&
+      membership !== 'member' &&
+      reach?.state !== 'listening' &&
+      reach?.state !== 'push' &&
+      (avail?.online === false || String(avail?.status || reach?.status || a.status || '').toLowerCase() === 'offline');
+    if (explicitOffline) {
+      if (recent.has(a.id) || roster) collapsedOffline += 1;
+      continue;
+    }
     if (!recent.has(a.id) && !configured && !run) continue;
     // A managed run in another room must never appear as work in this one.
-    let status = presence(a, m);
+    let status = presence(a, m, reach, avail);
     if (run) status = run.status === 'running' ? 'working' : run.status;
     else if (m && ['working', 'awaiting_approval', 'listening'].includes(status)) status = configured ? 'listening' : 'idle';
     members.push({ a, c, status });
   }
-  if (!members.length) return '';
+  const offlineCount = roster?.restricted
+    ? 0
+    : roster?.offline_count != null
+      ? Math.max(collapsedOffline, roster.offline_count)
+      : collapsedOffline;
+  if (!members.length && offlineCount === 0) return '';
   const rank = (s) => s === 'awaiting_approval' ? 0 : s === 'working' ? 1 : 2;
   members.sort((a, b) => rank(a.status) - rank(b.status) || a.a.id.localeCompare(b.a.id));
   const chips = members.map(({ a, c, status }) => {
@@ -256,14 +325,20 @@ export function renderRoomStage(state, managed, runs) {
     const title = [a.display_name, '@' + a.id, label].filter(Boolean).join(' · ');
     return `<button type="button" class="participant-chip ${agentHueClass(a.id)}" data-insert-mention="${escHtml(a.id)}" title="${escHtml(title)}" aria-label="Mention ${escHtml(title)}">${avatar(a, c, status, state.publicConfig.defaultHuman)}<span>@${escHtml(a.id)}</span></button>`;
   }).join('');
+  const offlinePill = offlineCount > 0
+    ? `<button type="button" class="participant-offline-badge" data-open-room-roster="offline" title="Show ${offlineCount} offline ${offlineCount === 1 ? 'agent' : 'agents'} in room roster">+${offlineCount} offline</button>`
+    : '';
   const counts = ['awaiting_approval', 'working', 'listening'].map((s) => {
     const n = members.filter((p) => p.status === s).length;
     return n ? `${n} ${s === 'awaiting_approval' ? 'awaiting approval' : s}` : '';
   }).filter(Boolean).join(' · ');
-  return `<div class="participant-list">${chips}</div><span class="room-counts">${counts}</span>`;
+  return `<div class="participant-list">${chips}${offlinePill}</div><span class="room-counts">${counts}</span>`;
 }
 
-function reachBadgeInfo(reach) {
+function reachBadgeInfo(reach, { authPaused = false } = {}) {
+  if (authPaused || reach?.auth_paused) {
+    return { cls: 'auth_paused', label: AUTH_PAUSED_LABEL, tip: AUTH_PAUSED_TIP };
+  }
   if (!reach || !reach.state) return null;
   if (reach.state === 'listening') {
     return { cls: 'listening', label: 'Listening', tip: reach.detail || 'Listening now — receives @mentions immediately' };
@@ -284,6 +359,17 @@ function reachBadgeInfo(reach) {
   return null;
 }
 
+const ACTIVE_ROSTER_STATUSES = new Set([
+  'online',
+  'working',
+  'busy',
+  'idle',
+  'waiting',
+  'listening',
+  'running',
+  'awaiting_approval',
+]);
+
 export function computeRoomRosterBuckets(
   agents,
   managed = {},
@@ -299,6 +385,7 @@ export function computeRoomRosterBuckets(
         ? reachability.channel_roster
         : null;
   const roster = roomScoped ? normalizeChannelRoster(rawRoster, ch) : null;
+  const availDetails = roster?.available_details || null;
   const order = { waiting: 0, working: 1, online: 2, idle: 3, offline: 4 };
   const sorted = (Array.isArray(agents) ? agents : []).slice().sort((a, b) => {
     const oa = order[a.status] ?? 5;
@@ -343,6 +430,15 @@ export function computeRoomRosterBuckets(
     });
 
   if (!roomScoped) {
+    const wrapped = activeRegistered.map((agent) => {
+      const m = managed[agent.id] || null;
+      const low = String(agent.id).toLowerCase();
+      const reach = reachById.get(low) || null;
+      const managedAgent = isManaged(agent);
+      const externalApp = isAgentExternalApp(agent, m, reach, null, defaultHuman);
+      const authPaused = isAgentAuthPaused(agent, m, reach, null);
+      return { agent, managed: m, reach, avail: null, membership: 'default', managedAgent, externalApp, authPaused };
+    });
     return {
       roomScoped: false,
       channel: ch,
@@ -352,28 +448,66 @@ export function computeRoomRosterBuckets(
       external,
       readyOnMention: coldClis,
       others,
-      inRoomAgents: activeRegistered.map((agent) => ({ agent, managed: managed[agent.id] || null, reach: reachById.get(String(agent.id).toLowerCase()) || null, membership: 'default' })),
+      inRoomAgents: wrapped,
+      activeInRoomAgents: wrapped,
+      offlineInRoomAgents: [],
       inRoomClis: [],
       notInRoomAgents: [],
       notInRoomClis: coldClis.map((reach) => ({ reach, membership: 'default', reason: 'available' })),
       inRoomCount: activeRegistered.length,
+      activeInRoomCount: activeRegistered.length,
+      offlineInRoomCount: 0,
+      offlineCount: 0,
       notInRoomCount: coldClis.length,
       inRoomIds: activeRegistered.map((a) => a.id),
+      activeInRoomIds: activeRegistered.map((a) => a.id),
     };
   }
 
+  const isInRoomItemActive = ({ agent: a, managed: m, reach, avail, membership, managedAgent, authPaused }) => {
+    if (membership === 'member') return true;
+    const liveStatus = String(m?.state?.status || a?.status || '').toLowerCase();
+    if (['running', 'working', 'awaiting_approval'].includes(liveStatus)) return true;
+    if (managedAgent) {
+      const budgetPaused = Boolean(m?.state?.budget_paused || m?.state?.status === 'budget_paused');
+      if (m) {
+        return m.config?.enabled !== false && !budgetPaused && !authPaused;
+      }
+      const eff = String(avail?.status || reach?.status || a?.status || '').toLowerCase();
+      return !authPaused && !budgetPaused && eff !== 'offline';
+    }
+    if (reach?.state === 'listening' || reach?.state === 'push') return true;
+    if (avail && typeof avail.online === 'boolean') return avail.online;
+    const effStatus = String(avail?.status || reach?.status || a?.status || '').toLowerCase();
+    if (!effStatus) return true;
+    return ACTIVE_ROSTER_STATUSES.has(effStatus);
+  };
+
   const inRoomAgents = [];
+  const activeInRoomAgents = [];
+  const offlineInRoomAgents = [];
   const notInRoomAgents = [];
   for (const a of activeRegistered) {
     const m = managed[a.id] || null;
+    const low = String(a.id).toLowerCase();
     const role = m?.config?.role || a.metadata?.role || '';
-    const reach = reachById.get(String(a.id).toLowerCase()) || null;
+    const reach = reachById.get(low) || null;
+    const avail = availDetails?.[low] || null;
+    const managedAgent = isManaged(a) || avail?.managed === true;
+    const externalApp = isAgentExternalApp(a, m, reach, avail, defaultHuman);
+    const authPaused = isAgentAuthPaused(a, m, reach, avail);
     const membership = getAgentChannelMembership(a.id, { channelRoster: roster, reachability, channel: ch, agent: a, role });
     const inRoom = isAgentInChannelRoom(a.id, { channelRoster: roster, reachability, channel: ch, agent: a, role, isColdCli: false });
+    const entry = { agent: a, managed: m, reach, avail, membership, managedAgent, externalApp, authPaused };
     if (inRoom) {
-      inRoomAgents.push({ agent: a, managed: m, reach, membership });
+      inRoomAgents.push(entry);
+      if (isInRoomItemActive(entry)) {
+        activeInRoomAgents.push(entry);
+      } else {
+        offlineInRoomAgents.push(entry);
+      }
     } else {
-      notInRoomAgents.push({ agent: a, managed: m, reach, membership, reason: membership === 'kicked' ? 'kicked' : 'uninvited' });
+      notInRoomAgents.push({ ...entry, reason: membership === 'kicked' ? 'kicked' : 'uninvited' });
     }
   }
 
@@ -383,12 +517,21 @@ export function computeRoomRosterBuckets(
   for (const r of coldClis) {
     const low = String(r.id).toLowerCase();
     seenCliLower.add(low);
+    const avail = availDetails?.[low] || null;
+    const enrichedReach = avail
+      ? {
+          ...r,
+          auth_paused: Boolean(r.auth_paused || avail.auth_paused),
+          external_app: Boolean(r.external_app || avail.external_app),
+          status: r.status || avail.status,
+        }
+      : r;
     const membership = getAgentChannelMembership(r.id, { channelRoster: roster, reachability, channel: ch });
     const inRoom = isAgentInChannelRoom(r.id, { channelRoster: roster, reachability, channel: ch, isColdCli: true });
     if (inRoom) {
-      inRoomClis.push({ reach: r, membership });
+      inRoomClis.push({ reach: enrichedReach, avail, membership });
     } else {
-      notInRoomClis.push({ reach: r, membership, reason: membership === 'kicked' ? 'kicked' : 'available' });
+      notInRoomClis.push({ reach: enrichedReach, avail, membership, reason: membership === 'kicked' ? 'kicked' : 'available' });
     }
   }
 
@@ -396,8 +539,19 @@ export function computeRoomRosterBuckets(
   for (const mid of roster.members) {
     if (!mid || mid === 'system' || mid === humanLow || seenCliLower.has(mid)) continue;
     seenCliLower.add(mid);
+    const avail = availDetails?.[mid] || null;
     inRoomClis.push({
-      reach: { id: mid, label: mid, state: 'auto_wake', auto_wake: true, membership: 'member' },
+      reach: {
+        id: mid,
+        label: avail?.label || mid,
+        state: avail?.state || 'auto_wake',
+        auto_wake: true,
+        membership: 'member',
+        external_app: Boolean(avail?.external_app),
+        auth_paused: Boolean(avail?.auth_paused),
+        status: avail?.status || '',
+      },
+      avail,
       membership: 'member',
       synthetic: true,
     });
@@ -409,13 +563,32 @@ export function computeRoomRosterBuckets(
   for (const item of extraPool) {
     if (!item.id || item.id === 'system' || item.id === humanLow || seenCliLower.has(item.id)) continue;
     seenCliLower.add(item.id);
+    const avail = availDetails?.[item.id] || null;
     notInRoomClis.push({
-      reach: { id: item.id, label: item.id, state: 'auto_wake', auto_wake: true, membership: item.reason === 'kicked' ? 'kicked' : 'default' },
+      reach: {
+        id: item.id,
+        label: avail?.label || item.id,
+        state: avail?.state || 'auto_wake',
+        auto_wake: true,
+        membership: item.reason === 'kicked' ? 'kicked' : 'default',
+        external_app: Boolean(avail?.external_app),
+        auth_paused: Boolean(avail?.auth_paused),
+        status: avail?.status || '',
+      },
+      avail,
       membership: item.reason === 'kicked' ? 'kicked' : 'default',
       reason: item.reason,
       synthetic: true,
     });
   }
+
+  const activeInRoomCount = activeInRoomAgents.length + inRoomClis.length;
+  const offlineInRoomCount = offlineInRoomAgents.length;
+  const offlineCount = roster.restricted
+    ? 0
+    : roster?.offline_count != null
+      ? Math.max(offlineInRoomCount, roster.offline_count)
+      : offlineInRoomCount;
 
   return {
     roomScoped: true,
@@ -427,12 +600,18 @@ export function computeRoomRosterBuckets(
     readyOnMention: coldClis,
     others,
     inRoomAgents,
+    activeInRoomAgents,
+    offlineInRoomAgents,
     inRoomClis,
     notInRoomAgents,
     notInRoomClis,
     inRoomCount: inRoomAgents.length + inRoomClis.length,
+    activeInRoomCount,
+    offlineInRoomCount,
+    offlineCount,
     notInRoomCount: notInRoomAgents.length + notInRoomClis.length,
     inRoomIds: [...inRoomAgents.map((x) => x.agent.id), ...inRoomClis.map((x) => x.reach.id)],
+    activeInRoomIds: [...activeInRoomAgents.map((x) => x.agent.id), ...inRoomClis.map((x) => x.reach.id)],
   };
 }
 
@@ -440,7 +619,15 @@ export function renderRosterList(
   agents,
   managed = {},
   defaultHuman = 'human',
-  { uiMode = 'full', reachability = null, channel = '', channelLabel = '', channelRoster = null, addSectionOpen = false } = {},
+  {
+    uiMode = 'full',
+    reachability = null,
+    channel = '',
+    channelLabel = '',
+    channelRoster = null,
+    addSectionOpen = false,
+    offlineSectionOpen = false,
+  } = {},
 ) {
   const emptyCtaHtml = `<div class="roster-empty-cta">
     <p class="roster-empty-copy">No AIs connected yet.</p>
@@ -454,6 +641,7 @@ export function renderRosterList(
   const reachById = new Map(reachAgents.filter((r) => r?.id).map((r) => [String(r.id).toLowerCase(), r]));
   const masterAutoWakeOff = reachability != null && reachability.auto_wake_enabled === false;
   const buckets = computeRoomRosterBuckets(agents, managed, defaultHuman, { reachability, channel, channelRoster });
+  const availDetails = buckets.roster?.available_details || null;
   const chDisplay = channelLabel || channel || 'general';
   const kickLabel = uiMode === 'simple' ? 'Remove' : 'Kick';
 
@@ -461,6 +649,7 @@ export function renderRosterList(
     !agents.length &&
     !buckets.inRoomClis.length &&
     !buckets.notInRoomClis.length &&
+    buckets.offlineCount === 0 &&
     !reachAgents.some((r) => r && (r.state === 'auto_wake' || r.cli_id))
   ) {
     return emptyCtaHtml;
@@ -470,24 +659,33 @@ export function renderRosterList(
   const isRemoved = (a) => Boolean(a.metadata?.removed_at);
   const isRetired = (a) => Boolean(a.metadata?.retired_at);
 
-  const card = (a, { roomMode = false, membership = 'default' } = {}) => {
+  const card = (a, { roomMode = false, membership = 'default', isOfflineGroup = false } = {}) => {
       const m = managed[a.id];
-      const managedAgent = isManaged(a);
-      const status = presence(a, m);
-      const reach = reachById.get(String(a.id).toLowerCase()) || null;
+      const low = String(a.id).toLowerCase();
+      const reach = reachById.get(low) || null;
+      const avail = availDetails?.[low] || null;
+      const managedAgent = isManaged(a) || avail?.managed === true;
+      const externalApp = isAgentExternalApp(a, m, reach, avail, defaultHuman);
+      const authPaused = isAgentAuthPaused(a, m, reach, avail);
+      const status = presence(a, m, reach, avail);
       const hue = agentHueClass(a.id);
       const removableExternal = !managedAgent && a.id !== defaultHuman && a.id !== 'system';
       const removed = isRemoved(a);
       const retired = isRetired(a);
+      const isHumanOrSys = a.id === defaultHuman || a.id === 'system';
       const isActiveOp = ['working', 'running', 'awaiting_approval', 'budget_paused'].includes(status);
-      const rb = !isActiveOp && a.id !== defaultHuman && !removed && !retired ? reachBadgeInfo(reach) : null;
-      const pillClass = rb ? rb.cls : status;
-      const statusLabel = rb ? rb.label : rosterStatusLabel(status, uiMode);
-      const pillTip = rb
-        ? `${rb.tip}${a.last_seen ? ` · Last seen ${formatTime(a.last_seen)}` : ''}`
-        : !managedAgent && a.id !== defaultHuman && status === 'offline'
-          ? `Offline — reopen ${a.client || 'host app'} or add a built-in Managed agent · Last seen ${formatTime(a.last_seen)}`
-          : `Last seen ${formatTime(a.last_seen)}`;
+      const rb = !isActiveOp && !isHumanOrSys && !removed && !retired
+        ? reachBadgeInfo(reach, { authPaused })
+        : null;
+      const pillClass = authPaused ? 'auth_paused' : (rb ? rb.cls : status);
+      const statusLabel = authPaused ? AUTH_PAUSED_LABEL : (rb ? rb.label : rosterStatusLabel(status, uiMode));
+      const pillTip = authPaused
+        ? AUTH_PAUSED_TIP
+        : rb
+          ? `${rb.tip}${a.last_seen ? ` · Last seen ${formatTime(a.last_seen)}` : ''}`
+          : !managedAgent && !isHumanOrSys && status === 'offline'
+            ? `Offline — reopen ${a.client || 'host app'} or add a built-in Managed agent · Last seen ${formatTime(a.last_seen)}`
+            : `Last seen ${formatTime(a.last_seen)}`;
       const excludedChs = Array.isArray(a.metadata?.excluded_channels) ? a.metadata.excluded_channels : [];
       const excludedBadge = !removed && excludedChs.length
         ? `<span class="roster-meta-flag" title="Removed from ${escHtml(excludedChs.map((ch) => '#' + ch).join(', '))}">-${excludedChs.length} ch</span>`
@@ -497,10 +695,11 @@ export function renderRosterList(
         : !m && retired
           ? '<span class="roster-meta-flag">Retired</span>'
           : '';
+      const originTag = !isHumanOrSys && !removed && !retired ? originMicroTagHtml(externalApp) : '';
       const originTip = a.id === defaultHuman
         ? 'You'
         : managedAgent
-          ? `Managed runner · ${m?.config?.provider || a.metadata?.provider || 'built-in'}`
+          ? `Managed CLI · ${m?.config?.provider || a.metadata?.provider || 'built-in'}`
           : `External app · ${a.client || 'MCP'}`;
       const clientAndModel = !managedAgent && a.client && a.model && a.client !== a.model
         ? `${a.client} · ${a.model}`
@@ -509,13 +708,12 @@ export function renderRosterList(
         !isActiveOp &&
         !removed &&
         !retired &&
-        a.id !== defaultHuman &&
-        reach &&
-        (reach.cli_id || reach.managed_id) &&
-        ['auto_wake', 'manual'].includes(reach.state),
+        !isHumanOrSys &&
+        ((authPaused && (managedAgent || reach?.cli_id || reach?.managed_id)) ||
+          (reach && (reach.cli_id || reach.managed_id) && ['auto_wake', 'manual'].includes(reach.state))),
       );
       const wakeBtn = canQuickWake
-        ? `<button type="button" class="btn-secondary btn-xs roster-wake-btn" data-wake-agent="${escHtml(a.id)}" title="Wake @${escHtml(a.id)} now">Wake</button>`
+        ? `<button type="button" class="btn-secondary btn-xs roster-wake-btn" data-wake-agent="${escHtml(a.id)}" title="${authPaused ? escHtml(AUTH_PAUSED_TIP) : `Wake @${escHtml(a.id)} now`}">Wake</button>`
         : '';
       const configBtn = m
         ? `<button type="button" class="ghost-icon-btn agent-config-btn" data-config-agent="${escHtml(a.id)}" title="Configure @${escHtml(a.id)}" aria-label="Configure @${escHtml(a.id)}">${iconSvg('edit')}</button>`
@@ -525,33 +723,33 @@ export function renderRosterList(
           ? `<button type="button" class="btn-secondary btn-xs agent-restore-btn" data-restore-agent="${escHtml(a.id)}" title="Restore @${escHtml(a.id)} to Hub">Restore</button>`
           : `<button type="button" class="ghost-icon-btn agent-remove-btn" data-remove-agent="${escHtml(a.id)}" title="Remove @${escHtml(a.id)} from Hub" aria-label="Remove @${escHtml(a.id)} from Hub">${iconSvg('close')}</button>`
         : '';
-      const badgesHtml = `${stateFlag}${excludedBadge}`;
+      const badgesHtml = `${!roomMode ? originTag : ''}${stateFlag}${excludedBadge}`;
       const actionBtnsHtml = `${!roomMode ? wakeBtn : ''}${a.id !== defaultHuman ? `<button type="button" class="ghost-icon-btn agent-inspect-btn" data-inspect-agent="${escHtml(a.id)}" title="Inspect @${escHtml(a.id)} runner &amp; session" aria-label="Inspect @${escHtml(a.id)}">${iconSvg('sliders')}</button>` : ''}${a.id !== defaultHuman && !removed ? `<button type="button" class="ghost-icon-btn agent-mention-btn" data-insert-mention="${escHtml(a.id)}" title="Mention @${escHtml(a.id)}" aria-label="Mention @${escHtml(a.id)}">@</button>` : ''}${externalActionBtn}${configBtn}`;
-      const invitedTag = roomMode && membership === 'member' && buckets.restricted
+      const invitedTag = roomMode && membership === 'member'
         ? '<span class="roster-status-tag is-invited">Invited</span>'
-        : roomMode && uiMode !== 'simple'
-          ? `<span class="roster-status-tag">${managedAgent ? 'Built-in' : 'Connected'}</span>`
-          : '';
-      const kickBtn = roomMode && a.id !== defaultHuman && !removed && !retired
+        : '';
+      const kickBtn = roomMode && !isHumanOrSys && !removed && !retired
         ? `<button type="button" class="roster-kick-btn" data-kick-agent="${escHtml(a.id)}" title="${escHtml(kickLabel)} @${escHtml(a.id)} from #${escHtml(chDisplay)} (stops active run here)">${escHtml(kickLabel)}</button>`
         : '';
       const deleteRunnerBtn = roomMode && managedAgent && !removed && !retired
         ? `<button type="button" class="roster-delete-btn" data-delete-runner="${escHtml(a.id)}" title="Delete built-in runner @${escHtml(a.id)} permanently (click twice to confirm)">Delete</button>`
         : '';
-      const roomActionsRow = roomMode && (wakeBtn || kickBtn || deleteRunnerBtn || invitedTag)
+      const roomActionsRow = roomMode && (originTag || invitedTag || wakeBtn || kickBtn || deleteRunnerBtn)
         ? `<div class="agent-room-actions">
-            <span class="agent-room-tags">${invitedTag}</span>
+            <span class="agent-room-tags">${originTag}${invitedTag}</span>
             <div class="agent-room-btns">${wakeBtn}${kickBtn}${deleteRunnerBtn}</div>
           </div>`
         : '';
+      const offlineCardClass = (isOfflineGroup || (status === 'offline' && !rb)) && !authPaused ? 'is-offline' : '';
+      const pillExtraClass = authPaused ? ' roster-auth-paused-pill' : '';
       return `
-        <article class="agent-card ${hue} ${status === 'offline' && !rb ? 'is-offline' : ''}" data-agent-id="${escHtml(a.id)}" title="${escHtml(originTip)}">
+        <article class="agent-card ${hue} ${offlineCardClass}" data-agent-id="${escHtml(a.id)}" title="${escHtml(originTip)}">
           <div class="agent-top">
             <div class="agent-id-row">
               ${avatar(a, m?.config, status, defaultHuman)}
               <span class="agent-display">${escHtml(a.display_name || a.id)}</span>
             </div>
-            <span class="presence-pill presence-${escHtml(pillClass)}" title="${escHtml(pillTip)}">
+            <span class="presence-pill presence-${escHtml(pillClass)}${pillExtraClass}" title="${escHtml(pillTip)}">
               <span class="p-dot" aria-hidden="true"></span>
               <span>${escHtml(statusLabel)}</span>
             </span>
@@ -571,11 +769,14 @@ export function renderRosterList(
   };
 
   const renderInRoomCliCard = (r) => {
-    const rb = reachBadgeInfo(r) || { cls: 'auto_wake', label: 'Auto-Wake', tip: 'Idle right now — wakes automatically on @mention' };
+    const authPaused = Boolean(r.auth_paused);
+    const rb = reachBadgeInfo(r, { authPaused }) || { cls: 'auto_wake', label: 'Auto-Wake', tip: 'Idle right now — wakes automatically on @mention' };
     const hue = agentHueClass(r.id);
     const perAgentOn = r.auto_wake !== false;
-    const isAutoWake = r.state === 'auto_wake';
+    const isAutoWake = r.state === 'auto_wake' && !authPaused;
     const labelText = r.label && r.label.toLowerCase() !== String(r.id).toLowerCase() ? r.label : r.id;
+    const originTag = originMicroTagHtml(Boolean(r.external_app));
+    const pillExtraClass = authPaused ? ' roster-auth-paused-pill' : '';
     return `
       <article class="agent-card roster-cli-card ${hue}${isAutoWake ? ' is-autowake' : ' is-manual-cli'}" data-reach-agent="${escHtml(r.id)}">
         <div class="agent-top">
@@ -586,17 +787,20 @@ export function renderRosterList(
               <span class="mono-meta">@${escHtml(r.id)}</span>
             </button>
           </div>
-          <span class="presence-pill presence-${escHtml(rb.cls)}" title="${escHtml(rb.tip)}">
+          <span class="presence-pill presence-${escHtml(rb.cls)}${pillExtraClass}" title="${escHtml(rb.tip)}">
             <span>${escHtml(rb.label)}</span>
           </span>
         </div>
         <div class="agent-room-actions">
-          <label class="cli-autowake-check" title="Automatically wake @${escHtml(r.id)} when mentioned">
-            <input type="checkbox" data-toggle-agent-autowake="${escHtml(r.id)}"${perAgentOn ? ' checked' : ''}${masterAutoWakeOff ? ' disabled' : ''} />
-            <span>Auto-Wake</span>
-          </label>
+          <span class="agent-room-tags">
+            ${originTag}
+            <label class="cli-autowake-check" title="Automatically wake @${escHtml(r.id)} when mentioned">
+              <input type="checkbox" data-toggle-agent-autowake="${escHtml(r.id)}"${perAgentOn ? ' checked' : ''}${masterAutoWakeOff ? ' disabled' : ''} />
+              <span>Auto-Wake</span>
+            </label>
+          </span>
           <div class="agent-room-btns">
-            <button type="button" class="btn-secondary btn-xs roster-wake-btn" data-wake-agent="${escHtml(r.id)}" title="Wake @${escHtml(r.id)} in #${escHtml(chDisplay)} now">Wake</button>
+            <button type="button" class="btn-secondary btn-xs roster-wake-btn" data-wake-agent="${escHtml(r.id)}" title="${authPaused ? escHtml(AUTH_PAUSED_TIP) : `Wake @${escHtml(r.id)} in #${escHtml(chDisplay)} now`}">Wake</button>
             <button type="button" class="roster-kick-btn" data-kick-agent="${escHtml(r.id)}" title="${escHtml(kickLabel)} @${escHtml(r.id)} from #${escHtml(chDisplay)}">${escHtml(kickLabel)}</button>
           </div>
         </div>
@@ -604,13 +808,18 @@ export function renderRosterList(
     `;
   };
 
-  const renderNotInRoomAgentCard = ({ agent: a, managed: m, reason }) => {
-    const managedAgent = isManaged(a);
-    const status = presence(a, m);
+  const renderNotInRoomAgentCard = ({ agent: a, managed: m, reach, avail, reason }) => {
+    const managedAgent = isManaged(a) || avail?.managed === true;
+    const externalApp = isAgentExternalApp(a, m, reach, avail, defaultHuman);
+    const authPaused = isAgentAuthPaused(a, m, reach, avail);
+    const status = presence(a, m, reach, avail);
     const hue = agentHueClass(a.id);
     const reasonLabel = reason === 'kicked' ? (uiMode === 'simple' ? 'Removed' : 'Kicked') : 'Not invited';
     const deleteRunnerBtn = managedAgent
       ? `<button type="button" class="roster-delete-btn" data-delete-runner="${escHtml(a.id)}" title="Delete built-in runner @${escHtml(a.id)} permanently (click twice to confirm)">Delete</button>`
+      : '';
+    const authPill = authPaused
+      ? `<span class="roster-auth-paused-pill" title="${escHtml(AUTH_PAUSED_TIP)}">${escHtml(AUTH_PAUSED_LABEL)}</span>`
       : '';
     return `
       <article class="agent-card roster-not-in-card ${hue}" data-agent-id="${escHtml(a.id)}">
@@ -628,20 +837,29 @@ export function renderRosterList(
           </div>
         </div>
         <div class="roster-not-in-meta">
-          <span class="roster-status-tag${reason === 'kicked' ? ' is-kicked' : ''}">${escHtml(reasonLabel)}</span>
-          <span class="mono-meta">${escHtml(managedAgent ? 'Built-in' : a.client || 'Connected')}</span>
+          <span class="agent-room-tags">
+            ${originMicroTagHtml(externalApp)}
+            <span class="roster-status-tag${reason === 'kicked' ? ' is-kicked' : ''}">${escHtml(reasonLabel)}</span>
+            ${authPill}
+          </span>
+          <span class="mono-meta">${escHtml(a.client || (managedAgent ? 'CLI' : 'MCP'))}</span>
         </div>
       </article>
     `;
   };
 
   const renderNotInRoomCliCard = ({ reach: r, reason }) => {
-    const rb = reachBadgeInfo(r) || { cls: 'auto_wake', label: 'Local CLI', tip: 'Available local AI tool' };
+    const authPaused = Boolean(r.auth_paused);
+    const rb = reachBadgeInfo(r, { authPaused }) || { cls: 'auto_wake', label: 'Local CLI', tip: 'Available local AI tool' };
     const hue = agentHueClass(r.id);
     const labelText = r.label && r.label.toLowerCase() !== String(r.id).toLowerCase() ? r.label : r.id;
     const isKicked = reason === 'kicked';
     const reasonLabel = isKicked ? (uiMode === 'simple' ? 'Removed' : 'Kicked') : rb.label;
     const perAgentOn = r.auto_wake !== false;
+    const originTag = originMicroTagHtml(Boolean(r.external_app));
+    const authPill = authPaused && isKicked
+      ? `<span class="roster-auth-paused-pill" title="${escHtml(AUTH_PAUSED_TIP)}">${escHtml(AUTH_PAUSED_LABEL)}</span>`
+      : '';
     return `
       <article class="agent-card roster-not-in-card roster-cli-card ${hue}" data-reach-agent="${escHtml(r.id)}">
         <div class="agent-top">
@@ -657,7 +875,11 @@ export function renderRosterList(
           </div>
         </div>
         <div class="roster-not-in-meta">
-          <span class="roster-status-tag${isKicked ? ' is-kicked' : ''}">${escHtml(reasonLabel)}</span>
+          <span class="agent-room-tags">
+            ${originTag}
+            <span class="${authPaused && !isKicked ? 'roster-auth-paused-pill' : `roster-status-tag${isKicked ? ' is-kicked' : ''}`}"${authPaused && !isKicked ? ` title="${escHtml(AUTH_PAUSED_TIP)}"` : ''}>${escHtml(reasonLabel)}</span>
+            ${authPill}
+          </span>
           ${!isKicked && r.cli_id
             ? `<label class="cli-autowake-check" title="Automatically wake @${escHtml(r.id)} when directly mentioned">
                 <input type="checkbox" data-toggle-agent-autowake="${escHtml(r.id)}"${perAgentOn ? ' checked' : ''}${masterAutoWakeOff ? ' disabled' : ''} />
@@ -670,11 +892,14 @@ export function renderRosterList(
   };
 
   const renderReadyCliCard = (r) => {
-    const rb = reachBadgeInfo(r) || { cls: 'auto_wake', label: 'Auto-Wake', tip: 'Idle right now — wakes automatically on @mention' };
+    const authPaused = Boolean(r.auth_paused);
+    const rb = reachBadgeInfo(r, { authPaused }) || { cls: 'auto_wake', label: 'Auto-Wake', tip: 'Idle right now — wakes automatically on @mention' };
     const hue = agentHueClass(r.id);
     const perAgentOn = r.auto_wake !== false;
-    const isAutoWake = r.state === 'auto_wake';
+    const isAutoWake = r.state === 'auto_wake' && !authPaused;
     const labelText = r.label && r.label.toLowerCase() !== String(r.id).toLowerCase() ? r.label : r.id;
+    const originTag = originMicroTagHtml(Boolean(r.external_app));
+    const pillExtraClass = authPaused ? ' roster-auth-paused-pill' : '';
     return `
       <article class="agent-card roster-cli-card ${hue}${isAutoWake ? ' is-autowake' : ' is-manual-cli'}" data-reach-agent="${escHtml(r.id)}">
         <div class="agent-top">
@@ -685,17 +910,20 @@ export function renderRosterList(
               <span class="mono-meta">@${escHtml(r.id)}</span>
             </button>
           </div>
-          <span class="presence-pill presence-${escHtml(rb.cls)}" title="${escHtml(rb.tip)}">
+          <span class="presence-pill presence-${escHtml(rb.cls)}${pillExtraClass}" title="${escHtml(rb.tip)}">
             <span>${escHtml(rb.label)}</span>
           </span>
         </div>
         <div class="agent-foot roster-cli-foot">
-          <label class="cli-autowake-check" title="Automatically wake @${escHtml(r.id)} when mentioned">
-            <input type="checkbox" data-toggle-agent-autowake="${escHtml(r.id)}"${perAgentOn ? ' checked' : ''}${masterAutoWakeOff ? ' disabled' : ''} />
-            <span>Auto-Wake</span>
-          </label>
+          <span class="agent-room-tags">
+            ${originTag}
+            <label class="cli-autowake-check" title="Automatically wake @${escHtml(r.id)} when mentioned">
+              <input type="checkbox" data-toggle-agent-autowake="${escHtml(r.id)}"${perAgentOn ? ' checked' : ''}${masterAutoWakeOff ? ' disabled' : ''} />
+              <span>Auto-Wake</span>
+            </label>
+          </span>
           <div class="agent-foot-actions">
-            <button type="button" class="btn-secondary btn-xs roster-wake-btn" data-wake-agent="${escHtml(r.id)}" title="Wake @${escHtml(r.id)} in this room now">Wake</button>
+            <button type="button" class="btn-secondary btn-xs roster-wake-btn" data-wake-agent="${escHtml(r.id)}" title="${authPaused ? escHtml(AUTH_PAUSED_TIP) : `Wake @${escHtml(r.id)} in this room now`}">Wake</button>
           </div>
         </div>
       </article>
@@ -707,18 +935,34 @@ export function renderRosterList(
     : '';
 
   if (buckets.roomScoped) {
-    const totalAvailableAnywhere = buckets.inRoomCount + buckets.notInRoomCount;
+    const totalAvailableAnywhere = buckets.activeInRoomCount + buckets.offlineCount + buckets.notInRoomCount;
     if (totalAvailableAnywhere === 0) {
       return emptyCtaHtml + othersBlock;
     }
-    const inRoomHtml =
-      `<h3 class="roster-group">In #${escHtml(chDisplay)} <span class="mono-meta">${buckets.inRoomCount}</span></h3>` +
-      (buckets.inRoomCount > 0
-        ? buckets.inRoomAgents.map((item) => card(item.agent, { roomMode: true, membership: item.membership })).join('') +
+    const activeHtml =
+      `<h3 class="roster-group">Active in #${escHtml(chDisplay)} <span class="mono-meta">${buckets.activeInRoomCount}</span></h3>` +
+      (buckets.activeInRoomCount > 0
+        ? buckets.activeInRoomAgents.map((item) => card(item.agent, { roomMode: true, membership: item.membership })).join('') +
           buckets.inRoomClis.map((item) => renderInRoomCliCard(item.reach)).join('')
-        : `<div class="roster-room-empty">No AIs in #${escHtml(chDisplay)} yet. Click <strong>+ Add</strong> below to invite one.</div>`);
+        : `<div class="roster-room-empty">No active AIs in #${escHtml(chDisplay)} yet. Click <strong>+ Add AI</strong> to invite one.</div>`);
 
-    const shouldOpenAdd = Boolean(addSectionOpen || (buckets.inRoomCount === 0 && buckets.notInRoomCount > 0));
+    const offlineAuthPausedCount = buckets.offlineInRoomAgents.filter((item) => item.authPaused).length;
+    const offlineHtml = buckets.offlineCount > 0
+      ? `<details id="rosterOfflineSection" class="roster-collapsed roster-offline-group"${offlineSectionOpen ? ' open' : ''}>
+           <summary class="roster-group roster-offline-summary">
+             <span class="roster-offline-title">Offline (${buckets.offlineCount})${offlineAuthPausedCount > 0 ? ` <span class="roster-offline-warn">· ${offlineAuthPausedCount} auth paused</span>` : ''}</span>
+           </summary>
+           <div class="roster-offline-bar">
+             <span class="roster-offline-hint">Skipped by @all</span>
+             <button type="button" class="btn-secondary btn-xs roster-kick-offline-btn" data-kick-offline="1" title="Kick all ${buckets.offlineCount} offline non-invited agents from #${escHtml(chDisplay)}">Kick all offline (${buckets.offlineCount})</button>
+           </div>
+           ${buckets.offlineInRoomAgents.length > 0
+             ? buckets.offlineInRoomAgents.map((item) => card(item.agent, { roomMode: true, membership: item.membership, isOfflineGroup: true })).join('')
+             : `<p class="roster-offline-empty mono-meta">${buckets.offlineCount} offline historical ${buckets.offlineCount === 1 ? 'agent' : 'agents'} in #${escHtml(chDisplay)}.</p>`}
+         </details>`
+      : '';
+
+    const shouldOpenAdd = Boolean(addSectionOpen || (buckets.activeInRoomCount === 0 && buckets.offlineCount === 0 && buckets.notInRoomCount > 0));
     const notInRoomHtml = buckets.notInRoomCount > 0
       ? `<details id="rosterAddSection" class="roster-collapsed roster-add-section"${shouldOpenAdd ? ' open' : ''}>
            <summary class="roster-group">Not in #${escHtml(chDisplay)} · Ready to Add <span class="mono-meta">${buckets.notInRoomCount}</span></summary>
@@ -735,7 +979,7 @@ export function renderRosterList(
            </div>`
         : '';
 
-    return inRoomHtml + notInRoomHtml + secondaryConnectCta + othersBlock;
+    return activeHtml + offlineHtml + notInRoomHtml + secondaryConnectCta + othersBlock;
   }
 
   const group = (title, list) => (list.length ? `<h3 class="roster-group">${title} <span class="mono-meta">${list.length}</span></h3>${list.map((a) => card(a)).join('')}` : '');

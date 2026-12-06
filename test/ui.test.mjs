@@ -1,13 +1,14 @@
 // Browser-module logic run under Node: the "Will notify" preview and the recent-folders picker.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { resolveRecipients } from '../src/public/assets/recipients.js';
+import { renderNotifyBar, resolveRecipients } from '../src/public/assets/recipients.js';
 import {
   CONNECT_APPS,
   EVERYDAY_STARTERS,
   PLAYBOOK_TEMPLATES,
   agentBadges,
   buildConnectSnippet,
+  computeRoomRosterBuckets,
   filterConnectApps,
   renderChannelList,
   renderClaimsList,
@@ -42,6 +43,7 @@ import {
   loadMutedChannels,
   loadWorkspaceMode,
   messageMentionsActor,
+  normalizeChannelRoster,
   parseSeqJumpQuery,
   saveActiveWorkspace,
   saveChannelDraft,
@@ -1454,4 +1456,184 @@ test('v2.5.0 1-Click Auto-Connect Modal: Claude Desktop first, 1-click bar, coll
   assert.match(html, /Ask your AIs anything… \(type @ to mention an AI\)/);
   assert.doesNotMatch(html, /\sstyle=/i);
   assert.doesNotMatch(html, /\son[a-z]+=/i);
+});
+
+test('v3.0.3 Room Roster UX: separates Active vs collapsed Offline drawer, shows External app vs Managed CLI & Auth paused · /login, collapses offline pills, and enforces strict CSP', async () => {
+  // 1. normalizeChannelRoster handles both enriched v3.0.3 object[] and legacy string[] available payloads
+  const richRoster = normalizeChannelRoster(
+    {
+      channel: 'general',
+      workspace_id: 'default',
+      restricted: false,
+      members: ['invited-offline'],
+      kicked: ['kicked-bot'],
+      effective_all: ['claude', 'codex-2', 'invited-offline'],
+      offline_count: 15,
+      available: [
+        { id: 'claude', label: 'Claude Desktop', state: 'listening', membership: 'default', online: true, status: 'online', external_app: true, managed: false, auth_paused: false, last_seen: '2026-12-06T04:00:00Z' },
+        { id: 'codex-2', label: 'Codex Runner', state: 'listening', membership: 'default', online: true, status: 'idle', external_app: false, managed: true, auth_paused: false, last_seen: '2026-12-06T04:00:00Z' },
+        { id: 'claude-2', label: 'Claude CLI', state: 'manual', membership: 'default', online: false, status: 'offline', external_app: false, managed: true, auth_paused: true, last_seen: '2026-12-06T03:00:00Z' },
+      ],
+    },
+    'general',
+  );
+  assert.deepEqual(richRoster.available, ['claude', 'codex-2', 'claude-2']);
+  assert.equal(richRoster.offline_count, 15);
+  assert.equal(richRoster.available_details.claude.external_app, true);
+  assert.equal(richRoster.available_details['claude-2'].auth_paused, true);
+
+  const legacyRoster = normalizeChannelRoster({ channel: 'general', available: ['claude', 'codex'] }, 'general');
+  assert.deepEqual(legacyRoster.available, ['claude', 'codex']);
+  assert.equal(legacyRoster.available_details, null);
+  assert.equal(legacyRoster.offline_count, null);
+
+  // 2. computeRoomRosterBuckets separates Active in #general from collapsed Offline (N) historical agents
+  const historicalOffline = Array.from({ length: 14 }, (_, i) =>
+    agent(`stale-${i + 1}`, { display_name: `Stale ${i + 1}`, client: 'codex', status: 'offline' }),
+  );
+  const agents = [
+    agent('human', { status: 'online' }),
+    agent('claude', { display_name: 'Claude Desktop', client: 'claude-desktop', status: 'online' }),
+    agent('invited-offline', { display_name: 'Invited Helper', client: 'cursor', status: 'offline' }),
+    managedAgent('codex-2', 'codex', { display_name: 'Codex Runner', status: 'idle' }),
+    managedAgent('claude-2', 'claude', { display_name: 'Claude CLI', status: 'offline' }),
+    agent('kicked-bot', { display_name: 'Kicked Bot', client: 'cursor', status: 'offline' }),
+    ...historicalOffline,
+  ];
+  const managed = {
+    'codex-2': { config: { id: 'codex-2', role: 'codex', provider: 'codex', enabled: true, channels: [] }, state: { status: 'idle', auth_paused: false } },
+    'claude-2': { config: { id: 'claude-2', role: 'claude', provider: 'claude', enabled: false, channels: [] }, state: { status: 'offline', auth_paused: true } },
+  };
+  const reachability = {
+    auto_wake_enabled: true,
+    agents: [
+      { id: 'claude', state: 'listening', external_app: true, status: 'online', auth_paused: false },
+      { id: 'codex-2', state: 'listening', managed_id: 'codex-2', external_app: false, status: 'idle', auth_paused: false },
+      { id: 'claude-2', state: 'manual', managed_id: 'claude-2', cli_id: 'claude', external_app: false, status: 'offline', auth_paused: true },
+    ],
+  };
+
+  const buckets = computeRoomRosterBuckets(agents, managed, 'human', {
+    reachability,
+    channel: 'general',
+    channelRoster: richRoster,
+  });
+  assert.deepEqual(
+    buckets.activeInRoomAgents.map((x) => x.agent.id).sort(),
+    ['claude', 'codex-2', 'invited-offline'],
+    'Active section includes online external apps, enabled non-paused managed runners, and explicitly Invited members',
+  );
+  assert.equal(buckets.activeInRoomCount, 3);
+  assert.equal(buckets.offlineInRoomCount, 15, '14 stale offline agents + 1 disabled auth-paused runner move into Offline drawer');
+  assert.equal(buckets.offlineCount, 15);
+  assert.ok(buckets.offlineInRoomAgents.some((x) => x.agent.id === 'claude-2' && x.authPaused));
+
+  // 3. renderRosterList renders Active in #general, collapsed Offline drawer, Kick all offline, External app / Managed CLI tags & Auth paused badge
+  const html = renderRosterList(agents, managed, 'human', {
+    reachability,
+    channel: 'general',
+    channelLabel: 'general',
+    channelRoster: richRoster,
+  });
+  assert.match(html, /Active in #general <span class="mono-meta">3<\/span>/);
+  assert.match(html, /<details id="rosterOfflineSection" class="roster-collapsed roster-offline-group">/);
+  assert.doesNotMatch(html, /<details id="rosterOfflineSection"[^>]*\bopen\b/, 'Offline drawer starts collapsed by default');
+  assert.match(html, /Offline \(15\)/);
+  assert.match(html, /1 auth paused/);
+  assert.match(html, /data-kick-offline="1"[^>]*>Kick all offline \(15\)<\/button>/);
+  assert.match(html, /class="roster-origin-tag is-external"[^>]*>External app<\/span>/);
+  assert.match(html, /class="roster-origin-tag is-managed"[^>]*>Managed CLI<\/span>/);
+  assert.match(html, /roster-auth-paused-pill" title="Paused after login\/auth error — run \/login, then click Wake"[^]*?Auth paused · \/login/);
+  assert.match(html, /data-wake-agent="claude-2"/, 'Auth-paused managed runner keeps actionable Wake button');
+  assert.doesNotMatch(html, /\sstyle=/i, 'roster list must contain zero inline style attributes');
+  assert.doesNotMatch(html, /\son[a-z]+=/i, 'roster list must contain zero inline event handlers');
+
+  // 4. Clean room with 0 offline agents OR restricted room hides the Offline drawer completely
+  const cleanHtml = renderRosterList(
+    [agent('human', { status: 'online' }), agent('claude', { client: 'claude-desktop', status: 'online' })],
+    {},
+    'human',
+    {
+      reachability: { agents: [{ id: 'claude', state: 'listening', external_app: true, status: 'online', auth_paused: false }] },
+      channel: 'general',
+      channelLabel: 'general',
+      channelRoster: { channel: 'general', restricted: false, members: [], kicked: [], offline_count: 0 },
+    },
+  );
+  assert.doesNotMatch(cleanHtml, /roster-offline-group/);
+  assert.match(cleanHtml, /Active in #general <span class="mono-meta">1<\/span>/);
+
+  const restrictedBuckets = computeRoomRosterBuckets(agents, managed, 'human', {
+    reachability,
+    channel: 'general',
+    channelRoster: { ...richRoster, restricted: true, members: ['claude'], offline_count: 15 },
+  });
+  assert.equal(restrictedBuckets.activeInRoomCount, 1);
+  assert.equal(restrictedBuckets.offlineCount, 0, 'restricted Only invited AIs rooms never show an Offline clutter drawer');
+
+  // 5. Top room stage collapses explicit offline non-invited agents into a compact +N offline badge
+  const now = Date.now();
+  const stageHtml = renderRoomStage(
+    {
+      channel: 'general',
+      publicConfig: { defaultHuman: 'human' },
+      agents: [
+        agent('claude', { status: 'online' }),
+        agent('stale-1', { status: 'offline' }),
+        agent('stale-2', { status: 'offline' }),
+      ],
+      recentAuthors: new Map([['general', new Map([['claude', now], ['stale-1', now], ['stale-2', now]])]]),
+      channelRoster: { channel: 'general', restricted: false, members: [], kicked: [], offline_count: 2 },
+      reachability: { agents: [{ id: 'claude', state: 'listening', external_app: true, status: 'online' }] },
+    },
+    {},
+    [],
+  );
+  assert.match(stageHtml, /data-insert-mention="claude"/);
+  assert.doesNotMatch(stageHtml, /data-insert-mention="stale-1"/, 'offline historical agents collapse out of main pill clutter');
+  assert.match(stageHtml, /class="participant-offline-badge" data-open-room-roster="offline"[^>]*>\+2 offline<\/button>/);
+  assert.doesNotMatch(stageHtml, /\sstyle=/i);
+
+  // 6. Composer notify preview shows Auth paused · /login and skips non-invited offline agents in fallback @all
+  const notifyAuth = resolveRecipients('@claude-2 check', {
+    agents: [agent('human'), managedAgent('claude-2', 'claude', { status: 'offline' })],
+    managed: { 'claude-2': { config: { id: 'claude-2', role: 'claude', enabled: true, channels: [] }, state: { status: 'offline', auth_paused: true } } },
+    reachability,
+    defaultHuman: 'human',
+    sender: 'human',
+    channel: 'general',
+  });
+  const notifyHtml = renderNotifyBar(notifyAuth);
+  assert.match(notifyHtml, /Auth paused · \/login/);
+  assert.match(notifyHtml, /Paused after login\/auth error — run \/login, then click Wake/);
+
+  const fallbackAll = resolveRecipients('@all hello', {
+    agents: [
+      agent('human', { status: 'online' }),
+      agent('claude', { client: 'claude-desktop', status: 'online' }),
+      agent('stale-1', { client: 'codex', status: 'offline' }),
+    ],
+    managed: {},
+    defaultHuman: 'human',
+    sender: 'human',
+    channel: 'general',
+  });
+  assert.deepEqual(fallbackAll.everyoneTargets.map((t) => t.id), ['claude'], 'fallback @all skips offline non-invited agents');
+
+  // 7. Strict CSP & markup verification in index.html & app.css for v3.0.3 room roster controls
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(import.meta.dirname, '..');
+  const indexHtml = fs.readFileSync(path.join(root, 'src/public/index.html'), 'utf8');
+  assert.match(indexHtml, /id="rosterOnlyOnlineBtn"[^>]*>Keep only online<\/button>/);
+  assert.match(indexHtml, /id="rosterKickOfflineBtn"[^>]*>Kick all offline<\/button>/);
+  assert.doesNotMatch(indexHtml, /\sstyle=/i);
+  assert.doesNotMatch(indexHtml, /\son[a-z]+=/i);
+
+  const css = fs.readFileSync(path.join(root, 'src/public/assets/app.css'), 'utf8');
+  assert.match(css, /\.roster-offline-group\b/);
+  assert.match(css, /\.roster-origin-tag\.is-external\b/);
+  assert.match(css, /\.roster-origin-tag\.is-managed\b/);
+  assert.match(css, /\.roster-auth-paused-pill\b/);
+  assert.match(css, /\.participant-offline-badge\b/);
 });

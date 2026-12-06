@@ -24,7 +24,7 @@ import {
   testConnection,
 } from './adapters/openai-compat.mjs';
 import { CHINESE_CLI_PROVIDERS, PerTurnSession } from './adapters/per-turn.mjs';
-import { captureGitDiff, redactDiffForDisplay, revertUnifiedDiff, summarizeUnifiedDiff, truncateUtf8Bytes } from './diff.mjs';
+import { captureGitBaseline, captureGitDiff, redactDiffForDisplay, revertUnifiedDiff, summarizeUnifiedDiff, truncateUtf8Bytes } from './diff.mjs';
 import { buildChildEnv, killTree, resolveAgentCommand, resolveCommand } from './env.mjs';
 import { handleStatus, newInstanceUid, parseRoleMentions, suggestHandle } from './identity.mjs';
 import { JobSupervisor } from './jobs.mjs';
@@ -89,6 +89,44 @@ const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES = 16 * 1024 * 1024;
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const SECRET_FILE_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|.*\.pem|.*\.key|.*\.p12|.*\.pfx|secret\.token|credentials\.json)$/i;
+const FATAL_AUTH_ERROR_RE =
+  /(?:\b(?:not logged in|please run \/login|authentication_error|invalid[_ ]api[_ ]key|oauth token has expired|401 unauthorized|login required)\b|\bunauthorized\s*\(401\))/i;
+
+export function isFatalAuthError(text) {
+  return FATAL_AUTH_ERROR_RE.test(String(text || ''));
+}
+
+function normalizeOverlapText(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[`*_~>#\[\]()]/g, ' ')
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ')
+    .trim();
+}
+
+export function isDuplicateOfHubPost(rawBody, hubPost) {
+  if (!hubPost) return false;
+  const cleanRaw = String(rawBody || '').trim();
+  if (!cleanRaw) return true;
+  const kind = String(hubPost.kind || 'chat').trim().toLowerCase();
+  if (kind === 'status') return false;
+  const cleanPost = String(hubPost.body || '').trim();
+  if (!cleanPost) return false;
+  if (cleanRaw.length <= 160) return true;
+  const normRaw = normalizeOverlapText(cleanRaw);
+  const normPost = normalizeOverlapText(cleanPost);
+  if (!normRaw || !normPost) return false;
+  if (normRaw === normPost) return true;
+  if (normRaw.length >= 60 && normPost.length >= 60 && normRaw.slice(0, 60) === normPost.slice(0, 60)) return true;
+  const rawWords = new Set(normRaw.split(/\s+/).filter(Boolean));
+  const postWords = new Set(normPost.split(/\s+/).filter(Boolean));
+  if (!rawWords.size || !postWords.size) return false;
+  let shared = 0;
+  for (const w of rawWords) {
+    if (postWords.has(w)) shared += 1;
+  }
+  return shared / rawWords.size >= 0.55;
+}
 
 function safePreview(value, maxChars = 1000) {
   if (value === undefined || value === null) return '';
@@ -209,7 +247,7 @@ export class RunnerManager {
           }
         }
         this.agents.set(normalized.id, st);
-        this.#syncAgentRow(normalized, st.budgetPaused ? 'offline' : 'online', st);
+        this.#syncAgentRow(normalized, !normalized.enabled || st.budgetPaused || st.authPaused ? 'offline' : 'online', st);
       } catch {
         /* skip a stored config that no longer validates */
       }
@@ -217,7 +255,12 @@ export class RunnerManager {
     // Managed agents are spawned on demand, so they are genuinely reachable while enabled: keep presence honest.
     this.heartbeat = setInterval(() => {
       for (const st of this.agents.values()) {
-        if (st.config.enabled && !st.budgetPaused) this.db.touchAgent(st.config.id, st.current ? 'working' : 'online');
+        if (st.config.enabled && !st.budgetPaused && !st.authPaused) {
+          this.db.touchAgent(st.config.id, st.current ? 'working' : 'online');
+        } else {
+          const row = this.db.getAgent(st.config.id);
+          if (!row || row.status !== 'offline') this.#syncAgentRow(st.config, 'offline', st);
+        }
       }
     }, 60_000);
     this.heartbeat.unref?.();
@@ -245,6 +288,8 @@ export class RunnerManager {
       worktreeCache: { value: null, at: 0, refreshing: false },
       budgetPaused: false,
       budgetPausedReason: '',
+      authPaused: false,
+      authPausedReason: '',
     };
   }
 
@@ -264,7 +309,10 @@ export class RunnerManager {
   #syncAgentRow(config, status, st = null) {
     const p = PROVIDERS[config.provider];
     const existing = this.db.getAgent(config.id);
-    const budgetPaused = Boolean(st ? st.budgetPaused : this.agents.get(config.id)?.budgetPaused);
+    const liveSt = st || this.agents.get(config.id);
+    const budgetPaused = Boolean(liveSt?.budgetPaused);
+    const authPaused = Boolean(liveSt?.authPaused);
+    const authPausedReason = String(liveSt?.authPausedReason || '');
     const nextMeta = {
       ...(existing?.metadata || {}),
       placeholder: false,
@@ -276,6 +324,8 @@ export class RunnerManager {
       yoloExpiresAt: config.yoloExpiresAt || null,
       maxBudgetUsd: config.maxBudgetUsd ?? null,
       budget_paused: budgetPaused,
+      auth_paused: authPaused,
+      auth_paused_reason: authPausedReason,
     };
     delete nextMeta.retired_at;
     delete nextMeta.removed_at;
@@ -285,7 +335,7 @@ export class RunnerManager {
       role: `Managed · ${p.label} · role @${config.role}`,
       model: [config.model || `${config.provider} default`, config.effort].filter(Boolean).join(' · '),
       client: 'agent-hub',
-      status: config.enabled && !budgetPaused ? status : 'offline',
+      status: config.enabled && !budgetPaused && !authPaused ? status : 'offline',
       focus: existing?.focus || '',
       metadata: nextMeta,
     });
@@ -520,9 +570,19 @@ export class RunnerManager {
     return {
       config: st.config,
       state: {
-        status: st.budgetPaused ? 'budget_paused' : !st.config.enabled ? 'disabled' : st.current ? st.current.status : 'idle',
+        status: st.budgetPaused
+          ? 'budget_paused'
+          : st.authPaused
+            ? 'auth_paused'
+            : !st.config.enabled
+              ? 'disabled'
+              : st.current
+                ? st.current.status
+                : 'idle',
         budget_paused: Boolean(st.budgetPaused),
         budget_paused_reason: st.budgetPausedReason || null,
+        auth_paused: Boolean(st.authPaused),
+        auth_paused_reason: st.authPausedReason || '',
         queue: st.queue.length,
         run_id: st.current?.run_id || null,
         process_alive: anyAlive,
@@ -710,11 +770,15 @@ export class RunnerManager {
       st.budgetPaused = true;
       st.budgetPausedReason = `budget cap reached ($${spent.toFixed(4)} / $${config.maxBudgetUsd.toFixed(2)})`;
     }
+    if (st.authPaused && (patch?.enabled === true || patch?.clearAuthPause === true)) {
+      st.authPaused = false;
+      st.authPausedReason = '';
+    }
     if (!st.current) {
       // Apply new flags on the next turn (the provider session ids are kept and resumed per channel).
       this.#stopAllSessions(st).catch(() => {});
     }
-    this.#syncAgentRow(config, st.budgetPaused ? 'offline' : st.current ? 'working' : 'online', st);
+    this.#syncAgentRow(config, st.budgetPaused || st.authPaused ? 'offline' : st.current ? 'working' : 'online', st);
     this.#broadcastAgents();
     return { ...this.#agentView(st), warning };
   }
@@ -865,6 +929,11 @@ export class RunnerManager {
       this.#stopAllSessions(st).catch(() => {});
       this.store.clearSession(st.config.uid);
     }
+    if (st.authPaused) {
+      st.authPaused = false;
+      st.authPausedReason = '';
+    }
+    this.#syncAgentRow(st.config, st.budgetPaused ? 'offline' : 'online', st);
     this.#broadcastAgents();
     return { ok: true, channel: ch };
   }
@@ -1355,6 +1424,47 @@ export class RunnerManager {
     return this.db.isAgentAllowedInChannel(channel, id, { workspaceId, isBroadcastAll });
   }
 
+  /** Explicitly wake a managed runner (called by AutoWakeEngine; clears authPaused on manual_wake). */
+  wakeAgent(id, msg) {
+    if (this.closed || !msg || msg.deleted_at) return { ok: false, queued: false };
+    const st = this.agents.get(id);
+    if (!st) throw new RunnerHttpError(404, `managed agent '${id}' not found`);
+    const isManualWake = Boolean(msg.meta?.manual_wake);
+    if (isManualWake && st.authPaused) {
+      st.authPaused = false;
+      st.authPausedReason = '';
+      this.#syncAgentRow(st.config, st.budgetPaused ? 'offline' : st.current ? 'working' : 'online', st);
+      this.#broadcastAgents();
+    }
+    if (!st.config.enabled || st.config.noChannels || st.authPaused || st.budgetPaused) {
+      return { ok: false, queued: false };
+    }
+    if (this.db.getChannel(msg.channel)?.archived) {
+      return { ok: false, queued: false };
+    }
+    if (msg.sender === st.config.id && !isManualWake) {
+      return { ok: false, queued: false };
+    }
+    if (st.config.channels.length && !st.config.channels.includes(msg.channel)) {
+      return { ok: false, queued: false };
+    }
+    if (
+      !this.#isAllowedByChannelRoster(st, msg.channel, {
+        isBroadcastAll: Boolean(msg.meta?.mention_all),
+        autoWakeTarget: String(msg.meta?.auto_wake_target || '').trim().toLowerCase(),
+      })
+    ) {
+      return { ok: false, queued: false };
+    }
+    const hop = Number(msg.meta?.hop || 0);
+    if (hop >= this.maxHops) {
+      this.#notice(msg, `\`${st.config.id}\` was not started: this conversation already passed ${this.maxHops} agent-to-agent hops. Mention it yourself to continue.`, st.config.id);
+      return { ok: false, queued: false };
+    }
+    this.#enqueue(st, msg, hop);
+    return { ok: true, queued: true };
+  }
+
   /** Called for every message posted through postAndBroadcast. */
   onMessage(msg) {
     if (this.closed || !msg || msg.deleted_at) return;
@@ -1373,9 +1483,11 @@ export class RunnerManager {
     const fromManaged = Boolean(senderState) || msg.meta?.managed === true;
     // Only the owner, posting from the web UI session, counts as a human (actor set by the server).
     const fromHuman = msg.meta?.actor === 'human' && msg.sender === this.config.defaultHuman;
+    const isManualWake = Boolean(msg.meta?.manual_wake);
     const autoWakeTarget = String(msg.meta?.auto_wake_target || '').trim().toLowerCase();
     const eligible = (st, isBroadcastAll = false) =>
       st.config.enabled &&
+      (!st.authPaused || isManualWake) &&
       !st.config.noChannels &&
       msg.sender !== st.config.id &&
       (!st.config.channels.length || st.config.channels.includes(msg.channel)) &&
@@ -1387,6 +1499,12 @@ export class RunnerManager {
       const c = st.config;
       const directMention = (msg.mentions || []).includes(c.id) || (msg.to || []).includes(c.id);
       if (directMention) {
+        if (isManualWake && st.authPaused) {
+          st.authPaused = false;
+          st.authPausedReason = '';
+          this.#syncAgentRow(c, st.budgetPaused ? 'offline' : st.current ? 'working' : 'online', st);
+          this.#broadcastAgents();
+        }
         if (eligible(st, Boolean(msg.meta?.mention_all))) targets.add(st);
       } else if (msg.meta?.mention_all === true && !fromManaged) {
         if (eligible(st, true)) targets.add(st);
@@ -1897,6 +2015,7 @@ export class RunnerManager {
     if (c.hubTools && ['claude', 'codex', 'antigravity', 'omp', 'acp', 'codebuddy', 'openai-compat'].includes(c.provider)) {
       lines.push(
         'You have Agent Hub MCP tools: use hub_finding_search before repeating an investigation, hub_finding_log for durable decisions and findings, hub_claim/hub_release before editing shared files, hub_memory_save/hub_memory_recall for persistent notes, and hub_read for older room history.',
+        'Your final reply is posted to the current channel automatically; only call hub_post for another channel or a short early progress note, and do not repeat your final answer in both hub_post and your final text.',
       );
     }
     const roDirs = this.#effectiveReadOnlyDirs(c);
@@ -2108,6 +2227,14 @@ export class RunnerManager {
         return;
       }
     }
+    if (st.authPaused) {
+      const errText = st.authPausedReason || 'paused after login/auth error';
+      this.store.updateRun(run.id, { status: 'not_started', error: errText, ended_at: nowIso() });
+      this.#syncAgentRow(st.config, 'offline', st);
+      this.#broadcastAgents();
+      setImmediate(() => this.#runNext(st));
+      return;
+    }
     if (st.config.dailyBudgetUsd != null) {
       const now = new Date();
       const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
@@ -2135,11 +2262,17 @@ export class RunnerManager {
     const { approvalMode: effectiveMode, planMode, taintGuarded, untrustedTrigger } = this.#effectiveApprovalMode(c, msg, overrides);
     const turnModel = (overrides && typeof overrides.model === 'string' && overrides.model.trim()) || c.model || '';
     const turnEffort = (overrides && typeof overrides.effort === 'string' && overrides.effort.trim()) || c.effort || '';
+    const startedSeq =
+      typeof this.db.readMessages === 'function'
+        ? this.db.readMessages({ channel: msg.channel, limit: 1 }).slice(-1)[0]?.seq || 0
+        : 0;
     const ctx = {
       run_id: run.id,
       hop,
       msg,
       channel: msg.channel,
+      startedSeq,
+      gitBaselinePromise: null,
       text: '',
       thinking: '',
       activity: [],
@@ -2228,6 +2361,9 @@ export class RunnerManager {
       if (st.current !== ctx || this.closed || st.deleted) return;
       ctx.session = session;
       ctx.effectiveCwd = resolvedCwd || st.worktreePath || c.cwd || this.config.rootDir || '';
+      if (c.provider !== 'openai-compat' && ctx.effectiveCwd) {
+        ctx.gitBaselinePromise = captureGitBaseline(ctx.effectiveCwd, { env: this.baseEnv }).catch(() => null);
+      }
 
       if (this.onBeforeTurn) {
         try {
@@ -2259,6 +2395,10 @@ export class RunnerManager {
         this.#closeOutRun(st, ctx, `removed from #${ctx.kickedFromChannel} mid-run`);
         this.#broadcastAgents();
         setImmediate(() => this.#runNext(st));
+        return;
+      }
+      if (ctx.interrupted) {
+        this.#onTurnEnd(st, { ok: false, resultText: '', costUsd: 0, usage: null, sessionId: null, error: 'Interrupted by the human.', denials: [] });
         return;
       }
 
@@ -2813,11 +2953,60 @@ export class RunnerManager {
         }
       }
       const status = ctx.interrupted ? 'interrupted' : r.ok ? 'done' : 'error';
-      let body = ctx.text.trim() || (r.resultText || '').trim();
-      if (status === 'interrupted') body = `${body ? `${body}\n\n` : ''}_Interrupted._`;
-      else if (!r.ok) body = `${body ? `${body}\n\n` : ''}**Run failed:** ${String(r.error || 'unknown error').slice(0, 800)}`;
-      if (!body) body = '_(no reply)_';
-      body = redactSecrets(body); // transcripts never keep key-shaped strings
+      const rawBody = ctx.text.trim() || (r.resultText || '').trim();
+      const errStr = !r.ok ? String(r.error || 'unknown error').trim().slice(0, 800) : '';
+      const fatalAuth = !r.ok && !ctx.interrupted && isFatalAuthError(`${rawBody}\n${errStr}`);
+
+      let suppressPost = false;
+      let linkedHubPost = null;
+      if (status === 'interrupted' && !rawBody) {
+        // Suppress empty "_Interrupted._" chat spam when zero text was produced before interrupt.
+        suppressPost = true;
+      } else if (status === 'done' && !ctx.interrupted && typeof this.db.readMessages === 'function') {
+        const hubPosts = this.db
+          .readMessages({ channel: ctx.channel, since_seq: ctx.startedSeq ?? 0, sender: c.id, limit: 50 })
+          .filter((m) => !m.meta?.managed);
+        if (hubPosts.length > 0) {
+          const lastHubPost = hubPosts[hubPosts.length - 1];
+          if (isDuplicateOfHubPost(rawBody, lastHubPost)) {
+            suppressPost = true;
+            linkedHubPost = lastHubPost;
+          }
+        }
+      }
+
+      let body = rawBody;
+      if (!suppressPost) {
+        if (status === 'interrupted') {
+          body = `${rawBody}\n\n_Interrupted._`;
+        } else if (!r.ok) {
+          const rawLower = rawBody.toLowerCase();
+          const errLower = errStr.toLowerCase();
+          if (!rawBody || rawLower === errLower || (errLower && rawLower.includes(errLower))) {
+            body = `**Run failed:** ${errStr}`;
+          } else {
+            body = `${rawBody}\n\n**Run failed:** ${errStr}`;
+          }
+        }
+        if (!body) body = '_(no reply)_';
+        body = redactSecrets(body); // transcripts never keep key-shaped strings
+      }
+
+      if (fatalAuth) {
+        await this.#stopAllSessions(st).catch(() => {});
+        this.store.clearSession(c.uid, ctx.channel);
+        st.authPaused = true;
+        st.authPausedReason = errStr.slice(0, 200);
+        for (const item of st.queue) {
+          this.store.updateRun(item.run.id, { status: 'cancelled', error: st.authPausedReason, ended_at: nowIso() });
+        }
+        if (st.queue.length) {
+          st.queue = [];
+          this.#broadcastQueue(st);
+        }
+        this.#syncAgentRow(c, 'offline', st);
+      }
+
       const finalDiff = (r.diff ? summarizeUnifiedDiff(r.diff, { source: c.provider }) : null) || ctx.diff || null;
 
       const tokens = extractTokenCounts(r.usage);
@@ -2880,6 +3069,8 @@ export class RunnerManager {
               msg: ctx.msg,
               status,
               ok: Boolean(r.ok),
+              fatalAuth,
+              error: errStr,
               diff: finalDiff,
               costUsd: turnCostUsd,
               usage: r.usage || null,
@@ -2956,28 +3147,31 @@ export class RunnerManager {
           : {}),
       };
       let posted = null;
-      try {
-        const result = this.runtime.postAndBroadcast({
-          channel: ctx.msg.channel,
-          sender: c.id,
-          reply_to: ctx.msg.reply_to ?? ctx.msg.seq,
-          kind: status === 'error' ? 'alert' : 'chat',
-          body,
-          meta,
-          client: 'agent-hub',
-          // A turn that was already running when its channel was archived still files its one reply there
-          // (the channel stays archived). Nothing else can post to an archived channel.
-          allowArchived: true,
-        });
-        posted = result.message;
-      } catch (err) {
-        st.logs.push({ at: nowIso(), stream: 'post', text: err.message });
+      if (!suppressPost) {
+        try {
+          const result = this.runtime.postAndBroadcast({
+            channel: ctx.msg.channel,
+            sender: c.id,
+            reply_to: ctx.msg.reply_to ?? ctx.msg.seq,
+            kind: status === 'error' ? 'alert' : 'chat',
+            body,
+            meta,
+            client: 'agent-hub',
+            // A turn that was already running when its channel was archived still files its one reply there
+            // (the channel stays archived). Nothing else can post to an archived channel.
+            allowArchived: true,
+          });
+          posted = result.message;
+        } catch (err) {
+          st.logs.push({ at: nowIso(), stream: 'post', text: err.message });
+        }
       }
+      const replySeq = posted?.seq ?? linkedHubPost?.seq ?? null;
       const hasOutput = ctx.output && ctx.output.chunks.length > 0;
       const turnWorkspaceId = this.db.getChannel(ctx.msg.channel)?.workspace_id || 'default';
       this.store.updateRun(ctx.run_id, {
         status,
-        reply_seq: posted?.seq ?? null,
+        reply_seq: replySeq,
         session_id: r.sessionId || ctx.session_id || '',
         cost_usd: turnCostUsd,
         input_tokens: tokens.input_tokens,
@@ -3089,31 +3283,40 @@ export class RunnerManager {
         }
       }
       const diffCwd = ctx.effectiveCwd || st.worktreePath || c.cwd;
-      if (!finalDiff && c.provider !== 'openai-compat' && diffCwd && !this.closed) {
+      const skipDiffForEmptyFailure = !r.ok && ctx.activity.length === 0;
+      if (!finalDiff && !skipDiffForEmptyFailure && c.provider !== 'openai-compat' && diffCwd && !this.closed) {
         // Capture read-only git diff snapshot asynchronously so run_finished never blocks;
         // tracked in pendingDiffs so close() waits for git to release directory handles cleanly.
         const runId = ctx.run_id;
         const agentId = c.id;
-        const p = captureGitDiff(diffCwd, { env: this.baseEnv })
-          .then((gitDiff) => {
-            if (!gitDiff || this.closed) return;
-            this.store.updateRun(runId, { diff_json: JSON.stringify(gitDiff) });
-            this.#broadcast('run_diff', {
-              run_id: runId,
-              agent: agentId,
-              files: gitDiff.files,
-              added: gitDiff.added,
-              deleted: gitDiff.deleted,
-              truncated: gitDiff.truncated,
-              source: gitDiff.source,
-            });
-          })
+        const baselinePromise = ctx.gitBaselinePromise;
+        const p = (async () => {
+          const baseline = baselinePromise
+            ? await Promise.race([
+                baselinePromise,
+                new Promise((resolve) => setTimeout(() => resolve(null), 500).unref?.()),
+              ])
+            : null;
+          if (this.closed) return;
+          const gitDiff = await captureGitDiff(diffCwd, { env: this.baseEnv, baseline });
+          if (!gitDiff || this.closed) return;
+          this.store.updateRun(runId, { diff_json: JSON.stringify(gitDiff) });
+          this.#broadcast('run_diff', {
+            run_id: runId,
+            agent: agentId,
+            files: gitDiff.files,
+            added: gitDiff.added,
+            deleted: gitDiff.deleted,
+            truncated: gitDiff.truncated,
+            source: gitDiff.source,
+          });
+        })()
           .catch(() => {})
           .finally(() => this.pendingDiffs.delete(p));
         this.pendingDiffs.add(p);
       }
       this.live.delete(ctx.run_id);
-      if (st.budgetPaused) {
+      if (st.budgetPaused || st.authPaused || !st.config.enabled) {
         this.#syncAgentRow(c, 'offline', st);
       } else {
         this.db.touchAgent(c.id, 'online');
@@ -3123,7 +3326,7 @@ export class RunnerManager {
         run_id: ctx.run_id,
         agent: c.id,
         status,
-        message_seq: posted?.seq ?? null,
+        message_seq: replySeq,
         cost_usd: turnCostUsd,
         usage_live: finalUsageLive,
         ...(ctx.checkpointBefore ? { checkpoint_before: ctx.checkpointBefore } : {}),
@@ -3132,7 +3335,7 @@ export class RunnerManager {
       this.#broadcastAgents();
     } finally {
       st.finalizing = false;
-      if (!st.budgetPaused && !this.closed && !st.deleted) setImmediate(() => this.#runNext(st));
+      if (!st.budgetPaused && !st.authPaused && !this.closed && !st.deleted) setImmediate(() => this.#runNext(st));
       if (c.provider === 'codex' && !this.closed) this.#kickCodex(st);
     }
   }

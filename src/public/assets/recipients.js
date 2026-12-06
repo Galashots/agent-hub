@@ -148,6 +148,8 @@ export function resolveRecipients(
       : !a && reach?.label && reach.label.toLowerCase() !== canonicalId.toLowerCase()
         ? reach.label
         : '';
+    const authPaused = Boolean(m?.state?.auth_paused || a?.metadata?.auth_paused || reach?.auth_paused);
+    const externalApp = Boolean(reach?.external_app || (a && !m && !a.metadata?.managed && a.id !== defaultHuman && a.id !== 'system'));
     return {
       id: canonicalId,
       name: displayName,
@@ -162,6 +164,8 @@ export function resolveRecipients(
       managedId: reach?.managed_id || null,
       autoWake: reach ? reach.auto_wake !== false : null,
       circuitOpen: Boolean(reach?.circuit_open),
+      authPaused,
+      externalApp,
       blockedInChannel,
       blockedChannel: blockedInChannel ? channel : '',
       blockedChannelLabel: blockedInChannel ? displayChannel : '',
@@ -301,6 +305,13 @@ export function resolveRecipients(
         if (blockedReasonFor(a.id)) continue;
         const mInst = managed[a.id];
         if (mInst && !eligible(mInst)) continue;
+        if (!mInst && !a.metadata?.managed) {
+          const mem = getAgentChannelMembership(a.id, { channelRoster: roster, reachability, channel, agent: a });
+          const reach = reachById.get(low) || null;
+          if (mem !== 'member' && String(a.status || '').toLowerCase() === 'offline' && reach?.state !== 'listening' && reach?.state !== 'push') {
+            continue;
+          }
+        }
         ids.push(a.id);
       }
       for (const r of reachAgents) {
@@ -335,6 +346,13 @@ export function resolveRecipients(
 }
 
 function reachabilityPresentation(r) {
+  if (r.authPaused) {
+    return {
+      dot: 'failed',
+      text: 'Auth paused · /login',
+      tip: 'Paused after login/auth error — run /login, then click Wake',
+    };
+  }
   const st = r.reachState;
   if (st === 'listening') {
     return {

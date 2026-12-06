@@ -235,6 +235,7 @@ const state = {
   channelRosterUnavailable: false,
   channelRosterBusy: false,
   rosterAddSectionOpen: false,
+  rosterOfflineSectionOpen: false,
   autoWakePerAgent: {},
   autoWakeConfigLoaded: false,
   autoWakeBusy: false,
@@ -546,7 +547,14 @@ function populateAgentControls() {
     }
     return true;
   });
-  const chips = mentionableIds
+  const sortedMentionable = mentionableIds.slice().sort((aId, bId) => {
+    const aObj = state.agents.find((x) => x.id === aId);
+    const bObj = state.agents.find((x) => x.id === bId);
+    const aOff = String(aObj?.status || '').toLowerCase() === 'offline' ? 1 : 0;
+    const bOff = String(bObj?.status || '').toLowerCase() === 'offline' ? 1 : 0;
+    return aOff - bOff;
+  });
+  const chips = sortedMentionable
     .slice(0, 6)
     .map((id) => {
       const a = state.agents.find((x) => x.id === id);
@@ -1421,6 +1429,7 @@ function selectChannel(nextChannel, { resetPinned = true } = {}) {
   }
   state.channel = nextChannel;
   state.rosterAddSectionOpen = false;
+  state.rosterOfflineSectionOpen = false;
   if (resetPinned) {
     state.pinnedOnly = false;
     $('pinnedToggleBtn').setAttribute('aria-pressed', 'false');
@@ -1792,10 +1801,18 @@ function syncRoomRosterControls() {
   const toggle = $('roomRestrictedToggle');
   const hint = $('roomPolicyHint');
   const addBtn = $('roomAddAiBtn');
+  const onlyOnlineBtn = $('rosterOnlyOnlineBtn');
+  const kickOfflineBtn = $('rosterKickOfflineBtn');
   if (bar) bar.classList.toggle('hidden', Boolean(state.channelRosterUnavailable));
   const ch = composerChannel();
   const chDisplay = channelLabel(ch);
   const roster = activeChannelRoster(ch);
+  const buckets = computeRoomRosterBuckets(state.agents, managedAgentStates(), state.publicConfig.defaultHuman, {
+    reachability: state.reachability,
+    channel: ch,
+    channelRoster: roster,
+  });
+  const offlineCount = buckets.offlineCount;
   if (toggle) {
     toggle.checked = Boolean(roster.restricted);
     toggle.disabled = Boolean(state.channelRosterBusy);
@@ -1803,6 +1820,8 @@ function syncRoomRosterControls() {
   if (hint) {
     if (roster.restricted) {
       hint.textContent = `In #${chDisplay} · only invited AIs`;
+    } else if (offlineCount > 0) {
+      hint.textContent = `In #${chDisplay} · ${buckets.activeInRoomCount} active, ${offlineCount} offline`;
     } else {
       hint.textContent = state.uiMode === 'simple'
         ? `In #${chDisplay} · open to connected AIs`
@@ -1811,6 +1830,16 @@ function syncRoomRosterControls() {
   }
   if (addBtn) {
     addBtn.title = `Choose AIs to add to #${chDisplay}`;
+  }
+  if (onlyOnlineBtn) {
+    onlyOnlineBtn.disabled = Boolean(state.channelRosterBusy || !ch || ch === 'all');
+    onlyOnlineBtn.title = `Invite currently online AIs in #${chDisplay} and switch to Only invited AIs`;
+  }
+  if (kickOfflineBtn) {
+    kickOfflineBtn.classList.toggle('hidden', offlineCount <= 0);
+    kickOfflineBtn.textContent = `Kick all offline (${offlineCount})`;
+    kickOfflineBtn.disabled = Boolean(state.channelRosterBusy);
+    kickOfflineBtn.title = `Kick all ${offlineCount} offline non-invited agents from #${chDisplay}`;
   }
 }
 
@@ -1858,7 +1887,7 @@ async function setChannelMember(agentId, action, channel = composerChannel(), { 
         workspace_id: state.workspaceId || 'default',
       }),
     });
-    const payload = res?.roster && typeof res.roster === 'object' ? { ...res, ...res.roster } : res;
+    const payload = res?.roster && typeof res.roster === 'object' ? { ...res.roster, ...res } : res;
     if (payload && (Array.isArray(payload.members) || Array.isArray(payload.kicked) || typeof payload.restricted === 'boolean')) {
       state.channelRoster = normalizeChannelRoster(payload, ch);
       state.channelRosterUnavailable = false;
@@ -1903,7 +1932,15 @@ async function setChannelRestrictedPolicy(restricted, channel = composerChannel(
         workspace_id: state.workspaceId || 'default',
       }),
     });
-    const payload = res?.roster && typeof res.roster === 'object' ? { ...res, ...res.roster } : res;
+    const payload = res?.roster && typeof res.roster === 'object'
+      ? {
+          ...res,
+          ...res.roster,
+          effective_all: Array.isArray(res.effective_all) ? res.effective_all : undefined,
+          available: Array.isArray(res.available) ? res.available : undefined,
+          offline_count: typeof res.offline_count === 'number' ? res.offline_count : undefined,
+        }
+      : res;
     if (payload && (typeof payload.restricted === 'boolean' || Array.isArray(payload.members))) {
       state.channelRoster = normalizeChannelRoster(payload, ch);
     }
@@ -1930,6 +1967,131 @@ async function setChannelRestrictedPolicy(restricted, channel = composerChannel(
   }
 }
 
+async function kickOfflineChannelMembers(channel = composerChannel(), { triggerBtn = null } = {}) {
+  const ch = String(channel || composerChannel() || 'general').trim();
+  if (!ch || ch === 'all' || state.channelRosterBusy) return false;
+  const beforeBuckets = computeRoomRosterBuckets(state.agents, managedAgentStates(), state.publicConfig.defaultHuman, {
+    reachability: state.reachability,
+    channel: ch,
+    channelRoster: activeChannelRoster(ch),
+  });
+  const beforeOffline = beforeBuckets.offlineCount;
+  state.channelRosterBusy = true;
+  if (triggerBtn) triggerBtn.disabled = true;
+  syncRoomRosterControls();
+  try {
+    const res = await api(`/api/channels/${encodeURIComponent(ch)}/members/kick-offline`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    const payload = res?.roster && typeof res.roster === 'object'
+      ? {
+          ...res,
+          ...res.roster,
+          effective_all: Array.isArray(res.effective_all) ? res.effective_all : undefined,
+          available: Array.isArray(res.available) ? res.available : undefined,
+          offline_count: typeof res.offline_count === 'number' ? res.offline_count : undefined,
+        }
+      : res;
+    if (payload && (Array.isArray(payload.members) || Array.isArray(payload.kicked) || typeof payload.restricted === 'boolean')) {
+      state.channelRoster = normalizeChannelRoster(payload, ch);
+      state.channelRosterUnavailable = false;
+    }
+    if (res?.reachability && Array.isArray(res.reachability.agents)) {
+      state.reachability = res.reachability;
+    }
+    const afterBuckets = computeRoomRosterBuckets(state.agents, managedAgentStates(), state.publicConfig.defaultHuman, {
+      reachability: state.reachability,
+      channel: ch,
+      channelRoster: activeChannelRoster(ch),
+    });
+    if (afterBuckets.offlineCount === 0) state.rosterOfflineSectionOpen = false;
+    const chDisplay = channelLabel(ch);
+    const newlyKicked = Array.isArray(res?.kicked_offline)
+      ? res.kicked_offline.length
+      : Array.isArray(res?.newly_kicked)
+        ? res.newly_kicked.length
+        : beforeOffline > 0
+          ? Math.max(0, beforeOffline - afterBuckets.offlineCount)
+          : Array.isArray(res?.kicked)
+            ? res.kicked.length
+            : 0;
+    showToast(
+      newlyKicked > 0
+        ? `Kicked ${newlyKicked} offline ${newlyKicked === 1 ? 'agent' : 'agents'} from #${chDisplay}`
+        : `No offline agents to kick in #${chDisplay}`,
+      'info',
+      2800,
+    );
+    await Promise.all([loadChannelMembers(ch), loadReachability()]).catch(() => {});
+    return true;
+  } catch (err) {
+    showToast(err?.message || `Could not kick offline agents in #${channelLabel(ch)}`, 'error', 3600);
+    return false;
+  } finally {
+    state.channelRosterBusy = false;
+    if (triggerBtn && triggerBtn.isConnected) triggerBtn.disabled = false;
+    syncRoomRosterControls();
+    renderRoster();
+    populateAgentControls();
+    updateNotifyBar();
+    syncVisibleMessageWakeBars();
+  }
+}
+
+async function setChannelOnlyOnline(channel = composerChannel(), { triggerBtn = null } = {}) {
+  const ch = String(channel || composerChannel() || 'general').trim();
+  if (!ch || ch === 'all' || state.channelRosterBusy) return false;
+  state.channelRosterBusy = true;
+  if (triggerBtn) triggerBtn.disabled = true;
+  syncRoomRosterControls();
+  try {
+    const res = await api(`/api/channels/${encodeURIComponent(ch)}/members/only-online`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    const payload = res?.roster && typeof res.roster === 'object'
+      ? {
+          ...res,
+          ...res.roster,
+          effective_all: Array.isArray(res.effective_all) ? res.effective_all : undefined,
+          available: Array.isArray(res.available) ? res.available : undefined,
+          offline_count: typeof res.offline_count === 'number' ? res.offline_count : undefined,
+        }
+      : res;
+    if (payload && (typeof payload.restricted === 'boolean' || Array.isArray(payload.members))) {
+      state.channelRoster = normalizeChannelRoster(payload, ch);
+      state.channelRosterUnavailable = false;
+    }
+    if (res?.reachability && Array.isArray(res.reachability.agents)) {
+      state.reachability = res.reachability;
+    }
+    state.rosterOfflineSectionOpen = false;
+    const invited = Array.isArray(res?.invited) ? res.invited : (state.channelRoster?.members || []);
+    const chDisplay = channelLabel(ch);
+    showToast(
+      invited.length > 0
+        ? `#${chDisplay} locked to ${invited.length} online ${invited.length === 1 ? 'AI' : 'AIs'}`
+        : `#${chDisplay} set to Only invited AIs`,
+      'success',
+      2800,
+    );
+    await Promise.all([loadChannelMembers(ch), loadReachability()]).catch(() => {});
+    return true;
+  } catch (err) {
+    showToast(err?.message || `Could not lock #${channelLabel(ch)} to online AIs`, 'error', 3600);
+    return false;
+  } finally {
+    state.channelRosterBusy = false;
+    if (triggerBtn && triggerBtn.isConnected) triggerBtn.disabled = false;
+    syncRoomRosterControls();
+    renderRoster();
+    populateAgentControls();
+    updateNotifyBar();
+    syncVisibleMessageWakeBars();
+  }
+}
+
 async function deleteManagedRunner(agentId, { triggerBtn = null } = {}) {
   const cleanId = String(agentId || '').trim();
   if (!cleanId) return false;
@@ -1951,7 +2113,7 @@ async function deleteManagedRunner(agentId, { triggerBtn = null } = {}) {
   }
 }
 
-function openRoomRoster({ expandAdd = false } = {}) {
+function openRoomRoster({ expandAdd = false, expandOffline = false } = {}) {
   closeMobileOverflowMenu();
   if (state.threadData) closeThread();
   if (state.inspectedAgentId) closeKitchenInspector();
@@ -1961,6 +2123,18 @@ function openRoomRoster({ expandAdd = false } = {}) {
     openRightDrawer();
   } else {
     setDesktopRosterVisible(true);
+  }
+  if (expandOffline) {
+    state.rosterOfflineSectionOpen = true;
+    renderRoster();
+    const details = $('rosterOfflineSection');
+    if (details) {
+      details.open = true;
+      details.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      const kickBtn = details.querySelector('[data-kick-offline]');
+      if (kickBtn) kickBtn.focus({ preventScroll: true });
+    }
+    return;
   }
   if (expandAdd) {
     state.rosterAddSectionOpen = true;
@@ -2024,6 +2198,9 @@ async function loadReachability({ refreshConfig = false } = {}) {
             available: Array.isArray(data.channel_roster.available)
               ? data.channel_roster.available
               : prev?.available || null,
+            offline_count: typeof data.channel_roster.offline_count === 'number'
+              ? data.channel_roster.offline_count
+              : prev?.offline_count ?? null,
           },
           ch,
         );
@@ -2317,6 +2494,7 @@ function renderRoster() {
     channelLabel: chDisplay,
     channelRoster: roster,
     addSectionOpen: state.rosterAddSectionOpen,
+    offlineSectionOpen: state.rosterOfflineSectionOpen,
   });
   syncAutoWakeRailControls();
   syncRoomRosterControls();
@@ -2327,26 +2505,29 @@ function renderRoster() {
     channel: ch,
     channelRoster: roster,
   });
-  const inRoomCount = buckets.inRoomCount;
-  $('onlineCountPill').textContent = String(inRoomCount);
+  const activeCount = buckets.activeInRoomCount;
+  const offlineCount = buckets.offlineCount;
+  $('onlineCountPill').textContent = String(activeCount);
   const rosterToggleBtn = $('rosterToggleBtn');
   if (rosterToggleBtn) {
-    rosterToggleBtn.title = `${inRoomCount} ${inRoomCount === 1 ? 'AI' : 'AIs'} in #${chDisplay} — show or hide room roster`;
+    rosterToggleBtn.title = `${activeCount} active ${activeCount === 1 ? 'AI' : 'AIs'} in #${chDisplay}${offlineCount > 0 ? ` · ${offlineCount} offline` : ''} — show or hide room roster`;
   }
   const titleEl = $('rosterPanelTitle');
   if (titleEl) {
     titleEl.textContent = `In #${chDisplay}`;
   }
-  if (inRoomCount === 0) {
+  if (activeCount === 0 && offlineCount === 0) {
     $('rosterSummary').textContent = buckets.notInRoomCount > 0
       ? `No AIs in #${chDisplay} · ${buckets.notInRoomCount} ready to add`
       : 'No AIs connected yet';
   } else if (buckets.restricted) {
-    $('rosterSummary').textContent = `${inRoomCount} invited in #${chDisplay}`;
+    $('rosterSummary').textContent = `${activeCount} invited in #${chDisplay}`;
+  } else if (offlineCount > 0) {
+    $('rosterSummary').textContent = `${activeCount} active · ${offlineCount} offline`;
   } else if (buckets.notInRoomCount > 0) {
-    $('rosterSummary').textContent = `${inRoomCount} in #${chDisplay} · ${buckets.notInRoomCount} ready to add`;
+    $('rosterSummary').textContent = `${activeCount} active · ${buckets.notInRoomCount} ready to add`;
   } else {
-    $('rosterSummary').textContent = `${inRoomCount} ${inRoomCount === 1 ? 'AI' : 'AIs'} in #${chDisplay}`;
+    $('rosterSummary').textContent = `${activeCount} ${activeCount === 1 ? 'AI' : 'AIs'} active in #${chDisplay}`;
   }
 }
 
@@ -5315,6 +5496,9 @@ function connectSSE() {
               available: Array.isArray(d.channel_roster.available)
                 ? d.channel_roster.available
                 : prev?.available || null,
+              offline_count: typeof d.channel_roster.offline_count === 'number'
+                ? d.channel_roster.offline_count
+                : prev?.offline_count ?? null,
             },
             activeCh,
           );
@@ -5333,7 +5517,7 @@ function connectSSE() {
     loadReachability().catch(() => {});
   });
 
-  es.addEventListener('channel_members_updated', (ev) => {
+  const handleChannelRosterSse = (ev) => {
     try {
       const d = ev.data ? JSON.parse(ev.data) : null;
       const activeCh = composerChannel();
@@ -5345,6 +5529,7 @@ function connectSSE() {
             ...d,
             effective_all: Array.isArray(d.effective_all) ? d.effective_all : null,
             available: Array.isArray(d.available) ? d.available : prev?.available || null,
+            offline_count: typeof d.offline_count === 'number' ? d.offline_count : prev?.offline_count ?? null,
           },
           activeCh,
         );
@@ -5354,12 +5539,15 @@ function connectSSE() {
         populateAgentControls();
         updateNotifyBar();
         syncVisibleMessageWakeBars();
+        if (Array.isArray(d.effective_all) && Array.isArray(d.available)) return;
       }
     } catch {
       /* fall through to fresh fetch */
     }
     loadChannelMembers().catch(() => {});
-  });
+  };
+  es.addEventListener('channel_members_updated', handleChannelRosterSse);
+  es.addEventListener('channel_roster_updated', handleChannelRosterSse);
 
   es.addEventListener('auto_wake_status', (ev) => {
     try {
@@ -5704,7 +5892,7 @@ async function executeSlashCommand(parsed) {
       channel: ch,
       channelRoster: roster,
     });
-    const list = Array.isArray(roster.effective_all) && roster.effective_all.length ? roster.effective_all : buckets.inRoomIds;
+    const list = Array.isArray(roster.effective_all) ? roster.effective_all : buckets.activeInRoomIds;
     const policyTag = roster.restricted ? ' · Only invited' : '';
     if (list.length) {
       showToast(`#${chDisplay} (${list.length}${policyTag}): ${list.map((id) => `@${id}`).join(', ')}`, 'info', 4500);
@@ -6128,7 +6316,19 @@ function updateMentionAutocomplete() {
   const reachAgents = Array.isArray(state.reachability?.agents) ? state.reachability.agents : [];
   const reachById = new Map(reachAgents.filter((r) => r?.id).map((r) => [String(r.id).toLowerCase(), r]));
   const reachStatusText = (r) =>
-    !r ? '' : r.state === 'listening' ? 'listening' : r.state === 'push' ? 'live push' : r.state === 'auto_wake' ? 'auto-wake' : r.cli_id ? 'manual' : 'manual IDE';
+    !r
+      ? ''
+      : r.auth_paused
+        ? 'auth paused · /login'
+        : r.state === 'listening'
+          ? 'listening'
+          : r.state === 'push'
+            ? 'live push'
+            : r.state === 'auto_wake'
+              ? 'auto-wake'
+              : r.cli_id
+                ? 'manual'
+                : 'manual IDE';
   const registeredIds = new Set(state.agents.map((a) => String(a.id).toLowerCase()));
   const memberHint = (id, agentObj = null) => {
     const mem = getAgentChannelMembership(id, {
@@ -6153,7 +6353,7 @@ function updateMentionAutocomplete() {
         reachability: state.reachability,
         channel: activeChannel,
         channelRoster: activeRoster,
-      }).inRoomCount;
+      }).activeInRoomCount;
   const candidates = [
     ...state.agents
       .filter((a) => !a.metadata?.removed_at && !a.metadata?.retired_at)
@@ -8363,6 +8563,7 @@ function bindEvents() {
   });
   $('postChannelSelect').addEventListener('change', () => {
     state.rosterAddSectionOpen = false;
+    state.rosterOfflineSectionOpen = false;
     updateNotifyBar();
     loadReachability().catch(() => {});
     loadChannelMembers().catch(() => {});
@@ -8928,6 +9129,12 @@ function bindEvents() {
   $('roomRestrictedToggle')?.addEventListener('change', async (e) => {
     await setChannelRestrictedPolicy(Boolean(e.target.checked), composerChannel());
   });
+  $('rosterOnlyOnlineBtn')?.addEventListener('click', async (e) => {
+    await setChannelOnlyOnline(composerChannel(), { triggerBtn: e.currentTarget });
+  });
+  $('rosterKickOfflineBtn')?.addEventListener('click', async (e) => {
+    await kickOfflineChannelMembers(composerChannel(), { triggerBtn: e.currentTarget });
+  });
   $('roomAddAiBtn')?.addEventListener('click', () => {
     const details = $('rosterAddSection');
     if (details) {
@@ -8953,6 +9160,17 @@ function bindEvents() {
     if (addSummary) {
       const details = $('rosterAddSection');
       if (details) state.rosterAddSectionOpen = !details.open;
+      return;
+    }
+    const offlineSummary = e.target.closest('#rosterOfflineSection > summary');
+    if (offlineSummary) {
+      const details = $('rosterOfflineSection');
+      if (details) state.rosterOfflineSectionOpen = !details.open;
+      return;
+    }
+    const kickOfflineBtn = e.target.closest('[data-kick-offline]');
+    if (kickOfflineBtn) {
+      await kickOfflineChannelMembers(composerChannel(), { triggerBtn: kickOfflineBtn });
       return;
     }
     const kickBtn = e.target.closest('[data-kick-agent]');
@@ -9009,7 +9227,17 @@ function bindEvents() {
     }
     mentionParticipant(e);
   });
-  $('roomParticipants').addEventListener('click', mentionParticipant);
+  $('roomParticipants').addEventListener('click', (e) => {
+    const openBtn = e.target.closest('[data-open-room-roster]');
+    if (openBtn) {
+      openRoomRoster({
+        expandOffline: openBtn.dataset.openRoomRoster === 'offline',
+        expandAdd: openBtn.dataset.openRoomRoster === 'add',
+      });
+      return;
+    }
+    mentionParticipant(e);
+  });
   $('msgInput').addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return; // IME composition owns these keys
     const combinedMentions = [
