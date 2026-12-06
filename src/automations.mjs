@@ -973,6 +973,7 @@ export function createAutomationEngine({
   const lastWatchFiredAt = new Map(); // automationId -> ms timestamp
   const watchers = new Map(); // automationId -> { watcher, cwd, glob, debounceTimer, pendingFiles: Set }
   const activeTimers = new Set();
+  const pendingSleeps = new Set();
 
   let cronTimer = null;
   let closed = false;
@@ -985,12 +986,12 @@ export function createAutomationEngine({
     }
   };
 
-  const trackTimeout = (fn, ms) => {
+  const trackTimeout = (fn, ms, { unref = true } = {}) => {
     const t = setTimeout(() => {
       activeTimers.delete(t);
       fn();
     }, ms);
-    t.unref?.();
+    if (unref) t.unref?.();
     activeTimers.add(t);
     return t;
   };
@@ -1046,7 +1047,12 @@ export function createAutomationEngine({
       if (attempt < maxAttempts && !closed) {
         const delay = Math.min(30_000, retryDelayMs * attempt);
         await new Promise((resolve) => {
-          trackTimeout(resolve, delay);
+          const done = () => {
+            pendingSleeps.delete(done);
+            resolve();
+          };
+          pendingSleeps.add(done);
+          trackTimeout(done, delay, { unref: false });
         });
       }
     }
@@ -1290,6 +1296,10 @@ export function createAutomationEngine({
       clearTimeout(t);
     }
     activeTimers.clear();
+    for (const wake of [...pendingSleeps]) {
+      wake();
+    }
+    pendingSleeps.clear();
   }
 
   function getStatus() {

@@ -133,7 +133,7 @@ function resolveWindowsShim(file, platform) {
     for (const re of jsPatterns) {
       const m = re.exec(text);
       if (m) {
-        const script = path.resolve(dir, m[1]);
+        const script = path.resolve(dir, m[1].replace(/\\/g, path.sep));
         if (fs.existsSync(script)) return { file: process.execPath, prefixArgs: [script] };
       }
     }
@@ -144,7 +144,7 @@ function resolveWindowsShim(file, platform) {
     for (const re of exePatterns) {
       const mExe = re.exec(text);
       if (mExe) {
-        const exe = path.resolve(dir, mExe[1]);
+        const exe = path.resolve(dir, mExe[1].replace(/\\/g, path.sep));
         if (fs.existsSync(exe)) return { file: exe, prefixArgs: [] };
       }
     }

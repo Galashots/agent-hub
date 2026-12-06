@@ -36,6 +36,7 @@ impl ConnectStatus {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn starting(attempt: u32) -> Self {
         Self {
             phase: "starting",
