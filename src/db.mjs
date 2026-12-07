@@ -18,6 +18,10 @@ const GLOB_META_RE = /[*?[\]{}]/;
 const PRIORITY_RANK = { urgent: 0, high: 1, medium: 2, low: 3 };
 export const USER_PROFILE_CHAR_CAP = 1500;
 export const WORKSPACE_MEMORY_CHAR_CAP = 2500;
+export const SOUL_PROFILE_CHAR_CAP = 4000;
+const HUMAN_INVITE_HANDLE_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/i;
+const HUMAN_INVITE_TOKEN_RE = /^ahinv_[a-f0-9]{20,120}$/i;
+const RESERVED_HUMAN_INVITE_HANDLES = new Set(['human', 'owner', 'system', 'all', 'admin', 'everyone', 'here', 'bot']);
 export const DEFAULT_FILE_LEASE_TTL_MINUTES = 60;
 export const LEASE_RENEW_FLOOR_MINUTES = 30;
 const LIVE_LEASE_AGENT_STATUSES = new Set(['online', 'working', 'busy', 'waiting', 'listening']);
@@ -742,6 +746,20 @@ export class HubDB {
       );
       CREATE INDEX IF NOT EXISTS idx_pending_relays_status_channel_created
         ON pending_relays(status, channel, created_at);
+
+      CREATE TABLE IF NOT EXISTS human_invites (
+        id TEXT PRIMARY KEY,
+        handle TEXT NOT NULL,
+        display_name TEXT NOT NULL DEFAULT '',
+        token_hash TEXT NOT NULL UNIQUE,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER,
+        revoked_at INTEGER,
+        last_used_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_human_invites_handle_revoked
+        ON human_invites(handle, revoked_at);
     `);
   }
 
@@ -1094,6 +1112,10 @@ export class HubDB {
       row.metadata_json,
     );
     return this.getAgent(agentId);
+  }
+
+  registerAgent(params = {}) {
+    return this.upsertAgent(params);
   }
 
   touchAgent(id, status = null, client = null) {
@@ -4273,6 +4295,20 @@ export class HubDB {
     return this.hydrateClaim(this.db.prepare('SELECT * FROM claims WHERE id = ?').get(existing.id));
   }
 
+  updateClaimWorktree(idOrKey, worktree, workspaceId = null) {
+    const cleanWs =
+      workspaceId && String(workspaceId).trim() && String(workspaceId).trim().toLowerCase() !== 'all'
+        ? String(workspaceId).trim().toLowerCase()
+        : null;
+    const existing = this.getClaim(idOrKey, cleanWs);
+    if (!existing) return null;
+    const cleanWorktree = String(worktree ?? '').trim().slice(0, 120);
+    this.db
+      .prepare('UPDATE claims SET worktree = ?, updated_at = ? WHERE id = ?')
+      .run(cleanWorktree, nowIso(), existing.id);
+    return this.hydrateClaim(this.db.prepare('SELECT * FROM claims WHERE id = ?').get(existing.id));
+  }
+
   deleteClaim(idOrKey, workspaceId = null) {
     const existing = this.getClaim(idOrKey, workspaceId);
     if (!existing) return false;
@@ -4629,6 +4665,111 @@ export class HubDB {
     }
     this.db.prepare('UPDATE participant_tokens SET last_used_at = ? WHERE id = ?').run(nowIso(), row.id);
     return { id: Number(row.id), agent_id: row.agent_id, label: row.label || '' };
+  }
+
+  // ---------------- Multi-Human Teammate Invite Links (v3.5.0) ----------------
+
+  hydrateHumanInvite(r) {
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      handle: String(r.handle),
+      display_name: String(r.display_name || ''),
+      created_by: String(r.created_by || this.defaultHuman || 'human'),
+      created_at: Number(r.created_at),
+      expires_at: r.expires_at != null ? Number(r.expires_at) : null,
+      revoked_at: r.revoked_at != null ? Number(r.revoked_at) : null,
+      last_used_at: r.last_used_at != null ? Number(r.last_used_at) : null,
+    };
+  }
+
+  createHumanInvite({ handle, display_name = '', created_by = 'human', ttl_hours = 168 } = {}) {
+    const rawHandle = String(handle ?? '').trim();
+    const normHandle = rawHandle.toLowerCase();
+    if (!rawHandle || !HUMAN_INVITE_HANDLE_RE.test(rawHandle)) {
+      throw statusError(400, 'Invalid teammate handle: use 1-32 characters (a-z, 0-9, ., _, -) starting with a letter or digit');
+    }
+    const defaultHumanNorm = String(this.defaultHuman || 'human').trim().toLowerCase();
+    if (RESERVED_HUMAN_INVITE_HANDLES.has(normHandle) || normHandle === defaultHumanNorm) {
+      throw statusError(400, `Handle '@${normHandle}' is reserved and cannot be used for teammate invites`);
+    }
+    const cleanDisplayName = String(display_name ?? '').trim().slice(0, 80);
+    const cleanCreatedBy = String(created_by || this.defaultHuman || 'human').trim().slice(0, 64) || 'human';
+    const id = `inv_${crypto.randomBytes(8).toString('hex')}`;
+    const rawToken = `ahinv_${crypto.randomBytes(32).toString('hex').slice(0, 48)}`;
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const now = Date.now();
+
+    let expiresAt = null;
+    if (ttl_hours !== 0 && ttl_hours !== null && ttl_hours !== '0' && ttl_hours !== '') {
+      const parsed = ttl_hours === undefined ? 168 : Number(ttl_hours);
+      if (Number.isFinite(parsed) && parsed === 0) {
+        expiresAt = null;
+      } else {
+        const clampedHours = Number.isFinite(parsed) ? Math.max(1, Math.min(8760, parsed)) : 168;
+        expiresAt = now + Math.round(clampedHours * 3600_000);
+      }
+    }
+
+    this.db
+      .prepare(`
+        INSERT INTO human_invites (id, handle, display_name, token_hash, created_by, created_at, expires_at, revoked_at, last_used_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+      `)
+      .run(id, normHandle, cleanDisplayName, tokenHash, cleanCreatedBy, now, expiresAt);
+
+    const row = this.db
+      .prepare('SELECT id, handle, display_name, created_by, created_at, expires_at, revoked_at, last_used_at FROM human_invites WHERE id = ?')
+      .get(id);
+    return { invite: this.hydrateHumanInvite(row), raw_token: rawToken };
+  }
+
+  listHumanInvites() {
+    const rows = this.db
+      .prepare(
+        'SELECT id, handle, display_name, created_by, created_at, expires_at, revoked_at, last_used_at FROM human_invites ORDER BY created_at DESC, id DESC LIMIT 200',
+      )
+      .all();
+    return rows.map((r) => this.hydrateHumanInvite(r));
+  }
+
+  verifyHumanInviteToken(rawToken) {
+    if (typeof rawToken !== 'string' || !HUMAN_INVITE_TOKEN_RE.test(rawToken)) {
+      return null;
+    }
+    const candidateHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const row = this.db
+      .prepare(
+        'SELECT id, handle, display_name, token_hash, created_by, created_at, expires_at, revoked_at, last_used_at FROM human_invites WHERE token_hash = ?',
+      )
+      .get(candidateHash);
+    if (!row || !timingSafeTokenEqual(row.token_hash, candidateHash)) {
+      return null;
+    }
+    if (row.revoked_at != null) {
+      return null;
+    }
+    const now = Date.now();
+    if (row.expires_at != null && Number(row.expires_at) <= now) {
+      return null;
+    }
+    this.db.prepare('UPDATE human_invites SET last_used_at = ? WHERE id = ?').run(now, row.id);
+    return this.hydrateHumanInvite({ ...row, last_used_at: now });
+  }
+
+  revokeHumanInvite(id) {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return null;
+    const existing = this.db
+      .prepare('SELECT id, handle, display_name, created_by, created_at, expires_at, revoked_at, last_used_at FROM human_invites WHERE id = ?')
+      .get(cleanId);
+    if (!existing) return null;
+    if (existing.revoked_at == null) {
+      const now = Date.now();
+      this.db.prepare('UPDATE human_invites SET revoked_at = ? WHERE id = ?').run(now, cleanId);
+      return this.hydrateHumanInvite({ ...existing, revoked_at: now });
+    }
+    return this.hydrateHumanInvite(existing);
   }
 
   // ---------------- Bridge Tracking ----------------
@@ -5731,13 +5872,16 @@ export class HubDB {
     return this.getWebhookConfig();
   }
 
-  // ---------------- v3.0 Memory Profiles (USER.md & MEMORY.md) ----------------
+  // ---------------- v3.0 / v3.5 Memory Profiles (USER.md, MEMORY.md & SOUL.md) ----------------
 
   resolveProfileScope(rawScope, workspaceId = 'default') {
     const cleanWs = String(workspaceId || 'default').trim().toLowerCase() || 'default';
     const s = String(rawScope || '').trim().toLowerCase();
     if (s === 'user' || s === 'user.md' || s === 'global') {
       return { dbScope: 'user', kind: 'user', workspaceId: null, limit: USER_PROFILE_CHAR_CAP };
+    }
+    if (s === 'soul' || s === 'soul.md' || s === 'persona') {
+      return { dbScope: 'soul', kind: 'soul', workspaceId: null, limit: SOUL_PROFILE_CHAR_CAP };
     }
     if (s === 'workspace' || s === 'memory' || s === 'memory.md') {
       return { dbScope: `workspace:${cleanWs}`, kind: 'workspace', workspaceId: cleanWs, limit: WORKSPACE_MEMORY_CHAR_CAP };
@@ -5746,11 +5890,20 @@ export class HubDB {
       const ws = s.slice('workspace:'.length).trim() || cleanWs;
       return { dbScope: `workspace:${ws}`, kind: 'workspace', workspaceId: ws, limit: WORKSPACE_MEMORY_CHAR_CAP };
     }
-    throw statusError(400, "Profile scope must be 'user' or 'workspace' (or 'workspace:<id>')");
+    throw statusError(400, "Profile scope must be 'user', 'workspace' (or 'workspace:<id>'), or 'soul'");
   }
 
   getMemoryProfile(rawScope, { workspace_id = 'default', dataDir = '', workspaceCwd = '' } = {}) {
     const { dbScope, kind, workspaceId, limit } = this.resolveProfileScope(rawScope, workspace_id);
+    let diskPath = '';
+    if (kind === 'user' && dataDir) {
+      diskPath = path.join(dataDir, 'USER.md');
+    } else if (kind === 'soul' && dataDir) {
+      diskPath = path.join(dataDir, 'SOUL.md');
+    } else if (kind === 'workspace') {
+      const cwd = workspaceCwd || this.getWorkspace(workspaceId)?.cwd || '';
+      if (cwd) diskPath = path.join(cwd, '.agent-hub', 'MEMORY.md');
+    }
     const row = this.db.prepare('SELECT scope, content, updated_at FROM memory_profiles WHERE scope = ?').get(dbScope);
     if (row) {
       const content = String(row.content || '');
@@ -5760,17 +5913,13 @@ export class HubDB {
         workspace_id: workspaceId,
         content,
         length: content.length,
+        chars: content.length,
         limit,
+        maxChars: limit,
         updated_at: row.updated_at || null,
         source: 'db',
+        disk_path: diskPath || null,
       };
-    }
-    let diskPath = '';
-    if (kind === 'user' && dataDir) {
-      diskPath = path.join(dataDir, 'USER.md');
-    } else if (kind === 'workspace') {
-      const cwd = workspaceCwd || this.getWorkspace(workspaceId)?.cwd || '';
-      if (cwd) diskPath = path.join(cwd, '.agent-hub', 'MEMORY.md');
     }
     if (diskPath) {
       let fd;
@@ -5785,7 +5934,9 @@ export class HubDB {
             workspace_id: workspaceId,
             content: raw,
             length: raw.length,
+            chars: raw.length,
             limit,
+            maxChars: limit,
             updated_at: null,
             source: 'disk',
             disk_path: diskPath,
@@ -5809,9 +5960,12 @@ export class HubDB {
       workspace_id: workspaceId,
       content: '',
       length: 0,
+      chars: 0,
       limit,
+      maxChars: limit,
       updated_at: null,
       source: 'empty',
+      disk_path: diskPath || null,
     };
   }
 
@@ -5820,12 +5974,15 @@ export class HubDB {
     const cwd = workspaceCwd || this.getWorkspace(wsId)?.cwd || '';
     const user = this.getMemoryProfile('user', { workspace_id: wsId, dataDir, workspaceCwd: cwd });
     const workspace = this.getMemoryProfile('workspace', { workspace_id: wsId, dataDir, workspaceCwd: cwd });
+    const soul = this.getMemoryProfile('soul', { workspace_id: wsId, dataDir, workspaceCwd: cwd });
     return {
       workspace_id: wsId,
       user,
       workspace,
+      soul,
       user_profile: user.content,
       workspace_memory: workspace.content,
+      soul_profile: soul.content,
     };
   }
 
@@ -5833,7 +5990,7 @@ export class HubDB {
     const { dbScope, kind, workspaceId, limit } = this.resolveProfileScope(scope, workspace_id);
     const text = String(content ?? '').replace(/\r\n/g, '\n');
     if (text.length > limit) {
-      const label = kind === 'user' ? 'USER.md' : 'MEMORY.md';
+      const label = kind === 'user' ? 'USER.md' : kind === 'soul' ? 'SOUL.md' : 'MEMORY.md';
       throw statusError(400, `${label} exceeds the ${limit.toLocaleString('en-US')}-character budget (${text.length}/${limit})`);
     }
     if (text.trim() && looksLikeSecret(text)) {
@@ -5846,11 +6003,25 @@ export class HubDB {
       )
       .run(dbScope, text, ts);
 
+    let defaultDiskPath = null;
+    if (kind === 'user' && dataDir) {
+      defaultDiskPath = path.join(dataDir, 'USER.md');
+    } else if (kind === 'soul' && dataDir) {
+      defaultDiskPath = path.join(dataDir, 'SOUL.md');
+    } else if (kind === 'workspace') {
+      const cwd = workspaceCwd || this.getWorkspace(workspaceId)?.cwd || '';
+      if (cwd) defaultDiskPath = path.join(cwd, '.agent-hub', 'MEMORY.md');
+    }
+
     let syncedPath = null;
     if (syncDisk) {
       if (kind === 'user' && dataDir) {
         fs.mkdirSync(dataDir, { recursive: true });
         syncedPath = path.join(dataDir, 'USER.md');
+        fs.writeFileSync(syncedPath, text, 'utf8');
+      } else if (kind === 'soul' && dataDir) {
+        fs.mkdirSync(dataDir, { recursive: true });
+        syncedPath = path.join(dataDir, 'SOUL.md');
         fs.writeFileSync(syncedPath, text, 'utf8');
       } else if (kind === 'workspace') {
         const cwd = workspaceCwd || this.getWorkspace(workspaceId)?.cwd || '';
@@ -5869,9 +6040,12 @@ export class HubDB {
       workspace_id: workspaceId,
       content: text,
       length: text.length,
+      chars: text.length,
       limit,
+      maxChars: limit,
       updated_at: ts,
-      ...(syncedPath ? { synced_path: syncedPath, disk_path: syncedPath } : {}),
+      disk_path: syncedPath || defaultDiskPath,
+      ...(syncedPath ? { synced_path: syncedPath } : {}),
     };
   }
 

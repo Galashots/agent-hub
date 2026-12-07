@@ -10769,3 +10769,272 @@ body.is-resizing-panel {
     justify-content: space-between;
   }
 }
+
+/* ==========================================================================
+   v3.5.0: Multiplayer Teammate Invites, Claim Worktrees & SOUL.md Room Persona
+   WCAG AA >= 4.5:1 (Obsidian Dark & Slate Light), all fonts >= 11px, 0 overflow
+   ========================================================================== */
+
+/* Teammate Session Indicator Pill */
+.teammate-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--iris-border);
+  background: var(--iris-soft);
+  color: var(--iris);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 0;
+}
+
+/* Settings: Multiplayer Teammate Invites */
+.invite-create-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.invite-form-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+.invite-link-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--green-border);
+  background: var(--green-soft);
+  min-width: 0;
+  max-width: 100%;
+}
+.invite-link-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+.invite-link-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.invite-link-actions .icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+.invite-link-code {
+  display: block;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-inset);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.invite-helper-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.invite-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.invite-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  min-width: 0;
+}
+.invite-row.is-revoked {
+  background: var(--bg-inset);
+  border-style: dashed;
+}
+.invite-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+.invite-row-ident {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.invite-handle {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+.invite-display-name {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.invite-row-meta {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.invite-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.invite-status-active {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--green);
+  background: var(--green-soft);
+  border-color: var(--green-border);
+}
+.invite-status-expired {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+}
+.invite-status-revoked {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-inset);
+  border-color: var(--border-strong);
+}
+
+/* Scopes List & Kanban: Bound Worktree Pill + Run in Worktree / Diff Actions */
+.scope-wt-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--blue-border);
+  background: var(--blue-soft);
+  color: var(--blue);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  max-width: 100%;
+  min-width: 0;
+}
+.scope-wt-pill .icon {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+}
+.scope-wt-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.scope-run-wt-btn,
+.scope-wt-diff-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.scope-run-wt-btn .icon,
+.scope-wt-diff-btn .icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+.kanban-lease-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+.kanban-run-wt-btn,
+.kanban-wt-diff-btn {
+  padding: 2px 7px;
+  font-size: 11px;
+}
+.kanban-wt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+  min-width: 0;
+}
+
+/* Memory Modal: SOUL.md Room Persona & Live Character Budget */
+.memory-drawer-tabs {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.soul-char-count {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.soul-char-count.is-warn {
+  color: var(--amber);
+}
+.soul-char-count.is-exceeded {
+  color: var(--red);
+}
+
+@media (max-width: 780px) {
+  .teammate-pill {
+    max-width: 148px;
+    padding: 2px 7px;
+    font-size: 11px;
+  }
+  .invite-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .invite-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .invite-row-actions {
+    justify-content: flex-end;
+  }
+}

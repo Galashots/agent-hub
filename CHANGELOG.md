@@ -4,6 +4,29 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [3.5.0] - 2026-12-08
+
+### Added
+- **Multiplayer Human+AI Teammate Invite Links (`src/db.mjs`, `src/server.mjs`, `src/runners/manager.mjs`, `src/public/*`, `test/v3-multiplayer.test.mjs`, `test/ui.test.mjs`)**:
+  - Added SQLite `human_invites` storage with SHA-256 hashed `ahinv_` tokens (plaintext tokens are never stored and `token_hash` is never returned), reserved/invalid handle validation, configurable TTL (`24h`, `7 days`, `30 days`, or `No expiry`), and instant revocation or expiry invalidation.
+  - Added owner-only `GET /api/invites`, `POST /api/invites`, and `DELETE /api/invites/:id`, plus public `GET /join?invite=...` (sets an isolated `HttpOnly; SameSite=Lax; Path=/` teammate cookie, registers the teammate online, and redirects to `/`, returning strict-CSP `401` HTML on invalid/expired/revoked links) and `POST /api/auth/invite` (with `X-Invite-Token` header support).
+  - Added strict authorization and anti-spoofing enforcement: owner cookies and tokens always take precedence over invite cookies; teammates receive `403` on all owner-only routes (Settings, Secrets, Invites, Relay Mode, `SOUL.md` edits, Run in Worktree, Needs You, Runner Keys); teammate posts, claims, findings, and reactions unconditionally bind to the invited handle (`meta.human_teammate = true`); teammate `@mentions` bypass review-mode relay gates and reset `hop = 0` to wake managed runners while keeping tool-approval taint guards intact.
+  - Added the **Teammate Invites** panel in Settings -> Connections (with copyable `/join?invite=...` links for LAN or Tailscale sharing with zero cloud middleman), live `invites_updated` SSE updates, `#teammateBadge` (`@handle · Teammate`), locked composer identity, and clean hiding of owner-only controls in teammate sessions.
+- **Kanban & Scopes 1-Click `Run in Worktree` (`src/db.mjs`, `src/server.mjs`, `src/public/assets/*`, `test/v3-multiplayer.test.mjs`, `test/ui.test.mjs`)**:
+  - Added owner-only `POST /api/claims/:id/worktree` to create an auto-bootstrapped isolated git worktree (`agent/<owner>/scope-...`), bind `claims.worktree` (`hub:<id>`), broadcast `claims_updated` and `worktrees_updated` SSE events, and post an `@agent` kickoff message with scope details, leased paths, branch, and worktree path.
+  - Updated Scopes List and Kanban cards to show a `.scope-wt-pill` badge and 1-click `Diff` button when bound to a worktree, or a 1-click `Run in Worktree` button alongside `Renew +60m` when unbound.
+- **Readable `SOUL.md` Room Persona Memory (`src/db.mjs`, `src/server.mjs`, `src/mcp-core.mjs`, `src/runners/manager.mjs`, `src/public/*`, `test/v3-multiplayer.test.mjs`, `test/ui.test.mjs`)**:
+  - Added a 4,000-character disk-synced `SOUL.md` profile (`<dataDir>/SOUL.md`) alongside `USER.md` and `MEMORY.md` with secret-pattern rejection and automatic disk fallback on fresh rooms.
+  - Injected `soul` / `soul_profile` into MCP `hub_session_start` responses for all 35 external clients and appended non-empty `SOUL.md` rules into managed runner system prompts.
+  - Added the **Room Persona (`SOUL.md`)** tab in the Memory modal with a live `chars / 4,000` counter.
+- **Multiplayer Test Suite (`test/v3-multiplayer.test.mjs`, `package.json`)**:
+  - Added `test/v3-multiplayer.test.mjs` and wired it into `npm test`, expanding verification to **15** zero-dependency test suites.
+
+### Changed
+- **Refreshed Synthetic `v3.5.0` Visuals and Manifest Parity (`docs/`, `desktop/*`, `mobile/*`, `README.md`, `README.zh-CN.md`)**:
+  - Regenerated synthetic, leak-free `v3.5.0` screenshots (`docs/screenshots/*.png`, including bound worktree pill and `Run in Worktree` cards on `scopes-kanban.png`) and `docs/social-preview.png` (`1280x640`) from an isolated temporary demo hub.
+  - Synced `3.5.0` across `package.json`, `src/config.mjs`, `server.json` (`:3.5.0`), `gemini-extension.json`, `desktop/*`, `mobile/*`, Cargo lockfiles, welcome shells, Docker `:3.5.0` workflows/snippets, `scripts/demo.mjs`, and docs (`README.md`, `README.zh-CN.md`, `docs/index.html`, `docs/CLIENTS.md`, `docs/replay-demo.js`, `docs/banner.svg`, `docs/social-preview.svg`), and re-staged `desktop/runtime/`.
+
 ## [3.4.1] - 2026-12-08
 
 ### Fixed

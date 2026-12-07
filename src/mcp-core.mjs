@@ -219,6 +219,8 @@ export const MCP_TOOLS = [
         memory: { type: 'array' },
         user_profile: { type: 'string' },
         workspace_memory: { type: 'string' },
+        soul_profile: { type: 'string' },
+        soul: { type: 'string' },
         skills_index: { type: 'array' },
         attention_count: { type: 'integer' },
       },
@@ -1541,7 +1543,25 @@ function attachLightweightScreenshotMeta(db, messages) {
   }
 }
 
+const TEAMMATE_FORBIDDEN_TOOLS = new Set([
+  'hub_secret_list',
+  'hub_secret_get',
+  'hub_worktree_list',
+  'hub_worktree_create',
+  'hub_worktree_diff',
+  'hub_worktree_merge',
+  'hub_memory_save',
+  'hub_skill_save',
+  'hub_bus_sync',
+  'hub_sync',
+]);
+
 export async function executeTool(runtime, toolName, args = {}, defaultAgent = '', signal = null, authCtx = {}) {
+  if (authCtx?.actor === 'teammate' && TEAMMATE_FORBIDDEN_TOOLS.has(toolName)) {
+    const err = new Error(`Teammate invite sessions cannot invoke privileged tool '${toolName}'`);
+    err.status = 403;
+    throw err;
+  }
   const { db, config, postAndBroadcast, waitForMessages, bridge, getActiveWaiters } = runtime;
   const aliases = config.aliases;
   const boundAgent = authCtx?.boundAgent ? normalizeAgent(authCtx.boundAgent, aliases) : '';
@@ -1646,7 +1666,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       const profiles =
         typeof db.getMemoryProfiles === 'function'
           ? db.getMemoryProfiles(wsId, { dataDir: config.dataDir, workspaceCwd })
-          : { user_profile: '', workspace_memory: '' };
+          : { user_profile: '', workspace_memory: '', soul_profile: '' };
       let skillsIndex = [];
       try {
         const dbSkills = typeof db.listSkills === 'function' ? db.listSkills({ workspace_id: wsId }) : [];
@@ -1677,6 +1697,8 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         agents: enrichedSnapAgents,
         user_profile: profiles.user_profile || '',
         workspace_memory: profiles.workspace_memory || '',
+        soul_profile: profiles.soul_profile || '',
+        soul: profiles.soul_profile || '',
         skills_index: skillsIndex,
       };
     }
@@ -2765,6 +2787,13 @@ function isValidSubscribableUri(uri) {
 }
 
 export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = null, authCtx = {}, rpcOpts = {}) {
+  if (authCtx?.actor === 'teammate') {
+    return {
+      jsonrpc: '2.0',
+      id: rpc?.id ?? null,
+      error: { code: -32003, message: 'Forbidden: teammate invite sessions cannot access MCP endpoints' },
+    };
+  }
   if (!rpc || typeof rpc !== 'object' || rpc.jsonrpc !== '2.0') {
     return {
       jsonrpc: '2.0',

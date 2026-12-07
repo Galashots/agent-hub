@@ -158,6 +158,8 @@
             <span data-icon="search"></span>
           </button>
 
+          <span id="teammateBadge" class="teammate-pill hidden" title="Signed in via teammate invite"></span>
+
           <button type="button" id="updateAvailableBtn" class="update-pill hidden" title="Agent Hub was updated; click to reload">
             <span id="updateAvailableText">Update ready · Reload</span>
           </button>
@@ -987,6 +989,13 @@
               </div>
               <div class="settings-row-item">
                 <div>
+                  <strong>Multiplayer Teammate Invites</strong>
+                  <p class="mono-meta">Create revocable LAN or Tailscale join links for teammates without sharing secrets or owner settings.</p>
+                </div>
+                <button type="button" class="btn-secondary btn-xs" data-settings-jump-tab="connections">Manage Invites…</button>
+              </div>
+              <div class="settings-row-item">
+                <div>
                   <strong>Shortcuts, Export &amp; Session</strong>
                   <p class="mono-meta">Quick tools for keyboard navigation, transcript exports, and signing out.</p>
                 </div>
@@ -1096,7 +1105,7 @@
     </form>
   </dialog>
 
-  <!-- MEMORY DRAWER: Notes, About Me (USER.md) & Workspace Memory (MEMORY.md) -->
+  <!-- MEMORY DRAWER: Notes, About Me (USER.md), Workspace Memory (MEMORY.md) & Room Persona (SOUL.md) -->
   <dialog id="memoryDialog" class="modal-dialog memory-drawer" aria-labelledby="memTitle">
     <div class="modal-card">
       <div class="modal-head">
@@ -1110,6 +1119,7 @@
         <button type="button" class="ledger-subtab active" data-mem-tab="notes" role="tab" aria-selected="true">Notes</button>
         <button type="button" class="ledger-subtab" data-mem-tab="user" role="tab" aria-selected="false">About Me (USER.md)</button>
         <button type="button" class="ledger-subtab" data-mem-tab="workspace" role="tab" aria-selected="false">Workspace Memory</button>
+        <button type="button" class="ledger-subtab" data-mem-tab="soul" role="tab" aria-selected="false">Room Persona (SOUL.md)</button>
       </div>
       <div id="memoryNotesPane">
         <form id="memoryForm" class="memory-form">

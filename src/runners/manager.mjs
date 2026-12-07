@@ -1641,7 +1641,7 @@ export class RunnerManager {
   #isHumanSender(msg) {
     const sender = String(msg?.sender || '').trim().toLowerCase();
     const defaultHuman = String(this.config.defaultHuman || 'human').trim().toLowerCase();
-    if (msg?.meta?.human === true) return true;
+    if (msg?.meta?.human === true || msg?.meta?.human_teammate === true) return true;
     if (msg?.meta?.actor === 'human' && sender === defaultHuman) return true;
     if (sender === 'human' || sender === 'owner' || sender === 'user') return true;
     if (sender && sender === defaultHuman && msg?.meta?.managed !== true) return true;
@@ -1989,7 +1989,7 @@ export class RunnerManager {
     ) {
       return { ok: false, queued: false, reason: 'channel_roster_blocked' };
     }
-    const hop = Number(msg.meta?.hop || 0);
+    const hop = this.#isHumanSender(msg) ? 0 : Number(msg.meta?.hop || 0);
     if (hop >= this.maxHops) {
       this.#handleHopCeiling(st, msg, hop);
       return { ok: false, queued: false, reason: 'max_hops_reached' };
@@ -2026,13 +2026,14 @@ export class RunnerManager {
       const list = unresolved.map((u) => `\`${u}\``).join(', ');
       this.#notice(msg, `${list} did not match any agent with that role, so it was not delivered. Use the exact handle (for example \`codex-2\`) or \`role#handle\` of an existing instance.`, 'unresolved');
     }
-    const msgHop = Number(msg.meta?.hop || 0);
+    const isHumanSender = this.#isHumanSender(msg);
+    const msgHop = isHumanSender ? 0 : Number(msg.meta?.hop || 0);
     const senderState = this.agents.get(msg.sender);
     // A managed agent that posts via its hub MCP tools mid-run inherits its run's hop count.
-    const hop = senderState?.current ? Math.max(msgHop, senderState.current.hop + 1) : msgHop;
-    const fromManaged = Boolean(senderState) || msg.meta?.managed === true;
-    // Only the owner, posting from the web UI session, counts as a human (actor set by the server).
-    const fromHuman = msg.meta?.actor === 'human' && msg.sender === this.config.defaultHuman;
+    const hop = isHumanSender ? 0 : senderState?.current ? Math.max(msgHop, senderState.current.hop + 1) : msgHop;
+    const fromManaged = !isHumanSender && (Boolean(senderState) || msg.meta?.managed === true);
+    // Only the owner or a verified multiplayer human teammate (actor/human_teammate set by the server) counts as a human.
+    const fromHuman = (msg.meta?.actor === 'human' && msg.sender === this.config.defaultHuman) || msg.meta?.human_teammate === true;
     const isManualWake = Boolean(msg.meta?.manual_wake);
     const autoWakeTarget = String(msg.meta?.auto_wake_target || '').trim().toLowerCase();
     const isMentionAll = msg.meta?.mention_all === true;
@@ -2111,7 +2112,6 @@ export class RunnerManager {
       targets.add(pickLeastBusy(pool));
     }
 
-    const isHumanSender = this.#isHumanSender(msg);
     const relayMode =
       !isHumanSender && !isManualWake && msg.meta?.relay_approved !== true && typeof this.db.getChannelRelayMode === 'function'
         ? this.db.getChannelRelayMode(msg.channel)
@@ -2663,6 +2663,16 @@ export class RunnerManager {
     }
     if (c.worktree) {
       lines.push('You are running inside an isolated git worktree so the base repository working tree stays untouched.');
+    }
+    if (typeof this.db.getMemoryProfile === 'function') {
+      try {
+        const soul = this.db.getMemoryProfile('soul', { dataDir: this.config?.dataDir || '' });
+        if (soul?.content?.trim()) {
+          lines.push('', 'Room persona & ground rules (SOUL.md):', soul.content.trim());
+        }
+      } catch {
+        /* ignore unreadable SOUL.md */
+      }
     }
     if (c.systemPrompt.trim()) lines.push('', c.systemPrompt.trim());
     return lines.join('\n');
@@ -4178,6 +4188,7 @@ export class RunnerManager {
         }), true;
       }
       if (m === 'GET' && p === '/api/runner/keys') {
+        if (actor === 'teammate') throw new RunnerHttpError(403, 'viewing runner API keys is limited to the owner in the web UI');
         return sendJson(res, 200, { keys: this.store.listKeys(), store: this.keychain.storeName }), true;
       }
       const keyMatch = /^\/api\/runner\/keys\/([^/]+)$/.exec(p);

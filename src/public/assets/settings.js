@@ -363,8 +363,159 @@ export function renderSafetySettingsTab({ settings = {}, paused = false, rules =
   `;
 }
 
-export function renderConnectionsSettingsTab({ effective = {}, activeWorkspace = null } = {}) {
+function toEpochMs(ts) {
+  if (ts == null || ts === '') return NaN;
+  if (typeof ts === 'number') return Number.isFinite(ts) ? ts : NaN;
+  const s = String(ts).trim();
+  if (/^\d+$/.test(s)) return Number(s);
+  return Date.parse(s);
+}
+
+function formatInviteRelTime(ts) {
+  const ms = toEpochMs(ts);
+  if (!Number.isFinite(ms)) return formatRelativeTime(ts);
+  return formatRelativeTime(new Date(ms).toISOString());
+}
+
+function formatInviteExpiryLabel(expiresAt, nowMs = Date.now()) {
+  if (expiresAt == null || expiresAt === '') return 'no expiry';
+  const expMs = toEpochMs(expiresAt);
+  if (!Number.isFinite(expMs)) return `expires ${expiresAt}`;
+  const diffMs = expMs - nowMs;
+  if (diffMs <= 0) return `expired ${formatInviteRelTime(expMs)}`;
+  const mins = Math.max(1, Math.round(diffMs / 60000));
+  if (mins < 60) return `expires in ${mins}m`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 48) return `expires in ${hrs}h`;
+  const days = Math.round(hrs / 24);
+  return `expires in ${days}d`;
+}
+
+export function renderTeammateInvitesSection({
+  invites = [],
+  createdInvite = null,
+  creating = false,
+  error = '',
+  isOwner = true,
+  baseUrl = '',
+  nowMs = Date.now(),
+} = {}) {
+  if (!isOwner) return '';
+  const list = Array.isArray(invites) ? invites : [];
+  const rawJoinUrl = createdInvite
+    ? String(createdInvite.join_url || (createdInvite.raw_token ? `/join?invite=${encodeURIComponent(createdInvite.raw_token)}` : ''))
+    : '';
+  const cleanBase = String(baseUrl || '').replace(/\/+$/, '');
+  const shareUrl = rawJoinUrl && rawJoinUrl.startsWith('/') && cleanBase ? `${cleanBase}${rawJoinUrl}` : rawJoinUrl;
+  const createdHandle = String(createdInvite?.invite?.handle || '').trim();
+
+  const createdBoxHtml = shareUrl
+    ? `<div class="invite-link-box" role="status" aria-live="polite">
+         <div class="invite-link-head">
+           <strong>${createdHandle ? `Invite link for @${escHtml(createdHandle)}` : 'Teammate invite link'} (shown once)</strong>
+           <div class="invite-link-actions">
+             <button type="button" class="btn-primary btn-xs" data-copy-invite-link="${escHtml(shareUrl)}">${iconSvg('copy')}<span>Copy Link</span></button>
+             <button type="button" class="btn-secondary btn-xs" data-dismiss-invite-link="1">Done</button>
+           </div>
+         </div>
+         <code class="invite-link-code">${escHtml(shareUrl)}</code>
+         <p class="invite-helper-text">Share over LAN or Tailscale. Teammates chat as their own handle and cannot view secrets or owner settings.</p>
+       </div>`
+    : '';
+
+  const errHtml = error ? `<p class="form-error" role="alert">${escHtml(error)}</p>` : '';
+
+  const rowsHtml = list.length
+    ? `<ul class="invite-list">${list
+        .map((inv) => {
+          const isRevoked = Boolean(inv?.revoked_at);
+          const expMs = toEpochMs(inv?.expires_at);
+          const isExpired = !isRevoked && Number.isFinite(expMs) && expMs <= nowMs;
+          const statusCls = isRevoked ? 'invite-status-revoked' : isExpired ? 'invite-status-expired' : 'invite-status-active';
+          const statusLabel = isRevoked ? 'Revoked' : isExpired ? 'Expired' : 'Active';
+          const handle = String(inv?.handle || '').trim();
+          const displayName = String(inv?.display_name || '').trim();
+          const metaParts = [
+            inv?.created_at != null ? `created ${formatInviteRelTime(inv.created_at)}` : '',
+            isRevoked ? `revoked ${formatInviteRelTime(inv.revoked_at)}` : formatInviteExpiryLabel(inv?.expires_at, nowMs),
+            inv?.last_used_at != null ? `last used ${formatInviteRelTime(inv.last_used_at)}` : 'never used',
+          ].filter(Boolean);
+          return `<li class="invite-row${isRevoked ? ' is-revoked' : ''}" data-invite-id="${escHtml(String(inv?.id ?? ''))}">
+            <div class="invite-row-main">
+              <div class="invite-row-ident">
+                <strong class="invite-handle">@${escHtml(handle)}</strong>
+                ${displayName && displayName !== handle ? `<span class="invite-display-name">${escHtml(displayName)}</span>` : ''}
+                <span class="tag-pill ${statusCls}">${statusLabel}</span>
+              </div>
+              <div class="invite-row-meta mono-meta">${escHtml(metaParts.join(' · '))}</div>
+            </div>
+            <div class="invite-row-actions">
+              ${!isRevoked ? `<button type="button" class="btn-secondary btn-xs" data-revoke-invite="${escHtml(String(inv?.id ?? ''))}">Revoke</button>` : ''}
+            </div>
+          </li>`;
+        })
+        .join('')}</ul>`
+    : `<p class="empty-inline mono-meta">No teammate invites created yet. Generate a link above to invite a teammate over LAN or Tailscale.</p>`;
+
+  return `
+    <section class="settings-card invite-settings-card" aria-label="Multiplayer Teammate Invites">
+      <div class="settings-card-head">
+        <div>
+          <h3>Multiplayer Teammate Invites</h3>
+          <p class="mono-meta">Share over LAN or Tailscale. Teammates chat as their own handle and cannot view secrets or owner settings.</p>
+        </div>
+      </div>
+      <form class="invite-create-form" data-invite-create-form="1" autocomplete="off">
+        <div class="invite-form-grid">
+          <label class="field-label">
+            <span>Handle</span>
+            <input class="field-input mono-input" type="text" name="handle" required maxlength="32" placeholder="alex" autocomplete="off" />
+          </label>
+          <label class="field-label">
+            <span>Display name (optional)</span>
+            <input class="field-input" type="text" name="display_name" maxlength="64" placeholder="Alex" autocomplete="off" />
+          </label>
+          <label class="field-label">
+            <span>Link expiry</span>
+            <select class="field-select" name="ttl_hours">
+              <option value="24">24h</option>
+              <option value="168" selected>7 days</option>
+              <option value="720">30 days</option>
+              <option value="0">No expiry</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn-primary btn-xs" data-create-invite="1"${creating ? ' disabled' : ''}>${creating ? 'Creating…' : 'Create Invite Link'}</button>
+        </div>
+      </form>
+      ${errHtml}
+      ${createdBoxHtml}
+      ${rowsHtml}
+    </section>
+  `;
+}
+
+export function renderConnectionsSettingsTab({
+  effective = {},
+  activeWorkspace = null,
+  invites = [],
+  createdInvite = null,
+  creatingInvite = false,
+  inviteError = '',
+  isOwner = true,
+  nowMs = Date.now(),
+} = {}) {
   const origins = Array.isArray(effective.allowedOrigins) ? effective.allowedOrigins : [];
+  const invitesHtml = renderTeammateInvitesSection({
+    invites,
+    createdInvite,
+    creating: creatingInvite,
+    error: inviteError,
+    isOwner,
+    baseUrl: effective.baseUrl || '',
+    nowMs,
+  });
   return `
     <section class="settings-card">
       <h3>Local Hub Endpoint</h3>
@@ -381,6 +532,7 @@ export function renderConnectionsSettingsTab({ effective = {}, activeWorkspace =
         ${effective.runnersEnabled ? '<button type="button" class="btn-secondary btn-xs" data-settings-open="agents">Configure Built-in Agents…</button>' : ''}
       </div>
     </section>
+    ${invitesHtml}
   `;
 }
 

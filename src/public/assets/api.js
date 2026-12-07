@@ -221,3 +221,64 @@ export function sendPrFeedback(num, payload = {}) {
     body: JSON.stringify(payload),
   });
 }
+
+/**
+ * List active and revoked multiplayer teammate invites (owner only).
+ * @returns {Promise<{ ok: boolean, invites: Array<object> }>}
+ */
+export function listInvites() {
+  return api('/api/invites');
+}
+
+/**
+ * Create a multiplayer teammate invite link (owner only).
+ * @param {{ handle: string, display_name?: string, ttl_hours?: number|string|null }} payload
+ * @returns {Promise<{ ok: boolean, invite: object, raw_token: string, join_url: string }>}
+ */
+export function createInvite({ handle, display_name, ttl_hours } = {}) {
+  const payload = { handle: String(handle || '').trim() };
+  if (display_name !== undefined && String(display_name).trim() !== '') {
+    payload.display_name = String(display_name).trim();
+  }
+  if (ttl_hours === null || ttl_hours === '' || ttl_hours === 0 || ttl_hours === '0') {
+    payload.ttl_hours = 0;
+  } else if (ttl_hours !== undefined) {
+    const hours = Number(ttl_hours);
+    if (Number.isFinite(hours) && hours >= 0) {
+      payload.ttl_hours = hours;
+    }
+  }
+  return api('/api/invites', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * Revoke a multiplayer teammate invite by ID (owner only).
+ * @param {string|number} id
+ * @returns {Promise<{ ok: boolean, invite: object }>}
+ */
+export function revokeInvite(id) {
+  return api(`/api/invites/${encodeURIComponent(String(id))}`, {
+    method: 'DELETE',
+  });
+}
+
+/**
+ * Create/bind an isolated git worktree for an active scope claim and start its agent.
+ * @param {string|number} id
+ * @param {{ agent?: string, base_branch?: string, channel?: string, workspace_id?: string }} [payload]
+ * @returns {Promise<{ ok: boolean, claim: object, worktree: object, bootstrapped: boolean, message?: object }>}
+ */
+export function runClaimInWorktree(id, payload = {}) {
+  const body = {};
+  if (payload?.agent) body.agent = String(payload.agent).trim();
+  if (payload?.base_branch) body.base_branch = String(payload.base_branch).trim();
+  if (payload?.channel) body.channel = String(payload.channel).trim();
+  if (payload?.workspace_id) body.workspace_id = String(payload.workspace_id).trim();
+  return api(`/api/claims/${encodeURIComponent(String(id))}/worktree`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}

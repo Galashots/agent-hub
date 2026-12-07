@@ -7,10 +7,13 @@ import {
   CONNECT_APPS,
   EVERYDAY_STARTERS,
   PLAYBOOK_TEMPLATES,
+  SOUL_PROFILE_LIMIT,
   agentBadges,
   buildConnectSnippet,
   computeRoomRosterBuckets,
   filterConnectApps,
+  formatSoulCharBudget,
+  parseClaimWorktree,
   renderChannelList,
   renderClaimsList,
   renderCompareDeck,
@@ -28,17 +31,22 @@ import {
   renderRosterList,
   renderScopedTokensList,
   renderScopesKanban,
+  renderSoulProfileEditor,
 } from '../src/public/assets/views.js';
 import { DIFF_SCOPES, renderDiffDrawer, renderGitHubIssuesAndPrs } from '../src/public/assets/diff-drawer.js';
 import {
   approveRelay,
+  createInvite,
   dropRelay,
   getGitHubIssues,
   getGitHubPrs,
   getNeedsYou,
   getPendingRelays,
   getPrFeedback,
+  listInvites,
   resumeHopCeiling,
+  revokeInvite,
+  runClaimInWorktree,
   sendPrFeedback,
   setChannelRelayMode,
   startIssueWorktree,
@@ -86,6 +94,7 @@ import {
   renderDataSettingsTab,
   renderSafetySettingsTab,
   renderSettingsNav,
+  renderTeammateInvitesSection,
   renderToolsSettingsTab,
 } from '../src/public/assets/settings.js';
 
@@ -2589,5 +2598,277 @@ test('v3.4.0 API helpers, index.html markup, app.js wiring, strict CSP, CSS vars
   assert.match(v340Section, /\.gh-ci-fail-badge\b/);
   for (const fm of v340Section.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
     assert.ok(Number(fm[1]) >= 11, `v3.4.0 CSS font-size ${fm[1]}px must be >= 11px`);
+  }
+});
+
+test('v3.5.0 Scopes List & Kanban render Run in Worktree vs stripped .scope-wt-pill + Diff button safely', () => {
+  const now = Date.parse('2026-12-07T17:45:00Z');
+  const iso = (deltaMs) => new Date(now + deltaMs).toISOString();
+
+  assert.deepEqual(parseClaimWorktree('hub:claude-scope-12'), {
+    raw: 'hub:claude-scope-12',
+    id: 'claude-scope-12',
+    label: 'claude-scope-12',
+  });
+  assert.deepEqual(parseClaimWorktree('runner:codex-9'), {
+    raw: 'runner:codex-9',
+    id: 'codex-9',
+    label: 'codex-9',
+  });
+  assert.equal(parseClaimWorktree(''), null);
+
+  const claims = [
+    {
+      id: 12,
+      scope_key: 'ui:invites',
+      project: 'hub',
+      target: 'Teammate Invites UI',
+      owner: 'claude',
+      status: 'active',
+      worktree: 'hub:claude-scope-12',
+      expires_at: iso(40 * 60000),
+      updated_at: iso(-60000),
+    },
+    {
+      id: 13,
+      scope_key: 'be:soul',
+      project: 'hub',
+      target: 'SOUL.md persistence',
+      owner: 'codex',
+      status: 'active',
+      worktree: '',
+      expires_at: iso(55 * 60000),
+      updated_at: iso(-30000),
+    },
+    {
+      id: 14,
+      scope_key: 'qa:xss',
+      project: 'hub',
+      target: 'Escape <script>wt</script>',
+      owner: 'gemini',
+      status: 'active',
+      worktree: 'runner:wt-<xss>',
+      expires_at: null,
+      updated_at: iso(-15000),
+    },
+    {
+      id: 15,
+      scope_key: 'done:clean',
+      project: 'hub',
+      target: 'Already Finished',
+      owner: 'claude',
+      status: 'done',
+      worktree: '',
+      expires_at: null,
+      updated_at: iso(-120000),
+    },
+  ];
+
+  // Scopes List assertions
+  const listHtml = renderClaimsList(claims, new Set(), { nowMs: now });
+  assert.match(listHtml, /class="scope-wt-pill"[^>]*>[\s\S]*?claude-scope-12<\/span><\/span>/);
+  assert.doesNotMatch(listHtml, /class="scope-wt-pill"[^>]*>[\s\S]*?hub:claude-scope-12<\/span>/, 'leading hub: prefix stripped for display');
+  assert.match(listHtml, /data-open-wt-diff="claude-scope-12"[^>]*>[\s\S]*?Diff<\/span><\/button>/);
+  assert.doesNotMatch(listHtml, /data-run-claim-worktree="12"/, 'bound scope shows Diff instead of Run in Worktree');
+  assert.match(listHtml, /data-run-claim-worktree="13"[^>]*>[\s\S]*?Run in Worktree<\/span><\/button>/);
+  assert.match(listHtml, /data-renew-claim="13"/, 'Run in Worktree sits alongside Renew +60m');
+  assert.match(listHtml, /data-open-wt-diff="wt-&lt;xss&gt;"/, 'runner: prefix stripped and escaped');
+  assert.doesNotMatch(listHtml, /data-run-claim-worktree="15"/, 'done scope does not render Run in Worktree');
+  assert.equal(listHtml.toLowerCase().includes('<script'), false);
+  assert.doesNotMatch(listHtml, /\sstyle=/i);
+  assert.doesNotMatch(listHtml, /\son[a-z]+=/i);
+
+  // Scopes Kanban assertions
+  const kanbanHtml = renderScopesKanban(claims, new Set(), { nowMs: now });
+  assert.match(kanbanHtml, /class="scope-wt-pill"[^>]*>[\s\S]*?claude-scope-12<\/span><\/span>/);
+  assert.match(kanbanHtml, /data-open-wt-diff="claude-scope-12"[^>]*>[\s\S]*?Diff<\/span><\/button>/);
+  assert.doesNotMatch(kanbanHtml, /data-run-claim-worktree="12"/);
+  assert.match(kanbanHtml, /data-run-claim-worktree="13"[^>]*>[\s\S]*?Run in Worktree<\/span><\/button>/);
+  assert.match(kanbanHtml, /data-renew-claim="13"/);
+  assert.doesNotMatch(kanbanHtml, /data-run-claim-worktree="15"/);
+  assert.equal(kanbanHtml.toLowerCase().includes('<script'), false);
+  assert.doesNotMatch(kanbanHtml, /\sstyle=/i);
+  assert.doesNotMatch(kanbanHtml, /\son[a-z]+=/i);
+});
+
+test('v3.5.0 Settings Multiplayer Teammate Invites renders form, join link banner, active/revoked rows, XSS escaping & owner gating', () => {
+  const now = Date.parse('2026-12-07T17:45:00Z');
+  const iso = (deltaMs) => new Date(now + deltaMs).toISOString();
+
+  // Hidden when not owner (teammate role)
+  assert.equal(renderTeammateInvitesSection({ isOwner: false }), '');
+  const teammateConnHtml = renderConnectionsSettingsTab({
+    effective: { baseUrl: 'http://127.0.0.1:18790' },
+    isOwner: false,
+  });
+  assert.doesNotMatch(teammateConnHtml, /Multiplayer Teammate Invites/);
+
+  // Owner view with created join link banner + active, expired, and revoked invites
+  const html = renderConnectionsSettingsTab({
+    effective: { baseUrl: 'http://192.168.1.50:18790', preset: 'general', runnersEnabled: true },
+    activeWorkspace: { id: 'default', name: 'Default Workspace' },
+    isOwner: true,
+    nowMs: now,
+    createdInvite: {
+      invite: { id: 'inv_new', handle: 'alex', display_name: 'Alex' },
+      raw_token: 'ahub_inv_secret123',
+      join_url: '/join?invite=ahub_inv_secret123',
+    },
+    invites: [
+      {
+        id: 'inv_1',
+        handle: 'alex',
+        display_name: 'Alex <Team>',
+        created_by: 'human',
+        created_at: now - 3600000,
+        expires_at: now + 7 * 86400000,
+        revoked_at: null,
+        last_used_at: now - 600000,
+      },
+      {
+        id: 'inv_2',
+        handle: 'sam',
+        display_name: 'Sam <script>alert(1)</script>',
+        created_by: 'human',
+        created_at: iso(-10 * 86400000),
+        expires_at: null,
+        revoked_at: iso(-3600000),
+        last_used_at: null,
+      },
+    ],
+  });
+
+  // Create form fields & button
+  assert.match(html, /Multiplayer Teammate Invites/);
+  assert.match(html, /data-invite-create-form="1"/);
+  assert.match(html, /name="handle"[^>]*placeholder="alex"/);
+  assert.match(html, /name="display_name"/);
+  assert.match(html, /name="ttl_hours"/);
+  assert.match(html, />24h<\/option>/);
+  assert.match(html, />7 days<\/option>/);
+  assert.match(html, />30 days<\/option>/);
+  assert.match(html, />No expiry<\/option>/);
+  assert.match(html, /data-create-invite="1"[^>]*>Create Invite Link<\/button>/);
+
+  // Created join link box & plain helper text
+  assert.match(html, /class="invite-link-box"/);
+  assert.match(html, /http:\/\/192\.168\.1\.50:18790\/join\?invite=ahub_inv_secret123/);
+  assert.match(html, /data-copy-invite-link="http:\/\/192\.168\.1\.50:18790\/join\?invite=ahub_inv_secret123"[^>]*>[\s\S]*?Copy Link/);
+  assert.match(
+    html,
+    /Share over LAN or Tailscale\. Teammates chat as their own handle and cannot view secrets or owner settings\./,
+  );
+
+  // Active & revoked list rows + XSS escaping (handles both numeric epoch ms and ISO timestamps)
+  assert.match(html, /@alex/);
+  assert.match(html, /Alex &lt;Team&gt;/);
+  assert.match(html, /expires in 7d/);
+  assert.match(html, /invite-status-active">Active<\/span>/);
+  assert.match(html, /data-revoke-invite="inv_1"[^>]*>Revoke<\/button>/);
+  assert.match(html, /@sam/);
+  assert.match(html, /invite-status-revoked">Revoked<\/span>/);
+  assert.doesNotMatch(html, /data-revoke-invite="inv_2"/, 'revoked invite must not render Revoke button');
+  assert.equal(html.toLowerCase().includes('<script'), false);
+  assert.doesNotMatch(html, /\sstyle=/i);
+  assert.doesNotMatch(html, /\son[a-z]+=/i);
+});
+
+test('v3.5.0 SOUL.md Room Persona editor renders live 4,000-char budget meter cleanly and safely', () => {
+  assert.equal(SOUL_PROFILE_LIMIT, 4000);
+  assert.equal(formatSoulCharBudget(0, 4000), '0 / 4,000 chars');
+  assert.equal(formatSoulCharBudget(1234, 4000), '1,234 / 4,000 chars');
+
+  const emptyHtml = renderSoulProfileEditor({ content: '' });
+  assert.match(emptyHtml, /data-memory-profile-form="soul"/);
+  assert.match(emptyHtml, /Room Persona &amp; Rules \(SOUL\.md\)/);
+  assert.match(emptyHtml, /data-profile-count="soul">0 \/ 4,000 chars<\/span>/);
+  assert.match(emptyHtml, /data-profile-meter="soul" value="0" max="100"/);
+  assert.match(emptyHtml, /name="syncDisk" checked/);
+  assert.doesNotMatch(emptyHtml, /\sstyle=/i);
+  assert.doesNotMatch(emptyHtml, /\son[a-z]+=/i);
+
+  const warnHtml = renderSoulProfileEditor({
+    content: `${'x'.repeat(3500)}<script>xss</script>`,
+    diskPath: '.agent-hub/SOUL.md',
+    updatedAt: '2026-12-07T17:40:00Z',
+  });
+  assert.match(warnHtml, /soul-char-count is-warn/);
+  assert.match(warnHtml, /usage-meter is-warn/);
+  assert.match(warnHtml, /3,520 \/ 4,000 chars/);
+  assert.match(warnHtml, /\.agent-hub\/SOUL\.md/);
+  assert.equal(warnHtml.toLowerCase().includes('<script'), false);
+  assert.doesNotMatch(warnHtml, /\sstyle=/i);
+  assert.doesNotMatch(warnHtml, /\son[a-z]+=/i);
+});
+
+test('v3.5.0 API helpers, index.html markup, app.js wiring, strict CSP, CSS vars & font-sizes (>= 11px)', async () => {
+  // 1. Verify all 4 new exported API helpers call exact locked contract endpoints & payloads
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null });
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  try {
+    await listInvites();
+    await createInvite({ handle: 'alex', display_name: 'Alex', ttl_hours: 168 });
+    await createInvite({ handle: 'sam', ttl_hours: '' });
+    await revokeInvite('inv_9');
+    await runClaimInWorktree(12, { channel: 'general', agent: 'claude' });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  assert.equal(calls[0].method, 'GET');
+  assert.equal(calls[0].url, '/api/invites');
+  assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[1].url, '/api/invites');
+  assert.deepEqual(calls[1].body, { handle: 'alex', display_name: 'Alex', ttl_hours: 168 });
+  assert.equal(calls[2].method, 'POST');
+  assert.equal(calls[2].url, '/api/invites');
+  assert.deepEqual(calls[2].body, { handle: 'sam', ttl_hours: 0 });
+  assert.equal(calls[3].method, 'DELETE');
+  assert.equal(calls[3].url, '/api/invites/inv_9');
+  assert.equal(calls[4].method, 'POST');
+  assert.equal(calls[4].url, '/api/claims/12/worktree');
+  assert.deepEqual(calls[4].body, { agent: 'claude', channel: 'general' });
+
+  // 2. Verify index.html v3.5.0 markup (#teammateBadge & SOUL.md tab) & strict CSP
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(import.meta.dirname, '..');
+  const html = fs.readFileSync(path.join(root, 'src/public/index.html'), 'utf8');
+  assert.match(html, /id="teammateBadge" class="teammate-pill hidden"/);
+  assert.match(html, /data-mem-tab="soul"[^>]*>Room Persona \(SOUL\.md\)<\/button>/);
+  assert.doesNotMatch(html, /\sstyle=/i);
+  assert.doesNotMatch(html, /\son[a-z]+=/i);
+
+  // 3. Verify app.js v3.5.0 wiring (teammate session, Run in Worktree, invites, SOUL.md)
+  const appJs = fs.readFileSync(path.join(root, 'src/public/assets/app.js'), 'utf8');
+  assert.match(appJs, /state\.publicConfig\?\.currentActor/);
+  assert.match(appJs, /currentActor\(\)\?\.role/);
+  assert.match(appJs, /@\$?\{handle\} · Teammate/);
+  assert.match(appJs, /\[data-run-claim-worktree\]/);
+  assert.match(appJs, /runClaimInWorktree\(/);
+  assert.match(appJs, /\[data-invite-create-form\]/);
+  assert.match(appJs, /\[data-revoke-invite\]/);
+  assert.match(appJs, /renderSoulProfileEditor\(/);
+  assert.match(appJs, /Saved Room Persona \(SOUL\.md\)/);
+
+  // 4. Verify app.css zero undefined CSS vars & all v3.5.0 font-sizes >= 11px
+  const css = fs.readFileSync(path.join(root, 'src/public/assets/app.css'), 'utf8');
+  const defs = new Set([...css.matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((m) => m[1]));
+  for (const m of css.matchAll(/var\((--[a-z0-9-]+)(?:,[^)]+)?\)/gi)) {
+    assert.ok(defs.has(m[1]), `app.css undefined CSS var ${m[1]}`);
+  }
+  const v350Idx = css.indexOf('v3.5.0: Multiplayer Teammate Invites');
+  assert.ok(v350Idx > 0, 'v3.5.0 CSS section exists');
+  const v350Section = css.slice(v350Idx);
+  assert.match(v350Section, /\.teammate-pill\b/);
+  assert.match(v350Section, /\.invite-link-box\b/);
+  assert.match(v350Section, /\.scope-wt-pill\b/);
+  assert.match(v350Section, /\.soul-char-count\b/);
+  for (const fm of v350Section.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
+    assert.ok(Number(fm[1]) >= 11, `v3.5.0 CSS font-size ${fm[1]}px must be >= 11px`);
   }
 });

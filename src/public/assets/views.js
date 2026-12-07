@@ -1992,6 +1992,14 @@ function renderLeaseTtlPill(claim, nowMs = Date.now()) {
   return `<span class="lease-ttl-pill is-${escHtml(lease.tone)}" title="${LEASE_TTL_TOOLTIP}">${iconSvg('clock')}<span>${escHtml(lease.text)}</span></span>`;
 }
 
+export function parseClaimWorktree(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return null;
+  const stripped = value.replace(/^(?:hub|runner):/i, '').trim();
+  if (!stripped) return null;
+  return { raw: value, id: stripped, label: stripped };
+}
+
 export function renderClaimsList(claims, readyKeys = new Set(), { nowMs = Date.now() } = {}) {
   if (!claims.length) {
     return `
@@ -2024,6 +2032,15 @@ export function renderClaimsList(claims, readyKeys = new Set(), { nowMs = Date.n
       const lease = isActive ? resolveClaimLease(c, nowMs) : null;
       const leasePillHtml = isActive ? renderLeaseTtlPill(c, nowMs) : '';
       const showRenew = isActive && c.id != null && (Boolean(c.expires_at) || lease?.tone === 'expired');
+      const wt = parseClaimWorktree(c.worktree);
+      const wtPillHtml = wt
+        ? `<span class="scope-wt-pill" title="Bound worktree: ${escHtml(wt.raw)}">${iconSvg('gitBranch')}<span>${escHtml(wt.label)}</span></span>`
+        : '';
+      const wtActionHtml = wt
+        ? `<button type="button" class="btn-secondary btn-xs scope-wt-diff-btn" data-open-wt-diff="${escHtml(wt.id)}" title="Inspect diff for worktree ${escHtml(wt.label)}">${iconSvg('gitDiff')}<span>Diff</span></button>`
+        : isActive && c.id != null
+          ? `<button type="button" class="btn-secondary btn-xs scope-run-wt-btn" data-run-claim-worktree="${escHtml(String(c.id))}" title="Create isolated git worktree and start @${escHtml(c.owner || 'agent')}">${iconSvg('gitBranch')}<span>Run in Worktree</span></button>`
+          : '';
       const metaInline = [
         `@${c.owner}`,
         proj,
@@ -2044,6 +2061,7 @@ export function renderClaimsList(claims, readyKeys = new Set(), { nowMs = Date.n
               <span class="entry-meta-inline mono-meta" title="${escHtml(c.file_path || c.target)}">${escHtml(metaInline)}</span>
             </div>
             <div class="entry-badges">
+              ${wtPillHtml}
               ${leasePillHtml}
               ${primaryTags}
             </div>
@@ -2060,6 +2078,7 @@ export function renderClaimsList(claims, readyKeys = new Set(), { nowMs = Date.n
               <span>updated: ${escHtml(formatRelativeTime(c.updated_at))}</span>
             </div>
             <div class="entry-actions">
+              ${wtActionHtml}
               ${showRenew ? `<button type="button" class="btn-secondary btn-xs lease-renew-btn" data-renew-claim="${escHtml(String(c.id))}" title="Extend file lease by 60 minutes">${iconSvg('refresh')}<span>Renew +60m</span></button>` : ''}
               ${isActive ? `<button type="button" class="btn-secondary btn-xs" data-claim-status="done" data-key="${escHtml(c.scope_key)}">Mark Done</button>` : ''}
               ${isActive ? `<button type="button" class="btn-secondary btn-xs" data-claim-status="blocked" data-key="${escHtml(c.scope_key)}">Blocked</button>` : ''}
@@ -2125,10 +2144,28 @@ export function renderScopesKanban(claims = [], readyKeys = new Set(), { release
             const topBadges = [readyBadge, prioBadge].filter(Boolean).slice(0, 2).join('');
             const lease = isActiveCol ? resolveClaimLease(c, nowMs) : null;
             const showRenew = isActiveCol && c.id != null && (Boolean(c.expires_at) || lease?.tone === 'expired');
+            const wt = parseClaimWorktree(c.worktree);
+            const runWtBtnHtml =
+              isActiveCol && !wt && c.id != null
+                ? `<button type="button" class="btn-secondary btn-xs scope-run-wt-btn kanban-run-wt-btn" data-run-claim-worktree="${escHtml(String(c.id))}" title="Create isolated git worktree and start @${escHtml(c.owner || 'agent')}">${iconSvg('gitBranch')}<span>Run in Worktree</span></button>`
+                : '';
+            const leaseActionsHtml =
+              showRenew || runWtBtnHtml
+                ? `<div class="kanban-lease-actions">
+                     ${showRenew ? `<button type="button" class="btn-secondary btn-xs lease-renew-btn kanban-renew-btn" data-renew-claim="${escHtml(String(c.id))}" title="Extend file lease by 60 minutes">${iconSvg('refresh')}<span>Renew +60m</span></button>` : ''}
+                     ${runWtBtnHtml}
+                   </div>`
+                : '';
             const leaseRowHtml = isActiveCol
               ? `<div class="kanban-lease-row">
                    ${renderLeaseTtlPill(c, nowMs)}
-                   ${showRenew ? `<button type="button" class="btn-secondary btn-xs lease-renew-btn kanban-renew-btn" data-renew-claim="${escHtml(String(c.id))}" title="Extend file lease by 60 minutes">${iconSvg('refresh')}<span>Renew +60m</span></button>` : ''}
+                   ${leaseActionsHtml}
+                 </div>`
+              : '';
+            const wtRowHtml = wt
+              ? `<div class="kanban-wt-row">
+                   <span class="scope-wt-pill" title="Bound worktree: ${escHtml(wt.raw)}">${iconSvg('gitBranch')}<span>${escHtml(wt.label)}</span></span>
+                   <button type="button" class="btn-secondary btn-xs scope-wt-diff-btn kanban-wt-diff-btn" data-open-wt-diff="${escHtml(wt.id)}" title="Inspect diff for worktree ${escHtml(wt.label)}">${iconSvg('gitDiff')}<span>Diff</span></button>
                  </div>`
               : '';
             const cardMeta = [
@@ -2166,6 +2203,7 @@ export function renderScopesKanban(claims = [], readyKeys = new Set(), { release
               ${pathsHtml}
               ${depsHtml}
               ${leaseRowHtml}
+              ${wtRowHtml}
               <div class="kanban-card-foot">
                 <span class="mono-meta kanban-card-time">${escHtml(formatRelativeTime(c.updated_at))}</span>
                 <div class="kanban-card-actions">
@@ -4265,4 +4303,56 @@ export function renderNeedsYouDrawer(data = {}, { nowMs = Date.now(), drafts = n
   }
 
   return `<div class="ny-sections">${sections.join('')}</div>`;
+}
+
+export const SOUL_PROFILE_LIMIT = 4000;
+
+export function formatSoulCharBudget(len, maxChars = SOUL_PROFILE_LIMIT) {
+  const n = Math.max(0, Number(len) || 0);
+  const limit = Math.max(1, Number(maxChars) || SOUL_PROFILE_LIMIT);
+  return `${n.toLocaleString('en-US')} / ${limit.toLocaleString('en-US')} chars`;
+}
+
+/**
+ * Render the readable SOUL.md Room Persona & Rules editor pane inside #memoryDialog (v3.5.0).
+ * Strictly CSP-safe using <progress> character budget meter.
+ */
+export function renderSoulProfileEditor({
+  content = '',
+  updatedAt = '',
+  diskPath = '',
+  syncDisk = true,
+  saving = false,
+  maxChars = SOUL_PROFILE_LIMIT,
+} = {}) {
+  const limit = Math.max(1, Number(maxChars) || SOUL_PROFILE_LIMIT);
+  const text = String(content || '');
+  const len = text.length;
+  const pct = Math.min(100, Math.round((len / limit) * 100));
+  const meterCls = len > limit ? 'is-exceeded' : pct >= 85 ? 'is-warn' : '';
+  const placeholder =
+    'e.g. Always cite file:line before proposing edits. Keep replies concise. Never commit secrets or skip unit tests.';
+
+  return `<form class="memory-profile-form memory-soul-form" data-memory-profile-form="soul" data-profile-limit="${limit}">
+    <div class="memory-profile-head">
+      <div>
+        <h3 class="memory-profile-title">Room Persona &amp; Rules (SOUL.md)</h3>
+        <p class="modal-desc tight">Shared voice, house rules, and invariants injected into every connected agent session in this workspace.</p>
+      </div>
+      <div class="memory-profile-budget">
+        <span class="mono-meta soul-char-count${meterCls ? ` ${meterCls}` : ''}" data-profile-count="soul">${escHtml(formatSoulCharBudget(len, limit))}</span>
+        <progress class="usage-meter ${meterCls}" data-profile-meter="soul" value="${pct}" max="100" aria-label="SOUL.md character budget"></progress>
+      </div>
+    </div>
+    <textarea class="field-textarea mono-input memory-profile-ta" name="content" rows="10" maxlength="${limit}" placeholder="${escHtml(placeholder)}" aria-label="Room Persona and Rules (SOUL.md)">${escHtml(text)}</textarea>
+    <div class="memory-profile-foot">
+      <label class="check-row">
+        <input type="checkbox" name="syncDisk" ${syncDisk ? 'checked' : ''} />
+        <span>Sync to disk${diskPath ? ` (<code>${escHtml(diskPath)}</code>)` : ' (<code>SOUL.md</code>)'}</span>
+      </label>
+      <span class="flex-1"></span>
+      ${updatedAt ? `<span class="mono-meta">Saved ${escHtml(formatRelativeTime(updatedAt))}</span>` : ''}
+      <button type="submit" class="btn-primary btn-xs"${saving ? ' disabled' : ''}>${saving ? 'Saving…' : 'Save SOUL.md'}</button>
+    </div>
+  </form>`;
 }

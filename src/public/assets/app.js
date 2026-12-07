@@ -2,12 +2,16 @@ import {
   api,
   approveRelay,
   copyToClipboard,
+  createInvite,
   dropRelay,
   getGitHubIssues,
   getGitHubPrs,
   getNeedsYou,
   getPendingRelays,
+  listInvites,
   resumeHopCeiling,
+  revokeInvite,
+  runClaimInWorktree,
   sendPrFeedback,
   setChannelRelayMode,
   setUnauthorizedHandler,
@@ -65,6 +69,7 @@ import {
   CONNECT_APPS,
   EVERYDAY_STARTERS,
   PLAYBOOK_TEMPLATES,
+  SOUL_PROFILE_LIMIT,
   buildConnectSnippet,
   computeMessageWakeState,
   computeRoomRosterBuckets,
@@ -72,6 +77,7 @@ import {
   filterConnectApps,
   formatCompactSpend,
   formatRelativeTime,
+  formatSoulCharBudget,
   renderChannelList,
   renderClaimsList,
   renderCompareDeck,
@@ -92,6 +98,7 @@ import {
   renderRosterList,
   renderScopedTokensList,
   renderScopesKanban,
+  renderSoulProfileEditor,
   renderSpendBreakdown,
   renderWorktreesList,
 } from './views.js';
@@ -314,6 +321,7 @@ const state = {
   memoryProfiles: {
     user: { content: '', updatedAt: '', diskPath: '' },
     workspace: { content: '', updatedAt: '', diskPath: '' },
+    soul: { content: '', updatedAt: '', diskPath: '', maxChars: SOUL_PROFILE_LIMIT },
   },
   memoryProfileSaving: false,
   automationsTab: 'routines',
@@ -341,6 +349,11 @@ const state = {
   githubError: '',
   githubSelectedAgent: '',
   githubCompareAgent: '',
+  // v3.5.0 Multiplayer Teammate Invites
+  settingsInvites: [],
+  createdInvite: null,
+  creatingInvite: false,
+  inviteError: '',
 };
 
 const recentlyRevealedBlindIds = new Set();
@@ -541,14 +554,60 @@ function setConnectionState(mode, label) {
 let lastAgentOptionsHtml = null;
 let lastMentionChipsHtml = null;
 
+function currentActor() {
+  return state.publicConfig?.currentActor || null;
+}
+
+function isTeammateSession() {
+  return String(currentActor()?.role || '').toLowerCase() === 'teammate';
+}
+
+function syncActorSession() {
+  const actor = currentActor();
+  const isTeammate = isTeammateSession();
+  const handle = String(actor?.handle || '').trim();
+  const badge = $('teammateBadge');
+  if (badge) {
+    if (isTeammate && handle) {
+      badge.textContent = `@${handle} · Teammate`;
+      badge.title = actor?.displayName
+        ? `${actor.displayName} (@${handle}) · Teammate session`
+        : `@${handle} · Teammate session`;
+      badge.classList.remove('hidden');
+    } else {
+      badge.textContent = '';
+      badge.classList.add('hidden');
+    }
+  }
+  document.documentElement.dataset.actorRole = isTeammate ? 'teammate' : 'owner';
+  if (isTeammate && handle) {
+    state.currentSender = handle;
+  }
+  $('settingsBtn')?.classList.toggle('hidden', isTeammate);
+  $('sidebarSettingsBtn')?.classList.toggle('hidden', isTeammate);
+  $('connectAppsBtn')?.classList.toggle('hidden', isTeammate);
+  $('inspectorToggleBtn')?.classList.toggle('hidden', isTeammate);
+  document.querySelector('[data-ledger-tab="secrets"]')?.classList.toggle('hidden', isTeammate);
+  if (isTeammate) {
+    $('needsYouBtn')?.classList.add('hidden');
+    $('agentsBtn')?.classList.add('hidden');
+  }
+  const senderSel = $('senderSelect');
+  if (senderSel) senderSel.disabled = isTeammate;
+  syncRelayModeBtn();
+}
+
 function populateAgentControls() {
   const defaultHuman = state.publicConfig.defaultHuman || 'human';
+  const teammateHandle = isTeammateSession() ? String(currentActor()?.handle || '').trim() : '';
   const agentsById = new Map(state.agents.map((a) => [a.id, a]));
   const activeAgents = state.agents.filter((a) => a.id && a.id !== 'system' && !a.metadata?.removed_at);
-  const ids = [...new Set([defaultHuman, ...activeAgents.map((a) => a.id)])].filter(
+  const ids = [...new Set([teammateHandle, defaultHuman, ...activeAgents.map((a) => a.id)])].filter(
     (id) => id && id !== 'system',
   );
-  if (!state.currentSender || !ids.includes(state.currentSender)) {
+  if (teammateHandle) {
+    state.currentSender = teammateHandle;
+  } else if (!state.currentSender || !ids.includes(state.currentSender)) {
     state.currentSender = ids[0] || 'human';
   }
 
@@ -567,6 +626,7 @@ function populateAgentControls() {
     }
   }
   $('senderSelect').value = state.currentSender;
+  $('senderSelect').disabled = Boolean(teammateHandle);
 
   const room = state.channel;
   const activeRoster = room && room !== 'all' ? activeChannelRoster(room) : null;
@@ -1170,8 +1230,19 @@ function syncMemoryDrawerTabs() {
 function renderMemoryProfilePane() {
   const pane = $('memoryProfilePane');
   if (!pane) return;
-  const scope = state.memoryTab === 'workspace' ? 'workspace' : 'user';
+  const scope = state.memoryTab === 'workspace' ? 'workspace' : state.memoryTab === 'soul' ? 'soul' : 'user';
   const prof = state.memoryProfiles?.[scope] || { content: '', updatedAt: '', diskPath: '' };
+  if (scope === 'soul') {
+    pane.innerHTML = renderSoulProfileEditor({
+      content: prof.content || '',
+      updatedAt: prof.updatedAt || '',
+      diskPath: prof.diskPath || '',
+      maxChars: prof.maxChars || SOUL_PROFILE_LIMIT,
+      syncDisk: prof.syncDisk !== false,
+      saving: Boolean(state.memoryProfileSaving),
+    });
+    return;
+  }
   pane.innerHTML = renderMemoryProfileEditor({
     scope,
     content: prof.content || '',
@@ -1189,7 +1260,8 @@ async function loadMemoryProfiles() {
     const res = await api(`/api/memory/profiles?workspace=${wsQs}`);
     const profiles = res?.profiles || res || {};
     const u = profiles.user || res?.user || {};
-    const w = profiles.workspace || res?.workspace || {};
+    const w = profiles.workspace || profiles.memory || res?.workspace || res?.memory || {};
+    const s = profiles.soul || res?.soul || {};
     state.memoryProfiles = {
       user: {
         content: typeof u === 'string' ? u : String(u.content || ''),
@@ -1200,6 +1272,12 @@ async function loadMemoryProfiles() {
         content: typeof w === 'string' ? w : String(w.content || ''),
         updatedAt: w.updated_at || w.updatedAt || '',
         diskPath: w.disk_path || w.diskPath || '',
+      },
+      soul: {
+        content: typeof s === 'string' ? s : String(s.content || ''),
+        updatedAt: s.updated_at || s.updatedAt || '',
+        diskPath: s.disk_path || s.diskPath || '',
+        maxChars: Number(s.maxChars || s.max_chars || SOUL_PROFILE_LIMIT) || SOUL_PROFILE_LIMIT,
       },
     };
   } catch {
@@ -1283,11 +1361,20 @@ function bindMemoryDialog() {
     if (!ta) return;
     const form = ta.closest('[data-memory-profile-form]');
     const scope = form?.dataset.memoryProfileForm || 'user';
-    const limit = scope === 'user' ? USER_PROFILE_LIMIT : WORKSPACE_MEMORY_LIMIT;
+    const limit =
+      scope === 'soul'
+        ? Number(form?.dataset.profileLimit || state.memoryProfiles?.soul?.maxChars || SOUL_PROFILE_LIMIT) || SOUL_PROFILE_LIMIT
+        : scope === 'user'
+          ? USER_PROFILE_LIMIT
+          : WORKSPACE_MEMORY_LIMIT;
     const len = ta.value.length;
     const pct = Math.min(100, Math.round((len / limit) * 100));
     const countEl = form?.querySelector('[data-profile-count]');
-    if (countEl) countEl.textContent = `${len} / ${limit} chars`;
+    if (countEl) {
+      countEl.textContent = scope === 'soul' ? formatSoulCharBudget(len, limit) : `${len} / ${limit} chars`;
+      countEl.classList.toggle('is-exceeded', len > limit);
+      countEl.classList.toggle('is-warn', len <= limit && pct >= 85);
+    }
     const meter = form?.querySelector('[data-profile-meter]');
     if (meter) {
       meter.value = pct;
@@ -1315,14 +1402,25 @@ function bindMemoryDialog() {
           syncDisk,
         }),
       });
-      const updated = res?.profile || res || {};
+      const updated = res?.profile || res?.[scope] || res || {};
       state.memoryProfiles[scope] = {
+        ...(state.memoryProfiles[scope] || {}),
         content,
         updatedAt: updated.updated_at || new Date().toISOString(),
         diskPath: updated.disk_path || state.memoryProfiles[scope]?.diskPath || '',
+        ...(scope === 'soul'
+          ? { maxChars: Number(updated.maxChars || updated.max_chars || state.memoryProfiles.soul?.maxChars || SOUL_PROFILE_LIMIT) || SOUL_PROFILE_LIMIT }
+          : {}),
         syncDisk,
       };
-      showToast(scope === 'user' ? 'Saved About Me (USER.md)' : 'Saved Workspace Memory (MEMORY.md)', 'success');
+      showToast(
+        scope === 'soul'
+          ? 'Saved Room Persona (SOUL.md)'
+          : scope === 'user'
+            ? 'Saved About Me (USER.md)'
+            : 'Saved Workspace Memory (MEMORY.md)',
+        'success',
+      );
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
@@ -2798,6 +2896,52 @@ async function renewClaimLease(claimId, btn = null) {
   }
 }
 
+async function handleRunClaimWorktree(claimId, btn = null) {
+  const id = String(claimId || '').trim();
+  if (!id) return;
+  const prevHtml = btn ? btn.innerHTML : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Starting…';
+  }
+  try {
+    const channel = state.channel && state.channel !== 'all' ? state.channel : defaultChannelForWorkspace();
+    const res = await runClaimInWorktree(id, { channel, workspace_id: state.workspaceId || 'default' });
+    const updated = res?.claim || null;
+    if (updated) {
+      const idx = state.claims.findIndex(
+        (c) => String(c.id) === String(updated.id) || (updated.scope_key && c.scope_key === updated.scope_key),
+      );
+      if (idx >= 0) {
+        state.claims[idx] = { ...state.claims[idx], ...updated };
+        renderClaims();
+      }
+    }
+    const agentHandle = String(updated?.owner || res?.worktree?.agent || '').trim();
+    const toastMsg = res?.bootstrapped
+      ? agentHandle
+        ? `Worktree created & @${agentHandle} started`
+        : 'Worktree created & agent started'
+      : agentHandle
+        ? `Worktree ready for @${agentHandle}`
+        : 'Worktree created for scope';
+    showToast(toastMsg, 'success', 3400);
+    await Promise.all([
+      loadClaims(),
+      loadWorktrees().catch(() => {}),
+      loadOverview().catch(() => {}),
+      loadNeedsYou().catch(() => {}),
+    ]);
+  } catch (err) {
+    showToast(err?.message || 'Could not start worktree for scope', 'error', 4500);
+  } finally {
+    if (btn && btn.isConnected) {
+      btn.disabled = false;
+      if (prevHtml) btn.innerHTML = prevHtml;
+    }
+  }
+}
+
 async function moveClaimStatus(scopeKey, nextStatus) {
   const key = String(scopeKey || '').trim();
   const targetStatus = String(nextStatus || '').trim().toLowerCase();
@@ -2921,7 +3065,7 @@ function syncRelayModeBtn() {
   const mobBtn = $('mobileRelayModeBtn');
   const mobLabel = $('mobileRelayModeLabel');
   const ch = activeChannelObject();
-  const visible = Boolean(ch);
+  const visible = !isTeammateSession() && Boolean(ch);
   const mode = String(ch?.relay_mode || ch?.meta?.relay_mode || 'auto').toLowerCase() === 'review' ? 'review' : 'auto';
   const isReview = mode === 'review';
   const text = isReview ? 'Relay: Review' : 'Relay: Auto';
@@ -2985,9 +3129,10 @@ function renderNeedsYouPill() {
   const btn = $('needsYouBtn');
   const txt = $('needsYouText');
   const badge = $('needsYouCountBadge');
+  const show = !isTeammateSession() && total > 0;
   if (btn) {
-    btn.classList.toggle('hidden', total <= 0);
-    btn.classList.toggle('has-items', total > 0);
+    btn.classList.toggle('hidden', !show);
+    btn.classList.toggle('has-items', show);
   }
   if (txt) txt.textContent = `Needs you · ${total}`;
   if (badge) badge.textContent = String(total);
@@ -3055,6 +3200,7 @@ function renderInlineRelayBannerUI() {
 }
 
 async function loadNeedsYou() {
+  if (isTeammateSession()) return;
   const wsId = state.workspaceId || 'default';
   try {
     const data = await getNeedsYou({ workspace_id: wsId });
@@ -3076,6 +3222,7 @@ async function loadNeedsYou() {
 }
 
 function openNeedsYouDrawer() {
+  if (isTeammateSession()) return;
   const dlg = $('needsYouDrawer');
   if (!dlg) return;
   if (!dlg.open) dlg.showModal();
@@ -3385,6 +3532,7 @@ function renderInspector() {
 }
 
 async function loadMcpTraces() {
+  if (isTeammateSession()) return;
   try {
     const data = await api('/api/mcp/traces?limit=200');
     if (Array.isArray(data?.traces)) {
@@ -3398,6 +3546,7 @@ async function loadMcpTraces() {
 }
 
 function openInspectorDialog() {
+  if (isTeammateSession()) return;
   const dlg = $('inspectorDialog');
   if (!dlg) return;
   syncLatestSeqDisplays();
@@ -3865,7 +4014,7 @@ function renderWorkspaceGitBar() {
 }
 
 async function loadGitStatus() {
-  if (state.uiMode === 'simple') {
+  if (state.uiMode === 'simple' || isTeammateSession()) {
     state.gitStatus = null;
     renderWorkspaceGitBar();
     return null;
@@ -5723,6 +5872,8 @@ async function loadPublicConfig() {
     const resolvedMode = loadWorkspaceMode(window.localStorage, { preset: state.publicConfig.preset });
     applyWorkspaceMode(resolvedMode, { persist: !hasSavedMode, silent: true });
     $('bridgeFooterRow').classList.toggle('hidden', !cfg.bridgeEnabled);
+    syncActorSession();
+    populateAgentControls();
   } catch {
     // 401 handled globally
   }
@@ -5943,7 +6094,7 @@ async function loadFindings() {
           })
           .catch(() => {})
       : Promise.resolve(),
-    state.ledgerTab === 'secrets' || state.ledgerSecrets.length === 0
+    !isTeammateSession() && (state.ledgerTab === 'secrets' || state.ledgerSecrets.length === 0)
       ? api('/api/secrets')
           .then((r) => { state.ledgerSecrets = Array.isArray(r?.secrets) ? r.secrets : []; })
           .catch(() => {})
@@ -6671,6 +6822,18 @@ function connectSSE() {
     if (state.inspectedAgentId) openKitchenInspector(state.inspectedAgentId);
     loadAttention();
     loadNeedsYou().catch(() => {});
+  });
+
+  es.addEventListener('invites_updated', () => {
+    if (isTeammateSession() || !$('settingsDialog')?.open) return;
+    listInvites()
+      .then((res) => {
+        if (Array.isArray(res?.invites)) {
+          state.settingsInvites = res.invites;
+          renderSettingsModal();
+        }
+      })
+      .catch(() => {});
   });
 
   es.addEventListener('mcp_trace', (ev) => {
@@ -8513,6 +8676,11 @@ function renderSettingsModal() {
     dynPane.innerHTML = renderConnectionsSettingsTab({
       effective: data.effective || state.publicConfig,
       activeWorkspace: currentWorkspace(),
+      invites: state.settingsInvites || [],
+      createdInvite: state.createdInvite || null,
+      creatingInvite: Boolean(state.creatingInvite),
+      inviteError: state.inviteError || '',
+      isOwner: !isTeammateSession(),
     });
   } else if (tab === 'webhooks') {
     dynPane.innerHTML = renderWebhooksSettingsTab({
@@ -8538,8 +8706,9 @@ function renderSettingsModal() {
 }
 
 async function loadSettingsData({ refreshProviders = false } = {}) {
+  if (isTeammateSession()) return;
   const runnersOn = Boolean(state.publicConfig.runnersEnabled);
-  const [settingsRes, provRes, rulesRes, sysRes, webhooksRes, backupsRes, tgRes] = await Promise.all([
+  const [settingsRes, provRes, rulesRes, sysRes, webhooksRes, backupsRes, tgRes, invitesRes] = await Promise.all([
     api('/api/settings').catch(() => null),
     runnersOn ? api(`/api/runner/providers${refreshProviders ? '?refresh=true' : ''}`).catch(() => null) : Promise.resolve(null),
     runnersOn ? api('/api/runner/rules').catch(() => null) : Promise.resolve(null),
@@ -8547,6 +8716,7 @@ async function loadSettingsData({ refreshProviders = false } = {}) {
     api('/api/webhooks').catch(() => null),
     api('/api/backups').catch(() => null),
     api('/api/bridges/telegram').catch(() => null),
+    listInvites().catch(() => null),
   ]);
   if (settingsRes) state.settingsData = settingsRes;
   if (provRes?.providers) state.settingsProviders = provRes.providers;
@@ -8555,6 +8725,7 @@ async function loadSettingsData({ refreshProviders = false } = {}) {
   if (webhooksRes) state.settingsWebhook = webhooksRes.webhook || webhooksRes.config || webhooksRes;
   if (backupsRes && Array.isArray(backupsRes.backups)) state.settingsBackups = backupsRes.backups;
   if (tgRes) state.settingsTelegramBridge = tgRes.bridge || tgRes.config || tgRes;
+  if (invitesRes && Array.isArray(invitesRes.invites)) state.settingsInvites = invitesRes.invites;
   if ($('settingsDialog')?.open) renderSettingsModal();
 }
 
@@ -8584,9 +8755,12 @@ async function createWorkspaceSnapshot() {
 }
 
 async function openSettingsDialog(tab = 'general') {
+  if (isTeammateSession()) return;
   state.settingsTab = tab || 'general';
   state.settingsLastBackup = null;
   state.webhookTestResult = null;
+  state.createdInvite = null;
+  state.inviteError = '';
   renderSettingsModal();
   if (!$('settingsDialog').open) $('settingsDialog').showModal();
   await loadSettingsData();
@@ -8744,6 +8918,43 @@ function bindSettingsDialog() {
         state.telegramSaving = false;
         renderSettingsModal();
       }
+      return;
+    }
+    const inviteForm = e.target.closest('[data-invite-create-form]');
+    if (inviteForm) {
+      e.preventDefault();
+      const handle = (inviteForm.querySelector('[name="handle"]')?.value || '').trim().replace(/^@+/, '');
+      const display_name = (inviteForm.querySelector('[name="display_name"]')?.value || '').trim();
+      const ttlRaw = inviteForm.querySelector('[name="ttl_hours"]')?.value ?? '';
+      if (!handle) {
+        state.inviteError = 'Teammate handle is required.';
+        renderSettingsModal();
+        return;
+      }
+      state.creatingInvite = true;
+      state.inviteError = '';
+      renderSettingsModal();
+      try {
+        const res = await createInvite({
+          handle,
+          ...(display_name ? { display_name } : {}),
+          ttl_hours: ttlRaw === '' ? 0 : Number(ttlRaw),
+        });
+        state.createdInvite = res;
+        const fresh = await listInvites().catch(() => null);
+        if (Array.isArray(fresh?.invites)) {
+          state.settingsInvites = fresh.invites;
+        } else if (res?.invite) {
+          state.settingsInvites = [res.invite, ...(state.settingsInvites || [])];
+        }
+        showToast(`Invite link created for @${res?.invite?.handle || handle}`, 'success', 3000);
+      } catch (err) {
+        state.inviteError = err?.message || 'Could not create invite';
+        showToast(state.inviteError, 'error', 4000);
+      } finally {
+        state.creatingInvite = false;
+        renderSettingsModal();
+      }
     }
   });
   $('settingsTabDynamic')?.addEventListener('click', async (e) => {
@@ -8882,6 +9093,39 @@ function bindSettingsDialog() {
     const expBtn = e.target.closest('[data-settings-export]');
     if (expBtn) {
       triggerExport(expBtn.dataset.settingsExport);
+      return;
+    }
+    const copyInvBtn = e.target.closest('[data-copy-invite-link]');
+    if (copyInvBtn) {
+      await copyToClipboard(copyInvBtn.dataset.copyInviteLink, 'Invite link copied');
+      return;
+    }
+    if (e.target.closest('[data-dismiss-invite-link]')) {
+      state.createdInvite = null;
+      renderSettingsModal();
+      return;
+    }
+    const revokeInvBtn = e.target.closest('[data-revoke-invite]');
+    if (revokeInvBtn) {
+      const id = revokeInvBtn.dataset.revokeInvite;
+      revokeInvBtn.disabled = true;
+      try {
+        const res = await revokeInvite(id);
+        const updated = res?.invite || null;
+        if (updated) {
+          state.settingsInvites = (state.settingsInvites || []).map((inv) =>
+            String(inv.id) === String(id) ? { ...inv, ...updated } : inv,
+          );
+        } else {
+          const fresh = await listInvites().catch(() => null);
+          if (Array.isArray(fresh?.invites)) state.settingsInvites = fresh.invites;
+        }
+        showToast('Teammate invite revoked', 'info', 2600);
+        renderSettingsModal();
+      } catch (err) {
+        showToast(err?.message || 'Could not revoke invite', 'error');
+        if (revokeInvBtn.isConnected) revokeInvBtn.disabled = false;
+      }
     }
   });
 }
@@ -9756,6 +10000,14 @@ function bindEvents() {
 
   // Composer controls
   $('senderSelect').addEventListener('change', (e) => {
+    if (isTeammateSession()) {
+      const handle = String(currentActor()?.handle || '').trim();
+      if (handle) {
+        state.currentSender = handle;
+        e.target.value = handle;
+      }
+      return;
+    }
     state.currentSender = e.target.value;
     localStorage.setItem('ahub_sender', state.currentSender);
     populateAgentControls();
@@ -10955,6 +11207,16 @@ function bindEvents() {
     if (e.target.closest('[data-expand-released]')) {
       state.kanbanReleasedExpanded = !state.kanbanReleasedExpanded;
       renderClaims();
+      return;
+    }
+    const runWtBtn = e.target.closest('[data-run-claim-worktree]');
+    if (runWtBtn) {
+      await handleRunClaimWorktree(runWtBtn.dataset.runClaimWorktree, runWtBtn);
+      return;
+    }
+    const openWtDiffBtn = e.target.closest('[data-open-wt-diff]');
+    if (openWtDiffBtn) {
+      await handleOpenWorktreeDiffFromNeedsYou(openWtDiffBtn.dataset.openWtDiff);
       return;
     }
     const renewBtn = e.target.closest('[data-renew-claim]');

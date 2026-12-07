@@ -646,6 +646,7 @@ export function createHubServer(options = {}) {
   const folder = config.dataDir;
   const instance = crypto.createHash('sha256').update(process.platform === 'win32' ? folder.toLowerCase() : folder).digest('hex').slice(0, 20);
   const cookieName = `ahub_session_${instance}`;
+  const inviteCookieName = `${cookieName}_invite`;
 
   const baseHubName = config.hubName;
   const baseDefaultHuman = config.defaultHuman;
@@ -1855,11 +1856,18 @@ export function createHubServer(options = {}) {
     return `${cookieName}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure}`;
   }
 
+  function inviteCookieHeader(req, value, maxAge = 2592000) {
+    const secure = isHttpsProxyRequest(req) ? '; Secure' : '';
+    const cleanVal = value && /^ahinv_[a-f0-9]{20,120}$/i.test(String(value)) ? String(value) : '';
+    return `${inviteCookieName}=${cleanVal}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${secure}`;
+  }
+
   /**
-   * Authenticate an incoming request via master token, per-participant scoped token, or owner session cookie.
+   * Authenticate an incoming request via master token, per-participant scoped token, owner session cookie,
+   * or multi-human teammate invite header/cookie (checked strictly AFTER owner credentials so an owner never downgrades).
    * Query-string `?token=` is strictly restricted to `GET /` bootstrap (redirect + HttpOnly cookie) and
    * never accepted on `/api/*` or other endpoints so tokens do not leak in URLs/logs/referrers.
-   * Returns { method, actor, boundAgent, tokenId } or null.
+   * Returns { method, actor, boundAgent, tokenId, inviteId?, displayName? } or null.
    */
   function authenticateRequest(req, _urlObj) {
     const checkCandidate = (raw, method) => {
@@ -1890,6 +1898,34 @@ export function createHubServer(options = {}) {
     const sessionCookie = cookies.get(cookieName);
     if (sessionCookie && timingSafeTokenEqual(sessionCookie, sessionSecret)) {
       return { method: 'cookie', actor: 'human', boundAgent: null, tokenId: null };
+    }
+    const inviteHeader = req.headers['x-invite-token'];
+    if (typeof inviteHeader === 'string' && inviteHeader.trim()) {
+      const invite = db.verifyHumanInviteToken(inviteHeader.trim());
+      if (invite) {
+        return {
+          method: 'invite_header',
+          actor: 'teammate',
+          boundAgent: invite.handle,
+          tokenId: null,
+          inviteId: invite.id,
+          displayName: invite.display_name || invite.handle,
+        };
+      }
+    }
+    const inviteCookie = cookies.get(inviteCookieName);
+    if (inviteCookie) {
+      const invite = db.verifyHumanInviteToken(inviteCookie.trim());
+      if (invite) {
+        return {
+          method: 'invite_cookie',
+          actor: 'teammate',
+          boundAgent: invite.handle,
+          tokenId: null,
+          inviteId: invite.id,
+          displayName: invite.display_name || invite.handle,
+        };
+      }
     }
     return null;
   }
@@ -2139,7 +2175,95 @@ export function createHubServer(options = {}) {
           200,
           { ok: true },
           {
-            'Set-Cookie': sessionCookieHeader(req, '', 0),
+            'Set-Cookie': [sessionCookieHeader(req, '', 0), inviteCookieHeader(req, '', 0)],
+          },
+        );
+      }
+
+      // Public multi-human teammate invite redemption (GET /join?invite=... and POST /api/auth/invite)
+      if (req.method === 'GET' && pathname === '/join') {
+        const rawInvite = String(urlObj.searchParams.get('invite') || '').trim();
+        const invite = rawInvite ? db.verifyHumanInviteToken(rawInvite) : null;
+        if (!invite) {
+          const invalidHtml = [
+            '<!doctype html>',
+            '<html lang="en">',
+            '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Invalid Invite — Agent Hub</title></head>',
+            '<body><main><h1>Invite link unavailable</h1><p>Invalid, expired, or revoked invite link.</p></main></body>',
+            '</html>',
+          ].join('');
+          return sendText(res, 401, invalidHtml, 'text/html; charset=utf-8', {
+            'Content-Security-Policy': STRICT_HTML_CSP,
+          });
+        }
+        db.registerAgent({
+          id: invite.handle,
+          display_name: invite.display_name || invite.handle,
+          role: 'human',
+          client: 'teammate',
+          status: 'online',
+          metadata: {
+            teammate: true,
+            display_name: invite.display_name || invite.handle,
+          },
+        });
+        broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+        const maxAge = invite.expires_at
+          ? Math.max(60, Math.min(31536000, Math.floor((invite.expires_at - Date.now()) / 1000)))
+          : 2592000;
+        res.writeHead(302, {
+          ...BASE_SECURITY_HEADERS,
+          Location: '/',
+          'Set-Cookie': inviteCookieHeader(req, rawInvite, maxAge),
+          'Cache-Control': 'no-store',
+        });
+        return res.end();
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/invite') {
+        const rl = checkLoginRateLimit(req);
+        if (!rl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { error: 'Too many invite attempts — please wait a minute and try again.' },
+            { 'Retry-After': String(rl.retryAfterSec) },
+          );
+        }
+        const body = await readJsonBody(req);
+        const rawInvite = String(body.token || body.invite || '').trim();
+        const invite = rawInvite ? db.verifyHumanInviteToken(rawInvite) : null;
+        if (!invite) {
+          return sendJson(res, 401, { error: 'Invalid, expired, or revoked invite token' });
+        }
+        db.registerAgent({
+          id: invite.handle,
+          display_name: invite.display_name || invite.handle,
+          role: 'human',
+          client: 'teammate',
+          status: 'online',
+          metadata: {
+            teammate: true,
+            display_name: invite.display_name || invite.handle,
+          },
+        });
+        broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
+        const maxAge = invite.expires_at
+          ? Math.max(60, Math.min(31536000, Math.floor((invite.expires_at - Date.now()) / 1000)))
+          : 2592000;
+        return sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            actor: {
+              role: 'teammate',
+              handle: invite.handle,
+              displayName: invite.display_name || invite.handle,
+            },
+          },
+          {
+            'Set-Cookie': inviteCookieHeader(req, rawInvite, maxAge),
           },
         );
       }
@@ -2187,9 +2311,9 @@ export function createHubServer(options = {}) {
       // Token holders (CLI, scripts, MCP clients, agents) are 'api'. Used for approvals and human-only triggers.
       const actor = auth.actor;
       const boundAgent = auth.boundAgent;
-      const authCtx = boundAgent ? { boundAgent } : {};
+      const authCtx = boundAgent ? { boundAgent, actor } : { actor };
       const requireOwner = (what) => {
-        if (boundAgent || (actor !== 'human' && !config.runners?.apiAdmin)) {
+        if (actor === 'teammate' || boundAgent || (actor !== 'human' && !config.runners?.apiAdmin)) {
           throw new HttpError(403, what);
         }
       };
@@ -2217,6 +2341,9 @@ export function createHubServer(options = {}) {
       }
 
       if (req.method === 'POST' && pathname === '/a2a/v1') {
+        if (actor === 'teammate') {
+          throw new HttpError(403, 'Teammate invite sessions cannot access A2A endpoints; ask the room owner for a scoped agent token');
+        }
         const payload = await readJsonBody(req);
         const explicitAgent = normalizeAgent(
           urlObj.searchParams.get('agent') || req.headers['x-hub-agent'] || '',
@@ -2272,6 +2399,9 @@ export function createHubServer(options = {}) {
 
       // ---------------- Streamable HTTP MCP Endpoint (/mcp) ----------------
       if (pathname === '/mcp') {
+        if (actor === 'teammate') {
+          throw new HttpError(403, 'Teammate invite sessions cannot access MCP endpoints; ask the room owner for a scoped agent token');
+        }
         const reqSid = req.headers['mcp-session-id'] ? String(req.headers['mcp-session-id']) : null;
         const existingSession = reqSid ? mcpSessions.get(reqSid) : null;
         const headerProtocolVersion = req.headers['mcp-protocol-version']
@@ -2601,6 +2731,18 @@ export function createHubServer(options = {}) {
           baseUrl: `http://${host}:${serverPort}`,
           rootDir: process.env.AGENT_HUB_DISPLAY_ROOT || config.rootDir,
           defaultHuman: config.defaultHuman,
+          currentActor:
+            auth.actor === 'teammate'
+              ? {
+                  role: 'teammate',
+                  handle: auth.boundAgent,
+                  displayName: auth.displayName || auth.boundAgent,
+                }
+              : {
+                  role: 'owner',
+                  handle: config.defaultHuman,
+                  displayName: config.defaultHuman,
+                },
           bridgeEnabled: Boolean(bridge?.enabled),
           runnersEnabled: Boolean(runner),
           aliases: config.aliases, // lets the composer preview resolve @aliases exactly like the server
@@ -2715,9 +2857,12 @@ export function createHubServer(options = {}) {
       // ---------------- Attention Inbox, MCP Traces & Open-File ----------------
       if (req.method === 'GET' && pathname === '/api/attention') {
         const rawAgent = urlObj.searchParams.get('agent') || '';
-        const targetAgent = boundAgent
-          ? requireBoundMatch(rawAgent, 'agent')
-          : normalizeAgent(rawAgent, config.aliases) || config.defaultHuman;
+        const targetAgent =
+          actor === 'teammate'
+            ? boundAgent
+            : boundAgent
+              ? requireBoundMatch(rawAgent, 'agent')
+              : normalizeAgent(rawAgent, config.aliases) || config.defaultHuman;
         const workspaceId = urlObj.searchParams.get('workspace_id') || urlObj.searchParams.get('workspaceId') || null;
         return sendJson(res, 200, getAttentionPayload({ agent: targetAgent, workspaceId }));
       }
@@ -2725,9 +2870,12 @@ export function createHubServer(options = {}) {
       if (req.method === 'POST' && pathname === '/api/attention/read') {
         const body = await readJsonBody(req);
         const rawAgent = body?.agent || '';
-        const targetAgent = boundAgent
-          ? requireBoundMatch(rawAgent, 'agent')
-          : normalizeAgent(rawAgent || config.defaultHuman, config.aliases) || config.defaultHuman;
+        const targetAgent =
+          actor === 'teammate'
+            ? boundAgent
+            : boundAgent
+              ? requireBoundMatch(rawAgent, 'agent')
+              : normalizeAgent(rawAgent || config.defaultHuman, config.aliases) || config.defaultHuman;
         const rawWs = body?.workspace_id ?? body?.workspaceId ?? null;
         const workspaceId =
           rawWs && String(rawWs).trim() && String(rawWs).trim().toLowerCase() !== 'all'
@@ -2755,6 +2903,9 @@ export function createHubServer(options = {}) {
       }
 
       if (pathname === '/api/mcp/traces') {
+        if (actor === 'teammate') {
+          throw new HttpError(403, 'MCP protocol traces are limited to the room owner');
+        }
         if (req.method === 'GET') {
           const traces = mcpTraces.list({
             limit: urlObj.searchParams.get('limit') || 150,
@@ -3039,6 +3190,9 @@ export function createHubServer(options = {}) {
       };
 
       if (pathname === '/api/secrets' && req.method === 'GET') {
+        if (actor === 'teammate') {
+          throw new HttpError(403, 'Viewing shared secrets is limited to the owner in the web UI');
+        }
         const agentFilter = boundAgent || (urlObj.searchParams.get('agent') ? normalizeAgent(urlObj.searchParams.get('agent'), config.aliases) : null);
         const rawSecrets = db.listSecrets({ agent: agentFilter });
         const secrets = await Promise.all(
@@ -4092,7 +4246,7 @@ export function createHubServer(options = {}) {
       }
 
       if (pathname === '/api/memory/profiles' && req.method === 'PUT') {
-        requireOwner('Editing USER.md / MEMORY.md profiles is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        requireOwner('Editing USER.md / MEMORY.md / SOUL.md profiles is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
         const body = await readJsonBody(req);
         const wsId = String(body.workspace || body.workspace_id || 'default').trim().toLowerCase() || 'default';
         const cwd = resolveWritableWorkspaceCwd(resolveWorktreeRepoRoot(wsId));
@@ -4490,6 +4644,54 @@ export function createHubServer(options = {}) {
         if (!record) throw new HttpError(404, 'Scoped token not found');
         broadcastEvent('tokens_updated', { id: record.id, revoked: true }, null, true);
         return sendJson(res, 200, { ok: true, record });
+      }
+
+      // ---------------- Multi-Human Teammate Invite Links (/api/invites*, owner-only) ----------------
+      if (pathname === '/api/invites' && req.method === 'GET') {
+        requireOwner('Viewing teammate invite links is limited to the owner in the web UI');
+        return sendJson(res, 200, { ok: true, invites: db.listHumanInvites() });
+      }
+      if (pathname === '/api/invites' && req.method === 'POST') {
+        requireOwner('Creating teammate invite links is limited to the owner in the web UI');
+        const body = await readJsonBody(req);
+        const ttlHours = Object.prototype.hasOwnProperty.call(body, 'ttl_hours')
+          ? body.ttl_hours
+          : Object.prototype.hasOwnProperty.call(body, 'ttlHours')
+            ? body.ttlHours
+            : undefined;
+        const created = db.createHumanInvite({
+          handle: body.handle,
+          display_name: body.display_name ?? body.displayName ?? '',
+          created_by: config.defaultHuman || 'human',
+          ttl_hours: ttlHours,
+        });
+        const scheme = isHttpsProxyRequest(req) ? 'https' : 'http';
+        const reqHost = (req.headers.host || '').trim();
+        const originBase = reqHost
+          ? `${scheme}://${reqHost}`
+          : String(config.baseUrl || `http://${host}:${serverPort}`).replace(/\/+$/, '');
+        const join_url = `${originBase}/join?invite=${encodeURIComponent(created.raw_token)}`;
+        broadcastEvent('invites_updated', { id: created.invite.id, handle: created.invite.handle }, null, true);
+        return sendJson(res, 201, {
+          ok: true,
+          invite: created.invite,
+          raw_token: created.raw_token,
+          join_url,
+        });
+      }
+      const inviteDeleteMatch = /^\/api\/invites\/([^/]+)$/.exec(pathname);
+      if (inviteDeleteMatch && req.method === 'DELETE') {
+        requireOwner('Revoking teammate invite links is limited to the owner in the web UI');
+        let inviteId;
+        try {
+          inviteId = decodeURIComponent(inviteDeleteMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Invalid invite id');
+        }
+        const invite = db.revokeHumanInvite(inviteId);
+        if (!invite) throw new HttpError(404, 'Teammate invite not found');
+        broadcastEvent('invites_updated', { id: invite.id, revoked: true }, null, true);
+        return sendJson(res, 200, { ok: true, invite });
       }
 
       // ---------------- 1-Click Local App Auto-Setup (/api/setup/*, loopback owner-only) ----------------
@@ -5055,7 +5257,7 @@ export function createHubServer(options = {}) {
 
       if (req.method === 'GET' && pathname === '/api/overview') {
         const requestedAgent = urlObj.searchParams.get('agent') || '';
-        const agent = boundAgent ? requireBoundMatch(requestedAgent, 'agent') : requestedAgent;
+        const agent = actor === 'teammate' ? boundAgent : boundAgent ? requireBoundMatch(requestedAgent, 'agent') : requestedAgent;
         const limit = Number(urlObj.searchParams.get('limit') || 30);
         const data = await executeTool(runtime, 'hub_overview', { agent, recent_limit: limit }, agent, null, authCtx);
         return sendJson(res, 200, data);
@@ -5973,9 +6175,12 @@ export function createHubServer(options = {}) {
           delete body.screenshots;
           if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES) throw new HttpError(413, 'Message exceeds size limit');
         }
-        const sender = boundAgent
-          ? requireBoundMatch(body.sender || body.from, 'sender')
-          : normalizeAgent(body.sender || body.from || config.defaultHuman, config.aliases);
+        const isTeammate = actor === 'teammate';
+        const sender = isTeammate
+          ? boundAgent
+          : boundAgent
+            ? requireBoundMatch(body.sender || body.from, 'sender')
+            : normalizeAgent(body.sender || body.from || config.defaultHuman, config.aliases);
 
         // Optional v3.0 per-turn overrides (owner-only; forwarded into meta.overrides for RunnerManager)
         let cleanOverrides = null;
@@ -6055,8 +6260,15 @@ export function createHubServer(options = {}) {
           sender,
           // Additive meta: who really posted (set by the server, never taken from the request body).
           meta: {
-            actor: actor === 'human' && sender === config.defaultHuman ? 'human' : actor === 'human' ? 'web' : 'api',
-            ...(boundAgent ? { scoped_token: true } : {}),
+            actor: isTeammate
+              ? 'teammate'
+              : actor === 'human' && sender === config.defaultHuman
+                ? 'human'
+                : actor === 'human'
+                  ? 'web'
+                  : 'api',
+            ...(isTeammate ? { human_teammate: true } : {}),
+            ...(boundAgent && !isTeammate ? { scoped_token: true } : {}),
             ...(cleanOverrides ? { overrides: cleanOverrides } : {}),
             ...(resolvedAttachments.length ? { attachments: resolvedAttachments } : {}),
             ...(reqCompare ? { compare: true } : {}),
@@ -6075,7 +6287,7 @@ export function createHubServer(options = {}) {
           proposal_status: body.proposal_status || null,
           wake: body.wake !== false,
           forceWake: Boolean(body.force_wake),
-          client: body.client || 'web',
+          client: body.client || (isTeammate ? 'teammate' : 'web'),
         });
         return sendJson(res, 201, result);
       }
@@ -6238,13 +6450,16 @@ export function createHubServer(options = {}) {
         return sendJson(res, 200, { message: msg });
       }
 
-      const msgReactMatch = /^\/api\/messages\/(\d+)\/reactions$/.exec(pathname);
+      const msgReactMatch = /^\/api\/messages\/(\d+)\/(?:reactions|react)$/.exec(pathname);
       if (msgReactMatch && req.method === 'POST') {
         const seq = Number(msgReactMatch[1]);
         const body = await readJsonBody(req);
-        const reactor = boundAgent
-          ? requireBoundMatch(body.agent || body.sender, 'agent')
-          : body.agent || body.sender || config.defaultHuman;
+        const reactor =
+          actor === 'teammate'
+            ? boundAgent
+            : boundAgent
+              ? requireBoundMatch(body.agent || body.sender, 'agent')
+              : body.agent || body.sender || config.defaultHuman;
         if (boundAgent) {
           const existing = db.getMessage(seq);
           if (!existing) throw new HttpError(404, `Message #${seq} not found`);
@@ -6353,8 +6568,12 @@ export function createHubServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/claims') {
         const body = await readJsonBody(req);
-        if (boundAgent) requireBoundMatch(body.owner, 'owner');
-        const result = await executeTool(runtime, 'hub_claim', body, boundAgent || body.owner || config.defaultHuman, null, authCtx);
+        if (Array.isArray(body)) {
+          throw new HttpError(400, 'Request body must be a JSON object');
+        }
+        const claimBody = actor === 'teammate' ? { ...body, owner: boundAgent } : body;
+        if (actor !== 'teammate' && boundAgent) requireBoundMatch(body.owner, 'owner');
+        const result = await executeTool(runtime, 'hub_claim', claimBody, boundAgent || claimBody.owner || config.defaultHuman, null, authCtx);
         return sendJson(res, result.conflict ? 409 : 200, result);
       }
 
@@ -6445,6 +6664,101 @@ export function createHubServer(options = {}) {
         return sendJson(res, 200, { ok: true, claim: renewed });
       }
 
+      const claimWorktreeMatch = /^\/api\/claims\/([^/]+)\/worktree$/.exec(pathname);
+      if (claimWorktreeMatch && req.method === 'POST') {
+        requireOwner('Creating a worktree for a scope claim is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        let idOrKey;
+        try {
+          idOrKey = decodeURIComponent(claimWorktreeMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Invalid claim identifier');
+        }
+        const body = await readJsonBody(req);
+        if (Array.isArray(body)) {
+          throw new HttpError(400, 'Request body must be a JSON object');
+        }
+        const rawWs = body.workspace_id ?? body.workspace ?? urlObj.searchParams.get('workspace_id') ?? null;
+        const cleanWs =
+          rawWs && String(rawWs).trim() && String(rawWs).trim().toLowerCase() !== 'all'
+            ? String(rawWs).trim().toLowerCase()
+            : null;
+        const claim = db.getClaim(idOrKey, cleanWs);
+        if (!claim) {
+          throw new HttpError(404, `Claim '${idOrKey}' not found`);
+        }
+        const wsId = cleanWs || claim.workspace_id || 'default';
+        const repoRoot = resolveWorktreeRepoRoot(wsId);
+        const normAgent = normalizeAgent(body.agent || claim.owner || 'claude', config.aliases) || 'claude';
+        const sanitizedAgent = normAgent
+          .toLowerCase()
+          .replace(/[^a-z0-9._-]+/g, '-')
+          .replace(/\.{2,}/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .replace(/\.lock$/i, '')
+          .slice(0, 40);
+        const targetAgent = /^[a-z0-9][a-z0-9._-]{0,48}$/i.test(sanitizedAgent) ? sanitizedAgent : 'claude';
+        const targetSuffix = String(claim.target || claim.scope_key || '')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 24)
+          .replace(/-+$/, '');
+        const rawSlug = targetSuffix ? `scope-${claim.id}-${targetSuffix}` : `scope-${claim.id}`;
+        const slug = rawSlug.replace(/\.lock$/i, '').slice(0, 48).replace(/[-._]+$/, '') || `scope-${claim.id}`;
+
+        const wt = await createWorktree(
+          repoRoot,
+          {
+            agent: targetAgent,
+            slug,
+            base_branch: body.base_branch || '',
+            bootstrap: true,
+          },
+          { env: options.runnerEnv || process.env, dataDir: config.dataDir },
+        );
+        const updatedClaim = db.updateClaimWorktree(claim.id, `hub:${wt.worktree.id}`, claim.workspace_id);
+        const targetChannel = normalizeChannel(body.channel || 'general');
+        const scopeFiles = Array.isArray(claim.paths) && claim.paths.length
+          ? claim.paths
+          : claim.file_path
+            ? [claim.file_path]
+            : [];
+        const kickoffLines = [
+          `@${targetAgent} Start work on scope \`${claim.scope_key}\`: **${claim.target}**`,
+          claim.summary ? `Summary: ${claim.summary}` : '',
+          scopeFiles.length ? `Files: ${scopeFiles.map((f) => `\`${f}\``).join(', ')}` : '',
+          `Worktree: \`${wt.worktree.id}\` · Branch: \`${wt.worktree.branch}\``,
+          `Path: \`${wt.worktree.path}\``,
+        ].filter(Boolean);
+        const posted = postAndBroadcast({
+          channel: targetChannel,
+          sender: config.defaultHuman || 'human',
+          to: [targetAgent],
+          kind: 'handoff',
+          subject: `Worktree kickoff: ${claim.target}`.slice(0, 140),
+          body: kickoffLines.join('\n'),
+          files: scopeFiles,
+          meta: {
+            actor: actor === 'human' ? 'human' : 'api',
+            claim_id: claim.id,
+            scope_key: claim.scope_key,
+            worktree_id: wt.worktree.id,
+            worktree_branch: wt.worktree.branch,
+          },
+          wake: true,
+          client: 'web',
+        });
+        broadcastEvent('claims_updated', { claim: updatedClaim });
+        broadcastEvent('worktrees_updated', { action: 'created', id: wt.worktree.id, workspace_id: wsId, claim_id: claim.id });
+        return sendJson(res, 200, {
+          ok: true,
+          claim: updatedClaim,
+          worktree: wt.worktree,
+          bootstrapped: wt.bootstrapped,
+          message: posted?.message || null,
+        });
+      }
+
       const claimMatch = /^\/api\/claims\/([^/]+)$/.exec(pathname);
       if (claimMatch) {
         const idOrKey = decodeURIComponent(claimMatch[1]);
@@ -6503,8 +6817,12 @@ export function createHubServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/findings') {
         const body = await readJsonBody(req);
-        if (boundAgent) requireBoundMatch(body.owner, 'owner');
-        const finding = await executeTool(runtime, 'hub_finding_log', body, boundAgent || body.owner || config.defaultHuman, null, authCtx);
+        if (Array.isArray(body)) {
+          throw new HttpError(400, 'Request body must be a JSON object');
+        }
+        const findingBody = actor === 'teammate' ? { ...body, owner: boundAgent, author: boundAgent } : body;
+        if (actor !== 'teammate' && boundAgent) requireBoundMatch(body.owner, 'owner');
+        const finding = await executeTool(runtime, 'hub_finding_log', findingBody, boundAgent || findingBody.owner || config.defaultHuman, null, authCtx);
         return sendJson(res, 201, { finding, projects: db.listProjects() });
       }
 
