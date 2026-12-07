@@ -1866,7 +1866,7 @@ export function getHooksStatus({ hubUrl = '', cliPath = '', homeDir = os.homedir
   try {
     const data = readJsonObject(claudePath);
     const hooks = data?.hooks && typeof data.hooks === 'object' ? data.hooks : {};
-    for (const ev of ['UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionStart']) {
+    for (const ev of ['PreToolUse', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionStart']) {
       const { matched } = filterEventRules(hooks[ev], isAgentHubClaudeHookEntry);
       if (matched.length > 0) {
         claudeEvents.push(ev);
@@ -1876,6 +1876,7 @@ export function getHooksStatus({ hubUrl = '', cliPath = '', homeDir = os.homedir
       }
     }
     claudeInstalled =
+      claudeEvents.includes('PreToolUse') ||
       claudeEvents.includes('UserPromptSubmit') ||
       claudeEvents.includes('PostToolUse') ||
       claudeEvents.includes('Stop');
@@ -1906,6 +1907,7 @@ export function getHooksStatus({ hubUrl = '', cliPath = '', homeDir = os.homedir
     clients: {
       'claude-code': {
         installed: claudeInstalled,
+        leaseGuardInstalled: claudeEvents.includes('PreToolUse'),
         path: claudePath,
         includeAsyncRewake: claudeIncludeAsyncRewake,
         events: claudeEvents,
@@ -1962,7 +1964,7 @@ export function applyHooksConfig({
   }
 
   if (canonicalClient === 'claude-code') {
-    const managedEvents = ['UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionStart'];
+    const managedEvents = ['PreToolUse', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionStart'];
     for (const ev of managedEvents) {
       const { kept } = filterEventRules(data.hooks[ev], isAgentHubClaudeHookEntry);
       if (kept.length > 0) data.hooks[ev] = kept;
@@ -1976,6 +1978,10 @@ export function applyHooksConfig({
         : `${baseUrl}/api/hooks/claude`;
       const httpHook = { type: 'http', url: claudeHookUrl, timeout: 2 };
 
+      data.hooks.PreToolUse = [
+        ...(data.hooks.PreToolUse || []),
+        { matcher: 'Edit|Write|MultiEdit|NotebookEdit', hooks: [{ ...httpHook }] },
+      ];
       data.hooks.UserPromptSubmit = [...(data.hooks.UserPromptSubmit || []), { hooks: [{ ...httpHook }] }];
       data.hooks.PostToolUse = [...(data.hooks.PostToolUse || []), { matcher: '*', hooks: [{ ...httpHook }] }];
       data.hooks.Stop = [...(data.hooks.Stop || []), { hooks: [{ ...httpHook }] }];
@@ -2061,6 +2067,7 @@ export function applyHooksConfig({
     client: canonicalClient,
     action: isUninstall ? 'uninstall' : 'install',
     installed: !isUninstall,
+    leaseGuardInstalled: canonicalClient === 'claude-code' ? !isUninstall : false,
     includeAsyncRewake: canonicalClient === 'claude-code' ? !isUninstall && includeAsyncRewake !== false : false,
     path: targetPath,
     backup,

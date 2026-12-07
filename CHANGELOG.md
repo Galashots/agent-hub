@@ -4,6 +4,23 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-07
+
+### Added
+- **Hard Pre-Edit File-Lock Guard (`src/auto-wake.mjs`, `src/setup-clients.mjs`, `src/db.mjs`, `test/v3-auto-wake.test.mjs`)**:
+  - Added `PreToolUse` HTTP hook handling in `AutoWakeEngine.handleClaudeHook` for Claude Code write tools (`Edit|Write|MultiEdit|NotebookEdit`), running before subagent short-circuiting so spawned subagents also respect active locks.
+  - Normalizes Windows and POSIX absolute and relative paths (including drive-letter case-insensitive matching in `pathMatchesLeasePattern` and `leasePatternsOverlap`) against workspace scopes and returns Claude Code's native `hookSpecificOutput` with `permissionDecision: 'deny'` when another agent holds an active exclusive file lease.
+  - Updated Claude Code hook setup (`cli.mjs install-hooks`, `applyHooksConfig`, `getHooksStatus`) to install and cleanly uninstall the `PreToolUse` rule while preserving user-defined `PreToolUse` hooks and reporting `leaseGuardInstalled`.
+- **Live File-Lease TTL Countdowns and 1-Click Renewal (`src/db.mjs`, `src/server.mjs`, `src/public/assets/*`, `test/v3-server-cli.test.mjs`, `test/ui.test.mjs`)**:
+  - Added `HubDB.renewClaim()` and `POST /api/claims/:id/renew` (clamped `1..10080` minutes or `0` for no expiry, owner or matching claim-owner authorization, SSE `claims_updated` broadcast).
+  - Added live `.lease-ttl-pill` countdown badges (refreshing every 30s) and 1-click `Renew +60m` buttons on active Scopes List and Kanban cards.
+  - Updated Connect Apps for Claude Code to display `Live @mentions + Pre-Edit Lock Guard` when `PreToolUse` protection is active, plus a 1-click `Enable Pre-Edit Lock Guard` upgrade button for earlier hook installs.
+
+### Changed
+- **Refreshed Synthetic `v3.3.0` Visuals and Full Manifest Parity (`docs/`, `desktop/*`, `mobile/*`, `README.md`, `README.zh-CN.md`)**:
+  - Regenerated synthetic, leak-free `v3.3.0` screenshots (`docs/screenshots/*.png`) and `docs/social-preview.png` (`1280x640`) from an isolated temporary demo hub.
+  - Synced `3.3.0` across `package.json`, `src/config.mjs`, `server.json` (`:3.3.0`), `gemini-extension.json`, `desktop/*`, `mobile/*`, Cargo lockfiles, welcome shells, Docker `:3.3.0` workflows/snippets, `scripts/demo.mjs`, and docs (`README.md`, `README.zh-CN.md`, `docs/index.html`, `docs/CLIENTS.md`, `docs/replay-demo.js`, `docs/banner.svg`, `docs/social-preview.svg`), and re-staged `desktop/runtime/`.
+
 ## [3.2.1] - 2026-12-07
 
 ### Fixed

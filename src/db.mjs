@@ -52,9 +52,13 @@ function literalFileExt(pattern) {
   return `.${m[1].toLowerCase()}`;
 }
 
+function normDriveCase(p) {
+  return /^[A-Z]:\//.test(p) ? `${p[0].toLowerCase()}${p.slice(1)}` : p;
+}
+
 export function pathMatchesLeasePattern(rawPath, rawPattern) {
-  const target = normalizeLeasePath(rawPath);
-  const pattern = normalizeLeasePath(rawPattern);
+  const target = normDriveCase(normalizeLeasePath(rawPath));
+  const pattern = normDriveCase(normalizeLeasePath(rawPattern));
   if (!target || !pattern) return false;
   if (target === pattern) return true;
   if (!hasGlobMeta(pattern)) {
@@ -79,8 +83,8 @@ export function pathMatchesLeasePattern(rawPath, rawPattern) {
 }
 
 export function leasePatternsOverlap(rawA, rawB) {
-  const a = normalizeLeasePath(rawA);
-  const b = normalizeLeasePath(rawB);
+  const a = normDriveCase(normalizeLeasePath(rawA));
+  const b = normDriveCase(normalizeLeasePath(rawB));
   if (!a || !b) return false;
   if (a === b) return true;
   const globA = hasGlobMeta(a);
@@ -3908,6 +3912,35 @@ export class HubDB {
       }
     }
     return renewed;
+  }
+
+  renewClaim(idOrKey, { ttl_minutes = DEFAULT_FILE_LEASE_TTL_MINUTES, workspace_id = null } = {}) {
+    const cleanWs =
+      workspace_id && String(workspace_id).trim() && String(workspace_id).trim().toLowerCase() !== 'all'
+        ? String(workspace_id).trim().toLowerCase()
+        : null;
+    const existing = this.getClaim(idOrKey, cleanWs);
+    if (!existing || existing.status !== 'active') return null;
+    if (cleanWs && existing.workspace_id && existing.workspace_id !== cleanWs) return null;
+
+    const rawTtl =
+      ttl_minutes === null || ttl_minutes === undefined || ttl_minutes === ''
+        ? DEFAULT_FILE_LEASE_TTL_MINUTES
+        : ttl_minutes;
+    let expiresAt;
+    if (rawTtl === 0 || rawTtl === false) {
+      expiresAt = null;
+    } else {
+      const parsed = Number(rawTtl);
+      const clampedMinutes = Number.isFinite(parsed)
+        ? Math.max(1, Math.min(10080, Math.round(parsed)))
+        : DEFAULT_FILE_LEASE_TTL_MINUTES;
+      expiresAt = new Date(Date.now() + clampedMinutes * 60000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    }
+
+    const ts = nowIso();
+    this.db.prepare('UPDATE claims SET expires_at = ?, updated_at = ? WHERE id = ?').run(expiresAt, ts, existing.id);
+    return this.hydrateClaim(this.db.prepare('SELECT * FROM claims WHERE id = ?').get(existing.id));
   }
 
   checkFileLeases(files = [], agent = '', workspace_id = null) {

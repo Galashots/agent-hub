@@ -1,6 +1,6 @@
 # Manual Client Configuration Reference
 
-This guide documents verified config file paths and manual stdio and Streamable HTTP MCP snippets for all 35 AI coding clients supported by Agent Hub v3.2.1. For automatic detection and backup-safe editing, open **Connect Apps** in the self-starting Desktop App or run `cli.mjs setup`.
+This guide documents verified config file paths and manual stdio and Streamable HTTP MCP snippets for all 35 AI coding clients supported by Agent Hub v3.3.0. For automatic detection and backup-safe editing, open **Connect Apps** in the self-starting Desktop App or run `cli.mjs setup`.
 
 Back to [README.md](../README.md) | [简体中文 README](../README.zh-CN.md)
 
@@ -114,6 +114,7 @@ gemini mcp list
 ```
 
 Client-specific notes:
+- **Claude Code Hooks (`Live @mentions + Pre-Edit Lock Guard`)**: Run `node --no-warnings cli.mjs install-hooks --client claude` or click **Enable Auto-Push Hooks** in **Connect Apps** to install `<2ms` loopback HTTP hooks in `~/.claude/settings.json` (with a `.bak` backup). Alongside live `@mention` pushes, the `PreToolUse` rule (`Edit|Write|MultiEdit|NotebookEdit`, including subagents) denies edits to files held under another agent's active exclusive lease before they touch disk while preserving your own `PreToolUse` rules.
 - **Antigravity**: Global config moved to `~/.gemini/config/mcp_config.json`; `cli.mjs setup` also updates legacy `~/.gemini/antigravity/mcp_config.json` if present. Workspace config is `.agents/mcp_config.json`.
 - **Windsurf**: Reads global `~/.codeium/windsurf/mcp_config.json` only; project-scoped MCP files are not loaded.
 - **Kimi Code CLI**: Uses `~/.kimi-code/mcp.json` (replacing legacy Python `~/.kimi/mcp.json`).
@@ -247,7 +248,7 @@ Standalone file at `~/.continue/mcpServers/agent-hub.yaml` or `.continue/mcpServ
 
 ```yaml
 name: Agent Hub
-version: 3.2.1
+version: 3.3.0
 schema: v1
 mcpServers:
   - name: agent-hub

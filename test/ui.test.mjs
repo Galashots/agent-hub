@@ -25,6 +25,7 @@ import {
   renderRoomStage,
   renderRosterList,
   renderScopedTokensList,
+  renderScopesKanban,
 } from '../src/public/assets/views.js';
 import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
 import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
@@ -35,6 +36,7 @@ import {
   countUnmutedUnread,
   findFirstUnreadSeq,
   findLastEditableSeq,
+  formatLeaseExpiry,
   formatWindowTitle,
   getBlindRound,
   getChannelDraft,
@@ -1986,5 +1988,147 @@ test('v3.2.0 Blind Compare UI: /blind & /compare --blind commands, sealed & reve
   assert.match(blindSection, /\.notify-blind-toggle\b/);
   for (const fm of blindSection.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
     assert.ok(Number(fm[1]) >= 11, `Blind Compare CSS font-size ${fm[1]}px must be >= 11px`);
+  }
+});
+
+test('v3.3.0 File-Lease TTL Countdown, 1-Click Renew +60m, Pre-Edit Lock Guard UI, strict CSP & CSS vars', async () => {
+  const now = Date.parse('2026-12-07T14:00:00Z');
+  const iso = (deltaMs) => new Date(now + deltaMs).toISOString();
+
+  // 1. Pure formatLeaseExpiry formatter (neutral, expired, soon, ok < 60m, ok >= 60m)
+  assert.deepEqual(formatLeaseExpiry(null, now), { text: 'No expiry', tone: 'neutral' });
+  assert.deepEqual(formatLeaseExpiry('', now), { text: 'No expiry', tone: 'neutral' });
+  assert.deepEqual(formatLeaseExpiry(undefined, now), { text: 'No expiry', tone: 'neutral' });
+  assert.deepEqual(formatLeaseExpiry('not-a-timestamp', now), { text: 'No expiry', tone: 'neutral' });
+  assert.deepEqual(formatLeaseExpiry(iso(0), now), { text: 'Expired', tone: 'expired' });
+  assert.deepEqual(formatLeaseExpiry(iso(-5 * 60000), now), { text: 'Expired', tone: 'expired' });
+  assert.deepEqual(formatLeaseExpiry(iso(15000), now), { text: 'Expires in 1m', tone: 'soon' });
+  assert.deepEqual(formatLeaseExpiry(iso(9 * 60000), now), { text: 'Expires in 9m', tone: 'soon' });
+  assert.deepEqual(formatLeaseExpiry(iso(14 * 60000 + 59000), now), { text: 'Expires in 14m', tone: 'soon' });
+  assert.deepEqual(formatLeaseExpiry(iso(15 * 60000), now), { text: 'Expires in 15m', tone: 'ok' });
+  assert.deepEqual(formatLeaseExpiry(iso(42 * 60000), now), { text: 'Expires in 42m', tone: 'ok' });
+  assert.deepEqual(formatLeaseExpiry(iso(60 * 60000), now), { text: 'Expires in 1h', tone: 'ok' });
+  assert.deepEqual(formatLeaseExpiry(iso(95 * 60000), now), { text: 'Expires in 1h 35m', tone: 'ok' });
+  assert.deepEqual(formatLeaseExpiry(iso(120 * 60000), now), { text: 'Expires in 2h', tone: 'ok' });
+
+  // 2. Scopes List & Kanban render .lease-ttl-pill (all 4 tones) + tooltip + Renew +60m on active claims
+  const claims = [
+    { id: 101, scope_key: 'auth:tokens', project: 'core', target: 'Auth Tokens', owner: 'codex', status: 'active', paths: ['src/auth/**'], expires_at: iso(45 * 60000), expired: false, updated_at: iso(-60000) },
+    { id: 102, scope_key: 'db:migrations', project: 'core', target: 'DB Schema', owner: 'claude', status: 'active', paths: ['src/db.mjs'], expires_at: iso(7 * 60000), expired: false, updated_at: iso(-120000) },
+    { id: 103, scope_key: 'ui:css', project: 'core', target: 'Stale Lease', owner: 'gemini', status: 'active', paths: ['src/public/**'], expires_at: iso(-10 * 60000), expired: true, updated_at: iso(-3600000) },
+    { id: 104, scope_key: 'docs:readme', project: 'core', target: 'Permanent Lock', owner: 'human', status: 'active', paths: [], expires_at: null, expired: false, updated_at: iso(-30000) },
+    { id: 105, scope_key: 'done:task', project: 'core', target: 'Finished Scope', owner: 'claude', status: 'done', paths: [], expires_at: iso(30 * 60000), expired: false, updated_at: iso(-60000) },
+  ];
+  const tip = 'File leases default to 60m and auto-renew while the owning AI stays active';
+
+  const listHtml = renderClaimsList(claims, new Set(), { nowMs: now });
+  assert.match(listHtml, new RegExp(`class="lease-ttl-pill is-ok" title="${tip}"[^>]*>[\\s\\S]*?Expires in 45m`));
+  assert.match(listHtml, new RegExp(`class="lease-ttl-pill is-soon" title="${tip}"[^>]*>[\\s\\S]*?Expires in 7m`));
+  assert.match(listHtml, new RegExp(`class="lease-ttl-pill is-expired" title="${tip}"[^>]*>[\\s\\S]*?Expired`));
+  assert.match(listHtml, new RegExp(`class="lease-ttl-pill is-neutral" title="${tip}"[^>]*>[\\s\\S]*?No expiry`));
+  assert.match(listHtml, /data-renew-claim="101"[^>]*>[\s\S]*?Renew \+60m/);
+  assert.match(listHtml, /data-renew-claim="102"[^>]*>[\s\S]*?Renew \+60m/);
+  assert.match(listHtml, /data-renew-claim="103"[^>]*>[\s\S]*?Renew \+60m/, 'expired active claim still offers 1-click Renew +60m');
+  assert.match(listHtml, /data-claim-status="released" data-key="auth:tokens"[^>]*>Release</);
+  assert.doesNotMatch(listHtml, /data-renew-claim="104"/, 'active claim with no expiry does not need Renew +60m');
+  assert.doesNotMatch(listHtml, /data-renew-claim="105"/, 'done claim does not render Renew +60m');
+  assert.doesNotMatch(listHtml, /\sstyle=/i);
+  assert.doesNotMatch(listHtml, /\son[a-z]+=/i);
+
+  const kanbanHtml = renderScopesKanban(claims, new Set(), { nowMs: now });
+  assert.match(kanbanHtml, /class="lease-ttl-pill is-ok"[^>]*>[\s\S]*?Expires in 45m/);
+  assert.match(kanbanHtml, /class="lease-ttl-pill is-soon"[^>]*>[\s\S]*?Expires in 7m/);
+  assert.match(kanbanHtml, /class="lease-ttl-pill is-expired"[^>]*>[\s\S]*?Expired/);
+  assert.match(kanbanHtml, /class="lease-ttl-pill is-neutral"[^>]*>[\s\S]*?No expiry/);
+  assert.match(kanbanHtml, /data-renew-claim="101"[^>]*>[\s\S]*?Renew \+60m/);
+  assert.match(kanbanHtml, /data-renew-claim="103"[^>]*>[\s\S]*?Renew \+60m/);
+  assert.doesNotMatch(kanbanHtml, /data-renew-claim="104"/);
+  assert.doesNotMatch(kanbanHtml, /data-renew-claim="105"/);
+  assert.doesNotMatch(kanbanHtml, /\sstyle=/i);
+  assert.doesNotMatch(kanbanHtml, /\son[a-z]+=/i);
+
+  // 3. Connect Apps -> Claude Code Auto-Push Hooks surfaces Pre-Edit Lock Guard badge & PreToolUse copy
+  const pubCfg = { rootDir: '/path/to/agent-hub', baseUrl: 'http://127.0.0.1:18790' };
+  const claudeSnip = buildConnectSnippet('claude', 'claude', pubCfg);
+
+  const claudeGuardHtml = renderConnectDetails(claudeSnip, {
+    agentName: 'claude',
+    localSetupAvailable: true,
+    setupClient: { id: 'claude', configured: true },
+    hooksStatus: {
+      ok: true,
+      clients: {
+        'claude-code': {
+          installed: true,
+          leaseGuardInstalled: true,
+          events: ['PreToolUse', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionStart'],
+          path: '/home/dev/.claude/settings.json',
+        },
+      },
+    },
+  });
+  assert.match(claudeGuardHtml, /connect-hooks-pill is-lease-guard/);
+  assert.match(claudeGuardHtml, /Live @mentions \+ Pre-Edit Lock Guard/);
+  assert.match(claudeGuardHtml, /<code>PreToolUse<\/code>/);
+  assert.match(claudeGuardHtml, /block edits to other AIs' leased files before they touch disk/);
+  assert.match(claudeGuardHtml, /PreToolUse lock guard active/);
+  assert.doesNotMatch(claudeGuardHtml, /\sstyle=/i);
+  assert.doesNotMatch(claudeGuardHtml, /\son[a-z]+=/i);
+
+  // Also supports top-level `hooksStatus.claude` shape cleanly
+  const claudeTopLevelHtml = renderConnectDetails(claudeSnip, {
+    agentName: 'claude',
+    localSetupAvailable: true,
+    hooksStatus: { claude: { installed: true, leaseGuardInstalled: true, events: ['PreToolUse', 'Stop'] } },
+  });
+  assert.match(claudeTopLevelHtml, /Live @mentions \+ Pre-Edit Lock Guard/);
+
+  // Legacy Claude hooks without PreToolUse do NOT false-claim lock guard and offer 1-click upgrade
+  const claudeLegacyHtml = renderConnectDetails(claudeSnip, {
+    agentName: 'claude',
+    localSetupAvailable: true,
+    hooksStatus: {
+      clients: {
+        'claude-code': { installed: true, leaseGuardInstalled: false, events: ['UserPromptSubmit', 'Stop'], path: '/home/dev/.claude/settings.json' },
+      },
+    },
+  });
+  assert.doesNotMatch(claudeLegacyHtml, /Live @mentions \+ Pre-Edit Lock Guard/);
+  assert.match(claudeLegacyHtml, /Enable Pre-Edit Lock Guard/);
+
+  // Antigravity hooks do not claim Claude's Pre-Edit Lock Guard
+  const agySnip = buildConnectSnippet('antigravity', 'antigravity', pubCfg);
+  const agyHtml = renderConnectDetails(agySnip, {
+    agentName: 'antigravity',
+    localSetupAvailable: true,
+    hooksStatus: { clients: { antigravity: { installed: true, events: ['PreInvocation', 'Stop'] } } },
+  });
+  assert.doesNotMatch(agyHtml, /Pre-Edit Lock Guard/);
+  assert.doesNotMatch(agyHtml, /\sstyle=/i);
+
+  // 4. Verify app.js renew API wiring & app.css token + font-size (>= 11px) integrity
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(import.meta.dirname, '..');
+  const appJs = fs.readFileSync(path.join(root, 'src/public/assets/app.js'), 'utf8');
+  assert.match(appJs, /\/api\/claims\/\$\{encodeURIComponent\(id\)\}\/renew/);
+  assert.match(appJs, /ttl_minutes:\s*60/);
+  assert.match(appJs, /\[data-renew-claim\]/);
+
+  const css = fs.readFileSync(path.join(root, 'src/public/assets/app.css'), 'utf8');
+  const defs = new Set([...css.matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((m) => m[1]));
+  for (const m of css.matchAll(/var\((--[a-z0-9-]+)(?:,[^)]+)?\)/gi)) {
+    assert.ok(defs.has(m[1]), `app.css undefined CSS var ${m[1]}`);
+  }
+  const leaseSection = css.slice(css.indexOf('v3.3.0: Live File-Lease TTL Countdown'));
+  assert.ok(leaseSection.length > 200, 'v3.3.0 lease CSS section exists');
+  assert.match(leaseSection, /\.lease-ttl-pill\.is-ok\b/);
+  assert.match(leaseSection, /\.lease-ttl-pill\.is-soon\b/);
+  assert.match(leaseSection, /\.lease-ttl-pill\.is-expired\b/);
+  assert.match(leaseSection, /\.lease-ttl-pill\.is-neutral\b/);
+  assert.match(leaseSection, /\.kanban-lease-row\b/);
+  assert.match(leaseSection, /\.connect-hooks-pill\.is-lease-guard\b/);
+  for (const fm of leaseSection.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
+    assert.ok(Number(fm[1]) >= 11, `v3.3.0 lease CSS font-size ${fm[1]}px must be >= 11px`);
   }
 });

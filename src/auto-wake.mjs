@@ -37,6 +37,108 @@ const CIRCUIT_BREAKER_THRESHOLD = 3;
 const CLI_DETECT_CACHE_TTL_MS = 30_000;
 const MAX_STOP_CONTINUATIONS = 2;
 const MAX_HOOK_CONTEXT_CHARS = 6000;
+const PRE_TOOL_EDIT_RE = /^(Edit|Write|MultiEdit|NotebookEdit)$/i;
+
+function normalizePurePath(raw) {
+  const s = String(raw || '').trim().replace(/\\/g, '/');
+  if (!s) return '';
+  const winDrive = /^([a-zA-Z]):(\/.*)?$/.exec(s);
+  if (winDrive) {
+    const rest = path.posix.normalize(winDrive[2] || '/');
+    const cleanRest = rest.length > 1 && rest.endsWith('/') ? rest.slice(0, -1) : rest;
+    return `${winDrive[1]}:${cleanRest.startsWith('/') ? cleanRest : `/${cleanRest}`}`;
+  }
+  const normalized = path.posix.normalize(s);
+  if (normalized === '.') return '';
+  if (normalized.length > 1 && normalized.endsWith('/')) return normalized.slice(0, -1);
+  return normalized;
+}
+
+function isAbsolutePurePath(norm) {
+  return norm.startsWith('/') || /^[a-zA-Z]:\//.test(norm);
+}
+
+function comparePathKey(norm) {
+  if (/^[a-zA-Z]:\//.test(norm) || process.platform === 'win32') {
+    return norm.toLowerCase();
+  }
+  return norm;
+}
+
+function isPathInsidePureBase(rawTarget, rawBase) {
+  const target = normalizePurePath(rawTarget);
+  const base = normalizePurePath(rawBase);
+  if (!target || !base || !isAbsolutePurePath(target) || !isAbsolutePurePath(base)) return false;
+  const targetCmp = comparePathKey(target);
+  const baseCmp = comparePathKey(base);
+  if (targetCmp === baseCmp) return true;
+  const prefix = baseCmp.endsWith('/') ? baseCmp : `${baseCmp}/`;
+  return targetCmp.startsWith(prefix);
+}
+
+function relativePathUnderBase(rawTarget, rawBase) {
+  const target = normalizePurePath(rawTarget);
+  const base = normalizePurePath(rawBase);
+  if (!target || !base || !isAbsolutePurePath(target) || !isAbsolutePurePath(base)) return '';
+  const targetCmp = comparePathKey(target);
+  const baseCmp = comparePathKey(base);
+  if (targetCmp === baseCmp) return '';
+  const prefix = baseCmp.endsWith('/') ? baseCmp : `${baseCmp}/`;
+  if (!targetCmp.startsWith(prefix)) return '';
+  const rel = target.slice(prefix.length).replace(/^\/+/, '');
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith('../')) return '';
+  return rel;
+}
+
+function joinPurePath(rawBase, rawRel) {
+  const base = normalizePurePath(rawBase);
+  const rel = normalizePurePath(rawRel);
+  if (!base || !rel || !isAbsolutePurePath(base) || isAbsolutePurePath(rel)) return '';
+  const winDrive = /^([a-zA-Z]):(\/.*)$/.exec(base);
+  if (winDrive) {
+    const joined = path.posix.normalize(`${winDrive[2]}/${rel}`);
+    const clean = joined.length > 1 && joined.endsWith('/') ? joined.slice(0, -1) : joined;
+    return `${winDrive[1]}:${clean.startsWith('/') ? clean : `/${clean}`}`;
+  }
+  const joined = path.posix.normalize(`${base}/${rel}`);
+  return joined.length > 1 && joined.endsWith('/') ? joined.slice(0, -1) : joined;
+}
+
+function extractPreToolEditPaths(toolInput) {
+  if (!toolInput || typeof toolInput !== 'object' || Array.isArray(toolInput)) return [];
+  const out = [];
+  const pushPath = (val) => {
+    if (typeof val !== 'string') return;
+    const trimmed = val.trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  };
+  for (const key of ['file_path', 'path', 'notebook_path', 'target_file']) {
+    pushPath(toolInput[key]);
+  }
+  if (Array.isArray(toolInput.paths)) {
+    for (const item of toolInput.paths) {
+      if (typeof item === 'string') {
+        pushPath(item);
+      } else if (item && typeof item === 'object') {
+        for (const key of ['file_path', 'path', 'notebook_path', 'target_file']) {
+          pushPath(item[key]);
+        }
+      }
+    }
+  }
+  if (Array.isArray(toolInput.edits)) {
+    for (const edit of toolInput.edits) {
+      if (typeof edit === 'string') {
+        pushPath(edit);
+      } else if (edit && typeof edit === 'object') {
+        for (const key of ['file_path', 'path', 'notebook_path', 'target_file']) {
+          pushPath(edit[key]);
+        }
+      }
+    }
+  }
+  return out.slice(0, 50);
+}
 
 export const LOCAL_CLI_CATALOG = Object.freeze([
   Object.freeze({
@@ -2097,21 +2199,150 @@ export class AutoWakeEngine {
     return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
   }
 
+  #handleClaudePreToolUse(p, agentId) {
+    const toolName = String(p.tool_name || p.toolName || '').trim();
+    if (!PRE_TOOL_EDIT_RE.test(toolName)) {
+      return {};
+    }
+
+    try {
+      this.db?.touchAgent?.(agentId, 'working', 'claude-code');
+    } catch {
+      /* ignore presence error */
+    }
+
+    const toolInput = p.tool_input || p.toolInput || {};
+    const rawTargets = extractPreToolEditPaths(toolInput);
+    if (!rawTargets.length || typeof this.db?.checkFileLeases !== 'function') {
+      return {};
+    }
+
+    const hookCwd = typeof p.cwd === 'string' ? p.cwd.trim() : '';
+    let workspaces = [];
+    try {
+      workspaces = this.db?.listWorkspaces?.({ includeArchived: false }) || [];
+    } catch {
+      workspaces = [];
+    }
+
+    let matchedWorkspace = null;
+    let matchedLen = -1;
+    if (hookCwd) {
+      for (const ws of workspaces) {
+        if (!ws?.cwd) continue;
+        if (isPathInsidePureBase(hookCwd, ws.cwd)) {
+          const normLen = normalizePurePath(ws.cwd).length;
+          if (normLen > matchedLen || (normLen === matchedLen && matchedWorkspace?.id === 'default' && ws.id !== 'default')) {
+            matchedWorkspace = ws;
+            matchedLen = normLen;
+          }
+        }
+      }
+    }
+
+    const baseCwds = [];
+    const addBaseCwd = (dir) => {
+      const norm = normalizePurePath(dir);
+      if (norm && isAbsolutePurePath(norm) && !baseCwds.includes(norm)) {
+        baseCwds.push(norm);
+      }
+    };
+    addBaseCwd(hookCwd);
+    if (matchedWorkspace?.cwd) {
+      addBaseCwd(matchedWorkspace.cwd);
+    } else {
+      for (const ws of workspaces) {
+        if (ws?.cwd) addBaseCwd(ws.cwd);
+      }
+    }
+    const defaultWs = workspaces.find((ws) => ws?.id === 'default');
+    if (defaultWs?.cwd) addBaseCwd(defaultWs.cwd);
+    if (this.config?.rootDir) addBaseCwd(this.config.rootDir);
+
+    const candidatePaths = [];
+    const addCandidate = (cand) => {
+      if (candidatePaths.length >= 200) return;
+      const norm = normalizePurePath(cand);
+      if (norm && !candidatePaths.includes(norm)) {
+        candidatePaths.push(norm);
+      }
+    };
+
+    for (const rawTarget of rawTargets) {
+      const normTarget = normalizePurePath(rawTarget);
+      if (!normTarget) continue;
+      addCandidate(normTarget);
+
+      if (isAbsolutePurePath(normTarget)) {
+        for (const base of baseCwds) {
+          const rel = relativePathUnderBase(normTarget, base);
+          if (rel) addCandidate(rel);
+        }
+      } else {
+        for (const base of baseCwds) {
+          const abs = joinPurePath(base, normTarget);
+          if (abs) {
+            addCandidate(abs);
+            for (const wsBase of baseCwds) {
+              const relFromWs = relativePathUnderBase(abs, wsBase);
+              if (relFromWs) addCandidate(relFromWs);
+            }
+          }
+        }
+      }
+    }
+
+    if (!candidatePaths.length) {
+      return {};
+    }
+
+    const workspaceId = matchedWorkspace?.id || null;
+    const leaseResult = this.db.checkFileLeases(candidatePaths, agentId, workspaceId);
+    let conflicts = Array.isArray(leaseResult?.conflicts) ? leaseResult.conflicts : [];
+
+    if (conflicts.length === 0 && workspaceId && workspaceId !== 'default') {
+      const defaultRes = this.db.checkFileLeases(candidatePaths, agentId, 'default');
+      if (Array.isArray(defaultRes?.conflicts) && defaultRes.conflicts.length > 0) {
+        conflicts = defaultRes.conflicts;
+      }
+    }
+
+    if (conflicts.length > 0) {
+      const c = conflicts[0];
+      const expirySuffix = c.expires_at ? `, expires ${c.expires_at}` : '';
+      return {
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `Agent Hub file lock conflict: @${c.owner} holds an active exclusive lease on '${c.matched_pattern || c.scope_key}' (scope '${c.scope_key}'${expirySuffix}). Coordinate in Agent Hub or edit a different file.`,
+        },
+      };
+    }
+
+    return {};
+  }
+
   /**
-   * Claude Code HTTP hook handler (`UserPromptSubmit`, `PostToolUse`, `Stop`, `Notification`).
-   * Strictly <2ms, zero spawns, atomic watermark advancement, Stop anti-loop guard.
+   * Claude Code HTTP hook handler (`PreToolUse`, `UserPromptSubmit`, `PostToolUse`, `Stop`, `Notification`).
+   * Strictly <2ms, zero spawns, pre-edit file-lease enforcement, atomic watermark advancement, Stop anti-loop guard.
    */
   handleClaudeHook(payload = {}, ctx = {}) {
     const p = payload && typeof payload === 'object' ? payload : {};
+    const eventName = String(p.hook_event_name || p.hookEventName || ctx.event || 'PostToolUse').trim();
+    const agentId = normalizeAgent(ctx.agent || p.hub_agent || 'claude', this.config?.aliases) || 'claude';
+
+    // Hard pre-edit file-lease enforcement runs BEFORE subagent early-return so even Claude Code
+    // subagents cannot overwrite another agent's exclusively leased file.
+    if (eventName === 'PreToolUse') {
+      return this.#handleClaudePreToolUse(p, agentId);
+    }
 
     // Skip subagent hook invocations
     if (p.agent_id !== undefined && p.agent_id !== null && String(p.agent_id).trim() !== '') {
       return {};
     }
 
-    const eventName = String(p.hook_event_name || p.hookEventName || ctx.event || 'PostToolUse').trim();
     const sessionId = String(p.session_id || p.sessionId || ctx.sessionId || 'default').trim() || 'default';
-    const agentId = normalizeAgent(ctx.agent || p.hub_agent || 'claude', this.config?.aliases) || 'claude';
 
     // Passive Notification signal (cannot inject context in Claude Code)
     if (eventName === 'Notification') {

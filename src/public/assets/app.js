@@ -2735,6 +2735,35 @@ function renderClaims() {
   }
 }
 
+async function renewClaimLease(claimId, btn = null) {
+  const id = String(claimId || '').trim();
+  if (!id) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api(`/api/claims/${encodeURIComponent(id)}/renew`, {
+      method: 'POST',
+      body: JSON.stringify({ ttl_minutes: 60 }),
+    });
+    const updated = res?.claim || null;
+    if (updated) {
+      const idx = state.claims.findIndex(
+        (c) => String(c.id) === String(updated.id) || (updated.scope_key && c.scope_key === updated.scope_key),
+      );
+      if (idx >= 0) {
+        state.claims[idx] = { ...state.claims[idx], ...updated };
+        renderClaims();
+      }
+    }
+    const label = updated?.target || updated?.scope_key || `scope #${id}`;
+    showToast(`Lease renewed +60m for ${label}`, 'success', 2600);
+    await Promise.all([loadClaims(), loadOverview(), loadAttention()]);
+  } catch (err) {
+    showToast(err?.message || 'Could not renew lease', 'error');
+  } finally {
+    if (btn && btn.isConnected) btn.disabled = false;
+  }
+}
+
 async function moveClaimStatus(scopeKey, nextStatus) {
   const key = String(scopeKey || '').trim();
   const targetStatus = String(nextStatus || '').trim().toLowerCase();
@@ -7230,10 +7259,10 @@ function testConnectedAgentInChat(handle) {
 async function loadSetupHooks() {
   try {
     const data = await api('/api/setup/hooks');
-    if (data && data.ok !== false && data.clients) {
+    if (data && data.ok !== false && (data.clients || data.claude || data['claude-code'])) {
       state.setupHooksData = data;
       state.setupHooksAvailable = true;
-      const cc = data.clients['claude-code'] || data.clients.claude;
+      const cc = data.clients?.['claude-code'] || data.clients?.claude || data['claude-code'] || data.claude;
       if (cc && cc.installed && typeof cc.includeAsyncRewake === 'boolean') {
         state.hooksIncludeAsyncRewake = cc.includeAsyncRewake;
       }
@@ -7273,7 +7302,11 @@ async function applySetupHooks(clientKey, action = 'install') {
       path: res?.path || '',
     };
     showToast(
-      action === 'uninstall' ? `Removed ${label} auto-push hooks` : `Enabled ${label} auto-push hooks (backup saved)`,
+      action === 'uninstall'
+        ? `Removed ${label} auto-push hooks`
+        : clientKey === 'claude-code'
+          ? `Enabled ${label} auto-push hooks + Pre-Edit Lock Guard (backup saved)`
+          : `Enabled ${label} auto-push hooks (backup saved)`,
       action === 'uninstall' ? 'info' : 'success',
       3200,
     );
@@ -10204,6 +10237,11 @@ function bindEvents() {
       renderClaims();
       return;
     }
+    const renewBtn = e.target.closest('[data-renew-claim]');
+    if (renewBtn) {
+      await renewClaimLease(renewBtn.dataset.renewClaim, renewBtn);
+      return;
+    }
     const statusBtn = e.target.closest('[data-claim-status]');
     if (statusBtn) {
       await moveClaimStatus(statusBtn.dataset.key, statusBtn.dataset.claimStatus);
@@ -11200,7 +11238,7 @@ function bindEvents() {
   );
   keyRegistry.attach(window);
 
-  // Periodic presence refresh (recomputes relative timestamps & decay every 30s)
+  // Periodic presence & live file-lease TTL refresh (every 30s)
   setInterval(() => {
     if (document.hidden) return;
     if (state.agents.length || state.view === 'radar') {
@@ -11208,6 +11246,15 @@ function bindEvents() {
         roster: state.agents.length > 0,
         radar: state.view === 'radar',
       });
+    }
+    if (
+      state.view === 'claims' &&
+      state.claimsViewMode !== 'worktrees' &&
+      state.claims.length > 0 &&
+      !state.draggingScopeKey &&
+      !$('claimsList')?.querySelector('.is-armed')
+    ) {
+      renderClaims();
     }
   }, 30000);
 }

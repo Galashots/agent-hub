@@ -4650,7 +4650,7 @@ svg.icon {
 .connect-app-fmt {
   flex-shrink: 0;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-secondary);
 }
 .connect-app-chip.active .connect-app-fmt {
@@ -7516,7 +7516,7 @@ svg.icon {
   border: 1px solid var(--border-strong);
   color: var(--text-primary);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 650;
   display: inline-grid;
   place-items: center;
@@ -9967,4 +9967,92 @@ body.is-resizing-panel {
     flex-direction: column;
     align-items: flex-start;
   }
+}
+
+/* ==========================================================================
+   v3.3.0: Live File-Lease TTL Countdown, Renew +60m & Pre-Edit Lock Guard
+   ========================================================================== */
+.lease-ttl-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.lease-ttl-pill .icon {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+}
+.lease-ttl-pill.is-ok {
+  border-color: var(--green-border);
+  background: var(--green-soft);
+  color: var(--green);
+}
+.lease-ttl-pill.is-soon {
+  border-color: var(--amber-border);
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.lease-ttl-pill.is-expired {
+  border-color: var(--red-border);
+  background: var(--red-soft);
+  color: var(--red);
+}
+.lease-ttl-pill.is-neutral {
+  border-color: var(--border-strong);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+}
+
+.lease-renew-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.lease-renew-btn .icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
+.kanban-lease-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+  min-width: 0;
+}
+.kanban-renew-btn {
+  padding: 2px 7px;
+  font-size: 11px;
+}
+
+.connect-hooks-pill.is-lease-guard {
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--green-border);
+  background: var(--green-soft);
+  color: var(--green);
+  max-width: 100%;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+.connect-hooks-pill.is-lease-guard .icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
 }

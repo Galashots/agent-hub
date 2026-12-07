@@ -879,3 +879,46 @@ export function mergeBlindRoundIntoMessages(messages = [], payload = {}, { revea
     promptSeq: prompt ? Number(prompt.seq) : null,
   };
 }
+
+/**
+ * Format a file-lease expiry timestamp into a live countdown label + semantic tone.
+ * - No expiry -> { text: 'No expiry', tone: 'neutral' }
+ * - <= 0ms remaining -> { text: 'Expired', tone: 'expired' }
+ * - < 15m remaining -> { text: 'Expires in <N>m', tone: 'soon' } (min 1m)
+ * - < 60m remaining -> { text: 'Expires in <N>m', tone: 'ok' }
+ * - >= 60m remaining -> { text: 'Expires in <H>h <M>m', tone: 'ok' } (or '<H>h' when M === 0)
+ */
+export function formatLeaseExpiry(expiresAt, nowMs = Date.now()) {
+  if (expiresAt === null || expiresAt === undefined || expiresAt === '') {
+    return { text: 'No expiry', tone: 'neutral' };
+  }
+  const expMs =
+    typeof expiresAt === 'number'
+      ? expiresAt
+      : expiresAt instanceof Date
+        ? expiresAt.getTime()
+        : Date.parse(String(expiresAt).trim());
+  if (!Number.isFinite(expMs)) {
+    return { text: 'No expiry', tone: 'neutral' };
+  }
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const diffMs = expMs - now;
+  if (diffMs <= 0) {
+    return { text: 'Expired', tone: 'expired' };
+  }
+  if (diffMs < 15 * 60000) {
+    const mins = Math.max(1, Math.floor(diffMs / 60000));
+    return { text: `Expires in ${mins}m`, tone: 'soon' };
+  }
+  if (diffMs < 60 * 60000) {
+    const mins = Math.floor(diffMs / 60000);
+    return { text: `Expires in ${mins}m`, tone: 'ok' };
+  }
+  const totalMins = Math.floor(diffMs / 60000);
+  const hours = Math.floor(totalMins / 60);
+  const remMins = totalMins % 60;
+  return {
+    text: remMins === 0 ? `Expires in ${hours}h` : `Expires in ${hours}h ${remMins}m`,
+    tone: 'ok',
+  };
+}

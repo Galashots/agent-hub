@@ -169,7 +169,7 @@ test('v3.0 Desktop 5ms HMAC proof, synchronous hub.pid write, and EADDRINUSE exi
     assert.equal(healthRes.status, 200);
     const health = await healthRes.json();
     assert.equal(health.ok, true);
-    assert.equal(health.version, '3.2.1');
+    assert.equal(health.version, '3.3.0');
     assert.equal(health.pid, process.pid);
     assert.ok(typeof health.instance_id === 'string' && health.instance_id.length >= 16);
     assert.equal(health.proof, expectedProof);
@@ -1523,5 +1523,149 @@ test('v3.0.1 Bundled Desktop runtime: AGENT_HUB_DATA_DIR auto-creates data/token
       });
     }
     rmSafe(sandbox);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 13. v3.3.0 1-Click Claim Renewal (POST /api/claims/:id/renew & db.renewClaim)
+// ---------------------------------------------------------------------------
+
+test('v3.3.0 POST /api/claims/:id/renew extends expires_at, broadcasts claims_updated, enforces scoped-agent 403, and 404s unknown/released claims', async () => {
+  const ctx = await startTestHub();
+  const sseAbort = new AbortController();
+  const sseEvents = [];
+  try {
+    // Open owner SSE stream to observe claims_updated broadcast on renew
+    const sseReady = new Promise((resolve) => {
+      (async () => {
+        const res = await fetch(`${ctx.url}/events`, {
+          headers: { Cookie: ctx.cookie },
+          signal: sseAbort.signal,
+        });
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf('\n\n')) !== -1) {
+            const frame = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            const evMatch = /^event:\s*(.+)$/m.exec(frame);
+            const dataMatch = /^data:\s*(.+)$/m.exec(frame);
+            const evName = evMatch ? evMatch[1].trim() : '';
+            if (evName === 'ready') resolve();
+            if (evName && dataMatch) {
+              try {
+                sseEvents.push({ event: evName, data: JSON.parse(dataMatch[1]) });
+              } catch {
+                sseEvents.push({ event: evName, data: dataMatch[1] });
+              }
+            }
+          }
+        }
+      })().catch(() => resolve());
+    });
+    await sseReady;
+
+    // Create active file-lease claim owned by @codex with short 10m TTL
+    const created = await ctx.req('POST', '/api/claims', {
+      scope_key: 'lease:auth-renew',
+      target: 'Auth tokens',
+      owner: 'codex',
+      paths: ['src/auth/**'],
+      ttl_minutes: 10,
+    });
+    assert.equal(created.status, 200);
+    assert.equal(created.json.ok, true);
+    const claimId = created.json.claim.id;
+    const initialExpMs = Date.parse(created.json.claim.expires_at);
+    assert.ok(Number.isFinite(initialExpMs));
+
+    // Mint scoped participant tokens for @codex (owner of claim) and @claude (different agent)
+    const tokCodexRes = await ctx.req('POST', '/api/tokens', { agent_id: 'codex', label: 'codex-renew' });
+    const tokClaudeRes = await ctx.req('POST', '/api/tokens', { agent_id: 'claude', label: 'claude-renew' });
+    assert.equal(tokCodexRes.status, 201);
+    assert.equal(tokClaudeRes.status, 201);
+    const codexToken = tokCodexRes.json.token;
+    const claudeToken = tokClaudeRes.json.token;
+
+    // 1. Different scoped agent (@claude) renewing @codex's claim -> 403 Forbidden
+    const deniedOther = await ctx.req(
+      'POST',
+      `/api/claims/${claimId}/renew`,
+      { ttl_minutes: 120 },
+      { asOwner: false, headers: { Authorization: `Bearer ${claudeToken}` } },
+    );
+    assert.equal(deniedOther.status, 403);
+
+    // 2. Matching scoped claim owner (@codex) renewing with ttl_minutes: 120 -> 200 OK
+    const beforeOwnRenew = Date.now();
+    const ownRenew = await ctx.req(
+      'POST',
+      `/api/claims/${claimId}/renew`,
+      { ttl_minutes: 120 },
+      { asOwner: false, headers: { Authorization: `Bearer ${codexToken}` } },
+    );
+    assert.equal(ownRenew.status, 200);
+    assert.equal(ownRenew.json.ok, true);
+    assert.equal(ownRenew.json.claim.id, claimId);
+    const ownExpMs = Date.parse(ownRenew.json.claim.expires_at);
+    assert.ok(ownExpMs > initialExpMs, 'renewed expires_at must extend past initial 10m expiry');
+    const ownDeltaMin = (ownExpMs - beforeOwnRenew) / 60000;
+    assert.ok(ownDeltaMin >= 119 && ownDeltaMin <= 121, `Expected ~120m TTL, got ${ownDeltaMin.toFixed(2)}m`);
+
+    // 3. Owner cookie renewing with empty body defaults to 60m and broadcasts claims_updated
+    const beforeDefaultRenew = Date.now();
+    const ownerRenew = await ctx.req('POST', `/api/claims/${claimId}/renew`, {});
+    assert.equal(ownerRenew.status, 200);
+    assert.equal(ownerRenew.json.ok, true);
+    const defDeltaMin = (Date.parse(ownerRenew.json.claim.expires_at) - beforeDefaultRenew) / 60000;
+    assert.ok(defDeltaMin >= 59 && defDeltaMin <= 61, `Expected default ~60m TTL, got ${defDeltaMin.toFixed(2)}m`);
+
+    // Wait briefly for SSE claims_updated event
+    for (let i = 0; i < 20 && !sseEvents.some((e) => e.event === 'claims_updated' && e.data?.claim?.id === claimId); i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(
+      sseEvents.some((e) => e.event === 'claims_updated' && e.data?.claim?.id === claimId),
+      'POST /api/claims/:id/renew must broadcast claims_updated',
+    );
+
+    // 4. Renew by scope_key with ttl_minutes: 0 clears expiry (expires_at: null)
+    const noExpRenew = await ctx.req('POST', `/api/claims/${encodeURIComponent('lease:auth-renew')}/renew`, {
+      ttl_minutes: 0,
+    });
+    assert.equal(noExpRenew.status, 200);
+    assert.equal(noExpRenew.json.ok, true);
+    assert.equal(noExpRenew.json.claim.expires_at, null);
+
+    // 5. DB-level clamping: >10080 clamps to 10080, <1 (non-zero) clamps to 1
+    const tClamp = Date.now();
+    const clampedMax = ctx.hub.db.renewClaim(claimId, { ttl_minutes: 99999 });
+    const maxDeltaMin = (Date.parse(clampedMax.expires_at) - tClamp) / 60000;
+    assert.ok(maxDeltaMin >= 10079 && maxDeltaMin <= 10081, `Expected clamped 10080m, got ${maxDeltaMin.toFixed(2)}m`);
+    const tClampMin = Date.now();
+    const clampedMin = ctx.hub.db.renewClaim(claimId, { ttl_minutes: -10 });
+    const minDeltaMin = (Date.parse(clampedMin.expires_at) - tClampMin) / 60000;
+    assert.ok(minDeltaMin >= 0.8 && minDeltaMin <= 2, `Expected clamped 1m, got ${minDeltaMin.toFixed(2)}m`);
+
+    // 6. Unknown claim returns 404
+    const missingId = await ctx.req('POST', '/api/claims/999999/renew', { ttl_minutes: 60 });
+    assert.equal(missingId.status, 404);
+    const missingKey = await ctx.req('POST', '/api/claims/does-not-exist/renew', { ttl_minutes: 60 });
+    assert.equal(missingKey.status, 404);
+
+    // 7. Released/inactive claim returns 404
+    const rel = await ctx.req('POST', '/api/claims/release', { scope_key: 'lease:auth-renew', status: 'released' });
+    assert.equal(rel.status, 200);
+    const renewReleased = await ctx.req('POST', `/api/claims/${claimId}/renew`, { ttl_minutes: 60 });
+    assert.equal(renewReleased.status, 404);
+    assert.equal(ctx.hub.db.renewClaim(claimId, { ttl_minutes: 60 }), null);
+  } finally {
+    sseAbort.abort();
+    await ctx.cleanup();
   }
 });

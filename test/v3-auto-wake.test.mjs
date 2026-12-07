@@ -1109,7 +1109,7 @@ test('v3.0.1 CLI hook-check, hook-watch (asyncRewake exit 2 + lockfile), install
   // Zero-stderr --version check
   const ver = spawnSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), 'agent-hub v3.2.1');
+  assert.equal(ver.stdout.trim(), 'agent-hub v3.3.0');
   assert.equal(ver.stderr, '', '--version must produce empty stderr');
 
   // hook-check fails open (exit 0) when Hub is offline
@@ -1528,5 +1528,366 @@ test('Batch 3 hardening: delivery receipts, unknown mentions, no duplicate bare-
     assert.equal(cxTurnsAfter, cxTurnsBefore, 'managed runner @all must not wake other managed runners');
   } finally {
     await ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 10. v3.3.0 Hard Pre-Edit File-Lease Enforcement (PreToolUse HTTP Hook) & Hooks Installer
+// ---------------------------------------------------------------------------
+
+test('v3.3.0 PreToolUse hard pre-edit file-lease enforcement for Claude Code (relative, Windows/POSIX absolute, subagents, owner/non-write/expired allow)', async () => {
+  const ctx = await startWakeTestHub({ detectedClis: ['claude', 'codex'], runnersEnabled: false });
+  try {
+    // Seed exclusive leases for @codex (src/auth/**) and @claude (src/billing/**), plus shared lease for @codex (src/docs/**)
+    const codexLease = await ctx.req('POST', '/api/claims', {
+      scope_key: 'auth:core',
+      target: 'Auth module',
+      owner: 'codex',
+      paths: ['src/auth/**'],
+      mode: 'exclusive',
+      ttl_minutes: 60,
+    });
+    assert.equal(codexLease.status, 200);
+    assert.equal(codexLease.json.ok, true);
+
+    const claudeLease = await ctx.req('POST', '/api/claims', {
+      scope_key: 'billing:core',
+      target: 'Billing module',
+      owner: 'claude',
+      paths: ['src/billing/**'],
+      mode: 'exclusive',
+      ttl_minutes: 60,
+    });
+    assert.equal(claudeLease.status, 200);
+
+    const sharedLease = await ctx.req('POST', '/api/claims', {
+      scope_key: 'docs:shared',
+      target: 'Docs',
+      owner: 'codex',
+      paths: ['src/docs/**'],
+      mode: 'shared',
+      ttl_minutes: 60,
+    });
+    assert.equal(sharedLease.status, 200);
+
+    // 1. Edit with relative path matching @codex's lease -> DENY
+    const t0 = performance.now();
+    const denyRel = await ctx.req(
+      'POST',
+      '/api/hooks/claude',
+      {
+        session_id: 'pre-1',
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Edit',
+        tool_input: { file_path: 'src/auth/tokens.mjs', old_string: 'a', new_string: 'b' },
+      },
+      { auth: false },
+    );
+    const elapsedMs = performance.now() - t0;
+    assert.equal(denyRel.status, 200);
+    assert.equal(denyRel.json.hookSpecificOutput?.hookEventName, 'PreToolUse');
+    assert.equal(denyRel.json.hookSpecificOutput?.permissionDecision, 'deny');
+    assert.match(denyRel.json.hookSpecificOutput?.permissionDecisionReason || '', /@codex/);
+    assert.match(denyRel.json.hookSpecificOutput?.permissionDecisionReason || '', /src\/auth\/\*\*/);
+    assert.match(denyRel.json.hookSpecificOutput?.permissionDecisionReason || '', /auth:core/);
+    assert.match(denyRel.json.hookSpecificOutput?.permissionDecisionReason || '', /expires /);
+    assert.ok(elapsedMs < 200, `PreToolUse lease check must be fast (took ${elapsedMs.toFixed(1)}ms)`);
+
+    // 2. Write with Windows absolute path + Windows cwd -> DENY
+    const denyWinAbs = await ctx.req(
+      'POST',
+      '/api/hooks/claude',
+      {
+        session_id: 'pre-1',
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Write',
+        cwd: 'C:\\repo',
+        tool_input: { file_path: 'C:\\repo\\src\\auth\\tokens.mjs', content: 'export const x = 1;' },
+      },
+      { auth: false },
+    );
+    assert.equal(denyWinAbs.status, 200);
+    assert.equal(denyWinAbs.json.hookSpecificOutput?.permissionDecision, 'deny');
+    assert.match(denyWinAbs.json.hookSpecificOutput?.permissionDecisionReason || '', /@codex/);
+
+    // 3. Edit with POSIX absolute path + POSIX cwd -> DENY
+    const denyPosixAbs = await ctx.req(
+      'POST',
+      '/api/hooks/claude',
+      {
+        session_id: 'pre-1',
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Edit',
+        cwd: '/repo',
+        tool_input: { file_path: '/repo/src/auth/tokens.mjs' },
+      },
+      { auth: false },
+    );
+    assert.equal(denyPosixAbs.status, 200);
+    assert.equal(denyPosixAbs.json.hookSpecificOutput?.permissionDecision, 'deny');
+
+    // 4. MultiEdit with edits[].file_path / edits[].path -> DENY
+    const denyMulti = await ctx.req(
+      'POST',
+      '/api/hooks/claude',
+      {
+        session_id: 'pre-1',
+        hook_event_name: 'PreToolUse',
+        tool_name: 'MultiEdit',
+        cwd: '/repo',
+        tool_input: {
+          edits: [
+            { file_path: '/repo/src/unrelated.mjs' },
+            { path: '/repo/src/auth/nested/jwt.mjs' },
+          ],
+        },
+      },
+      { auth: false },
+    );
+    assert.equal(denyMulti.status, 200);
+    assert.equal(denyMulti.json.hookSpecificOutput?.permissionDecision, 'deny');
+
+    // 5. NotebookEdit with notebook_path -> DENY
+    const denyNotebook = await ctx.req(
+      'POST',
+      '/api/hooks/claude',
+      {
+        session_id: 'pre-1',
+        hook_event_name: 'PreToolUse',
+        tool_name: 'NotebookEdit',
+        cwd: 'C:\\repo',
+        tool_input: { notebook_path: 'C:\\repo\\src\\auth\\analysis.ipynb' },
+      },
+      { auth: false },
+    );
+    assert.equal(denyNotebook.status, 200);
+    assert.equal(denyNotebook.json.hookSpecificOutput?.permissionDecision, 'deny');
+
+    // 6. Workspace-matched cwd & non-default workspace lease (including omitted payload cwd matched via workspace cwd)
+    ctx.hub.db.createWorkspace({ id: 'ws-core', name: 'Core Repo', cwd: 'C:\\projects\\core' });
+    const wsClaim = ctx.hub.db.claimTarget({
+      scope_key: 'core:pkg',
+      workspace_id: 'ws-core',
+      target: 'Core package',
+      owner: 'codex',
+      paths: ['packages/core/**'],
+      ttl_minutes: 60,
+    });
+    assert.equal(wsClaim.ok, true);
+
+    const denyWs = await ctx.req(
+      'POST',
+      '/api/hooks/claude',
+      {
+        session_id: 'pre-1',
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Edit',
+        cwd: 'C:\\projects\\core',
+        tool_input: { file_path: 'C:\\projects\\core\\packages\\core\\index.mjs' },
+      },
+      { auth: false },
+    );
+    assert.equal(denyWs.status, 200);
+    assert.equal(denyWs.json.hookSpecificOutput?.permissionDecision, 'deny');
+    assert.match(denyWs.json.hookSpecificOutput?.permissionDecisionReason || '', /core:pkg/);
+
+    // Non-default workspace with 0 conflicts falls back to 'default' leases too
+    const denyWsDefaultFallback = await ctx.req(
+      'POST',
+      '/api/hooks/claude',
+      {
+        session_id: 'pre-1',
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Edit',
+        cwd: 'C:\\projects\\core',
+        tool_input: { file_path: 'C:\\projects\\core\\src\\auth\\tokens.mjs' },
+      },
+      { auth: false },
+    );
+    assert.equal(denyWsDefaultFallback.status, 200);
+    assert.equal(denyWsDefaultFallback.json.hookSpecificOutput?.permissionDecision, 'deny');
+    assert.match(denyWsDefaultFallback.json.hookSpecificOutput?.permissionDecisionReason || '', /auth:core/);
+
+    // 7. Claude Code subagent (agent_id: 'sub-1') is STILL denied on @codex's leased file!
+    const denySubagent = await ctx.req(
+      'POST',
+      '/api/hooks/claude',
+      {
+        session_id: 'pre-1',
+        agent_id: 'sub-1',
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Edit',
+        cwd: 'C:\\repo',
+        tool_input: { file_path: 'C:\\repo\\src\\auth\\tokens.mjs' },
+      },
+      { auth: false },
+    );
+    assert.equal(denySubagent.status, 200);
+    assert.equal(denySubagent.json.hookSpecificOutput?.hookEventName, 'PreToolUse');
+    assert.equal(denySubagent.json.hookSpecificOutput?.permissionDecision, 'deny');
+    assert.match(denySubagent.json.hookSpecificOutput?.permissionDecisionReason || '', /@codex/);
+
+    // 8. Same owner (@claude) editing @claude's own lease is ALLOWED ({}) and touches presence
+    const allowOwn = await ctx.req(
+      'POST',
+      '/api/hooks/claude',
+      {
+        session_id: 'pre-1',
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Edit',
+        cwd: '/repo',
+        tool_input: { file_path: '/repo/src/billing/invoice.mjs' },
+      },
+      { auth: false },
+    );
+    assert.equal(allowOwn.status, 200);
+    assert.deepEqual(allowOwn.json, {});
+    const claudeAgent = ctx.hub.db.getAgent('claude');
+    assert.equal(claudeAgent?.status, 'working');
+    assert.equal(claudeAgent?.client, 'claude-code');
+
+    // 9. Shared lease allows edit ({}), non-write tools (Read, Grep, Bash) return {} immediately
+    const allowShared = await ctx.req(
+      'POST',
+      '/api/hooks/claude',
+      {
+        session_id: 'pre-1',
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Write',
+        tool_input: { file_path: 'src/docs/readme.md' },
+      },
+      { auth: false },
+    );
+    assert.deepEqual(allowShared.json, {});
+
+    for (const tool_name of ['Read', 'Grep', 'Bash']) {
+      const nonWrite = await ctx.req(
+        'POST',
+        '/api/hooks/claude',
+        {
+          session_id: 'pre-1',
+          hook_event_name: 'PreToolUse',
+          tool_name,
+          tool_input: { file_path: 'src/auth/tokens.mjs', path: 'src/auth/tokens.mjs' },
+        },
+        { auth: false },
+      );
+      assert.equal(nonWrite.status, 200);
+      assert.deepEqual(nonWrite.json, {}, `non-write tool ${tool_name} must always return {}`);
+    }
+
+    // 10. Expired lease allows edit ({})
+    const expiredIso = new Date(Date.now() - 60_000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    ctx.hub.db.db.prepare('UPDATE claims SET expires_at = ? WHERE scope_key = ?').run(expiredIso, 'auth:core');
+
+    const allowExpired = await ctx.req(
+      'POST',
+      '/api/hooks/claude',
+      {
+        session_id: 'pre-1',
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Edit',
+        cwd: 'C:\\repo',
+        tool_input: { file_path: 'C:\\repo\\src\\auth\\tokens.mjs' },
+      },
+      { auth: false },
+    );
+    assert.equal(allowExpired.status, 200);
+    assert.deepEqual(allowExpired.json, {}, 'expired exclusive lease must not block PreToolUse edits');
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('v3.3.0 applyHooksConfig & getHooksStatus install/uninstall PreToolUse lease guard and preserve user PreToolUse hooks', () => {
+  const fakeHome = makeTempDir('ahub-pretool-hooks-');
+  try {
+    const claudeDir = path.join(fakeHome, '.claude');
+    const settingsPath = path.join(claudeDir, 'settings.json');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.writeFileSync(
+      settingsPath,
+      `${JSON.stringify(
+        {
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: 'Bash',
+                hooks: [{ type: 'command', command: 'echo', args: ['user-pretool-guard'] }],
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    );
+
+    // Before install: leaseGuardInstalled is false
+    const before = getHooksStatus({ homeDir: fakeHome });
+    assert.equal(before.clients['claude-code'].installed, false);
+    assert.equal(before.clients['claude-code'].leaseGuardInstalled, false);
+
+    // Install Claude Code hooks -> registers PreToolUse with Edit|Write|MultiEdit|NotebookEdit matcher
+    const inst = applyHooksConfig({
+      client: 'claude-code',
+      action: 'install',
+      hubUrl: 'http://127.0.0.1:18790',
+      homeDir: fakeHome,
+      includeAsyncRewake: false,
+    });
+    assert.equal(inst.ok, true);
+    assert.equal(inst.installed, true);
+    assert.equal(inst.leaseGuardInstalled, true);
+    assert.equal(inst.clients['claude-code'].installed, true);
+    assert.equal(inst.clients['claude-code'].leaseGuardInstalled, true);
+    assert.ok(inst.clients['claude-code'].events.includes('PreToolUse'));
+
+    const settingsInstalled = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    assert.equal(settingsInstalled.hooks.PreToolUse.length, 2, 'user PreToolUse + Agent Hub PreToolUse both present');
+    assert.equal(settingsInstalled.hooks.PreToolUse[0].matcher, 'Bash');
+    assert.equal(settingsInstalled.hooks.PreToolUse[0].hooks[0].args[0], 'user-pretool-guard');
+    assert.equal(settingsInstalled.hooks.PreToolUse[1].matcher, 'Edit|Write|MultiEdit|NotebookEdit');
+    assert.equal(settingsInstalled.hooks.PreToolUse[1].hooks[0].type, 'http');
+    assert.equal(settingsInstalled.hooks.PreToolUse[1].hooks[0].url, 'http://127.0.0.1:18790/api/hooks/claude');
+
+    const statusAfterInstall = getHooksStatus({ homeDir: fakeHome });
+    assert.equal(statusAfterInstall.clients['claude-code'].leaseGuardInstalled, true);
+
+    // Re-install is idempotent (no duplicate PreToolUse entry)
+    const reinst = applyHooksConfig({
+      client: 'claude-code',
+      action: 'install',
+      hubUrl: 'http://127.0.0.1:18790',
+      homeDir: fakeHome,
+      includeAsyncRewake: false,
+    });
+    assert.equal(reinst.changed, false);
+    assert.equal(JSON.parse(fs.readFileSync(settingsPath, 'utf8')).hooks.PreToolUse.length, 2);
+
+    // Uninstall removes Agent Hub's PreToolUse entry while preserving the user's Bash PreToolUse hook
+    const uninst = applyHooksConfig({
+      client: 'claude-code',
+      action: 'uninstall',
+      hubUrl: 'http://127.0.0.1:18790',
+      homeDir: fakeHome,
+    });
+    assert.equal(uninst.ok, true);
+    assert.equal(uninst.installed, false);
+    assert.equal(uninst.leaseGuardInstalled, false);
+    assert.equal(uninst.clients['claude-code'].installed, false);
+    assert.equal(uninst.clients['claude-code'].leaseGuardInstalled, false);
+
+    const settingsUninstalled = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    assert.equal(settingsUninstalled.hooks.PreToolUse.length, 1);
+    assert.equal(settingsUninstalled.hooks.PreToolUse[0].matcher, 'Bash');
+    assert.equal(settingsUninstalled.hooks.PreToolUse[0].hooks[0].args[0], 'user-pretool-guard');
+    assert.equal(settingsUninstalled.hooks.PostToolUse, undefined);
+
+    const statusAfterUninstall = getHooksStatus({ homeDir: fakeHome });
+    assert.equal(statusAfterUninstall.clients['claude-code'].leaseGuardInstalled, false);
+  } finally {
+    rmSafe(fakeHome);
   }
 });

@@ -33,7 +33,7 @@ import {
   resolveDefaultDataDir,
   timingSafeTokenEqual,
 } from './config.mjs';
-import { HubDB, extractReplayCsp } from './db.mjs';
+import { DEFAULT_FILE_LEASE_TTL_MINUTES, HubDB, extractReplayCsp } from './db.mjs';
 import {
   checkoutBranch,
   commitChanges,
@@ -5975,6 +5975,45 @@ export function createHubServer(options = {}) {
         const result = db.verifyClaim(idOrKey);
         if (!result) throw new HttpError(404, `Claim '${idOrKey}' not found`);
         return sendJson(res, 200, result);
+      }
+
+      const claimRenewMatch = /^\/api\/claims\/([^/]+)\/renew$/.exec(pathname);
+      if (claimRenewMatch && req.method === 'POST') {
+        let idOrKey;
+        try {
+          idOrKey = decodeURIComponent(claimRenewMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Invalid claim identifier');
+        }
+        const body = await readJsonBody(req);
+        if (Array.isArray(body)) {
+          throw new HttpError(400, 'Request body must be a JSON object');
+        }
+        const rawWs = body.workspace_id ?? urlObj.searchParams.get('workspace_id') ?? null;
+        const cleanWs =
+          rawWs && String(rawWs).trim() && String(rawWs).trim().toLowerCase() !== 'all'
+            ? String(rawWs).trim().toLowerCase()
+            : null;
+        const existing = db.getClaim(idOrKey, cleanWs);
+        if (!existing || (cleanWs && existing.workspace_id && existing.workspace_id !== cleanWs)) {
+          throw new HttpError(404, `Active claim '${idOrKey}' not found`);
+        }
+        if (boundAgent && existing.owner !== boundAgent) {
+          throw new HttpError(403, `Scoped token for @${boundAgent} cannot renew claim owned by @${existing.owner}`);
+        }
+        if (existing.status !== 'active') {
+          throw new HttpError(404, `Active claim '${idOrKey}' not found`);
+        }
+        const ttlMinutes = body.ttl_minutes !== undefined ? body.ttl_minutes : DEFAULT_FILE_LEASE_TTL_MINUTES;
+        const renewed = db.renewClaim(existing.id, {
+          ttl_minutes: ttlMinutes,
+          workspace_id: existing.workspace_id,
+        });
+        if (!renewed) {
+          throw new HttpError(404, `Active claim '${idOrKey}' not found`);
+        }
+        broadcastEvent('claims_updated', { claim: renewed });
+        return sendJson(res, 200, { ok: true, claim: renewed });
       }
 
       const claimMatch = /^\/api\/claims\/([^/]+)$/.exec(pathname);

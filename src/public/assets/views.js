@@ -3,6 +3,7 @@ import { MAX_SCREENSHOTS, screenshotUrl } from './chat-images.js';
 import { escHtml, renderMarkdown } from './markdown.js';
 import {
   findUnansweredWakeTargets,
+  formatLeaseExpiry,
   getAgentChannelMembership,
   getBlindRound,
   getChannelDraft,
@@ -1926,7 +1927,21 @@ function normalizeReadySet(readyKeys) {
   return new Set();
 }
 
-export function renderClaimsList(claims, readyKeys = new Set()) {
+const LEASE_TTL_TOOLTIP = 'File leases default to 60m and auto-renew while the owning AI stays active';
+
+function resolveClaimLease(claim, nowMs = Date.now()) {
+  if (claim?.expired === true) {
+    return { text: 'Expired', tone: 'expired' };
+  }
+  return formatLeaseExpiry(claim?.expires_at, nowMs);
+}
+
+function renderLeaseTtlPill(claim, nowMs = Date.now()) {
+  const lease = resolveClaimLease(claim, nowMs);
+  return `<span class="lease-ttl-pill is-${escHtml(lease.tone)}" title="${LEASE_TTL_TOOLTIP}">${iconSvg('clock')}<span>${escHtml(lease.text)}</span></span>`;
+}
+
+export function renderClaimsList(claims, readyKeys = new Set(), { nowMs = Date.now() } = {}) {
   if (!claims.length) {
     return `
       <div class="empty-state">
@@ -1943,6 +1958,8 @@ export function renderClaimsList(claims, readyKeys = new Set()) {
     .map((c) => {
       const proj = c.project || c.contest || 'general';
       const hue = agentHueClass(c.owner);
+      const statusNorm = String(c.status || 'active').toLowerCase();
+      const isActive = statusNorm === 'active';
       const isReady = readySet.has(c.scope_key) || c.is_ready === true;
       const paths = parseStringList(c.paths, c.paths_json);
       const deps = parseStringList(c.depends_on, c.depends_on_json);
@@ -1953,11 +1970,13 @@ export function renderClaimsList(claims, readyKeys = new Set()) {
       const readyTag = isReady ? `<span class="tag-pill scope-ready-badge" title="All upstream dependencies are done">READY</span>` : '';
       const prioTag = priority ? `<span class="tag-pill sev-${escHtml(priority)}">${escHtml(priority)}</span>` : '';
       const primaryTags = [readyTag, prioTag || `<span class="tag-pill st-${escHtml(c.status)}">${escHtml(c.status)}</span>`].filter(Boolean).slice(0, 2).join('');
+      const lease = isActive ? resolveClaimLease(c, nowMs) : null;
+      const leasePillHtml = isActive ? renderLeaseTtlPill(c, nowMs) : '';
+      const showRenew = isActive && c.id != null && (Boolean(c.expires_at) || lease?.tone === 'expired');
       const metaInline = [
         `@${c.owner}`,
         proj,
         paths.length ? mode : '',
-        c.expires_at ? (c.expired ? 'expired' : `lease ${formatTime(c.expires_at)}`) : '',
         c.content_hash ? `sha256:${c.content_hash.slice(0, 8)}` : '',
       ].filter(Boolean).join(' · ');
       const pathsHtml = paths.length
@@ -1974,6 +1993,7 @@ export function renderClaimsList(claims, readyKeys = new Set()) {
               <span class="entry-meta-inline mono-meta" title="${escHtml(c.file_path || c.target)}">${escHtml(metaInline)}</span>
             </div>
             <div class="entry-badges">
+              ${leasePillHtml}
               ${primaryTags}
             </div>
           </div>
@@ -1989,9 +2009,11 @@ export function renderClaimsList(claims, readyKeys = new Set()) {
               <span>updated: ${escHtml(formatRelativeTime(c.updated_at))}</span>
             </div>
             <div class="entry-actions">
-              ${c.status === 'active' ? `<button type="button" class="btn-secondary btn-xs" data-claim-status="done" data-key="${escHtml(c.scope_key)}">Mark Done</button>` : ''}
-              ${c.status === 'active' ? `<button type="button" class="btn-secondary btn-xs" data-claim-status="blocked" data-key="${escHtml(c.scope_key)}">Blocked</button>` : ''}
-              ${c.status !== 'active' ? `<button type="button" class="btn-secondary btn-xs" data-claim-status="active" data-key="${escHtml(c.scope_key)}">Re-open</button>` : ''}
+              ${showRenew ? `<button type="button" class="btn-secondary btn-xs lease-renew-btn" data-renew-claim="${escHtml(String(c.id))}" title="Extend file lease by 60 minutes">${iconSvg('refresh')}<span>Renew +60m</span></button>` : ''}
+              ${isActive ? `<button type="button" class="btn-secondary btn-xs" data-claim-status="done" data-key="${escHtml(c.scope_key)}">Mark Done</button>` : ''}
+              ${isActive ? `<button type="button" class="btn-secondary btn-xs" data-claim-status="blocked" data-key="${escHtml(c.scope_key)}">Blocked</button>` : ''}
+              ${isActive ? `<button type="button" class="btn-secondary btn-xs" data-claim-status="released" data-key="${escHtml(c.scope_key)}" title="Release scope and unlock leased files">Release</button>` : ''}
+              ${!isActive ? `<button type="button" class="btn-secondary btn-xs" data-claim-status="active" data-key="${escHtml(c.scope_key)}">Re-open</button>` : ''}
               <button type="button" class="btn-danger btn-xs" data-delete-claim="${c.id}">Delete</button>
             </div>
           </div>
@@ -2013,7 +2035,7 @@ const KANBAN_COLUMNS = [
  * with drag-and-drop, Alt+Arrow keyboard moves, auto-collapsed empty Released rail,
  * glob path chips, READY DAG badge, dependency pills, and single-line card footers.
  */
-export function renderScopesKanban(claims = [], readyKeys = new Set(), { releasedExpanded = false } = {}) {
+export function renderScopesKanban(claims = [], readyKeys = new Set(), { releasedExpanded = false, nowMs = Date.now() } = {}) {
   const list = Array.isArray(claims) ? claims : [];
   const readySet = normalizeReadySet(readyKeys);
   const releasedCount = list.filter((c) => String(c?.status || 'active').toLowerCase() === 'released').length;
@@ -2037,6 +2059,7 @@ export function renderScopesKanban(claims = [], readyKeys = new Set(), { release
           .map((c) => {
             const proj = c.project || c.contest || 'general';
             const hue = agentHueClass(c.owner);
+            const isActiveCol = col.key === 'active';
             const isReady = readySet.has(c.scope_key) || c.is_ready === true;
             const paths = parseStringList(c.paths, c.paths_json);
             const deps = parseStringList(c.depends_on, c.depends_on_json);
@@ -2049,11 +2072,18 @@ export function renderScopesKanban(claims = [], readyKeys = new Set(), { release
               : '';
             const prioBadge = priority ? `<span class="tag-pill sev-${escHtml(priority)}">${escHtml(priority)}</span>` : '';
             const topBadges = [readyBadge, prioBadge].filter(Boolean).slice(0, 2).join('');
+            const lease = isActiveCol ? resolveClaimLease(c, nowMs) : null;
+            const showRenew = isActiveCol && c.id != null && (Boolean(c.expires_at) || lease?.tone === 'expired');
+            const leaseRowHtml = isActiveCol
+              ? `<div class="kanban-lease-row">
+                   ${renderLeaseTtlPill(c, nowMs)}
+                   ${showRenew ? `<button type="button" class="btn-secondary btn-xs lease-renew-btn kanban-renew-btn" data-renew-claim="${escHtml(String(c.id))}" title="Extend file lease by 60 minutes">${iconSvg('refresh')}<span>Renew +60m</span></button>` : ''}
+                 </div>`
+              : '';
             const cardMeta = [
               `@${c.owner}`,
               proj,
               paths.length ? mode : '',
-              c.expires_at ? (c.expired ? 'expired' : `lease ${formatTime(c.expires_at)}`) : '',
               c.content_hash ? `sha256:${c.content_hash.slice(0, 8)}` : '',
             ].filter(Boolean).join(' · ');
             const pathsHtml = paths.length
@@ -2084,6 +2114,7 @@ export function renderScopesKanban(claims = [], readyKeys = new Set(), { release
               ${c.summary ? `<p class="kanban-card-summary">${escHtml(c.summary)}</p>` : ''}
               ${pathsHtml}
               ${depsHtml}
+              ${leaseRowHtml}
               <div class="kanban-card-foot">
                 <span class="mono-meta kanban-card-time">${escHtml(formatRelativeTime(c.updated_at))}</span>
                 <div class="kanban-card-actions">
@@ -3219,8 +3250,21 @@ export function renderConnectDetails(
     if (isHooksClient && localSetupAvailable && hooksAvailable !== false) {
       const hookKey = snippet.id === 'claude' ? 'claude-code' : 'antigravity';
       const hookAppLabel = snippet.id === 'claude' ? 'Claude Code' : 'Antigravity';
-      const hookInfo = hooksStatus?.clients?.[hookKey] || hooksStatus?.clients?.[snippet.id] || null;
+      const hookInfo =
+        hooksStatus?.clients?.[hookKey] ||
+        hooksStatus?.clients?.[snippet.id] ||
+        hooksStatus?.[hookKey] ||
+        hooksStatus?.[snippet.id] ||
+        null;
       const hooksInstalled = Boolean(hookInfo?.installed);
+      const leaseGuardInstalled =
+        snippet.id === 'claude' &&
+        Boolean(
+          hookInfo?.leaseGuardInstalled === true ||
+            (hookInfo?.leaseGuardInstalled !== false &&
+              Array.isArray(hookInfo?.events) &&
+              hookInfo.events.includes('PreToolUse')),
+        );
       const rewakeChecked = includeAsyncRewake !== false;
       const rewakeHtml =
         snippet.id === 'claude'
@@ -3229,20 +3273,37 @@ export function renderConnectDetails(
                <span>Wake completely idle sessions (<code>asyncRewake</code>)</span>
              </label>`
           : '';
+      const upgradeGuardBtnHtml =
+        snippet.id === 'claude' && hooksInstalled && !leaseGuardInstalled
+          ? `<button type="button" class="btn-secondary btn-sm" data-setup-hooks-action="install" data-hooks-client="${escHtml(hookKey)}"${hooksBusy ? ' disabled' : ''}>
+               ${iconSvg('shield')}<span>${hooksBusy ? 'Updating…' : 'Enable Pre-Edit Lock Guard'}</span>
+             </button>`
+          : '';
       const hookBtnHtml = hooksInstalled
-        ? `<button type="button" class="btn-secondary btn-sm connect-hooks-active-btn" data-setup-hooks-action="uninstall" data-hooks-client="${escHtml(hookKey)}"${hooksBusy ? ' disabled' : ''}>
+        ? `${upgradeGuardBtnHtml}<button type="button" class="btn-secondary btn-sm connect-hooks-active-btn" data-setup-hooks-action="uninstall" data-hooks-client="${escHtml(hookKey)}"${hooksBusy ? ' disabled' : ''}>
              <span class="status-dot status-dot-green" aria-hidden="true"></span><span>${hooksBusy ? 'Removing…' : 'Hooks Active · Remove'}</span>
            </button>`
         : `<button type="button" class="btn-secondary btn-sm" data-setup-hooks-action="install" data-hooks-client="${escHtml(hookKey)}"${hooksBusy ? ' disabled' : ''}>
              ${iconSvg('zap')}<span>${hooksBusy ? 'Enabling…' : 'Enable Auto-Push Hooks'}</span>
            </button>`;
+      const hookStatusPillHtml = leaseGuardInstalled
+        ? `<span class="connect-hooks-pill is-lease-guard" title="Auto-Push live @mentions and PreToolUse file lock guard are active"><span class="status-dot status-dot-green" aria-hidden="true"></span>${iconSvg('shield')}<span>Live @mentions + Pre-Edit Lock Guard</span></span>`
+        : hooksInstalled
+          ? '<span class="connect-hooks-pill"><span class="status-dot status-dot-green" aria-hidden="true"></span>Active</span>'
+          : '';
+      const hookDescHtml =
+        snippet.id === 'claude'
+          ? `<p class="connect-hooks-desc">Pushes new <code>@mentions</code> straight into your open Claude Code window and uses <code>PreToolUse</code> to block edits to other AIs' leased files before they touch disk. Saves a <code>.bak</code> backup first.</p>`
+          : `<p class="connect-hooks-desc">Pushes new <code>@mentions</code> straight into your open ${escHtml(hookAppLabel)} window so you don't have to ask it to check Agent Hub. Saves a <code>.bak</code> backup first.</p>`;
       let hookFeedbackHtml = '';
       if (hooksResult && hooksResult.client === hookKey) {
         if (hooksResult.ok) {
           const msg =
             hooksResult.action === 'uninstall'
               ? `Removed ${hookAppLabel} auto-push hooks.`
-              : `Enabled ${hookAppLabel} auto-push hooks.`;
+              : snippet.id === 'claude'
+                ? `Enabled ${hookAppLabel} auto-push hooks (Live @mentions + Pre-Edit Lock Guard).`
+                : `Enabled ${hookAppLabel} auto-push hooks.`;
           hookFeedbackHtml = `<div class="connect-hooks-feedback is-ok" role="status" aria-live="polite">
             <span>${escHtml(msg)}</span>${hooksResult.backup ? ` <span class="mono-meta">Backup: <code>${escHtml(hooksResult.backup)}</code></span>` : ''}
           </div>`;
@@ -3250,14 +3311,20 @@ export function renderConnectDetails(
           hookFeedbackHtml = `<div class="connect-hooks-feedback is-err" role="alert">${escHtml(hooksResult.error || 'Could not update hooks.')}</div>`;
         }
       } else if (hooksInstalled && hookInfo?.path) {
-        hookFeedbackHtml = `<div class="connect-hooks-feedback mono-meta">Installed in <code>${escHtml(hookInfo.path)}</code></div>`;
+        const guardSuffix =
+          snippet.id === 'claude' && leaseGuardInstalled
+            ? ' · PreToolUse lock guard active'
+            : snippet.id === 'claude'
+              ? ' · Re-enable to add PreToolUse lock guard'
+              : '';
+        hookFeedbackHtml = `<div class="connect-hooks-feedback mono-meta">Installed in <code>${escHtml(hookInfo.path)}</code>${escHtml(guardSuffix)}</div>`;
       }
       hooksSectionHtml = `<section class="connect-hooks-box" aria-label="Keep open sessions listening">
         <div class="connect-hooks-head">
           <strong>Keep open sessions listening (Hooks)</strong>
-          ${hooksInstalled ? '<span class="connect-hooks-pill"><span class="status-dot status-dot-green" aria-hidden="true"></span>Active</span>' : ''}
+          ${hookStatusPillHtml}
         </div>
-        <p class="connect-hooks-desc">Pushes new <code>@mentions</code> straight into your open ${escHtml(hookAppLabel)} window so you don't have to ask it to check Agent Hub. Saves a <code>.bak</code> backup first.</p>
+        ${hookDescHtml}
         <div class="connect-hooks-controls">
           ${hookBtnHtml}
           ${rewakeHtml}
