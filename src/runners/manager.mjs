@@ -4120,8 +4120,10 @@ export class RunnerManager {
       }
       return false;
     } catch (err) {
-      const status = err instanceof RunnerHttpError ? err.status : err.status || 400;
-      sendJson(res, status, { error: err.message, ...(err.suggestion ? { suggestion: err.suggestion } : {}) });
+      const status = err instanceof RunnerHttpError ? err.status : Number.isInteger(err?.status) ? err.status : 400;
+      const errMsg = typeof err?.message === 'string' && err.message ? err.message : 'Request failed';
+      const suggestion = typeof err?.suggestion === 'string' && err.suggestion ? err.suggestion : '';
+      sendJson(res, status, { error: errMsg, ...(suggestion ? { suggestion } : {}) });
       return true;
     }
   }

@@ -38,6 +38,20 @@ async function pathExists(p) {
   }
 }
 
+function stripTrailingPathSeps(normalized, resolved) {
+  let end = normalized.length;
+  while (end > 0) {
+    const ch = normalized.charCodeAt(end - 1);
+    if (ch !== 47 && ch !== 92) break;
+    end -= 1;
+  }
+  const trailingCount = normalized.length - end;
+  if (trailingCount <= 1 || /^[A-Za-z]:\\$/.test(resolved)) {
+    return normalized;
+  }
+  return end === 0 ? normalized[0] : normalized.slice(0, end);
+}
+
 async function normPathForCompare(p) {
   let resolved = path.resolve(String(p || ''));
   try {
@@ -45,9 +59,7 @@ async function normPathForCompare(p) {
   } catch {
     /* path may not exist yet */
   }
-  const trimmed = path.normalize(resolved).replace(/[\\/]+$/, (m) =>
-    m.length > 1 && !/^[A-Za-z]:\\$/.test(resolved) ? '' : m,
-  );
+  const trimmed = stripTrailingPathSeps(path.normalize(resolved), resolved);
   return IS_WIN ? trimmed.toLowerCase() : trimmed;
 }
 

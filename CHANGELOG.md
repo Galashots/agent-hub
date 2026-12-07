@@ -4,6 +4,19 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [3.1.1] - 2026-12-07
+
+### Fixed
+- **Stdio MCP Proxy Piped-EOF Race (`mcp-stdio.mjs`, `test/v2.test.mjs`)**:
+  - Kept normal in-flight JSON-RPC HTTP requests alive on `stdin` `end` so piped one-shot callers (`write` + `end`) receive their full response on `stdout` before exit, while still aborting long-poll `hub_wait` requests on `stdin` EOF and cancelling all active HTTP requests on `stdout` `EPIPE`/`close`, `SIGTERM`, or `SIGINT`.
+  - Tightened `test/v2.test.mjs` piped stdio trace verification to assert `!res.error`.
+- **Full CodeQL Security Hardening (All 25 Remaining Alerts Cleared, Zero External Dependencies)**:
+  - **SSRF & DNS-Rebinding Pinning (`src/notify.mjs`)**: Replaced unpinned webhook `fetch` with strict URL/token/header sanitization plus DNS-resolved IP pinning (`lookup` + TLS SNI + redirect rejection) over built-in `http.request`/`https.request`.
+  - **ReDoS Elimination (`src/public/assets/markdown.js`, `src/worktrees.mjs`, `src/a2a.mjs`)**: Replaced exponential-backtracking Markdown link regex and trailing-slash regexes with strictly linear `O(n)` scanners (`<1.5ms` on 50k adversarial inputs).
+  - **File-System Race / TOCTOU Elimination (`src/runners/env.mjs`, `src/db.mjs`, `test/v2.test.mjs`, `test/unit.test.mjs`)**: Opened file descriptors first (`fstatSync(fd)` / `O_NOFOLLOW` / atomic `{ flag: 'wx' }`) instead of check-then-use `statSync`/`lstatSync`/`existsSync`.
+  - **Error Sanitization & CLI/Script Hygiene (`src/server.mjs`, `src/bridge.mjs`, `src/runners/manager.mjs`, `cli.mjs`, `scripts/demo.mjs`, `scripts/demo-agents.mjs`, `scripts/try-app.mjs`)**: Eliminated raw exception fallbacks in HTTP responses, isolated sanitized CLI `defaultHuman`/URL/export buffers, replaced Windows `cmd /c start` browser openers with `rundll32.exe` (`shell: false`), and validated loopback URLs + tokens in `scripts/try-app.mjs`.
+  - **Test Suite Hygiene (`test/v2.test.mjs`, `test/unit.test.mjs`)**: Replaced tag regexes, single-pass HTML comment stripping, URL substring `.includes()` checks, and HTTP-to-file test writes with zero-regex parsers, parsed `URL` assertions, and byte-comparison checks.
+
 ## [3.1.0] - 2026-12-07
 
 ### Added

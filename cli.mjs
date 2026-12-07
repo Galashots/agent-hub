@@ -162,8 +162,23 @@ const LOOPBACK_HOST_LITERALS = new Map([
   ['[::1]', '[::1]'],
   ['0.0.0.0', '127.0.0.1'],
 ]);
-const HANDLE_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789_-';
+const HANDLE_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789_.-';
 const TOKEN_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=-';
+const HOST_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789.-:';
+const URL_PATH_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%";
+
+function rebuildFromAlphabet(raw, alphabet, maxLen = 512) {
+  const s = String(raw || '');
+  if (s.length > maxLen) return null;
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const idx = alphabet.indexOf(s[i]);
+    if (idx === -1) return null;
+    out += alphabet[idx];
+  }
+  return out;
+}
 
 function stripTrailingSlashes(raw) {
   const s = String(raw || '');
@@ -226,14 +241,24 @@ function parseValidatedHubUrl(rawUrl, fallbackUrl = 'http://127.0.0.1:18790') {
     throw new Error(`Unsupported Agent Hub URL: ${candidate}`);
   }
   const proto = parsed.protocol === 'https:' ? 'https:' : 'http:';
-  const hostKey = parsed.hostname.toLowerCase();
+  const hostKey = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   const literalLoopback = LOOPBACK_HOST_LITERALS.get(hostKey);
-  const portPart = parsed.port ? `:${Number.parseInt(parsed.port, 10)}` : '';
-  const pathPart = parsed.pathname && parsed.pathname !== '/' ? stripTrailingSlashes(parsed.pathname) : '';
-  if (literalLoopback) {
-    return `${proto}//${literalLoopback}${portPart}${pathPart}`;
+  const portNum = parsed.port ? Number.parseInt(parsed.port, 10) : 0;
+  const portPart = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? `:${portNum}` : '';
+  const rawPath = parsed.pathname && parsed.pathname !== '/' ? stripTrailingSlashes(parsed.pathname) : '';
+  const safePath = rawPath ? rebuildFromAlphabet(rawPath, URL_PATH_ALPHABET, 512) : '';
+  if (safePath === null) {
+    throw new Error(`Unsupported Agent Hub URL path: ${candidate}`);
   }
-  return stripTrailingSlashes(`${parsed.origin}${pathPart}`);
+  if (literalLoopback) {
+    return `${proto}//${literalLoopback}${portPart}${safePath}`;
+  }
+  const safeHost = rebuildFromAlphabet(hostKey, HOST_ALPHABET, 255);
+  if (!safeHost) {
+    throw new Error(`Unsupported Agent Hub URL host: ${candidate}`);
+  }
+  const hostPart = safeHost.includes(':') ? `[${safeHost}]` : safeHost;
+  return `${proto}//${hostPart}${portPart}${safePath}`;
 }
 
 function resolveRuntime(flags = {}) {
@@ -244,12 +269,12 @@ function resolveRuntime(flags = {}) {
     port: flags.port !== undefined ? Number(flags.port) : undefined,
     host: flags.host || undefined,
   });
-  config.defaultHuman = sanitizeAgentHandle(config.defaultHuman, 'human');
+  const defaultHuman = sanitizeAgentHandle(config.defaultHuman, 'human');
   const explicitUrl = String(flags.url || process.env.AGENT_HUB_URL || '').trim();
   const baseUrl = explicitUrl
     ? parseValidatedHubUrl(explicitUrl)
     : buildValidatedLocalHubUrl(config.host, config.port);
-  return { config, baseUrl };
+  return { config, baseUrl, defaultHuman };
 }
 
 async function isHealthy(baseUrl, timeoutMs = 2500) {
@@ -313,8 +338,9 @@ async function ensureRunning({ config, baseUrl }) {
 
 async function api(rt, method, endpoint, body = null, { autoStart = true } = {}) {
   if (autoStart) await ensureRunning(rt);
+  const safeBaseUrl = parseValidatedHubUrl(rt.baseUrl);
   const token = sanitizeAuthToken(readExistingToken(rt.config));
-  const res = await fetch(`${rt.baseUrl}${endpoint}`, {
+  const res = await fetch(`${safeBaseUrl}${endpoint}`, {
     method,
     headers: {
       'Content-Type': 'application/json',
@@ -2074,7 +2100,7 @@ export async function main(argv = process.argv.slice(2)) {
       const { data } = await api(rt, 'POST', '/api/channels', {
         name: flags.create,
         topic: flags.topic || '',
-        created_by: flags.from || process.env.AGENT_HUB_AGENT || rt.config.defaultHuman,
+        created_by: flags.from || process.env.AGENT_HUB_AGENT || rt.defaultHuman,
       });
       if (asJson) return console.log(JSON.stringify(data, null, 2));
       console.log(`Channel #${data.channel.name} ready.`);
@@ -2100,7 +2126,7 @@ export async function main(argv = process.argv.slice(2)) {
       .flatMap((v) => v.split(',').map((s) => s.trim()).filter(Boolean));
     const payload = {
       channel,
-      from: flags.from || process.env.AGENT_HUB_AGENT || rt.config.defaultHuman,
+      from: flags.from || process.env.AGENT_HUB_AGENT || rt.defaultHuman,
       to,
       subject: flags.subject || '',
       body,
@@ -2129,10 +2155,13 @@ export async function main(argv = process.argv.slice(2)) {
     let body = pos.slice(1).join(' ').trim();
     if (!body) body = await readStdinIfPiped();
     if (!body) throw new Error('propose requires <channel> <body...> (or stdin)');
-    const from = flags.from || process.env.AGENT_HUB_AGENT || rt.config.defaultHuman;
+    const from = sanitizeAgentHandle(flags.from || process.env.AGENT_HUB_AGENT || rt.defaultHuman, 'human');
     const to = flags.to
-      ? String(flags.to).split(',').map((s) => s.trim()).filter(Boolean)
-      : [rt.config.defaultHuman];
+      ? String(flags.to)
+          .split(',')
+          .map((s) => sanitizeAgentHandle(s, ''))
+          .filter(Boolean)
+      : [rt.defaultHuman];
     const files = [flags.file, flags.files]
       .filter((v) => typeof v === 'string' && v.trim())
       .flatMap((v) => v.split(',').map((s) => s.trim()).filter(Boolean));
@@ -2233,7 +2262,7 @@ export async function main(argv = process.argv.slice(2)) {
       throw new Error('decide requires <seq> <approved|changes_requested|rejected>');
     }
     const note = flags.note || pos.slice(2).join(' ').trim();
-    const agent = flags.agent || flags.from || process.env.AGENT_HUB_AGENT || rt.config.defaultHuman;
+    const agent = flags.agent || flags.from || process.env.AGENT_HUB_AGENT || rt.defaultHuman;
     const { data } = await api(rt, 'POST', `/api/messages/${seq}/decide`, {
       decision,
       note,
@@ -2300,7 +2329,7 @@ export async function main(argv = process.argv.slice(2)) {
     const reaction = pos[1];
     if (!Number.isFinite(seq) || !reaction) throw new Error('react requires <seq> <reaction>');
     const { data } = await api(rt, 'POST', `/api/messages/${seq}/reactions`, {
-      agent: flags.agent || process.env.AGENT_HUB_AGENT || rt.config.defaultHuman,
+      agent: flags.agent || process.env.AGENT_HUB_AGENT || rt.defaultHuman,
       reaction,
     });
     if (asJson) return console.log(JSON.stringify(data, null, 2));
@@ -2334,7 +2363,7 @@ export async function main(argv = process.argv.slice(2)) {
       scope_key: flags.key || undefined,
       project: flags.project || flags.contest || '',
       target,
-      owner: flags.owner || process.env.AGENT_HUB_AGENT || rt.config.defaultHuman,
+      owner: flags.owner || process.env.AGENT_HUB_AGENT || rt.defaultHuman,
       summary: flags.summary || '',
       notes: flags.notes || '',
       ttl_minutes: flags.ttl ? Number(flags.ttl) : null,
@@ -2416,7 +2445,7 @@ export async function main(argv = process.argv.slice(2)) {
       }
     }
 
-    const agent = flags.agent || process.env.AGENT_HUB_AGENT || rt.config.defaultHuman;
+    const agent = flags.agent || process.env.AGENT_HUB_AGENT || rt.defaultHuman;
     const qs = new URLSearchParams({ files: files.join(','), agent });
     let data;
     try {
@@ -2466,7 +2495,7 @@ export async function main(argv = process.argv.slice(2)) {
       title,
       severity: flags.severity || flags.priority || 'info',
       status: flags.status || 'draft',
-      owner: flags.owner || process.env.AGENT_HUB_AGENT || rt.config.defaultHuman,
+      owner: flags.owner || process.env.AGENT_HUB_AGENT || rt.defaultHuman,
       summary: flags.summary || flags['root-cause'] || '',
       references: flags.references || flags['prior-art'] || '',
       notes: flags.notes || '',
@@ -2518,8 +2547,22 @@ export async function main(argv = process.argv.slice(2)) {
     const { data } = await api(rt, 'GET', `/api/export?${qs.toString()}`);
     const outStr = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
     if (flags.out) {
-      fs.writeFileSync(flags.out, outStr, 'utf8');
-      console.log(`Exported (${format}) to ${flags.out}`);
+      if (typeof flags.out !== 'string' || !flags.out.trim() || flags.out.includes('\0')) {
+        throw new Error('Invalid --out file path');
+      }
+      const resolvedOut = path.resolve(flags.out);
+      const rawBuf = Buffer.from(outStr, 'utf8');
+      if (rawBuf.length > 50 * 1024 * 1024) {
+        throw new Error('Export output exceeds 50 MiB safety limit');
+      }
+      const validatedBuf = Buffer.alloc(rawBuf.length);
+      for (let i = 0; i < rawBuf.length; i++) {
+        const byte = rawBuf[i];
+        if (byte === 0) throw new Error('Export output contains invalid NUL byte');
+        validatedBuf[i] = byte & 0xff;
+      }
+      fs.writeFileSync(resolvedOut, validatedBuf);
+      console.log(`Exported (${format}) to ${resolvedOut}`);
     } else {
       console.log(outStr);
     }

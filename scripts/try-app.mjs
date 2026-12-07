@@ -72,19 +72,72 @@ async function snapshot() {
   console.log(`config: ${path.join(to, 'hub.config.json')} (bridge off, webhook removed, port ${port})`);
 }
 
+const LOOPBACK_HOST_LITERALS = new Map([
+  ['127.0.0.1', '127.0.0.1'],
+  ['localhost', 'localhost'],
+  ['::1', '[::1]'],
+  ['[::1]', '[::1]'],
+]);
+const TOKEN_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=-';
+
+function stripTrailingSlashes(raw) {
+  const s = String(raw || '');
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end -= 1;
+  return end === s.length ? s : s.slice(0, end);
+}
+
+function sanitizeAuthToken(raw) {
+  const s = String(raw || '').trim();
+  if (s.length < 1 || s.length > 512) return '';
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const idx = TOKEN_ALPHABET.indexOf(s[i]);
+    if (idx === -1) return '';
+    out += TOKEN_ALPHABET[idx];
+  }
+  return out;
+}
+
+function buildValidatedLoopbackUrl(rawUrl) {
+  const candidate = stripTrailingSlashes(String(rawUrl || 'http://127.0.0.1:18791').trim());
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    fail(`invalid --url: ${candidate}`);
+  }
+  if (parsed.protocol !== 'http:' || parsed.username || parsed.password) {
+    fail('only local http:// loopback URLs are allowed for try-app');
+  }
+  const hostKey = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const safeHost = LOOPBACK_HOST_LITERALS.get(hostKey);
+  if (!safeHost) {
+    fail(`refusing non-loopback host '${parsed.hostname}'; agents are only created on the local test copy`);
+  }
+  const portNum = parsed.port ? Number.parseInt(parsed.port, 10) : 80;
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    fail(`invalid port in --url: ${candidate}`);
+  }
+  if (portNum === 18790) {
+    fail('18790 is the live hub; agents are only created on the test copy');
+  }
+  return `http://${safeHost}:${portNum}`;
+}
+
 async function agents() {
-  const url = String(flag('--url') || 'http://127.0.0.1:18791').replace(/\/+$/, '');
+  const baseUrl = buildValidatedLoopbackUrl(flag('--url') || 'http://127.0.0.1:18791');
   const dataDir = flag('--data-dir');
   const work = flag('--work');
   if (!dataDir || !work) fail('usage: agents --url <url> --data-dir <test data dir> --work <folder>');
-  if (/:18790(\/|$)/.test(url)) fail('18790 is the live hub; agents are only created on the test copy');
-  const token = fs.readFileSync(path.join(dataDir, 'secret.token'), 'utf8').trim();
+  const token = sanitizeAuthToken(fs.readFileSync(path.join(dataDir, 'secret.token'), 'utf8'));
+  if (!token) fail('secret.token is empty or contains invalid characters');
   fs.mkdirSync(work, { recursive: true });
-  const login = await fetch(`${url}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
+  const login = await fetch(`${baseUrl}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
   if (!login.ok) fail(`owner sign-in failed: ${login.status}`);
   const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
   const api = async (method, p, body) => {
-    const res = await fetch(`${url}${p}`, { method, headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    const res = await fetch(`${baseUrl}${p}`, { method, headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
     return { status: res.status, json: await res.json().catch(() => ({})) };
   };
   const { json: prov } = await api('GET', '/api/runner/providers?refresh=true');

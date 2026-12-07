@@ -46,7 +46,8 @@ function resolveTelegramApiBase(rawBase) {
 }
 
 function sanitizeTelegramError(err) {
-  return redactSecrets(String(err?.message || err || 'Telegram request failed'))
+  const rawMsg = typeof err?.message === 'string' && err.message ? err.message : 'Telegram request failed';
+  return redactSecrets(rawMsg)
     .replace(/\/bot[^/\s]+/gi, '/bot[redacted]')
     .slice(0, 240);
 }

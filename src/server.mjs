@@ -2848,9 +2848,10 @@ export function createHubServer(options = {}) {
             });
           });
         } catch (err) {
+          const errCode = typeof err?.code === 'string' && /^[A-Z0-9_]{1,32}$/.test(err.code) ? err.code : '';
           return sendJson(res, 500, {
             ok: false,
-            error: `Failed to launch ${chosen.id}: ${err?.message || err}`,
+            error: errCode ? `Failed to launch ${chosen.id} (${errCode})` : `Failed to launch ${chosen.id}`,
           });
         }
         return sendJson(res, 200, {
@@ -4103,7 +4104,8 @@ export function createHubServer(options = {}) {
               });
               createdAgents.push(a);
             } catch (err) {
-              agentWarnings.push(`${prov}: ${err?.message || err}`);
+              const reason = typeof err?.message === 'string' && err.message ? err.message : 'could not be created';
+              agentWarnings.push(`${prov}: ${reason}`);
             }
           }
         }
@@ -6003,11 +6005,15 @@ export function createHubServer(options = {}) {
       return sendJson(res, 404, { error: `Not found: ${req.method} ${pathname}` });
     } catch (err) {
       if (err instanceof HttpError || Number.isInteger(err?.status)) {
-        return sendJson(res, err.status, { error: err.message });
+        const msg = typeof err?.message === 'string' && err.message ? err.message : 'Request failed';
+        return sendJson(res, err.status, { error: msg });
       }
-      const msg = err?.message || 'Request failed';
-      const status = /required|empty|invalid|cannot/i.test(msg) ? 400 : 500;
-      return sendJson(res, status, { error: msg });
+      const rawMsg = typeof err?.message === 'string' ? err.message : '';
+      if (/required|empty|invalid|cannot/i.test(rawMsg)) {
+        return sendJson(res, 400, { error: rawMsg });
+      }
+      if (rawMsg) console.error(`[agent-hub] ${nowIso()} request error:`, rawMsg);
+      return sendJson(res, 500, { error: 'Internal server error' });
     }
   });
 

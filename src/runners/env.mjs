@@ -101,33 +101,45 @@ function readEnvPath(env = process.env) {
 }
 
 function isPeExecutable(file) {
+  let fd;
   try {
-    const fd = fs.openSync(file, 'r');
-    try {
-      const buf = Buffer.alloc(2);
-      const bytes = fs.readSync(fd, buf, 0, 2, 0);
-      return bytes === 2 && buf[0] === 0x4d && buf[1] === 0x5a; // "MZ"
-    } finally {
-      fs.closeSync(fd);
-    }
+    fd = fs.openSync(file, 'r');
+    if (!fs.fstatSync(fd).isFile()) return false;
+    const buf = Buffer.alloc(2);
+    const bytes = fs.readSync(fd, buf, 0, 2, 0);
+    return bytes === 2 && buf[0] === 0x4d && buf[1] === 0x5a; // "MZ"
   } catch {
     return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
   }
 }
 
 function hasNodeShebang(file) {
+  let fd;
   try {
-    const fd = fs.openSync(file, 'r');
-    try {
-      const buf = Buffer.alloc(128);
-      const bytes = fs.readSync(fd, buf, 0, 128, 0);
-      const firstLine = buf.toString('utf8', 0, bytes).split(/\r?\n/, 1)[0] || '';
-      return /^#!.*\bnode(?:\.exe)?\b/i.test(firstLine);
-    } finally {
-      fs.closeSync(fd);
-    }
+    fd = fs.openSync(file, 'r');
+    if (!fs.fstatSync(fd).isFile()) return false;
+    const buf = Buffer.alloc(128);
+    const bytes = fs.readSync(fd, buf, 0, 128, 0);
+    const firstLine = buf.toString('utf8', 0, bytes).split(/\r?\n/, 1)[0] || '';
+    return /^#!.*\bnode(?:\.exe)?\b/i.test(firstLine);
   } catch {
     return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
   }
 }
 
@@ -143,14 +155,8 @@ export function resolveCommand(name, { env = process.env, platform = process.pla
     const probeExts = platform === 'win32' && !path.extname(name) ? ['', '.exe', '.com', '.cmd', '.bat'] : [''];
     for (const ext of probeExts) {
       const candidate = name + ext;
-      try {
-        if (fs.statSync(candidate).isFile()) {
-          const resolved = resolveWindowsShim(candidate, platform);
-          if (resolved) return resolved;
-        }
-      } catch {
-        /* keep looking */
-      }
+      const resolved = resolveWindowsShim(candidate, platform);
+      if (resolved) return resolved;
     }
     return null;
   }
@@ -161,30 +167,35 @@ export function resolveCommand(name, { env = process.env, platform = process.pla
   for (const dir of dirs) {
     for (const ext of exts) {
       const candidate = path.join(dir, name + ext);
-      try {
-        if (fs.statSync(candidate).isFile()) {
-          const resolved = resolveWindowsShim(candidate, platform);
-          if (resolved) return resolved;
-        }
-      } catch {
-        /* keep looking */
-      }
+      const resolved = resolveWindowsShim(candidate, platform);
+      if (resolved) return resolved;
     }
   }
   return null;
 }
 
+function isRegularFile(file) {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function resolveWindowsShim(file, platform) {
-  if (platform !== 'win32') return { file, prefixArgs: [] };
-  if (/\.(?:exe|com)$/i.test(file)) return { file, prefixArgs: [] };
+  if (platform !== 'win32') return isRegularFile(file) ? { file, prefixArgs: [] } : null;
+  if (/\.(?:exe|com)$/i.test(file)) return isRegularFile(file) ? { file, prefixArgs: [] } : null;
   if (!/\.(?:cmd|bat)$/i.test(file)) {
     // Reject extensionless POSIX shell shims (e.g. npm's #!/bin/sh) on win32; only accept real PE binaries
     return isPeExecutable(file) ? { file, prefixArgs: [] } : null;
   }
   // Supports both npm-style "%dp0%\node_modules\..." AND standard batch "%~dp0\..." / "%~dp0..."
   // (pnpm, yarn, custom shims) for both JS scripts, extensionless node scripts, and native .exe wrappers.
+  let fd;
   try {
-    const text = fs.readFileSync(file, 'utf8');
+    fd = fs.openSync(file, 'r');
+    if (!fs.fstatSync(fd).isFile()) return null;
+    const text = fs.readFileSync(fd, 'utf8');
     const dir = path.dirname(file);
     const jsPatterns = [
       /"%(?:~dp0%?|dp0%)[\\/]?([^"]+?\.(?:m?js|cjs))"/i,
@@ -194,7 +205,7 @@ function resolveWindowsShim(file, platform) {
       const m = re.exec(text);
       if (m) {
         const script = path.resolve(dir, m[1].replace(/\\/g, path.sep));
-        if (fs.existsSync(script)) return { file: process.execPath, prefixArgs: [script] };
+        if (isRegularFile(script)) return { file: process.execPath, prefixArgs: [script] };
       }
     }
     const exePatterns = [
@@ -205,7 +216,7 @@ function resolveWindowsShim(file, platform) {
       const mExe = re.exec(text);
       if (mExe) {
         const exe = path.resolve(dir, mExe[1].replace(/\\/g, path.sep));
-        if (fs.existsSync(exe)) return { file: exe, prefixArgs: [] };
+        if (isRegularFile(exe)) return { file: exe, prefixArgs: [] };
       }
     }
     // Also handle extensionless Node CLI bin targets referenced via %dp0% / %~dp0 (e.g. node "%dp0%\node_modules\pkg\bin\cli")
@@ -219,17 +230,21 @@ function resolveWindowsShim(file, platform) {
         const rel = mAny[1].replace(/\\/g, path.sep).replace(/["']+$/g, '');
         if (!rel || /\.(?:cmd|bat|exe|com|ps1)$/i.test(rel)) continue;
         const candidate = path.resolve(dir, rel);
-        try {
-          if (fs.statSync(candidate).isFile() && hasNodeShebang(candidate)) {
-            return { file: process.execPath, prefixArgs: [candidate] };
-          }
-        } catch {
-          /* ignore */
+        if (hasNodeShebang(candidate)) {
+          return { file: process.execPath, prefixArgs: [candidate] };
         }
       }
     }
   } catch {
     /* fall through */
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
   }
   return null; // refuse to run arbitrary .cmd/.bat through a shell
 }

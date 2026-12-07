@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Disposable Local Demo for Agent Hub v3.1.0 (`npm run demo` or `agent-hub demo`).
+ * Disposable Local Demo for Agent Hub v3.1.1 (`npm run demo` or `agent-hub demo`).
  *
  * Launches an isolated Agent Hub instance in a temp directory (never touches
  * ./data or port 18790) seeded with a multi-client OAuth token rotation and
@@ -338,7 +338,7 @@ async function runCodexDemoListener() {
 runCodexDemoListener().catch(() => {});
 
 console.log('');
-console.log('  Agent Hub v3.1.0 - Local Demo');
+console.log('  Agent Hub v3.1.1 - Local Demo');
 console.log('  ---------------------------------------------------------------');
 console.log(`  Web UI    : ${loginUrl}`);
 console.log(`  Temp Data : ${demoDir} (deleted on exit)`);
@@ -349,19 +349,44 @@ console.log('              4. Post "@codex status check" to exercise hub_wait wa
 console.log('  Press Ctrl+C to stop and clean up.');
 console.log('');
 
-if (!noOpen) {
-  const opener =
-    process.platform === 'win32'
-      ? ['cmd', ['/c', 'start', '', loginUrl]]
-      : process.platform === 'darwin'
-        ? ['open', [loginUrl]]
-        : ['xdg-open', [loginUrl]];
+const SAFE_URL_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?=&%';
+
+function openBrowserUrl(rawUrl) {
+  let parsed;
   try {
-    const child = spawn(opener[0], opener[1], { detached: true, stdio: 'ignore', windowsHide: true });
-    child.unref();
+    parsed = new URL(String(rawUrl || ''));
   } catch {
-    // non-fatal if headless
+    return false;
   }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') return false;
+  const href = parsed.href;
+  let safeUrl = '';
+  for (let i = 0; i < href.length && i < 1024; i++) {
+    const idx = SAFE_URL_CHARS.indexOf(href[i]);
+    if (idx === -1) return false;
+    safeUrl += SAFE_URL_CHARS[idx];
+  }
+  const spawnOpts = { detached: true, stdio: 'ignore', windowsHide: true, shell: false };
+  try {
+    let child;
+    if (process.platform === 'win32') {
+      child = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', safeUrl], spawnOpts);
+    } else if (process.platform === 'darwin') {
+      child = spawn('open', [safeUrl], spawnOpts);
+    } else {
+      child = spawn('xdg-open', [safeUrl], spawnOpts);
+    }
+    child.on('error', () => {});
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+if (!noOpen) {
+  openBrowserUrl(loginUrl);
 }
 
 const shutdown = async () => {

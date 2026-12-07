@@ -64,6 +64,50 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const CLI_PATH = path.join(ROOT_DIR, 'cli.mjs');
 const STDIO_PATH = path.join(ROOT_DIR, 'mcp-stdio.mjs');
 
+function extractExactTagBodies(html, tagName) {
+  const openTag = `<${tagName}>`;
+  const closeTag = `</${tagName}>`;
+  const bodies = [];
+  let pos = 0;
+  while (pos < html.length) {
+    const start = html.indexOf(openTag, pos);
+    if (start === -1) break;
+    const contentStart = start + openTag.length;
+    const end = html.indexOf(closeTag, contentStart);
+    if (end === -1) break;
+    bodies.push(html.slice(contentStart, end));
+    pos = end + closeTag.length;
+  }
+  return bodies;
+}
+
+function stripHtmlComments(input) {
+  let s = String(input);
+  let prev;
+  do {
+    prev = s;
+    const start = s.indexOf('<!--');
+    if (start === -1) break;
+    const end = s.indexOf('-->', start + 4);
+    if (end === -1) break;
+    s = s.slice(0, start) + s.slice(end + 3);
+  } while (s !== prev);
+  return s;
+}
+
+function extractParsedUrls(text) {
+  const matches = String(text || '').match(/https?:\/\/[^\s)"'<>]+/g) || [];
+  const out = [];
+  for (const raw of matches) {
+    try {
+      out.push(new URL(raw));
+    } catch {
+      /* ignore non-URL tokens */
+    }
+  }
+  return out;
+}
+
 async function startTestHub(extra = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-v2-'));
   const token = 'ahub_v2_test_token_0123456789abcdef0123456789ab';
@@ -849,12 +893,12 @@ test('v2 HTML Replay Export: redacts embedded secrets and emits standalone HTML 
     assert.ok(!/<link[^>]+rel="stylesheet"/i.test(html), 'replay HTML must be standalone with no external stylesheet');
 
     // Verify SHA-256 CSP hashes match the exact inline <style> and executable <script> blocks byte-for-byte
-    const styleMatch = /<style>([\s\S]*?)<\/style>/.exec(html);
-    const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
-    assert.ok(styleMatch, 'expected inline style block');
-    assert.equal(scriptMatches.length, 1, 'expected exactly one executable inline script block');
-    const expectedStyleHash = crypto.createHash('sha256').update(styleMatch[1], 'utf8').digest('base64');
-    const expectedScriptHash = crypto.createHash('sha256').update(scriptMatches[0][1], 'utf8').digest('base64');
+    const styleBodies = extractExactTagBodies(html, 'style');
+    const scriptBodies = extractExactTagBodies(html, 'script');
+    assert.equal(styleBodies.length, 1, 'expected inline style block');
+    assert.equal(scriptBodies.length, 1, 'expected exactly one executable inline script block');
+    const expectedStyleHash = crypto.createHash('sha256').update(styleBodies[0], 'utf8').digest('base64');
+    const expectedScriptHash = crypto.createHash('sha256').update(scriptBodies[0], 'utf8').digest('base64');
     assert.ok(cspHeader.includes(`'sha256-${expectedStyleHash}'`), 'CSP style-src hash must match <style> body');
     assert.ok(cspHeader.includes(`'sha256-${expectedScriptHash}'`), 'CSP script-src hash must match <script> body');
   } finally {
@@ -895,7 +939,9 @@ test('v2 MCP Trace Ring Buffer: records stdio, http, and a2a calls with latency/
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'ping', params: {} })}\n`);
       child.stdin.end();
     });
-    assert.equal(JSON.parse(stdioOut.trim()).id, 99);
+    const stdioRes = JSON.parse(stdioOut.trim());
+    assert.equal(stdioRes.id, 99);
+    assert.equal(stdioRes.error, undefined, `unexpected stdio proxy error: ${JSON.stringify(stdioRes.error)}`);
 
     // 6d. Error trace
     await ctx.mcpRpc('tools/call', { name: 'no_such_tool', arguments: {} }, { protocolVersion: '2026-07-28', agent: 'claude' });
@@ -1273,13 +1319,12 @@ test('v2 CLI & Packaging: zero ExperimentalWarning without --no-warnings, resolv
     assert.match(hookContent, /# agent-hub-git-guard/);
     assert.match(hookContent, /check-leases --staged --hook/);
 
-    // Uninstall removes Agent Hub hook cleanly
+    // Uninstall removes Agent Hub hook cleanly; atomic 'wx' write verifies removal (fails with EEXIST if still present)
     const unguard = installGitGuard({ dir: fakeProj, uninstall: true });
     assert.equal(unguard.status, 'removed');
-    assert.equal(fs.existsSync(guardRes.path), false);
 
     // Refuses to overwrite foreign hook without --force, backs up with --force
-    fs.writeFileSync(guardRes.path, '#!/bin/sh\necho custom-hook\n', 'utf8');
+    fs.writeFileSync(guardRes.path, '#!/bin/sh\necho custom-hook\n', { encoding: 'utf8', flag: 'wx' });
     assert.throws(() => installGitGuard({ dir: fakeProj }), /Existing pre-commit hook/);
     const forcedGuard = installGitGuard({ dir: fakeProj, force: true });
     assert.equal(forcedGuard.status, 'installed');
@@ -2171,7 +2216,7 @@ test('v2.2 Presets: 28 MODEL_PRESETS pass checkTerms() with valid groups, 10 ACP
 
 test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dockerfile & README.md Glama + zh-CN links', () => {
   const serverJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'server.json'), 'utf8'));
-  assert.equal(serverJson.version, '3.1.0');
+  assert.equal(serverJson.version, '3.1.1');
   assert.equal(serverJson.version, VERSION);
   assert.ok(
     typeof serverJson.description === 'string' && serverJson.description.length > 0 && serverJson.description.length <= 100,
@@ -2179,10 +2224,10 @@ test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dock
   );
   assert.equal(serverJson.repository?.id, '1472760710');
   assert.equal(serverJson.packages?.[0]?.registryType, 'oci');
-  assert.match(serverJson.packages?.[0]?.identifier || '', /:3\.1\.0$/);
+  assert.match(serverJson.packages?.[0]?.identifier || '', /:3\.1\.1$/);
 
   const geminiExt = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'gemini-extension.json'), 'utf8'));
-  assert.equal(geminiExt.version, '3.1.0');
+  assert.equal(geminiExt.version, '3.1.1');
   assert.equal(geminiExt.version, VERSION);
   assert.equal(geminiExt.mcpServers?.['agent-hub']?.cwd, '${extensionPath}');
 
@@ -2194,12 +2239,17 @@ test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dock
   assert.ok(dockerfile.includes('AGENT_HUB_DATA_DIR=/data'), 'Dockerfile must default AGENT_HUB_DATA_DIR to /data');
 
   const readme = fs.readFileSync(path.join(ROOT_DIR, 'README.md'), 'utf8');
+  const readmeUrls = extractParsedUrls(readme);
   assert.ok(
-    readme.includes('https://glama.ai/mcp/servers/ichikuruma22-star/agent-hub/badges/score.svg'),
+    readmeUrls.some(
+      (u) => u.protocol === 'https:' && u.hostname === 'glama.ai' && u.pathname === '/mcp/servers/ichikuruma22-star/agent-hub/badges/score.svg',
+    ),
     'README.md must contain Glama MCP Score badge',
   );
   assert.ok(
-    readme.includes('https://glama.ai/mcp/servers/ichikuruma22-star/agent-hub'),
+    readmeUrls.some(
+      (u) => u.protocol === 'https:' && u.hostname === 'glama.ai' && u.pathname === '/mcp/servers/ichikuruma22-star/agent-hub',
+    ),
     'README.md must link to Glama server page',
   );
   assert.ok(readme.includes('./README.zh-CN.md'), 'README.md must link to ./README.zh-CN.md');
@@ -2828,18 +2878,18 @@ test('v2.2.0 Verified Schemas & Fact Integrity: zero dead/retired IDs, exact set
 
     assert.ok(!replayCsp.includes('unsafe-inline'), 'Replay CSP must never allow unsafe-inline');
     assert.ok(!replayCsp.includes('unsafe-eval'), 'Replay CSP must never allow unsafe-eval');
-    const styleMatch = /<style>([\s\S]*?)<\/style>/.exec(replayHtml);
-    const scriptMatches = [...replayHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)];
-    assert.ok(styleMatch && scriptMatches.length === 1);
-    const expectedStyleHash = crypto.createHash('sha256').update(styleMatch[1], 'utf8').digest('base64');
-    const expectedScriptHash = crypto.createHash('sha256').update(scriptMatches[0][1], 'utf8').digest('base64');
+    const styleBodies = extractExactTagBodies(replayHtml, 'style');
+    const scriptBodies = extractExactTagBodies(replayHtml, 'script');
+    assert.ok(styleBodies.length === 1 && scriptBodies.length === 1);
+    const expectedStyleHash = crypto.createHash('sha256').update(styleBodies[0], 'utf8').digest('base64');
+    const expectedScriptHash = crypto.createHash('sha256').update(scriptBodies[0], 'utf8').digest('base64');
     assert.ok(replayCsp.includes(`'sha256-${expectedStyleHash}'`), 'Replay CSP header style-src hash must match');
     assert.ok(replayCsp.includes(`'sha256-${expectedScriptHash}'`), 'Replay CSP header script-src hash must match');
     assert.ok(replayHtml.includes(`'sha256-${expectedStyleHash}'`), 'Replay meta CSP style-src hash must match');
     assert.ok(replayHtml.includes(`'sha256-${expectedScriptHash}'`), 'Replay meta CSP script-src hash must match');
 
     // Pure DOM inline markdown renderer (bold + code, zero innerHTML) & Radar monograms + Hub node
-    const replayJs = scriptMatches[0][1];
+    const replayJs = scriptBodies[0];
     assert.equal(replayJs.includes('innerHTML'), false, 'Replay HTML must never use innerHTML');
     assert.ok(replayJs.includes('appendInlineMarkdown'), 'Replay HTML must render inline markdown');
     assert.ok(replayJs.includes('createElement("strong")') && replayJs.includes('inline-bold'));
@@ -3794,9 +3844,10 @@ test('v2.3.0 Atomic Workspace Snapshots: POST /api/backups (VACUUM INTO), GET /a
     const dlHash = crypto.createHash('sha256').update(dlBuf).digest('hex');
     assert.equal(dlHash, created.sha256);
 
-    const verifyPath = path.join(ctx.dataDir, 'downloaded-verify.sqlite');
-    fs.writeFileSync(verifyPath, dlBuf);
-    const snapDb = new DatabaseSync(verifyPath, { readOnly: true });
+    const backupDiskPath = path.join(ctx.dataDir, 'backups', created.name);
+    const diskBuf = fs.readFileSync(backupDiskPath);
+    assert.equal(Buffer.compare(dlBuf, diskBuf), 0, 'downloaded snapshot bytes must match on-disk snapshot byte-for-byte');
+    const snapDb = new DatabaseSync(backupDiskPath, { readOnly: true });
     try {
       const row = snapDb.prepare('SELECT body FROM messages WHERE body = ?').get(sentinelBody);
       assert.equal(row?.body, sentinelBody, 'downloaded snapshot must contain committed messages');
@@ -3848,14 +3899,17 @@ test('v2.4.0 Brand & Anti-Slop Integrity: Bridge H parity, concise README hygien
   const badges = readme.match(/\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)|<img[^>]+(?:shields\.io|badge\.svg|score\.svg)[^>]*>/gi) || [];
   assert.ok(badges.length <= 4, `README.md must have <= 4 badges, got ${badges.length}`);
   assert.equal(/for-the-badge/i.test(readme), false, 'README.md must not use for-the-badge badges');
-  const readmeProse = readme
-    .replace(/```[\s\S]*?```/g, '')
-    .replace(/`[^`\r\n]*`/g, '')
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, '');
+  const readmeProse = stripHtmlComments(
+    readme
+      .replace(/```[\s\S]*?```/g, '')
+      .replace(/`[^`\r\n]*`/g, ''),
+  ).replace(/!\[[^\]]*\]\([^)]*\)/g, '');
   assert.equal(readmeProse.includes('!'), false, 'README.md prose must contain 0 exclamation marks');
+  const readmeUrls = extractParsedUrls(readme);
   assert.ok(
-    readme.includes('https://glama.ai/mcp/servers/ichikuruma22-star/agent-hub/badges/score.svg'),
+    readmeUrls.some(
+      (u) => u.protocol === 'https:' && u.hostname === 'glama.ai' && u.pathname === '/mcp/servers/ichikuruma22-star/agent-hub/badges/score.svg',
+    ),
     'README.md must preserve Glama MCP Score badge',
   );
   assert.ok(readme.includes('./README.zh-CN.md'), 'README.md must preserve ./README.zh-CN.md link');
@@ -3881,11 +3935,11 @@ test('v2.4.0 Brand & Anti-Slop Integrity: Bridge H parity, concise README hygien
       'exportReplayHtml() must render Bridge H header SVG mark',
     );
 
-    const styleMatch = /<style>([\s\S]*?)<\/style>/.exec(html);
-    const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
-    assert.ok(styleMatch && scriptMatches.length === 1, 'exportReplayHtml() must emit exactly one <style> and one executable <script>');
-    const expectedStyleHash = crypto.createHash('sha256').update(styleMatch[1], 'utf8').digest('base64');
-    const expectedScriptHash = crypto.createHash('sha256').update(scriptMatches[0][1], 'utf8').digest('base64');
+    const styleBodies = extractExactTagBodies(html, 'style');
+    const scriptBodies = extractExactTagBodies(html, 'script');
+    assert.ok(styleBodies.length === 1 && scriptBodies.length === 1, 'exportReplayHtml() must emit exactly one <style> and one executable <script>');
+    const expectedStyleHash = crypto.createHash('sha256').update(styleBodies[0], 'utf8').digest('base64');
+    const expectedScriptHash = crypto.createHash('sha256').update(scriptBodies[0], 'utf8').digest('base64');
     const csp = extractReplayCsp(html);
     assert.equal(/unsafe-inline|unsafe-eval/i.test(csp), false, 'exportReplayHtml() CSP must forbid unsafe-inline and unsafe-eval');
     assert.ok(csp.includes("default-src 'none'"), 'exportReplayHtml() CSP must enforce default-src none');

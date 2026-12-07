@@ -1,12 +1,19 @@
 import { VERSION, normalizeAgent, normalizeChannel, nowIso } from './config.mjs';
 import { executeTool } from './mcp-core.mjs';
 
+function stripTrailingSlashes(raw) {
+  const s = String(raw || '');
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end -= 1;
+  return end === s.length ? s : s.slice(0, end);
+}
+
 /**
  * Build an A2A (Agent2Agent) Protocol v1.0 Agent Card for this Agent Hub instance.
  * Served at GET /.well-known/agent-card.json (and /.well-known/agent.json alias).
  */
 export function buildAgentCard(config = {}, baseUrl = '') {
-  const root = String(baseUrl || config.baseUrl || 'http://127.0.0.1:18790').replace(/\/+$/, '');
+  const root = stripTrailingSlashes(baseUrl || config.baseUrl || 'http://127.0.0.1:18790');
   return {
     name: config.hubName || 'Agent Hub',
     description:

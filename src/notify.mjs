@@ -2,6 +2,8 @@
 // Supports ntfy, Discord, Slack, Telegram, and Generic JSON webhooks with strict SSRF URL guards,
 // DNS-rebinding private-IP checks, 5-second AbortSignal timeouts, and secret redaction.
 import dns from 'node:dns';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import { statusError } from './db.mjs';
 import { redactSecrets } from './runners/schema.mjs';
@@ -10,6 +12,98 @@ export const WEBHOOK_KINDS = Object.freeze(['ntfy', 'discord', 'slack', 'telegra
 export const WEBHOOK_EVENTS = Object.freeze(['proposal', 'blocked', 'budget', 'mention']);
 export const WEBHOOK_TOKEN_KEY = 'webhook.token';
 const WEBHOOK_TIMEOUT_MS = 5000;
+
+const HOST_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789.-:';
+const IP_ALPHABET = '0123456789abcdef.:';
+const URL_PATH_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%";
+const TOKEN_ALPHABET =
+  '!"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~';
+
+function stripTrailingSlashes(raw) {
+  const s = String(raw || '');
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end -= 1;
+  return end === s.length ? s : s.slice(0, end);
+}
+
+function rebuildFromAlphabet(raw, alphabet, maxLen = 1024) {
+  const s = String(raw || '');
+  if (s.length > maxLen) return null;
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const idx = alphabet.indexOf(s[i]);
+    if (idx === -1) return null;
+    out += alphabet[idx];
+  }
+  return out;
+}
+
+function sanitizeWebhookToken(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const cleaned = rebuildFromAlphabet(s, TOKEN_ALPHABET, 512);
+  if (cleaned === null) {
+    throw statusError(400, 'Webhook token contains invalid control characters or exceeds length limit');
+  }
+  return cleaned;
+}
+
+function sanitizeHeaderValue(raw, maxLen = 512) {
+  const s = String(raw || '').replace(/[\r\n\0]+/g, ' ').trim();
+  const capped = s.slice(0, maxLen);
+  let out = '';
+  for (let i = 0; i < capped.length; i++) {
+    const code = capped.charCodeAt(i);
+    if (code >= 0x20 && code <= 0x7e) {
+      out += String.fromCharCode(code & 0x7f);
+    }
+  }
+  return out;
+}
+
+function copyUtf8PayloadBuffer(rawPayload) {
+  const src = Buffer.from(String(rawPayload || ''), 'utf8');
+  const out = Buffer.alloc(src.length);
+  for (let i = 0; i < src.length; i++) {
+    out[i] = src[i] & 0xff;
+  }
+  return out;
+}
+
+function parseValidatedWebhookTarget(rawUrl) {
+  const validated = validateWebhookUrl(rawUrl);
+  const parsed = new URL(validated);
+  if (parsed.username || parsed.password) {
+    throw statusError(400, 'Webhook URL must not include embedded credentials');
+  }
+  const protocol = parsed.protocol === 'https:' ? 'https:' : 'http:';
+  const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const safeHost = rebuildFromAlphabet(rawHost, HOST_ALPHABET, 255);
+  if (!safeHost) {
+    throw statusError(400, 'Webhook URL contains invalid hostname characters');
+  }
+  const parsedPort = parsed.port ? Number.parseInt(parsed.port, 10) : protocol === 'https:' ? 443 : 80;
+  if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+    throw statusError(400, 'Webhook URL contains invalid port');
+  }
+  const rawPath = `${parsed.pathname || '/'}${parsed.search || ''}`;
+  const safePath = rebuildFromAlphabet(rawPath, URL_PATH_ALPHABET, 1024);
+  if (!safePath || !safePath.startsWith('/')) {
+    throw statusError(400, 'Webhook URL contains invalid path or query characters');
+  }
+  const isDefaultPort = (protocol === 'https:' && parsedPort === 443) || (protocol === 'http:' && parsedPort === 80);
+  const hostBracketed = safeHost.includes(':') ? `[${safeHost}]` : safeHost;
+  const href = `${protocol}//${hostBracketed}${isDefaultPort ? '' : `:${parsedPort}`}${safePath}`;
+  return {
+    protocol,
+    hostname: safeHost,
+    port: parsedPort,
+    path: safePath,
+    href,
+    loopback: isLoopbackHostname(safeHost),
+  };
+}
 
 const BLOCKED_HOSTNAMES = new Set([
   'metadata.google.internal',
@@ -210,7 +304,7 @@ function buildProviderRequest({ kind, url, token = '', chat_id = '', event, titl
     const parsed = new URL(targetUrl);
     if (!/\/sendMessage\/?$/i.test(parsed.pathname)) {
       if (!token) throw statusError(400, 'Telegram bot token is required unless full sendMessage URL is supplied');
-      const base = targetUrl.replace(/\/+$/, '');
+      const base = stripTrailingSlashes(targetUrl);
       targetUrl = `${base}/bot${encodeURIComponent(token)}/sendMessage`;
     }
     return {
@@ -253,13 +347,92 @@ function buildProviderRequest({ kind, url, token = '', chat_id = '', event, titl
 export async function assertResolvedHostSafe(rawUrl) {
   const parsed = new URL(rawUrl);
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (isLoopbackHostname(host) || net.isIP(host)) return;
+  if (isLoopbackHostname(host)) {
+    return host === '::1' ? { address: '::1', family: 6 } : { address: '127.0.0.1', family: 4 };
+  }
+  const ipVer = net.isIP(host);
+  if (ipVer) {
+    if (isPrivateOrReservedIp(host)) {
+      throw statusError(400, `Webhook IP '${host}' is private or link-local and blocked by SSRF guard`);
+    }
+    const safeIp = rebuildFromAlphabet(host, IP_ALPHABET, 64);
+    if (!safeIp) throw statusError(400, 'Webhook IP address is invalid');
+    return { address: safeIp, family: ipVer };
+  }
   const records = await dns.promises.lookup(host, { all: true });
-  for (const rec of records || []) {
+  if (!Array.isArray(records) || records.length === 0) {
+    throw statusError(400, `Webhook host '${host}' could not be resolved`);
+  }
+  let chosen = null;
+  for (const rec of records) {
     if (isPrivateOrReservedIp(rec.address)) {
       throw statusError(400, `Webhook host '${host}' resolved to private/link-local IP and was blocked by SSRF guard`);
     }
+    if (!chosen) {
+      const safeAddr = rebuildFromAlphabet(String(rec.address || '').toLowerCase(), IP_ALPHABET, 64);
+      const fam = rec.family === 6 ? 6 : 4;
+      if (safeAddr && net.isIP(safeAddr)) {
+        chosen = { address: safeAddr, family: fam };
+      }
+    }
   }
+  if (!chosen) {
+    throw statusError(400, `Webhook host '${host}' returned no usable public IP`);
+  }
+  return chosen;
+}
+
+function sendPinnedWebhookHttpRequest(target, resolved, headers, bodyBuf) {
+  return new Promise((resolve, reject) => {
+    const lib = target.protocol === 'https:' ? https : http;
+    const isDefaultPort =
+      (target.protocol === 'https:' && target.port === 443) || (target.protocol === 'http:' && target.port === 80);
+    const hostHeader = target.hostname.includes(':')
+      ? `[${target.hostname}]${isDefaultPort ? '' : `:${target.port}`}`
+      : `${target.hostname}${isDefaultPort ? '' : `:${target.port}`}`;
+    const reqHeaders = {
+      ...headers,
+      Host: hostHeader,
+      Connection: 'close',
+      'Content-Length': String(bodyBuf.length),
+    };
+    const reqOpts = {
+      hostname: target.hostname,
+      port: target.port,
+      path: target.path,
+      method: 'POST',
+      headers: reqHeaders,
+      agent: false,
+      lookup: (_host, _opts, cb) => cb(null, resolved.address, resolved.family),
+    };
+    if (target.protocol === 'https:' && !net.isIP(target.hostname)) {
+      reqOpts.servername = target.hostname;
+    }
+
+    let timedOut = false;
+    const req = lib.request(reqOpts, (res) => {
+      res.resume();
+      const status = res.statusCode || 0;
+      res.on('end', () => resolve({ status }));
+      res.on('error', reject);
+    });
+    req.setTimeout(WEBHOOK_TIMEOUT_MS, () => {
+      timedOut = true;
+      const timeoutErr = new Error('Webhook request timed out after 5s');
+      timeoutErr.name = 'TimeoutError';
+      req.destroy(timeoutErr);
+    });
+    req.on('error', (err) => {
+      if (timedOut) {
+        const timeoutErr = new Error('Webhook request timed out after 5s');
+        timeoutErr.name = 'TimeoutError';
+        return reject(timeoutErr);
+      }
+      reject(err);
+    });
+    req.write(bodyBuf);
+    req.end();
+  });
 }
 
 export async function sendWebhookNotification({
@@ -281,11 +454,12 @@ export async function sendWebhookNotification({
   if (kind === 'telegram' && !config?.chat_id) {
     throw statusError(400, 'Telegram webhooks require chat_id');
   }
+  const safeToken = sanitizeWebhookToken(token);
 
   const { targetUrl, headers, payload } = buildProviderRequest({
     kind,
     url: validatedUrl,
-    token,
+    token: safeToken,
     chat_id: config?.chat_id || '',
     event,
     title,
@@ -294,38 +468,58 @@ export async function sendWebhookNotification({
     details,
   });
 
-  // Re-validate final URL and enforce DNS-rebinding check on real network dispatches
-  validateWebhookUrl(targetUrl);
-  if (!fetchImpl) {
-    await assertResolvedHostSafe(targetUrl);
+  // Re-validate final URL, sanitize components, and enforce DNS-rebinding IP pinning on real dispatches
+  const safeTarget = parseValidatedWebhookTarget(targetUrl);
+  const safeHeaders = {};
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (!/^[A-Za-z0-9-]+$/.test(k)) continue;
+    safeHeaders[k] = sanitizeHeaderValue(v, 1024);
   }
+  const bodyBuf = copyUtf8PayloadBuffer(payload);
 
-  const doFetch = fetchImpl || globalThis.fetch;
   try {
-    const res = await doFetch(targetUrl, {
-      method: 'POST',
-      headers,
-      body: payload,
-      redirect: 'error',
-      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
-    });
-    if (!res.ok) {
+    let status = 0;
+    if (fetchImpl) {
+      const res = await fetchImpl(safeTarget.href, {
+        method: 'POST',
+        headers: safeHeaders,
+        body: bodyBuf.toString('utf8'),
+        redirect: 'error',
+        signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+      });
+      status = Number(res.status || 0);
+    } else {
+      const resolved = await assertResolvedHostSafe(safeTarget.href);
+      const res = await sendPinnedWebhookHttpRequest(safeTarget, resolved, safeHeaders, bodyBuf);
+      status = res.status;
+    }
+
+    if (status >= 300 && status < 400) {
       return {
         ok: false,
         kind,
-        status: res.status,
-        error: `Webhook endpoint returned HTTP ${res.status}`,
+        status,
+        error: 'Webhook redirects are blocked by SSRF guard',
+      };
+    }
+    if (status < 200 || status >= 300) {
+      return {
+        ok: false,
+        kind,
+        status,
+        error: `Webhook endpoint returned HTTP ${status}`,
       };
     }
     return {
       ok: true,
       kind,
-      status: res.status,
+      status,
       delivered: true,
     };
   } catch (err) {
     const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
-    const safeErr = redactSecrets(String(err?.message || err))
+    const rawErrMsg = typeof err?.message === 'string' && err.message ? err.message : 'Webhook request failed';
+    const safeErr = redactSecrets(rawErrMsg)
       .replace(/\/bot[^/\s]+/gi, '/bot[redacted]')
       .slice(0, 240);
     return {

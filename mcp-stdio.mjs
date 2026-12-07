@@ -136,10 +136,32 @@ const CLAUDE_CHANNEL_INSTRUCTIONS =
 
 const opts = parseArgs(process.argv.slice(2));
 const { config, agent, baseUrl, claudeChannel } = opts;
+let stdoutClosed = false;
+const activeHttpReqs = new Map();
+
+function abortActiveRequests({ longPollOnly = false, reason = 'closed' } = {}) {
+  for (const [req, meta] of [...activeHttpReqs.entries()]) {
+    if (longPollOnly && !meta.longPoll) continue;
+    activeHttpReqs.delete(req);
+    try {
+      req.destroy(new Error(reason));
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+const onStdoutClosed = (err) => {
+  if (err && err.code && err.code !== 'EPIPE') throw err;
+  stdoutClosed = true;
+  stopClaudeChannelStream();
+  abortActiveRequests({ longPollOnly: false, reason: 'stdout closed' });
+};
 const ignoreBrokenPipe = (err) => {
   if (err?.code !== 'EPIPE') throw err;
 };
-process.stdout?.on('error', ignoreBrokenPipe);
+process.stdout?.on('error', onStdoutClosed);
+process.stdout?.on('close', () => onStdoutClosed());
 process.stderr?.on('error', ignoreBrokenPipe);
 let mcpSessionId = null;
 let mcpProtocolVersion = null;
@@ -150,9 +172,8 @@ let channelReconnectTimer = null;
 let channelStarted = false;
 let lastChannelSeq = 0;
 let channelReadySeen = false;
-const activeHttpReqs = new Set();
 
-function httpRequest(urlStr, { method = 'GET', headers = {}, body = null, timeoutMs = 130000 } = {}) {
+function httpRequest(urlStr, { method = 'GET', headers = {}, body = null, timeoutMs = 130000, longPoll = false } = {}) {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr);
     const lib = u.protocol === 'https:' ? https : http;
@@ -184,7 +205,7 @@ function httpRequest(urlStr, { method = 'GET', headers = {}, body = null, timeou
         });
       },
     );
-    activeHttpReqs.add(req);
+    activeHttpReqs.set(req, { longPoll: Boolean(longPoll) });
     req.setTimeout(timeoutMs, () => {
       req.destroy(new Error('Request timed out'));
     });
@@ -270,6 +291,7 @@ async function ensureServerRunning() {
 }
 
 function writeMessage(obj) {
+  if (stdoutClosed) return;
   const json = JSON.stringify(obj);
   if (framingMode === 'content-length') {
     const byteLen = Buffer.byteLength(json, 'utf8');
@@ -495,6 +517,7 @@ async function forwardRpc(rpc) {
       : rpc;
 
   const calledTool = rpc?.method === 'tools/call' ? String(rpc?.params?.name || '') : '';
+  const isLongPoll = calledTool === 'hub_wait';
   const argTimeoutSec = Number(rpc?.params?.arguments?.timeout_seconds || 0);
   const rpcTimeoutMs =
     calledTool === 'hub_propose'
@@ -509,9 +532,15 @@ async function forwardRpc(rpc) {
         headers,
         body: JSON.stringify(outboundRpc),
         timeoutMs: rpcTimeoutMs,
+        longPoll: isLongPoll,
       });
     } catch (firstErr) {
-      if (firstErr?.beforeHeaders && (firstErr?.code === 'ECONNREFUSED' || firstErr?.code === 'ECONNRESET') && !stdinEnded) {
+      if (
+        firstErr?.beforeHeaders &&
+        (firstErr?.code === 'ECONNREFUSED' || firstErr?.code === 'ECONNRESET') &&
+        !stdoutClosed &&
+        !(isLongPoll && stdinEnded)
+      ) {
         const restarted = await ensureServerRunning();
         if (restarted) {
           res = await httpRequest(targetUrl, {
@@ -519,6 +548,7 @@ async function forwardRpc(rpc) {
             headers,
             body: JSON.stringify(outboundRpc),
             timeoutMs: rpcTimeoutMs,
+            longPoll: isLongPoll,
           });
         } else {
           throw firstErr;
@@ -673,13 +703,18 @@ process.stdin.on('data', (chunk) => {
 process.stdin.on('end', () => {
   stdinEnded = true;
   stopClaudeChannelStream();
-  for (const req of [...activeHttpReqs]) {
-    try {
-      req.destroy(new Error('stdin closed'));
-    } catch {
-      /* ignore */
-    }
-  }
-  activeHttpReqs.clear();
+  // Let normal in-flight RPCs finish and flush their JSON-RPC response to stdout for piped
+  // one-shot callers (write + end); only cancel long-poll hub_wait requests that would hang.
+  abortActiveRequests({ longPollOnly: true, reason: 'stdin closed' });
   maybeExit();
 });
+
+const onTerminateSignal = () => {
+  stdinEnded = true;
+  stdoutClosed = true;
+  stopClaudeChannelStream();
+  abortActiveRequests({ longPollOnly: false, reason: 'terminated' });
+  process.exitCode = 0;
+};
+process.on('SIGTERM', onTerminateSignal);
+process.on('SIGINT', onTerminateSignal);

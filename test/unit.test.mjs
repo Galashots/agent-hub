@@ -220,6 +220,15 @@ test('renderMarkdown neutralizes XSS vectors and renders safe formatting + menti
   assert.ok(html.includes('<span class="mention-tag">@reviewer</span>'));
   assert.ok(html.includes('data-jump-seq="42"'));
   assert.ok(html.includes('data-copy-code="true"'));
+
+  // Balanced-parentheses markdown links and linear-time ReDoS immunity
+  const wikiHtml = renderMarkdown('See [Wiki](https://en.wikipedia.org/wiki/Foo_(bar)) for details.');
+  assert.ok(wikiHtml.includes('href="https://en.wikipedia.org/wiki/Foo_(bar)"'));
+  const t0 = performance.now();
+  renderMarkdown('\\[](http://' + '!'.repeat(50000));
+  renderMarkdown('[a](http://' + '!'.repeat(50000));
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 250, `renderMarkdown ReDoS guard took ${elapsedMs.toFixed(1)}ms`);
 });
 
 test('HubDB: original delivery is immutable across edits; old databases are upgraded once without inventing recipients', () => {
@@ -445,9 +454,9 @@ test('Batch 1-3 hardening: startup lockfile, log rotation, mention annotations, 
   const lock2 = acquireStartupLock(tmpDir);
   assert.equal(lock2.acquired, false, 'active lock blocks concurrent launcher');
   lock1.release();
-  assert.equal(fs.existsSync(lock1.lockPath), false);
 
-  fs.writeFileSync(lock1.lockPath, JSON.stringify({ pid: 99999999, ts: Date.now() - 60_000 }) + '\n', 'utf8');
+  // Atomic 'wx' write both verifies release() removed the lockfile (fails with EEXIST if still present) and seeds a dead-PID lock
+  fs.writeFileSync(lock1.lockPath, JSON.stringify({ pid: 99999999, ts: Date.now() - 60_000 }) + '\n', { encoding: 'utf8', flag: 'wx' });
   const lock3 = acquireStartupLock(tmpDir, { staleMs: 5000 });
   assert.equal(lock3.acquired, true, 'stale/dead-PID lock is reclaimed automatically');
   lock3.release();

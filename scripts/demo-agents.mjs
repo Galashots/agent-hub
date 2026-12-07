@@ -100,17 +100,48 @@ hub.runtime.postAndBroadcast({
   wake: false,
 });
 
-const loginUrl = `${url}/?token=${hub.token}`;
+const SAFE_URL_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?=&%';
+
+function openBrowserUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || ''));
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') return false;
+  const href = parsed.href;
+  let safeUrl = '';
+  for (let i = 0; i < href.length && i < 1024; i++) {
+    const idx = SAFE_URL_CHARS.indexOf(href[i]);
+    if (idx === -1) return false;
+    safeUrl += SAFE_URL_CHARS[idx];
+  }
+  const spawnOpts = { stdio: 'ignore', detached: true, windowsHide: true, shell: false };
+  try {
+    let child;
+    if (process.platform === 'win32') {
+      child = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', safeUrl], spawnOpts);
+    } else if (process.platform === 'darwin') {
+      child = spawn('open', [safeUrl], spawnOpts);
+    } else {
+      child = spawn('xdg-open', [safeUrl], spawnOpts);
+    }
+    child.on('error', () => {});
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const loginUrl = `${url}/?token=${encodeURIComponent(hub.token)}`;
 console.log(`[demo:agents] data dir: ${demoDir}`);
 console.log(`[demo:agents] mock Anthropic API: ${mock.url}`);
 console.log(`[demo:agents] open: ${loginUrl}`);
 if (!args.includes('--no-open')) {
-  const opener = process.platform === 'win32' ? ['cmd', ['/c', 'start', '', loginUrl]] : process.platform === 'darwin' ? ['open', [loginUrl]] : ['xdg-open', [loginUrl]];
-  try {
-    spawn(opener[0], opener[1], { stdio: 'ignore', detached: true }).unref();
-  } catch {
-    /* print only */
-  }
+  openBrowserUrl(loginUrl);
 }
 
 const shutdown = async () => {

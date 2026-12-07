@@ -2675,14 +2675,25 @@ export class HubDB {
     }
     if (dirIsSymlink) return { index, mime, bytes: image.length, path: null, image };
     let needsWrite = true;
+    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    let fd;
     try {
-      const st = fs.lstatSync(filePath);
-      if (st.isSymbolicLink()) return { index, mime, bytes: image.length, path: null, image };
-      if (st.isFile() && st.size === image.length && fs.readFileSync(filePath).equals(image)) {
+      fd = fs.openSync(filePath, openFlags);
+      const st = fs.fstatSync(fd);
+      if (st.isFile() && st.size === image.length && fs.readFileSync(fd).equals(image)) {
         needsWrite = false;
       }
-    } catch {
+    } catch (err) {
+      if (err?.code === 'ELOOP') return { index, mime, bytes: image.length, path: null, image };
       needsWrite = true;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          /* ignore */
+        }
+      }
     }
     if (needsWrite) {
       const tmpPath = `${filePath}.${crypto.randomUUID()}.partial`;

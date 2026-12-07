@@ -18,31 +18,105 @@ function escapeRegExp(s) {
 // Split trailing sentence punctuation from a bare URL without breaking balanced parens
 // like https://en.wikipedia.org/wiki/Foo_(bar). Linear scan (ReDoS-free).
 function splitBareUrlTrailing(rawUrl) {
-  let url = rawUrl;
-  let trail = '';
-  while (url.length > 8) {
-    const ch = url[url.length - 1];
-    if (ch === '.' || ch === ',' || ch === ';' || ch === ':' || ch === '!' || ch === '?') {
-      trail = ch + trail;
-      url = url.slice(0, -1);
+  let end = rawUrl.length;
+  let opens = 0;
+  let closes = 0;
+  let parensCounted = false;
+  while (end > 8) {
+    const ch = rawUrl.charCodeAt(end - 1);
+    if (ch === 46 || ch === 44 || ch === 59 || ch === 58 || ch === 33 || ch === 63) {
+      end -= 1;
       continue;
     }
-    if (ch === ')') {
-      let opens = 0;
-      let closes = 0;
-      for (let i = 0; i < url.length; i++) {
-        if (url[i] === '(') opens++;
-        else if (url[i] === ')') closes++;
+    if (ch === 41) {
+      if (!parensCounted) {
+        for (let i = 0; i < end; i++) {
+          const c = rawUrl.charCodeAt(i);
+          if (c === 40) opens += 1;
+          else if (c === 41) closes += 1;
+        }
+        parensCounted = true;
       }
       if (closes > opens) {
-        trail = ch + trail;
-        url = url.slice(0, -1);
+        closes -= 1;
+        end -= 1;
         continue;
       }
     }
     break;
   }
-  return { url, trail };
+  return { url: rawUrl.slice(0, end), trail: rawUrl.slice(end) };
+}
+
+// Linear-time O(n) Markdown link scanner for [label](https://...) allowing balanced parens
+// inside URLs without nested-quantifier regex backtracking (ReDoS-free).
+function replaceMarkdownLinks(input, holdLink) {
+  let result = '';
+  let pos = 0;
+  const len = input.length;
+
+  while (pos < len) {
+    const openIdx = input.indexOf('[', pos);
+    if (openIdx === -1) {
+      result += input.slice(pos);
+      break;
+    }
+    const closeIdx = input.indexOf(']', openIdx + 1);
+    if (closeIdx === -1) {
+      result += input.slice(pos);
+      break;
+    }
+
+    const label = input.slice(openIdx + 1, closeIdx);
+    const afterClose = closeIdx + 1;
+    let schemeLen = 0;
+    if (label.length > 0 && input.charCodeAt(afterClose) === 40) {
+      if (input.startsWith('https://', afterClose + 1)) schemeLen = 8;
+      else if (input.startsWith('http://', afterClose + 1)) schemeLen = 7;
+    }
+
+    if (!schemeLen) {
+      result += input.slice(pos, closeIdx + 1);
+      pos = closeIdx + 1;
+      continue;
+    }
+
+    const urlStart = afterClose + 1;
+    let j = urlStart + schemeLen;
+    let parenDepth = 0;
+    let urlEnd = -1;
+
+    while (j < len) {
+      const code = input.charCodeAt(j);
+      // Stop on ASCII whitespace
+      if (code === 32 || code === 9 || code === 10 || code === 13 || code === 12) {
+        break;
+      }
+      if (code === 40) {
+        parenDepth += 1;
+      } else if (code === 41) {
+        if (parenDepth === 0) {
+          urlEnd = j;
+          break;
+        }
+        parenDepth -= 1;
+      }
+      j += 1;
+    }
+
+    if (urlEnd === -1 || urlEnd <= urlStart + schemeLen) {
+      result += input.slice(pos, closeIdx + 1);
+      pos = closeIdx + 1;
+      continue;
+    }
+
+    const url = input.slice(urlStart, urlEnd);
+    result += input.slice(pos, openIdx);
+    result += holdLink(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    pos = urlEnd + 1;
+  }
+
+  return result;
 }
 
 function formatInline(raw, knownAgents = []) {
@@ -67,10 +141,8 @@ function formatInline(raw, knownAgents = []) {
         return token;
       };
 
-      // Markdown links [label](https://...) allowing balanced parentheses inside URLs
-      out = out.replace(/\[([^\]]+)\]\((https?:\/\/(?:[^\s()]+|\([^\s()]*\))+)\)/g, (_m, label, url) => {
-        return holdLink(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
-      });
+      // Markdown links [label](https://...) allowing balanced parentheses inside URLs (linear scan, ReDoS-free)
+      out = replaceMarkdownLinks(out, holdLink);
 
       // Bare URLs (trimming trailing sentence punctuation cleanly)
       out = out.replace(/(^|[\s(])(https?:\/\/[^\s<]+)/g, (_m, lead, rawUrl) => {
