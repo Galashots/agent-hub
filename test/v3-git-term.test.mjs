@@ -1096,6 +1096,8 @@ test('worktrees v3.4: createWorktree auto-bootstrap copies untracked .env*, skip
   );
   assert.equal(await fs.readFile(path.join(wtPath, '.venv', 'bin', 'marker.txt'), 'utf8'), 'venv-ok\n');
 
+  assert.equal(res.worktree.dirty_count, 0, 'bootstrapped worktree must remain git-clean (incl. POSIX symlinks)');
+
   // Removing the bootstrapped worktree must NOT delete repoDir/node_modules contents!
   const rmRes = await removeWorktree(repoDir, 'codex-boot-on', { force: false });
   assert.equal(rmRes.removed, true);

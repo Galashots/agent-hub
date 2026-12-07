@@ -65,9 +65,10 @@ export function detectWorktreeKey(cwdPath) {
   return 'main';
 }
 
-async function bootstrapWorktree(repoRoot, wtPath, env) {
+async function bootstrapWorktree(repoRoot, wtPath, env, gitCommonDir = '') {
   const copied = [];
   const linked = [];
+  const excludeNeeded = [];
 
   // 1. Copy untracked regular local env files (never follow symlinks or overwrite existing/tracked files)
   for (const name of BOOTSTRAP_ENV_FILES) {
@@ -112,9 +113,22 @@ async function bootstrapWorktree(repoRoot, wtPath, env) {
       if (dstExists) continue;
       await fs.symlink(src, dst, IS_WIN ? 'junction' : 'dir');
       linked.push(name);
+      // On POSIX, .gitignore trailing-slash rules like "node_modules/" ignore real directories
+      // but NOT symlinks (S_IFLNK), leaving newly bootstrapped worktrees dirty. Add a root-anchored
+      // non-trailing-slash rule ("/node_modules") to .git/info/exclude when git still reports it unignored.
+      if (gitCommonDir) {
+        const wtIgnored = await execGit(['check-ignore', '-q', '--', name], wtPath, { env });
+        if (!wtIgnored.ok) {
+          excludeNeeded.push(`/${name}`);
+        }
+      }
     } catch {
       /* best-effort non-fatal */
     }
+  }
+
+  if (gitCommonDir && excludeNeeded.length) {
+    await ensureInfoExcludeEntries(gitCommonDir, excludeNeeded);
   }
 
   return { copied, linked };
@@ -203,8 +217,9 @@ async function resolveGitContext(repoHint, env = process.env) {
   return { is_git: true, repo_root: repoRoot, git_common_dir: gitCommonDir };
 }
 
-async function ensureWorktreeExclude(gitCommonDir) {
+async function ensureInfoExcludeEntries(gitCommonDir, entries = []) {
   try {
+    if (!gitCommonDir || !entries.length) return;
     const infoDir = path.join(gitCommonDir, 'info');
     const excludePath = path.join(infoDir, 'exclude');
     await fs.mkdir(infoDir, { recursive: true });
@@ -214,14 +229,31 @@ async function ensureWorktreeExclude(gitCommonDir) {
     } catch {
       existing = '';
     }
-    const lines = existing.split(/\r?\n/).map((l) => l.trim());
-    if (!lines.includes(`${WORKTREE_DIR_NAME}/`) && !lines.includes(WORKTREE_DIR_NAME)) {
+    const lines = new Set(existing.split(/\r?\n/).map((l) => l.trim()));
+    const toAdd = [];
+    for (const raw of entries) {
+      const entry = String(raw || '').trim();
+      if (!entry) continue;
+      const bare = entry.replace(/^\/+|\/+$/g, '');
+      const hasMatch = entry.endsWith('/')
+        ? lines.has(entry) || lines.has(bare) || lines.has(`/${bare}`) || lines.has(`/${bare}/`)
+        : lines.has(entry) || lines.has(bare);
+      if (!hasMatch) {
+        lines.add(entry);
+        toAdd.push(entry);
+      }
+    }
+    if (toAdd.length) {
       const prefix = existing && !existing.endsWith('\n') ? '\n' : '';
-      await fs.appendFile(excludePath, `${prefix}${WORKTREE_DIR_NAME}/\n`, 'utf8');
+      await fs.appendFile(excludePath, `${prefix}${toAdd.join('\n')}\n`, 'utf8');
     }
   } catch {
     /* non-fatal if exclude file is read-only */
   }
+}
+
+async function ensureWorktreeExclude(gitCommonDir) {
+  await ensureInfoExcludeEntries(gitCommonDir, [`${WORKTREE_DIR_NAME}/`]);
 }
 
 export function parseWorktreePorcelain(stdout) {
@@ -496,7 +528,7 @@ export async function createWorktree(
   }
 
   const bootstrapped =
-    bootstrap !== false ? await bootstrapWorktree(ctx.repo_root, wtPath, env) : { copied: [], linked: [] };
+    bootstrap !== false ? await bootstrapWorktree(ctx.repo_root, wtPath, env, ctx.git_common_dir) : { copied: [], linked: [] };
 
   const listing = await listWorktrees(ctx.repo_root, { env, dataDir });
   const created = listing.worktrees.find((w) => w.id === id) || {

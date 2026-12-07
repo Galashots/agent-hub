@@ -4,6 +4,11 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [3.4.1] - 2026-12-08
+
+### Fixed
+- **POSIX Worktree Auto-Bootstrap Cleanliness (`src/worktrees.mjs`, `test/v3-git-term.test.mjs`)**: On Linux and macOS, `.gitignore` trailing-slash rules like `node_modules/` and `.venv/` ignore real directories but do not match symlinks (`S_IFLNK`), leaving newly bootstrapped worktrees dirty (`?? node_modules`, `?? .venv`). `bootstrapWorktree()` now checks `git check-ignore` inside the new worktree for each linked dependency directory and writes root-anchored non-trailing-slash entries (`/node_modules`, `/.venv`) to `.git/info/exclude` when needed so worktrees stay clean across Windows, macOS, and Linux.
+
 ## [3.4.0] - 2026-12-08
 
 ### Added

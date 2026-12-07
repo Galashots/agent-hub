@@ -9,11 +9,11 @@
     "id": "1472760710"
   },
   "websiteUrl": "https://ichikuruma22-star.github.io/agent-hub/",
-  "version": "3.4.0",
+  "version": "3.4.1",
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/ichikuruma22-star/agent-hub:3.4.0",
+      "identifier": "ghcr.io/ichikuruma22-star/agent-hub:3.4.1",
       "transport": {
         "type": "stdio"
       },
