@@ -4,6 +4,19 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [3.2.1] - 2026-12-07
+
+### Fixed
+- **Windows Desktop Local Room Exit on `\\?\` Verbatim Paths (#27, thanks @F3NN3X) (`desktop/src/room.rs`, `desktop/src/main.rs`, `src/server.mjs`, `cli.mjs`, `scripts/upgrade-room.mjs`, `scripts/build-icons.mjs`, `test/unit.test.mjs`)**:
+  - Added `strip_windows_verbatim_prefix()` in Rust Desktop (`\\?\` and `\\?\UNC\` -> standard Win32 / UNC paths) and applied it to `resource_dir()`, `app_local_data_dir()`, `app_config_dir()`, custom room directories, bundled runtime roots, `server.mjs`, `cwd`, and `AGENT_HUB_DATA_DIR` before spawning `node.exe`, with Rust unit tests.
+  - Added defense-in-depth `stripWindowsVerbatimPrefix()` normalization across `src/server.mjs` (`isMainModule`), `cli.mjs` (`isDirectEntry`), `scripts/upgrade-room.mjs`, and `scripts/build-icons.mjs`, plus unit and Windows verbatim-path child-process regression tests so `node --no-warnings \\?\...\src\server.mjs` boots reliably instead of exiting with code `0`.
+- **CodeQL Zero-Alert Log Hardening (`src/server.mjs`)**:
+  - Replaced raw error-message interpolation in the 500 request error log sink with fixed-literal error-code classification (`classifyInternalErrorCode`), clearing the final remaining CodeQL alert (`#91`, `js/log-injection`) to reach **0 open alerts**.
+
+### Changed
+- **Desktop, Mobile & Documentation `v3.2.1` Parity (`desktop/*`, `mobile/*`, `README.md`, `README.zh-CN.md`, `docs/`)**:
+  - Synced `3.2.1` across `package.json`, `src/config.mjs`, `server.json` (`:3.2.1`), `gemini-extension.json`, `desktop/*`, `mobile/*`, Cargo lockfiles, welcome shells, Docker `:3.2.1` snippets, `scripts/demo.mjs`, and docs (`README.md`, `README.zh-CN.md`, `docs/index.html`, `docs/CLIENTS.md`, `docs/replay-demo.js`, `docs/banner.svg`, `docs/social-preview.svg`), and re-staged `desktop/runtime/`.
+
 ## [3.2.0] - 2026-12-07
 
 ### Added

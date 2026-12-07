@@ -50,6 +50,30 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 static LAUNCH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+/// Strips a Windows extended-length verbatim path prefix (`\\?\` or `\\?\UNC\`)
+/// so paths passed to Node.js (`argv[1]`, `cwd`, env vars) match standard Win32 paths.
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        {
+            let unc_tail = &rest[4..];
+            if !unc_tail.is_empty() {
+                return PathBuf::from(format!(r"\\{unc_tail}"));
+            }
+            return path.to_path_buf();
+        }
+        if !rest.is_empty() {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RuntimePaths {
     pub resource_dir: Option<PathBuf>,
@@ -60,7 +84,7 @@ impl RuntimePaths {
     pub fn builtin_data_dir(&self) -> Option<PathBuf> {
         self.local_data_dir
             .as_ref()
-            .map(|dir| dir.join("room").join("data"))
+            .map(|dir| strip_windows_verbatim_prefix(dir).join("room").join("data"))
     }
 }
 
@@ -616,10 +640,12 @@ pub fn find_node_binary() -> Result<NodeBinary, NodeLookupError> {
 pub fn resolve_bundled_runtime(paths: &RuntimePaths) -> Option<(PathBuf, PathBuf)> {
     let mut candidates = Vec::new();
     if let Some(res) = &paths.resource_dir {
+        let res = strip_windows_verbatim_prefix(res);
         candidates.push(res.join("runtime"));
-        candidates.push(res.clone());
+        candidates.push(res);
     }
     if let Ok(exe) = env::current_exe() {
+        let exe = strip_windows_verbatim_prefix(&exe);
         if let Some(exe_dir) = exe.parent() {
             candidates.push(exe_dir.join("runtime"));
             candidates.push(exe_dir.join("resources").join("runtime"));
@@ -629,14 +655,15 @@ pub fn resolve_bundled_runtime(paths: &RuntimePaths) -> Option<(PathBuf, PathBuf
         }
     }
     // Dev fallback when running from the source checkout (`cargo run` / `cargo test`).
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = strip_windows_verbatim_prefix(Path::new(env!("CARGO_MANIFEST_DIR")));
     candidates.push(manifest_dir.join("runtime"));
     if let Some(repo_root) = manifest_dir.parent() {
         candidates.push(repo_root.to_path_buf());
     }
 
     for root in candidates {
-        let server = root.join("src").join("server.mjs");
+        let root = strip_windows_verbatim_prefix(&root);
+        let server = strip_windows_verbatim_prefix(&root.join("src").join("server.mjs"));
         if server.is_file() {
             return Some((root, server));
         }
@@ -748,7 +775,8 @@ where
     on_status(ConnectStatus::checking(attempt));
 
     // Mode 1: Configured local repository/folder (`settings.directory = Some(root)`).
-    if let Some(root) = &settings.directory {
+    if let Some(raw_root) = &settings.directory {
+        let root = strip_windows_verbatim_prefix(raw_root);
         let data_dir = root.join("data");
         let server_script = root.join("src").join("server.mjs");
         let nonce = generate_nonce_hex().map_err(ConnectError::fatal)?;
@@ -765,7 +793,7 @@ where
                 on_status(ConnectStatus::starting(attempt));
                 launch_and_wait_for_health(
                     &LaunchSpec {
-                        runtime_root: root,
+                        runtime_root: &root,
                         server_script: &server_script,
                         data_dir: &data_dir,
                         port: settings.port,
@@ -798,7 +826,7 @@ where
                         .local_addr()
                         .map_err(|_| ConnectError::retryable(UNEXPECTED))?
                         .port();
-                    verify_windows_owner(root, settings.port, client_port)
+                    verify_windows_owner(&root, settings.port, client_port)
                         .map_err(ConnectError::retryable)?;
                     Some(socket)
                 }
@@ -960,17 +988,22 @@ fn launch_and_wait_for_health(
         }
     };
 
-    fs::create_dir_all(spec.data_dir).map_err(|_| {
+    let node_path = strip_windows_verbatim_prefix(&node.path);
+    let runtime_root = strip_windows_verbatim_prefix(spec.runtime_root);
+    let server_script = strip_windows_verbatim_prefix(spec.server_script);
+    let data_dir = strip_windows_verbatim_prefix(spec.data_dir);
+
+    fs::create_dir_all(&data_dir).map_err(|_| {
         ConnectError::fatal(
             "Could not create the local room data directory. Check folder permissions and try again.",
         )
     })?;
 
-    let log_path = spec.data_dir.join("hub.log");
+    let log_path = data_dir.join("hub.log");
     const MAX_HUB_LOG_BYTES: u64 = 5 * 1024 * 1024;
     if let Ok(meta) = fs::metadata(&log_path) {
         if meta.len() > MAX_HUB_LOG_BYTES {
-            let rotated = spec.data_dir.join("hub.log.1");
+            let rotated = data_dir.join("hub.log.1");
             let _ = fs::remove_file(&rotated);
             let _ = fs::rename(&log_path, &rotated);
         }
@@ -987,11 +1020,11 @@ fn launch_and_wait_for_health(
         Err(_) => (Stdio::null(), Stdio::null()),
     };
 
-    let mut cmd = Command::new(&node.path);
+    let mut cmd = Command::new(&node_path);
     cmd.arg("--no-warnings")
-        .arg(spec.server_script)
-        .current_dir(spec.runtime_root)
-        .env("AGENT_HUB_DATA_DIR", spec.data_dir)
+        .arg(&server_script)
+        .current_dir(&runtime_root)
+        .env("AGENT_HUB_DATA_DIR", &data_dir)
         .env("AGENT_HUB_HOST", "127.0.0.1")
         .env("AGENT_HUB_PORT", spec.port.to_string())
         .env_remove("AGENT_HUB_TOKEN")
@@ -1076,7 +1109,7 @@ fn launch_and_wait_for_health(
 
 fn stop_verified_local_hub(settings: &Settings, runtime_paths: &RuntimePaths) {
     let data_dir = match &settings.directory {
-        Some(dir) => dir.join("data"),
+        Some(dir) => strip_windows_verbatim_prefix(dir).join("data"),
         None => match runtime_paths.builtin_data_dir() {
             Some(dir) => dir,
             None => return,
@@ -1695,6 +1728,94 @@ mod tests {
     }
 
     #[test]
+    fn strips_windows_verbatim_and_unc_prefixes_cleanly() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(
+                r"\\?\C:\Users\dev\AppData\Local\Agent Hub\runtime\src\server.mjs"
+            )),
+            PathBuf::from(r"C:\Users\dev\AppData\Local\Agent Hub\runtime\src\server.mjs")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\unc\fileserver\rooms\hub")),
+            PathBuf::from(r"\\fileserver\rooms\hub")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(
+                r"C:\Users\dev\AppData\Local\Agent Hub\runtime\src\server.mjs"
+            )),
+            PathBuf::from(r"C:\Users\dev\AppData\Local\Agent Hub\runtime\src\server.mjs")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new("/Users/dev/agent-hub/src/server.mjs")),
+            PathBuf::from("/Users/dev/agent-hub/src/server.mjs")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\")),
+            PathBuf::from(r"\\?\")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\")),
+            PathBuf::from(r"\\?\UNC\")
+        );
+    }
+
+    #[test]
+    fn runtime_paths_strip_windows_verbatim_prefixes_when_resolving() {
+        let paths = RuntimePaths {
+            resource_dir: Some(PathBuf::from(r"\\?\C:\Users\dev\AppData\Local\Agent Hub")),
+            local_data_dir: Some(PathBuf::from(r"\\?\C:\Users\dev\AppData\Local\Agent Hub")),
+        };
+        let builtin = paths.builtin_data_dir().unwrap();
+        assert!(
+            !builtin.to_string_lossy().starts_with(r"\\?\"),
+            "builtin_data_dir must not retain verbatim prefix: {}",
+            builtin.display()
+        );
+        assert_eq!(
+            builtin,
+            PathBuf::from(r"C:\Users\dev\AppData\Local\Agent Hub")
+                .join("room")
+                .join("data")
+        );
+
+        #[cfg(windows)]
+        {
+            let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("desktop crate lives under repo root")
+                .to_path_buf();
+            let verbatim_root = PathBuf::from(format!(
+                r"\\?\{}",
+                strip_windows_verbatim_prefix(&repo_root).display()
+            ));
+            let (resolved_root, resolved_server) = resolve_bundled_runtime(&RuntimePaths {
+                resource_dir: Some(verbatim_root),
+                local_data_dir: None,
+            })
+            .expect("resolve_bundled_runtime should resolve verbatim resource_dir");
+            assert!(
+                !resolved_root.to_string_lossy().starts_with(r"\\?\"),
+                "resolved runtime root must not start with verbatim prefix: {}",
+                resolved_root.display()
+            );
+            assert!(
+                !resolved_server.to_string_lossy().starts_with(r"\\?\"),
+                "resolved server script must not start with verbatim prefix: {}",
+                resolved_server.display()
+            );
+            assert!(resolved_server.is_file());
+        }
+    }
+
+    #[test]
     fn parses_and_validates_node_versions_accurately() {
         assert_eq!(parse_node_version("v22.13.0\n"), Some((22, 13, 0)));
         assert_eq!(parse_node_version("v24.0.0\r\n"), Some((24, 0, 0)));
@@ -2156,6 +2277,78 @@ mod tests {
             first_pid, second_pid,
             "Restart Local Hub must replace the running hub with a fresh process"
         );
+
+        drop(guard);
+        assert!(matches!(
+            probe_health_with_timeout(port, None, Duration::from_millis(300)),
+            Err(ProbeError::NotRunning)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn auto_starts_bundled_server_from_windows_verbatim_paths() {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let config_dir = tempfile::tempdir().unwrap();
+        let local_data_dir = tempfile::tempdir().unwrap();
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("desktop crate lives under repo root")
+            .to_path_buf();
+
+        Settings {
+            port,
+            directory: None,
+            close_to_tray: true,
+        }
+        .save(config_dir.path(), false)
+        .unwrap();
+
+        // Simulate Tauri's `resource_dir()` / `fs::canonicalize()` returning `\\?\` verbatim paths.
+        let verbatim_resource = PathBuf::from(format!(
+            r"\\?\{}",
+            strip_windows_verbatim_prefix(&repo_root).display()
+        ));
+        let verbatim_local_data = PathBuf::from(format!(
+            r"\\?\{}",
+            strip_windows_verbatim_prefix(local_data_dir.path()).display()
+        ));
+        let runtime_paths = RuntimePaths {
+            resource_dir: Some(verbatim_resource),
+            local_data_dir: Some(verbatim_local_data),
+        };
+
+        struct HubGuard {
+            settings: Settings,
+            runtime_paths: RuntimePaths,
+        }
+        impl Drop for HubGuard {
+            fn drop(&mut self) {
+                stop_verified_local_hub(&self.settings, &self.runtime_paths);
+            }
+        }
+        let guard = HubGuard {
+            settings: Settings {
+                port,
+                directory: None,
+                close_to_tray: true,
+            },
+            runtime_paths: runtime_paths.clone(),
+        };
+
+        let connected = connect_with_retry_budget(
+            config_dir.path(),
+            false,
+            &runtime_paths,
+            Duration::from_secs(12),
+            |_| {},
+        )
+        .expect("verbatim-path RuntimePaths should strip \\\\?\\ and auto-start cleanly");
+        assert_eq!(connected.settings.port, port);
+        assert!(connected.cookie.is_some());
 
         drop(guard);
         assert!(matches!(

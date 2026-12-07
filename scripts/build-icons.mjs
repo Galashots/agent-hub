@@ -167,8 +167,36 @@ function ico(images) {
   return Buffer.concat([head, dir, ...images.map((im) => im.data)]);
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
-if (isMain) {
+function stripWindowsVerbatimPrefix(p) {
+  if (typeof p !== 'string' || !p) return '';
+  if (!p.startsWith('\\\\?\\')) return p;
+  const rest = p.slice(4);
+  if (/^UNC\\/i.test(rest)) {
+    return rest.length > 4 ? `\\\\${rest.slice(4)}` : p;
+  }
+  return rest || p;
+}
+
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  let selfPath = path.resolve(stripWindowsVerbatimPrefix(__filename));
+  let entryPath = path.resolve(stripWindowsVerbatimPrefix(process.argv[1]));
+  try {
+    selfPath = stripWindowsVerbatimPrefix(fs.realpathSync(selfPath));
+  } catch {
+    /* ignore */
+  }
+  try {
+    entryPath = stripWindowsVerbatimPrefix(fs.realpathSync(entryPath));
+  } catch {
+    /* ignore */
+  }
+  return process.platform === 'win32'
+    ? selfPath.toLowerCase() === entryPath.toLowerCase()
+    : selfPath === entryPath;
+}
+
+if (isMainEntry()) {
   const icoImages = [16, 24, 32, 48, 64, 128, 256].map((size) => {
     const rgba = renderIconRgba(size);
     return { size, data: size >= 256 ? encodePng(size, rgba) : dib(size, rgba) };

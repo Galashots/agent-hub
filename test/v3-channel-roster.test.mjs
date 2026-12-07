@@ -747,14 +747,14 @@ test('v3.0.2 Auto-Wake reuses existing managed runner for (provider, role) inste
 });
 
 // ---------------------------------------------------------------------------
-// 7. Backward-compatible SQLite migration + pending grace cancel on kick + CLI v3.2.0
+// 7. Backward-compatible SQLite migration + pending grace cancel on kick + CLI v3.2.1
 // ---------------------------------------------------------------------------
 
-test('v3.0.2 Backward-compatible migration preserves live data, kick cancels pending grace timer, and CLI reports v3.2.0 with empty stderr', async () => {
+test('v3.0.2 Backward-compatible migration preserves live data, kick cancels pending grace timer, and CLI reports v3.2.1 with empty stderr', async () => {
   // 1. CLI --version parity check
   const ver = spawnSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), 'agent-hub v3.2.0');
+  assert.equal(ver.stdout.trim(), 'agent-hub v3.2.1');
   assert.equal(ver.stderr, '', '--version must emit zero stderr');
 
   // 2. Simulate a pre-v3.0.2 SQLite DB without `channel_members` table or `channels.members_restricted` column

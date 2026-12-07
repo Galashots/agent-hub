@@ -1,6 +1,6 @@
 {
   "name": "agent-hub",
-  "version": "3.2.0",
+  "version": "3.2.1",
   "description": "Zero-dependency local MCP room connecting Gemini CLI with Claude Code, Codex, Antigravity, Cursor, Hermes, and 35 coding apps.",
   "contextFileName": "GEMINI.md",
   "settings": [

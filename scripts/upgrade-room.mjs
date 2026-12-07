@@ -186,7 +186,36 @@ export async function upgradeRoom({ target, dryRun = false }) {
   };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function stripWindowsVerbatimPrefix(p) {
+  if (typeof p !== 'string' || !p) return '';
+  if (!p.startsWith('\\\\?\\')) return p;
+  const rest = p.slice(4);
+  if (/^UNC\\/i.test(rest)) {
+    return rest.length > 4 ? `\\\\${rest.slice(4)}` : p;
+  }
+  return rest || p;
+}
+
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  let selfPath = path.resolve(stripWindowsVerbatimPrefix(fileURLToPath(import.meta.url)));
+  let entryPath = path.resolve(stripWindowsVerbatimPrefix(process.argv[1]));
+  try {
+    selfPath = stripWindowsVerbatimPrefix(fs.realpathSync(selfPath));
+  } catch {
+    /* ignore */
+  }
+  try {
+    entryPath = stripWindowsVerbatimPrefix(fs.realpathSync(entryPath));
+  } catch {
+    /* ignore */
+  }
+  return process.platform === 'win32'
+    ? selfPath.toLowerCase() === entryPath.toLowerCase()
+    : selfPath === entryPath;
+}
+
+if (isMainEntry()) {
   const args = parseArgs(process.argv.slice(2));
   upgradeRoom(args)
     .then((res) => {

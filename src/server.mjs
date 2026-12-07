@@ -6149,10 +6149,8 @@ export function createHubServer(options = {}) {
       if (/required|empty|invalid|cannot/i.test(rawMsg)) {
         return sendJson(res, 400, { error: rawMsg });
       }
-      if (rawMsg) {
-        const safeErrMsg = rawMsg.replace(/[\r\n\t]+/g, ' ').slice(0, 300);
-        console.error(`[agent-hub] ${nowIso()} request error:`, safeErrMsg);
-      }
+      const errCode = classifyInternalErrorCode(err);
+      console.error(`[agent-hub] ${nowIso()} request failed with status 500 (${errCode})`);
       return sendJson(res, 500, { error: 'Internal server error' });
     }
   });
@@ -6244,22 +6242,79 @@ export function createHubServer(options = {}) {
   };
 }
 
-// Run directly when invoked as main script (tolerant of Windows drive case, 8.3 paths, and symlinks)
-function isMainModule() {
-  if (!process.argv[1]) return false;
-  let selfPath = path.resolve(fileURLToPath(import.meta.url));
-  let entryPath = path.resolve(process.argv[1]);
+function classifyInternalErrorCode(err) {
+  switch (err?.code) {
+    case 'EACCES':
+      return 'EACCES';
+    case 'EADDRINUSE':
+      return 'EADDRINUSE';
+    case 'ECONNREFUSED':
+      return 'ECONNREFUSED';
+    case 'ECONNRESET':
+      return 'ECONNRESET';
+    case 'EEXIST':
+      return 'EEXIST';
+    case 'EMFILE':
+      return 'EMFILE';
+    case 'ENOENT':
+      return 'ENOENT';
+    case 'ENOSPC':
+      return 'ENOSPC';
+    case 'EPERM':
+      return 'EPERM';
+    case 'EPIPE':
+      return 'EPIPE';
+    case 'ETIMEDOUT':
+      return 'ETIMEDOUT';
+    case 'ERR_SQLITE_ERROR':
+      return 'ERR_SQLITE_ERROR';
+    case 'SQLITE_BUSY':
+      return 'SQLITE_BUSY';
+    case 'SQLITE_CORRUPT':
+      return 'SQLITE_CORRUPT';
+    case 'SQLITE_FULL':
+      return 'SQLITE_FULL';
+    case 'SQLITE_IOERR':
+      return 'SQLITE_IOERR';
+    case 'SQLITE_LOCKED':
+      return 'SQLITE_LOCKED';
+    case 'SQLITE_READONLY':
+      return 'SQLITE_READONLY';
+    default:
+      return 'INTERNAL_ERROR';
+  }
+}
+
+export function stripWindowsVerbatimPrefix(filePath) {
+  if (typeof filePath !== 'string' || !filePath) return '';
+  if (!filePath.startsWith('\\\\?\\')) return filePath;
+  const rest = filePath.slice(4);
+  if (/^UNC\\/i.test(rest)) {
+    return rest.length > 4 ? `\\\\${rest.slice(4)}` : filePath;
+  }
+  return rest || filePath;
+}
+
+// Run directly when invoked as main script (tolerant of Windows drive case, 8.3 paths, \\?\ verbatim paths, and symlinks)
+export function isMainModule(
+  entryArg = process.argv[1],
+  selfUrl = import.meta.url,
+  platform = process.platform,
+) {
+  if (!entryArg) return false;
+  let selfPath = path.resolve(stripWindowsVerbatimPrefix(fileURLToPath(selfUrl)));
+  let entryPath = path.resolve(stripWindowsVerbatimPrefix(entryArg));
   try {
-    selfPath = fs.realpathSync(selfPath);
+    selfPath = stripWindowsVerbatimPrefix(fs.realpathSync(selfPath));
   } catch {
     /* ignore */
   }
   try {
-    entryPath = fs.realpathSync(entryPath);
+    entryPath = stripWindowsVerbatimPrefix(fs.realpathSync(entryPath));
   } catch {
     /* ignore */
   }
-  return process.platform === 'win32'
+  return platform === 'win32'
     ? selfPath.toLowerCase() === entryPath.toLowerCase()
     : selfPath === entryPath;
 }

@@ -404,7 +404,7 @@ fn save_room_config(
     let dir_path = directory
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+        .map(|s| room::strip_windows_verbatim_prefix(&PathBuf::from(s)));
     let next = Settings {
         port,
         directory: dir_path,
@@ -480,7 +480,7 @@ fn main() {
             open_node_download
         ])
         .setup(move |app| {
-            let config = app.path().app_config_dir()?;
+            let config = room::strip_windows_verbatim_prefix(&app.path().app_config_dir()?);
             let config = if sandbox || offscreen {
                 config.with_file_name("dev.agenthub.desktop")
             } else {
@@ -488,15 +488,20 @@ fn main() {
             };
             let config = if sandbox && offscreen {
                 std::env::var_os("AGENT_HUB_QA_CONFIG_DIR")
-                    .map(PathBuf::from)
+                    .map(|p| room::strip_windows_verbatim_prefix(&PathBuf::from(p)))
                     .unwrap_or(config)
             } else {
                 config
             };
 
-            let local_data_dir = app.path().app_local_data_dir()?;
+            let local_data_dir =
+                room::strip_windows_verbatim_prefix(&app.path().app_local_data_dir()?);
             let runtime_paths = room::RuntimePaths {
-                resource_dir: app.path().resource_dir().ok(),
+                resource_dir: app
+                    .path()
+                    .resource_dir()
+                    .ok()
+                    .map(|p| room::strip_windows_verbatim_prefix(&p)),
                 local_data_dir: Some(local_data_dir.clone()),
             };
 

@@ -2672,12 +2672,23 @@ export async function main(argv = process.argv.slice(2)) {
   process.exitCode = 1;
 }
 
+function stripWindowsVerbatimPrefix(p) {
+  if (typeof p !== 'string' || !p) return '';
+  if (!p.startsWith('\\\\?\\')) return p;
+  const rest = p.slice(4);
+  if (/^UNC\\/i.test(rest)) {
+    return rest.length > 4 ? `\\\\${rest.slice(4)}` : p;
+  }
+  return rest || p;
+}
+
 function realpathSafe(p) {
-  if (!p) return '';
+  const cleaned = stripWindowsVerbatimPrefix(p);
+  if (!cleaned) return '';
   try {
-    return fs.realpathSync(p);
+    return stripWindowsVerbatimPrefix(fs.realpathSync(cleaned));
   } catch {
-    return path.resolve(p);
+    return path.resolve(cleaned);
   }
 }
 

@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { parseBusMarkdown } from '../src/bridge.mjs';
-import { acquireStartupLock, extractMentions, loadConfig, rotateLogIfLarge } from '../src/config.mjs';
+import { VERSION, acquireStartupLock, extractMentions, loadConfig, rotateLogIfLarge } from '../src/config.mjs';
 import { DEFAULT_FILE_LEASE_TTL_MINUTES, HubDB, LEASE_RENEW_FLOOR_MINUTES, buildSafeFtsQuery } from '../src/db.mjs';
 import { renderMarkdown } from '../src/public/assets/markdown.js';
 import { parseAgyModelsOutput, parseCodexModelListResult } from '../src/runners/cli-tools.mjs';
@@ -15,7 +17,7 @@ import { classifyTurnError } from '../src/runners/manager.mjs';
 import { normalizeAgentConfig } from '../src/runners/schema.mjs';
 import { RunnerStore } from '../src/runners/store.mjs';
 import { planUserMcp, readAgyServerMap, readCodexMcp, readOpenCodeMcp } from '../src/runners/user-mcp.mjs';
-import { createHubServer } from '../src/server.mjs';
+import { createHubServer, isMainModule, stripWindowsVerbatimPrefix } from '../src/server.mjs';
 
 test('channel deletion exports the same messages it removes while another writer is active', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-channel-export-'));
@@ -1001,4 +1003,133 @@ test('v3.2.0 Auto-expiring 60m file leases with live-session heartbeat renewal a
   assert.equal(takeover.conflict, false);
   assert.equal(takeover.claim.owner, 'codex');
   assert.ok(takeover.claim.expires_at, 'new owner file lease also defaults to 60m TTL');
+});
+
+test('v3.2.1 Windows verbatim path stripping, isMainModule matching, and verbatim child-process launch (#27)', async (t) => {
+  // 1. Pure string normalization (cross-platform)
+  assert.equal(
+    stripWindowsVerbatimPrefix('\\\\?\\C:\\Users\\dev\\AppData\\Local\\Agent Hub\\runtime\\src\\server.mjs'),
+    'C:\\Users\\dev\\AppData\\Local\\Agent Hub\\runtime\\src\\server.mjs',
+  );
+  assert.equal(
+    stripWindowsVerbatimPrefix('\\\\?\\UNC\\server\\share\\dir'),
+    '\\\\server\\share\\dir',
+  );
+  assert.equal(
+    stripWindowsVerbatimPrefix('\\\\?\\unc\\fileserver\\rooms\\hub'),
+    '\\\\fileserver\\rooms\\hub',
+  );
+  assert.equal(
+    stripWindowsVerbatimPrefix('C:\\Users\\dev\\AppData\\Local\\Agent Hub\\runtime\\src\\server.mjs'),
+    'C:\\Users\\dev\\AppData\\Local\\Agent Hub\\runtime\\src\\server.mjs',
+  );
+  assert.equal(stripWindowsVerbatimPrefix('\\\\server\\share\\dir'), '\\\\server\\share\\dir');
+  assert.equal(stripWindowsVerbatimPrefix('/Users/dev/agent-hub/src/server.mjs'), '/Users/dev/agent-hub/src/server.mjs');
+  assert.equal(stripWindowsVerbatimPrefix('\\\\?\\'), '\\\\?\\');
+  assert.equal(stripWindowsVerbatimPrefix('\\\\?\\UNC\\'), '\\\\?\\UNC\\');
+  assert.equal(stripWindowsVerbatimPrefix(''), '');
+  assert.equal(stripWindowsVerbatimPrefix(null), '');
+
+  // 2. isMainModule matches standard and \\?\ verbatim entry paths
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const serverAbs = path.join(repoRoot, 'src', 'server.mjs');
+  const cliAbs = path.join(repoRoot, 'cli.mjs');
+  const serverUrl = pathToFileURL(serverAbs).href;
+
+  assert.equal(isMainModule(serverAbs, serverUrl), true);
+  assert.equal(isMainModule(`\\\\?\\${serverAbs}`, serverUrl), true);
+  assert.equal(isMainModule(cliAbs, serverUrl), false);
+  assert.equal(isMainModule(`\\\\?\\${cliAbs}`, serverUrl), false);
+  assert.equal(isMainModule('', serverUrl), false);
+  if (process.platform === 'win32') {
+    assert.equal(isMainModule(`\\\\?\\${serverAbs.toLowerCase()}`, serverUrl, 'win32'), true);
+  }
+
+  // 3. Real Windows child-process smoke tests launching via \\?\ verbatim paths.
+  // Passing `--preserve-symlinks-main` ensures both Node 22 and Node 24 deliver the
+  // literal `\\?\...` path in `process.argv[1]` (Node 24's default resolver otherwise
+  // crashes in `fs.realpathSync` with `EISDIR lstat 'C:'` before user code runs).
+  if (process.platform === 'win32') {
+    const cliVerbatim = `\\\\?\\${cliAbs}`;
+    const cliRes = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--preserve-symlinks-main', cliVerbatim, '--version'],
+      {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        timeout: 10_000,
+      },
+    );
+    assert.equal(cliRes.status, 0, `verbatim cli.mjs failed: stderr=${cliRes.stderr}`);
+    assert.equal(cliRes.stdout.trim(), `agent-hub v${VERSION}`);
+    assert.equal(cliRes.stderr, '');
+
+    const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-verbatim-srv-'));
+    const serverVerbatim = `\\\\?\\${serverAbs}`;
+    const child = spawn(
+      process.execPath,
+      ['--no-warnings', '--preserve-symlinks-main', serverVerbatim],
+      {
+        cwd: repoRoot,
+        env: {
+          ...process.env,
+          AGENT_HUB_HOST: '127.0.0.1',
+          AGENT_HUB_PORT: '0',
+          AGENT_HUB_DATA_DIR: tmpDataDir,
+          AGENT_HUB_RUNNERS: '0',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      },
+    );
+
+    t.after(async () => {
+      if (child.exitCode === null && !child.killed) {
+        child.kill();
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 3000);
+          child.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+      fs.rmSync(tmpDataDir, { recursive: true, force: true });
+    });
+
+    const listeningUrl = await new Promise((resolve, reject) => {
+      let stdoutBuf = '';
+      let stderrBuf = '';
+      const timer = setTimeout(() => {
+        reject(new Error(`Timed out waiting for verbatim server.mjs (stdout=${stdoutBuf}, stderr=${stderrBuf})`));
+      }, 10_000);
+
+      child.stdout.on('data', (chunk) => {
+        stdoutBuf += chunk.toString('utf8');
+        const m = stdoutBuf.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      });
+      child.stderr.on('data', (chunk) => {
+        stderrBuf += chunk.toString('utf8');
+      });
+      child.once('exit', (code, signal) => {
+        clearTimeout(timer);
+        reject(
+          new Error(
+            `verbatim server.mjs exited prematurely (code=${code}, signal=${signal}, stdout=${stdoutBuf}, stderr=${stderrBuf})`,
+          ),
+        );
+      });
+    });
+
+    const healthRes = await fetch(`${listeningUrl}/health`);
+    assert.equal(healthRes.status, 200);
+    const health = await healthRes.json();
+    assert.equal(health.ok, true);
+    assert.equal(health.service, 'agent-hub');
+    assert.equal(health.version, VERSION);
+  }
 });
