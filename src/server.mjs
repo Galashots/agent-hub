@@ -1899,33 +1899,27 @@ export function createHubServer(options = {}) {
     if (sessionCookie && timingSafeTokenEqual(sessionCookie, sessionSecret)) {
       return { method: 'cookie', actor: 'human', boundAgent: null, tokenId: null };
     }
-    const inviteHeader = req.headers['x-invite-token'];
-    if (typeof inviteHeader === 'string' && inviteHeader.trim()) {
-      const invite = db.verifyHumanInviteToken(inviteHeader.trim());
-      if (invite) {
-        return {
-          method: 'invite_header',
-          actor: 'teammate',
-          boundAgent: invite.handle,
-          tokenId: null,
-          inviteId: invite.id,
-          displayName: invite.display_name || invite.handle,
-        };
-      }
+    const headerInvite = db.verifyHumanInviteToken(req.headers['x-invite-token']);
+    if (headerInvite) {
+      return {
+        method: 'invite_header',
+        actor: 'teammate',
+        boundAgent: headerInvite.handle,
+        tokenId: null,
+        inviteId: headerInvite.id,
+        displayName: headerInvite.display_name || headerInvite.handle,
+      };
     }
-    const inviteCookie = cookies.get(inviteCookieName);
-    if (inviteCookie) {
-      const invite = db.verifyHumanInviteToken(inviteCookie.trim());
-      if (invite) {
-        return {
-          method: 'invite_cookie',
-          actor: 'teammate',
-          boundAgent: invite.handle,
-          tokenId: null,
-          inviteId: invite.id,
-          displayName: invite.display_name || invite.handle,
-        };
-      }
+    const cookieInvite = db.verifyHumanInviteToken(cookies.get(inviteCookieName));
+    if (cookieInvite) {
+      return {
+        method: 'invite_cookie',
+        actor: 'teammate',
+        boundAgent: cookieInvite.handle,
+        tokenId: null,
+        inviteId: cookieInvite.id,
+        displayName: cookieInvite.display_name || cookieInvite.handle,
+      };
     }
     return null;
   }
@@ -2183,7 +2177,7 @@ export function createHubServer(options = {}) {
       // Public multi-human teammate invite redemption (GET /join?invite=... and POST /api/auth/invite)
       if (req.method === 'GET' && pathname === '/join') {
         const rawInvite = String(urlObj.searchParams.get('invite') || '').trim();
-        const invite = rawInvite ? db.verifyHumanInviteToken(rawInvite) : null;
+        const invite = db.verifyHumanInviteToken(rawInvite);
         if (!invite) {
           const invalidHtml = [
             '<!doctype html>',
@@ -2232,7 +2226,7 @@ export function createHubServer(options = {}) {
         }
         const body = await readJsonBody(req);
         const rawInvite = String(body.token || body.invite || '').trim();
-        const invite = rawInvite ? db.verifyHumanInviteToken(rawInvite) : null;
+        const invite = db.verifyHumanInviteToken(rawInvite);
         if (!invite) {
           return sendJson(res, 401, { error: 'Invalid, expired, or revoked invite token' });
         }

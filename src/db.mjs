@@ -4734,10 +4734,14 @@ export class HubDB {
   }
 
   verifyHumanInviteToken(rawToken) {
-    if (typeof rawToken !== 'string' || !HUMAN_INVITE_TOKEN_RE.test(rawToken)) {
+    if (typeof rawToken !== 'string') {
       return null;
     }
-    const candidateHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const trimmed = rawToken.trim();
+    if (!HUMAN_INVITE_TOKEN_RE.test(trimmed)) {
+      return null;
+    }
+    const candidateHash = crypto.createHash('sha256').update(trimmed).digest('hex');
     const row = this.db
       .prepare(
         'SELECT id, handle, display_name, token_hash, created_by, created_at, expires_at, revoked_at, last_used_at FROM human_invites WHERE token_hash = ?',
