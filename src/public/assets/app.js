@@ -1,4 +1,19 @@
-import { api, copyToClipboard, setUnauthorizedHandler, showToast } from './api.js';
+import {
+  api,
+  approveRelay,
+  copyToClipboard,
+  dropRelay,
+  getGitHubIssues,
+  getGitHubPrs,
+  getNeedsYou,
+  getPendingRelays,
+  resumeHopCeiling,
+  sendPrFeedback,
+  setChannelRelayMode,
+  setUnauthorizedHandler,
+  showToast,
+  startIssueWorktree,
+} from './api.js';
 import {
   USER_PROFILE_LIMIT,
   WORKSPACE_MEMORY_LIMIT,
@@ -64,6 +79,7 @@ import {
   renderConnectCategories,
   renderConnectDetails,
   renderFindingsList,
+  renderInlineRelayCards,
   renderLedgerHandoffsList,
   renderLedgerMemoryList,
   renderLedgerSecretsList,
@@ -71,6 +87,7 @@ import {
   renderMessageHtml,
   renderMessageWakeStrip,
   renderMissionCard,
+  renderNeedsYouDrawer,
   renderPlaybookCards,
   renderRosterList,
   renderScopedTokensList,
@@ -313,6 +330,17 @@ const state = {
   lastBlockedId: null,
   offlineGraceTimer: null,
   blindCompose: false,
+  // v3.4.0 Needs You, Controlled Relay Gate & GitHub Issues/PRs state
+  needsYou: null,
+  pendingRelays: [],
+  relayDrafts: new Map(),
+  needsYouBusy: new Set(),
+  githubIssues: null,
+  githubPrs: null,
+  githubLoading: false,
+  githubError: '',
+  githubSelectedAgent: '',
+  githubCompareAgent: '',
 };
 
 const recentlyRevealedBlindIds = new Set();
@@ -665,6 +693,9 @@ async function selectWorkspace(nextWsId, { load = true } = {}) {
   state.selectedWorktreeDiffId = null;
   state.selectedWorktreeDiff = null;
   state.worktreeConflict = null;
+  state.githubIssues = null;
+  state.githubPrs = null;
+  state.githubError = '';
   clearRevealedSecrets();
   $('pinnedToggleBtn')?.setAttribute('aria-pressed', 'false');
   $('replyBanner')?.classList.add('hidden');
@@ -689,6 +720,7 @@ async function selectWorkspace(nextWsId, { load = true } = {}) {
     await Promise.all([
       loadOverview(),
       loadAttention(),
+      loadNeedsYou().catch(() => {}),
       loadUsageData(),
       loadReachability().catch(() => {}),
       loadChannelMembers().catch(() => {}),
@@ -925,6 +957,8 @@ function updateHeader() {
 
   syncLatestSeqDisplays();
   syncArchivedComposer();
+  syncRelayModeBtn();
+  renderInlineRelayBannerUI();
 }
 
 /** In an archived channel the composer is off, with a note saying how to post again. */
@@ -2874,6 +2908,449 @@ async function loadAttention() {
   }
 }
 
+// ---------- v3.4.0 Unified "Needs You" Inbox, Controlled Relay Gate & Compare Winner ----------
+
+function activeChannelObject() {
+  if (state.view !== 'chat' || !state.channel || state.channel === 'all') return null;
+  return state.channels.find((c) => c.name === state.channel) || null;
+}
+
+function syncRelayModeBtn() {
+  const btn = $('relayModeBtn');
+  const label = $('relayModeLabel');
+  const mobBtn = $('mobileRelayModeBtn');
+  const mobLabel = $('mobileRelayModeLabel');
+  const ch = activeChannelObject();
+  const visible = Boolean(ch);
+  const mode = String(ch?.relay_mode || ch?.meta?.relay_mode || 'auto').toLowerCase() === 'review' ? 'review' : 'auto';
+  const isReview = mode === 'review';
+  const text = isReview ? 'Relay: Review' : 'Relay: Auto';
+  if (btn) {
+    btn.classList.toggle('hidden', !visible);
+    btn.classList.toggle('is-review', isReview);
+    btn.setAttribute('aria-pressed', String(isReview));
+    btn.title = isReview
+      ? `Relay gate ON for #${channelLabel(ch)} — agent-to-agent relays wait for your approval`
+      : `Relay gate AUTO for #${channelLabel(ch)} — click to require review before forwarding`;
+  }
+  if (label) label.textContent = text;
+  if (mobBtn) mobBtn.classList.toggle('hidden', !visible);
+  if (mobLabel) mobLabel.textContent = text;
+}
+
+async function toggleActiveChannelRelayMode() {
+  const ch = activeChannelObject();
+  if (!ch) return;
+  const cur = String(ch.relay_mode || ch.meta?.relay_mode || 'auto').toLowerCase() === 'review' ? 'review' : 'auto';
+  const next = cur === 'review' ? 'auto' : 'review';
+  const btn = $('relayModeBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await setChannelRelayMode(ch.name, next);
+    const applied = String(res?.relay_mode || next).toLowerCase() === 'review' ? 'review' : 'auto';
+    ch.relay_mode = applied;
+    syncRelayModeBtn();
+    showToast(
+      applied === 'review'
+        ? `#${channelLabel(ch)} relay mode: Review before forwarding`
+        : `#${channelLabel(ch)} relay mode: Auto`,
+      'success',
+      2400,
+    );
+    loadNeedsYou().catch(() => {});
+  } catch (err) {
+    showToast(err?.message || 'Could not update relay mode', 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function computeNeedsYouCount(data) {
+  if (!data || typeof data !== 'object') return 0;
+  if (typeof data.total_count === 'number' && Number.isFinite(data.total_count)) {
+    return Math.max(0, data.total_count);
+  }
+  return (
+    (Array.isArray(data.pending_relays) ? data.pending_relays.length : 0) +
+    (Array.isArray(data.pending_approvals) ? data.pending_approvals.length : 0) +
+    (Array.isArray(data.paused_agents) ? data.paused_agents.length : 0) +
+    (Array.isArray(data.expiring_leases) ? data.expiring_leases.length : 0) +
+    (Array.isArray(data.ready_blind_rounds) ? data.ready_blind_rounds.length : 0) +
+    (Array.isArray(data.unmerged_worktrees) ? data.unmerged_worktrees.length : 0)
+  );
+}
+
+function renderNeedsYouPill() {
+  const total = computeNeedsYouCount(state.needsYou);
+  const btn = $('needsYouBtn');
+  const txt = $('needsYouText');
+  const badge = $('needsYouCountBadge');
+  if (btn) {
+    btn.classList.toggle('hidden', total <= 0);
+    btn.classList.toggle('has-items', total > 0);
+  }
+  if (txt) txt.textContent = `Needs you · ${total}`;
+  if (badge) badge.textContent = String(total);
+}
+
+function preserveRelayTextareaFocus(container, renderFn) {
+  if (!container) return;
+  const active = document.activeElement;
+  const focusedRelayId =
+    active && container.contains(active) && active.matches?.('[data-relay-edit-input]')
+      ? active.dataset.relayEditInput
+      : null;
+  const selStart = focusedRelayId != null ? active.selectionStart : null;
+  const selEnd = focusedRelayId != null ? active.selectionEnd : null;
+  renderFn();
+  if (focusedRelayId != null) {
+    const nextTa = container.querySelector(`[data-relay-edit-input="${CSS.escape(focusedRelayId)}"]`);
+    if (nextTa) {
+      nextTa.focus();
+      if (selStart != null && selEnd != null) {
+        try {
+          nextTa.setSelectionRange(selStart, selEnd);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+}
+
+function renderNeedsYouDrawerUI() {
+  const dlg = $('needsYouDrawer');
+  const body = $('needsYouBody');
+  if (!dlg?.open || !body) return;
+  preserveRelayTextareaFocus(body, () => {
+    body.innerHTML = renderNeedsYouDrawer(state.needsYou || {}, {
+      drafts: state.relayDrafts,
+      busyIds: state.needsYouBusy,
+    });
+  });
+}
+
+function renderInlineRelayBannerUI() {
+  const slot = $('relayGateBanner');
+  if (!slot) return;
+  if (state.view !== 'chat') {
+    slot.innerHTML = '';
+    slot.classList.add('hidden');
+    return;
+  }
+  const html = renderInlineRelayCards(state.pendingRelays, {
+    channel: state.channel,
+    drafts: state.relayDrafts,
+    busyIds: state.needsYouBusy,
+  });
+  if (!html) {
+    slot.innerHTML = '';
+    slot.classList.add('hidden');
+    return;
+  }
+  slot.classList.remove('hidden');
+  preserveRelayTextareaFocus(slot, () => {
+    slot.innerHTML = html;
+  });
+}
+
+async function loadNeedsYou() {
+  const wsId = state.workspaceId || 'default';
+  try {
+    const data = await getNeedsYou({ workspace_id: wsId });
+    if (data && typeof data === 'object') {
+      state.needsYou = data;
+      if (Array.isArray(data.pending_relays)) {
+        state.pendingRelays = data.pending_relays;
+      } else {
+        const relRes = await getPendingRelays({ workspace_id: wsId }).catch(() => null);
+        if (Array.isArray(relRes?.relays)) state.pendingRelays = relRes.relays;
+      }
+      renderNeedsYouPill();
+      renderNeedsYouDrawerUI();
+      renderInlineRelayBannerUI();
+    }
+  } catch {
+    // Graceful no-op if backend endpoint unavailable
+  }
+}
+
+function openNeedsYouDrawer() {
+  const dlg = $('needsYouDrawer');
+  if (!dlg) return;
+  if (!dlg.open) dlg.showModal();
+  renderNeedsYouPill();
+  renderNeedsYouDrawerUI();
+  loadNeedsYou().catch(() => {});
+}
+
+async function handleApproveRelay(relayId, cardEl = null) {
+  const id = String(relayId || '').trim();
+  if (!id) return;
+  const ta = cardEl?.querySelector?.('[data-relay-edit-input]') || null;
+  const editedBody = ta ? ta.value : state.relayDrafts.has(id) ? state.relayDrafts.get(id) : undefined;
+  state.needsYouBusy.add(`relay:${id}`);
+  renderInlineRelayBannerUI();
+  renderNeedsYouDrawerUI();
+  try {
+    await approveRelay(id, editedBody);
+    state.relayDrafts.delete(id);
+    showToast('Relay approved and forwarded', 'success', 2400);
+    await loadNeedsYou();
+  } catch (err) {
+    showToast(err?.message || 'Could not approve relay', 'error');
+  } finally {
+    state.needsYouBusy.delete(`relay:${id}`);
+    renderInlineRelayBannerUI();
+    renderNeedsYouDrawerUI();
+  }
+}
+
+async function handleDropRelay(relayId) {
+  const id = String(relayId || '').trim();
+  if (!id) return;
+  state.needsYouBusy.add(`relay:${id}`);
+  renderInlineRelayBannerUI();
+  renderNeedsYouDrawerUI();
+  try {
+    await dropRelay(id);
+    state.relayDrafts.delete(id);
+    showToast('Pending relay dropped', 'info', 2200);
+    await loadNeedsYou();
+  } catch (err) {
+    showToast(err?.message || 'Could not drop relay', 'error');
+  } finally {
+    state.needsYouBusy.delete(`relay:${id}`);
+    renderInlineRelayBannerUI();
+    renderNeedsYouDrawerUI();
+  }
+}
+
+async function handleNeedsYouToolApproval(id, decision) {
+  const apId = String(id || '').trim();
+  if (!apId) return;
+  const actor = state.currentSender || state.publicConfig.defaultHuman || 'human';
+  state.needsYouBusy.add(`approval:${apId}`);
+  renderNeedsYouDrawerUI();
+  try {
+    await api(`/api/runner/approvals/${encodeURIComponent(apId)}`, {
+      method: 'POST',
+      body: JSON.stringify({ decision: decision === 'deny' ? 'deny' : 'allow', message: '', by: actor }),
+    });
+    showToast(decision === 'deny' ? 'Tool approval denied' : 'Tool approved', decision === 'deny' ? 'info' : 'success', 2200);
+    await Promise.all([loadNeedsYou(), loadAttention()]);
+  } catch (err) {
+    showToast(err?.message || 'Could not resolve tool approval', 'error');
+  } finally {
+    state.needsYouBusy.delete(`approval:${apId}`);
+    renderNeedsYouDrawerUI();
+  }
+}
+
+async function handleResumePausedAgent({ agent, channel = '', seq = '', reason = '' }) {
+  const agentId = String(agent || '').trim();
+  if (!agentId) return;
+  const targetChannel = String(channel || composerChannel() || 'general').trim();
+  const seqNum = Number(seq || 0);
+  state.needsYouBusy.add(`resume:${agentId}`);
+  renderNeedsYouDrawerUI();
+  try {
+    if (reason === 'hop_ceiling' || seqNum > 0) {
+      await resumeHopCeiling({ channel: targetChannel, seq: seqNum, agent: agentId });
+      showToast(`Resumed @${agentId} in #${channelLabel(targetChannel)}`, 'success', 2400);
+    } else {
+      await api(`/api/agents/${encodeURIComponent(agentId)}/wake`, {
+        method: 'POST',
+        body: JSON.stringify({ channel: targetChannel }),
+      });
+      showToast(`Woke @${agentId} in #${channelLabel(targetChannel)}`, 'success', 2400);
+    }
+    await loadNeedsYou();
+  } catch (err) {
+    showToast(err?.message || `Could not resume @${agentId}`, 'error');
+  } finally {
+    state.needsYouBusy.delete(`resume:${agentId}`);
+    renderNeedsYouDrawerUI();
+  }
+}
+
+async function handleReleaseAgentLeases(agentId, leaseKeysCsv = '') {
+  const owner = String(agentId || '').trim();
+  if (!owner) return;
+  state.needsYouBusy.add(`release-leases:${owner}`);
+  renderNeedsYouDrawerUI();
+  try {
+    let keys = String(leaseKeysCsv || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!keys.length) {
+      const wsId = state.workspaceId || 'default';
+      const res = await api(`/api/claims?status=active&workspace_id=${encodeURIComponent(wsId)}`).catch(() => null);
+      keys = (res?.claims || [])
+        .filter((c) => String(c.owner || '').toLowerCase() === owner.toLowerCase() && c.scope_key)
+        .map((c) => c.scope_key);
+    }
+    if (!keys.length) {
+      showToast(`No active leases found for @${owner}`, 'info', 2200);
+      return;
+    }
+    await Promise.all(
+      keys.map((scope_key) =>
+        api('/api/claims/release', {
+          method: 'POST',
+          body: JSON.stringify({ scope_key, status: 'released' }),
+        }),
+      ),
+    );
+    showToast(`Released ${keys.length} ${keys.length === 1 ? 'lease' : 'leases'} held by @${owner}`, 'success', 2600);
+    await Promise.all([loadNeedsYou(), loadClaims(), loadOverview(), loadAttention()]);
+  } catch (err) {
+    showToast(err?.message || 'Could not release agent leases', 'error');
+  } finally {
+    state.needsYouBusy.delete(`release-leases:${owner}`);
+    renderNeedsYouDrawerUI();
+  }
+}
+
+async function handleOpenWorktreeDiffFromNeedsYou(wtId) {
+  const id = String(wtId || '').trim();
+  if (!id) return;
+  $('needsYouDrawer')?.close();
+  if (state.uiMode === 'simple') applyWorkspaceMode('full', { persist: true, silent: true });
+  state.claimsViewMode = 'worktrees';
+  switchView('claims');
+  syncClaimsViewToggle();
+  await loadWorktrees();
+  try {
+    const wsQs = encodeURIComponent(state.workspaceId || 'default');
+    const res = await api(`/api/worktrees/${encodeURIComponent(id)}/diff?workspace_id=${wsQs}`);
+    state.selectedWorktreeDiffId = id;
+    state.selectedWorktreeDiff = res;
+    renderClaims();
+  } catch (err) {
+    showToast(err?.message || 'Could not load worktree diff', 'error');
+  }
+}
+
+async function handlePickCompareWinner(winner, rootSeq, btn = null) {
+  const agentId = String(winner || '').trim().replace(/^@/, '');
+  if (!agentId) return;
+  const seqNum = Number(rootSeq || 0);
+  const channel = state.threadData?.root?.channel || composerChannel() || 'general';
+  const sender = state.currentSender || state.publicConfig.defaultHuman || 'human';
+  const body = `@${agentId} Winner selected for #${seqNum} — proceed with this approach.`;
+  if (btn) btn.disabled = true;
+  try {
+    await api('/api/messages', {
+      method: 'POST',
+      body: JSON.stringify({
+        channel,
+        sender,
+        body,
+        kind: 'decision',
+        ...(seqNum > 0 ? { reply_to: seqNum } : {}),
+      }),
+    });
+    showToast(`Selected @${agentId} as winner for #${seqNum}`, 'success', 2600);
+  } catch (err) {
+    showToast(err?.message || 'Could not post winner selection', 'error');
+  } finally {
+    if (btn && btn.isConnected) btn.disabled = false;
+  }
+}
+
+function bindNeedsYouAndRelayEvents() {
+  $('needsYouBtn')?.addEventListener('click', openNeedsYouDrawer);
+  $('closeNeedsYouBtn')?.addEventListener('click', () => $('needsYouDrawer')?.close());
+  $('refreshNeedsYouBtn')?.addEventListener('click', () => loadNeedsYou());
+  $('needsYouDrawer')?.addEventListener('click', (e) => {
+    if (e.target === $('needsYouDrawer')) $('needsYouDrawer').close();
+  });
+  $('relayModeBtn')?.addEventListener('click', toggleActiveChannelRelayMode);
+
+  const handleRelayInput = (e) => {
+    const ta = e.target.closest?.('[data-relay-edit-input]');
+    if (!ta) return;
+    state.relayDrafts.set(String(ta.dataset.relayEditInput), ta.value);
+  };
+  $('relayGateBanner')?.addEventListener('input', handleRelayInput);
+  $('needsYouBody')?.addEventListener('input', handleRelayInput);
+
+  const handleRelayClick = async (e) => {
+    const approveBtn = e.target.closest('[data-approve-relay]');
+    if (approveBtn) {
+      await handleApproveRelay(approveBtn.dataset.approveRelay, approveBtn.closest('.relay-gate-card'));
+      return true;
+    }
+    const dropBtn = e.target.closest('[data-drop-relay]');
+    if (dropBtn) {
+      await handleDropRelay(dropBtn.dataset.dropRelay);
+      return true;
+    }
+    return false;
+  };
+
+  $('relayGateBanner')?.addEventListener('click', async (e) => {
+    await handleRelayClick(e);
+  });
+
+  $('needsYouBody')?.addEventListener('click', async (e) => {
+    if (await handleRelayClick(e)) return;
+
+    const apToolBtn = e.target.closest('[data-ny-approve-tool], [data-ny-deny-tool]');
+    if (apToolBtn) {
+      const id = apToolBtn.dataset.nyApproveTool || apToolBtn.dataset.nyDenyTool;
+      const decision = apToolBtn.dataset.decision || (apToolBtn.dataset.nyDenyTool ? 'deny' : 'allow');
+      await handleNeedsYouToolApproval(id, decision);
+      return;
+    }
+
+    const resumeBtn = e.target.closest('[data-resume-hop]');
+    if (resumeBtn) {
+      await handleResumePausedAgent({
+        agent: resumeBtn.dataset.resumeHop,
+        channel: resumeBtn.dataset.resumeChannel || '',
+        seq: resumeBtn.dataset.resumeSeq || '',
+        reason: resumeBtn.dataset.resumeReason || '',
+      });
+      return;
+    }
+
+    const relLeasesBtn = e.target.closest('[data-release-agent-leases]');
+    if (relLeasesBtn) {
+      await handleReleaseAgentLeases(relLeasesBtn.dataset.releaseAgentLeases, relLeasesBtn.dataset.leaseKeys || '');
+      return;
+    }
+
+    const revealBtn = e.target.closest('[data-reveal-blind]');
+    if (revealBtn) {
+      await revealBlindRound(revealBtn.dataset.revealBlind, revealBtn);
+      await loadNeedsYou();
+      return;
+    }
+
+    const renewBtn = e.target.closest('[data-renew-claim]');
+    if (renewBtn) {
+      await renewClaimLease(renewBtn.dataset.renewClaim, renewBtn);
+      await loadNeedsYou();
+      return;
+    }
+
+    const releaseClaimBtn = e.target.closest('[data-ny-release-claim]');
+    if (releaseClaimBtn) {
+      await moveClaimStatus(releaseClaimBtn.dataset.nyReleaseClaim, 'released');
+      await loadNeedsYou();
+      return;
+    }
+
+    const wtDiffBtn = e.target.closest('[data-open-wt-diff]');
+    if (wtDiffBtn) {
+      await handleOpenWorktreeDiffFromNeedsYou(wtDiffBtn.dataset.openWtDiff);
+    }
+  });
+}
+
 function syncInspectorPill() {
   const pill = $('inspectorCountPill');
   if (!pill) return;
@@ -3410,7 +3887,47 @@ async function loadGitStatus() {
   return state.gitStatus;
 }
 
+function availableGitHubAgents() {
+  const defaultHuman = String(state.publicConfig.defaultHuman || 'human').toLowerCase();
+  const managedIds = Object.keys(managedAgentStates() || {});
+  const regIds = (state.agents || [])
+    .filter((a) => a?.id && a.id !== 'system' && String(a.id).toLowerCase() !== defaultHuman && !a.metadata?.removed_at && !a.metadata?.retired_at)
+    .map((a) => a.id);
+  const combined = [...new Set([...managedIds, ...regIds])].filter(Boolean);
+  return combined.length ? combined : ['claude', 'codex'];
+}
+
+async function loadGitHubDrawerData() {
+  state.githubLoading = true;
+  state.githubError = '';
+  renderDiffDrawerUI();
+  try {
+    const opts = { workspace: state.workspaceId || 'default', channel: composerChannel() };
+    const [issuesRes, prsRes] = await Promise.all([
+      getGitHubIssues(opts).catch((err) => ({ ok: false, available: false, error: err?.message })),
+      getGitHubPrs(opts).catch((err) => ({ ok: false, available: false, error: err?.message })),
+    ]);
+    state.githubIssues = issuesRes;
+    state.githubPrs = prsRes;
+    if (issuesRes?.error && prsRes?.error && issuesRes?.available !== false && prsRes?.available !== false) {
+      state.githubError = issuesRes.error;
+    }
+  } catch (err) {
+    state.githubError = err?.message || 'Could not load GitHub issues and PRs';
+  } finally {
+    state.githubLoading = false;
+    renderDiffDrawerUI();
+  }
+}
+
 function renderDiffDrawerUI() {
+  const ghAgents = availableGitHubAgents();
+  if (!state.githubSelectedAgent || !ghAgents.includes(state.githubSelectedAgent)) {
+    state.githubSelectedAgent = ghAgents[0] || 'claude';
+  }
+  if (!state.githubCompareAgent || state.githubCompareAgent === state.githubSelectedAgent) {
+    state.githubCompareAgent = ghAgents.find((a) => a !== state.githubSelectedAgent) || (state.githubSelectedAgent === 'codex' ? 'claude' : 'codex');
+  }
   const html = renderDiffDrawer({
     status: state.gitStatus,
     diffData: state.gitDiff,
@@ -3428,6 +3945,13 @@ function renderDiffDrawerUI() {
     busyAction: state.diffBusy,
     error: state.diffError,
     diffChips: state.diffChips,
+    githubIssues: state.githubIssues,
+    githubPrs: state.githubPrs,
+    githubLoading: state.githubLoading,
+    githubError: state.githubError,
+    githubAgents: ghAgents,
+    githubSelectedAgent: state.githubSelectedAgent,
+    githubCompareAgent: state.githubCompareAgent,
   });
   const targets = [];
   if (state.diffOpen && $('diffBody')) targets.push($('diffBody'));
@@ -3445,12 +3969,25 @@ function renderDiffDrawerUI() {
     }
   }
   if ($('diffSub') && state.gitStatus?.isGit) {
-    const total = Number(state.gitStatus.totals?.files ?? (state.gitStatus.files || []).length ?? 0);
-    $('diffSub').textContent = `${state.gitStatus.branch || 'HEAD'} · ${total} changed ${total === 1 ? 'file' : 'files'}`;
+    if (state.diffScope === 'github') {
+      const iCount = Array.isArray(state.githubIssues?.issues) ? state.githubIssues.issues.length : 0;
+      const pCount = Array.isArray(state.githubPrs?.prs) ? state.githubPrs.prs.length : 0;
+      $('diffSub').textContent = `${state.gitStatus.branch || 'HEAD'} · ${iCount} issues · ${pCount} PRs`;
+    } else {
+      const total = Number(state.gitStatus.totals?.files ?? (state.gitStatus.files || []).length ?? 0);
+      $('diffSub').textContent = `${state.gitStatus.branch || 'HEAD'} · ${total} changed ${total === 1 ? 'file' : 'files'}`;
+    }
   }
 }
 
 async function refreshDiffDrawer({ loadAux = false } = {}) {
+  if (state.diffScope === 'github') {
+    await Promise.all([
+      loadGitHubDrawerData(),
+      loadAux || !state.gitStatus ? loadGitStatus().catch(() => {}) : Promise.resolve(),
+    ]);
+    return;
+  }
   state.diffLoading = true;
   state.diffError = '';
   renderDiffDrawerUI();
@@ -3585,6 +4122,18 @@ function bindDiffContainerEvents(container) {
     if (cpSel) {
       state.diffSelectedCheckpoint = cpSel.value;
       await refreshDiffDrawer();
+      return;
+    }
+    const ghAgentSel = e.target.closest('[data-gh-agent-select]');
+    if (ghAgentSel) {
+      state.githubSelectedAgent = ghAgentSel.value;
+      renderDiffDrawerUI();
+      return;
+    }
+    const ghCmpSel = e.target.closest('[data-gh-compare-agent-select]');
+    if (ghCmpSel) {
+      state.githubCompareAgent = ghCmpSel.value;
+      renderDiffDrawerUI();
     }
   });
   container.addEventListener('submit', async (e) => {
@@ -3773,6 +4322,87 @@ function bindDiffContainerEvents(container) {
     if (togglePr) {
       state.diffPrFormOpen = togglePr.dataset.diffTogglePr === '1';
       renderDiffDrawerUI();
+      return;
+    }
+    const fixIssueBtn = e.target.closest('[data-gh-fix-issue]');
+    if (fixIssueBtn) {
+      const num = Number(fixIssueBtn.dataset.ghFixIssue || 0);
+      if (!num) return;
+      const agent = state.githubSelectedAgent || availableGitHubAgents()[0] || 'claude';
+      state.diffBusy = `issue-${num}`;
+      renderDiffDrawerUI();
+      try {
+        const res = await startIssueWorktree(num, {
+          agent,
+          blind: false,
+          base_branch: state.gitStatus?.branch || undefined,
+          channel: composerChannel(),
+          workspace: state.workspaceId || 'default',
+        });
+        const br = res?.worktree?.branch || `issue-${num}`;
+        showToast(`Started worktree ${br} for #${num} with @${agent}`, 'success', 3200);
+        loadNeedsYou().catch(() => {});
+        if (state.view === 'claims' && state.claimsViewMode === 'worktrees') loadWorktrees().catch(() => {});
+      } catch (err) {
+        showToast(err?.message || `Could not start worktree for issue #${num}`, 'error');
+      } finally {
+        state.diffBusy = '';
+        renderDiffDrawerUI();
+      }
+      return;
+    }
+    const blindIssueBtn = e.target.closest('[data-gh-blind-issue]');
+    if (blindIssueBtn) {
+      const num = Number(blindIssueBtn.dataset.ghBlindIssue || 0);
+      if (!num) return;
+      const agentsPool = availableGitHubAgents();
+      const first = state.githubSelectedAgent || agentsPool[0] || 'claude';
+      const second =
+        state.githubCompareAgent && state.githubCompareAgent !== first
+          ? state.githubCompareAgent
+          : agentsPool.find((a) => a !== first) || (first === 'codex' ? 'claude' : 'codex');
+      state.diffBusy = `issue-blind-${num}`;
+      renderDiffDrawerUI();
+      try {
+        await startIssueWorktree(num, {
+          agents: [first, second],
+          blind: true,
+          base_branch: state.gitStatus?.branch || undefined,
+          channel: composerChannel(),
+          workspace: state.workspaceId || 'default',
+        });
+        showToast(`Launched Blind Compare on issue #${num} (@${first} vs @${second})`, 'success', 3400);
+        loadNeedsYou().catch(() => {});
+      } catch (err) {
+        showToast(err?.message || `Could not start blind compare for issue #${num}`, 'error');
+      } finally {
+        state.diffBusy = '';
+        renderDiffDrawerUI();
+      }
+      return;
+    }
+    const prFeedbackBtn = e.target.closest('[data-gh-send-pr-feedback]');
+    if (prFeedbackBtn) {
+      const num = Number(prFeedbackBtn.dataset.ghSendPrFeedback || 0);
+      if (!num) return;
+      const agent = state.githubSelectedAgent || availableGitHubAgents()[0] || 'claude';
+      state.diffBusy = `pr-feedback-${num}`;
+      renderDiffDrawerUI();
+      try {
+        const res = await sendPrFeedback(num, {
+          agent,
+          channel: composerChannel(),
+          workspace: state.workspaceId || 'default',
+        });
+        const fails = Number(res?.failedChecksCount || 0);
+        const comments = Number(res?.reviewCommentsCount || 0);
+        showToast(`Sent PR #${num} feedback (${fails} failing CI, ${comments} comments) to @${agent}`, 'success', 3400);
+      } catch (err) {
+        showToast(err?.message || `Could not send PR #${num} feedback`, 'error');
+      } finally {
+        state.diffBusy = '';
+        renderDiffDrawerUI();
+      }
     }
   });
 }
@@ -5602,6 +6232,7 @@ function connectSSE() {
       loadOverview().catch(() => {});
       loadMessages().catch(() => {});
       loadAttention().catch(() => {});
+      loadNeedsYou().catch(() => {});
       loadReachability().catch(() => {});
     }
   });
@@ -5757,6 +6388,7 @@ function connectSSE() {
     try {
       const data = JSON.parse(ev.data);
       applyBlindRoundUpdate(data, { revealed: false });
+      loadNeedsYou().catch(() => {});
     } catch {
       /* ignore malformed blind_round_updated SSE */
     }
@@ -5768,6 +6400,7 @@ function connectSSE() {
       const roundId = String(data?.round?.id || data?.prompt?.meta?.blind_round?.id || data?.round_id || '').trim();
       const wasManual = Boolean(roundId && recentlyRevealedBlindIds.has(roundId));
       applyBlindRoundUpdate(data, { revealed: true });
+      loadNeedsYou().catch(() => {});
       if (!wasManual) {
         playCue('done');
         const targetCount = Array.isArray(data?.round?.targets) ? data.round.targets.length : 0;
@@ -5780,6 +6413,65 @@ function connectSSE() {
     } catch {
       /* ignore malformed blind_round_revealed SSE */
     }
+  });
+
+  es.addEventListener('relay_pending', (ev) => {
+    try {
+      const d = ev.data ? JSON.parse(ev.data) : null;
+      const r = d?.relay || d;
+      playCue('proposal');
+      if (r?.channel && r.channel !== state.channel) {
+        showToast(`Relay pending in #${channelLabel(r.channel)}: @${r.from_agent || 'agent'} -> @${r.target_agent || 'agent'}`, 'info', 3200);
+      }
+    } catch {
+      /* ignore malformed relay_pending */
+    }
+    loadNeedsYou().catch(() => {});
+  });
+
+  es.addEventListener('relay_resolved', (ev) => {
+    try {
+      const d = ev.data ? JSON.parse(ev.data) : null;
+      const rid = d?.relay?.id ?? d?.id;
+      if (rid != null) state.relayDrafts.delete(String(rid));
+    } catch {
+      /* ignore malformed relay_resolved */
+    }
+    loadNeedsYou().catch(() => {});
+  });
+
+  es.addEventListener('hop_ceiling', (ev) => {
+    try {
+      const d = ev.data ? JSON.parse(ev.data) : null;
+      const who = d?.target || d?.agent || d?.from;
+      playCue('alert');
+      if (who) {
+        showToast(`@${who} paused at hop ceiling — open Needs You to resume`, 'info', 3600);
+      }
+    } catch {
+      /* ignore malformed hop_ceiling */
+    }
+    loadNeedsYou().catch(() => {});
+  });
+
+  es.addEventListener('channel_updated', (ev) => {
+    try {
+      const d = ev.data ? JSON.parse(ev.data) : null;
+      const chObj = d?.channel && typeof d.channel === 'object' ? d.channel : d;
+      const chName = typeof d?.channel === 'string' ? d.channel : chObj?.name;
+      if (chName) {
+        const existing = state.channels.find((c) => c.name === chName);
+        if (existing) {
+          if (d?.relay_mode) existing.relay_mode = d.relay_mode;
+          if (chObj && typeof chObj === 'object') Object.assign(existing, chObj);
+        }
+        renderChannels();
+        updateHeader();
+      }
+    } catch {
+      /* ignore malformed channel_updated */
+    }
+    loadNeedsYou().catch(() => {});
   });
 
   es.addEventListener('agents_updated', (ev) => {
@@ -5978,6 +6670,7 @@ function connectSSE() {
     if (state.view === 'radar') loadRadarData();
     if (state.inspectedAgentId) openKitchenInspector(state.inspectedAgentId);
     loadAttention();
+    loadNeedsYou().catch(() => {});
   });
 
   es.addEventListener('mcp_trace', (ev) => {
@@ -6049,10 +6742,16 @@ function connectSSE() {
       const { approval } = JSON.parse(ev.data);
       playCue('proposal');
       loadAttention();
+      loadNeedsYou().catch(() => {});
       if (approval) sendDesktopNotification('approval', approval, () => jumpToApprovalById(approval.id));
     } catch {
       /* ignore */
     }
+  });
+
+  es.addEventListener('approval_resolved', () => {
+    loadAttention();
+    loadNeedsYou().catch(() => {});
   });
 
   es.addEventListener('run_finished', (ev) => {
@@ -7453,9 +8152,11 @@ function buildPaletteItems(query) {
       ? [{ group: 'Jump', icon: 'arrowDown', label: `Jump to message #${seqJump}`, meta: 'seq', run: () => { switchView('chat'); jumpToMessage(seqJump); } }]
       : []),
     // Navigation
+    { group: 'Navigation', icon: 'bell', label: 'Needs You Inbox (Relays, Approvals, Paused, Leases, Worktrees)', keywords: 'needs you inbox relays approvals paused hop ceiling leases blind worktrees', run: () => openNeedsYouDrawer() },
     { group: 'Navigation', icon: 'chat', label: 'Rooms (All channels)', shortcut: isSimple ? '' : formatKeyCombo('mod+1'), keywords: 'view rooms chat stream', run: () => selectChannel('all') },
     ...(!isSimple
       ? [
+          { group: 'Navigation', icon: 'gitBranch', label: 'GitHub Issues & PRs (Diff Drawer)', keywords: 'github issues pull requests pr ci feedback worktree blind compare', run: () => openDiffDrawer({ scope: 'github' }) },
           { group: 'Navigation', icon: 'grid', label: 'Command Board (Active Runners & Approvals)', shortcut: formatKeyCombo('mod+2'), keywords: 'view board approvals runners kitchen', run: () => switchView('board') },
           { group: 'Navigation', icon: 'lock', label: 'Work Scopes & Claims', shortcut: formatKeyCombo('mod+3'), keywords: 'view scopes claims kanban leases', run: () => switchView('claims') },
         ]
@@ -8692,6 +9393,16 @@ function bindEvents() {
       return;
     }
 
+    const pickWinnerBtn = e.target.closest('[data-pick-compare-winner]');
+    if (pickWinnerBtn) {
+      await handlePickCompareWinner(
+        pickWinnerBtn.dataset.pickCompareWinner,
+        Number(pickWinnerBtn.dataset.compareRoot || 0),
+        pickWinnerBtn,
+      );
+      return;
+    }
+
     const openFileBtn = e.target.closest('[data-open-file]');
     if (openFileBtn) {
       if (e.shiftKey) {
@@ -8914,6 +9625,15 @@ function bindEvents() {
     const crosscheckBlindBtn = e.target.closest('[data-crosscheck-blind]');
     if (crosscheckBlindBtn) {
       prefillBlindCrosscheck(crosscheckBlindBtn.dataset.crosscheckBlind, crosscheckBlindBtn.dataset.crosscheckTargets || '');
+      return;
+    }
+    const pickWinnerBtn = e.target.closest('[data-pick-compare-winner]');
+    if (pickWinnerBtn) {
+      await handlePickCompareWinner(
+        pickWinnerBtn.dataset.pickCompareWinner,
+        Number(pickWinnerBtn.dataset.compareRoot || state.threadData?.root?.seq || 0),
+        pickWinnerBtn,
+      );
       return;
     }
     const copyCodeBtn = e.target.closest('[data-copy-code]');
@@ -10890,6 +11610,7 @@ function bindEvents() {
   bindTerminalContainerEvents($('splitPaneBody'));
   bindPromptQueueEvents();
   bindAutomationsEvents();
+  bindNeedsYouAndRelayEvents();
   $('workspaceGitBar')?.addEventListener('click', (e) => {
     if (e.target.closest('[data-open-diff-drawer]')) openDiffDrawer();
   });
@@ -11256,6 +11977,9 @@ function bindEvents() {
     ) {
       renderClaims();
     }
+    if ($('needsYouDrawer')?.open) {
+      renderNeedsYouDrawerUI();
+    }
   }, 30000);
 }
 
@@ -11272,6 +11996,7 @@ async function bootstrap(attempt = 1) {
     restoreChannelDraft(composerChannel());
     loadAboutInfo();
     loadAttention();
+    loadNeedsYou().catch(() => {});
     loadUsageData();
     loadMcpTraces();
     loadGitStatus().catch(() => {});

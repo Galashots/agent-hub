@@ -2,6 +2,7 @@ import { expandSkillPrompt, loadWorkspaceSkills, saveWorkspaceSkill } from './au
 import { VERSION, normalizeAgent, normalizeChannel, nowIso } from './config.mjs';
 import { statusError } from './db.mjs';
 import { redactSecrets } from './runners/schema.mjs';
+import { createWorktree, getWorktreeDiff, listWorktrees, mergeWorktree } from './worktrees.mjs';
 
 export const SUPPORTED_MCP_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'];
 export const LATEST_MCP_VERSION = '2026-07-28';
@@ -665,6 +666,10 @@ export const MCP_TOOLS = [
           type: 'integer',
           description: 'Optional lease TTL in minutes (defaults to 60 for file/path leases and auto-renews while your session stays active; pass 0 for no expiry).',
         },
+        worktree: {
+          type: 'string',
+          description: 'Optional worktree isolation key (e.g. "hub:codex-auth", "runner:codex", or "main") so PreToolUse locks only block edits in the same worktree.',
+        },
         force: { type: 'boolean', description: 'Force takeover if another agent holds an unexpired claim or overlapping lease (default: false).' },
       },
     },
@@ -1160,6 +1165,143 @@ export const MCP_TOOLS = [
         saved: { type: 'boolean' },
         skill: { type: 'object' },
         file_path: { type: ['string', 'null'] },
+      },
+    },
+  },
+  {
+    name: 'hub_worktree_list',
+    title: 'List Git Worktrees',
+    description:
+      'List active git worktrees for the workspace repository, including Agent Hub managed worktrees, runner worktrees, branch names, dirty file counts, and ahead/behind commit counts.',
+    annotations: {
+      title: 'List Git Worktrees',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace_id: { type: 'string', description: 'Optional workspace id (default: default).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        is_git: { type: 'boolean' },
+        repo_root: { type: 'string' },
+        base_branch: { type: 'string' },
+        worktrees: { type: 'array' },
+      },
+    },
+  },
+  {
+    name: 'hub_worktree_create',
+    title: 'Create Isolated Git Worktree',
+    description:
+      'Create an isolated git worktree under .agent-hub-worktrees/<agent>-<slug> on branch agent/<agent>/<slug>, optionally auto-bootstrapping untracked .env* files and ignored dependency directories.',
+    annotations: {
+      title: 'Create Isolated Git Worktree',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      required: ['slug'],
+      properties: {
+        agent: { type: 'string', description: 'Agent id owning the worktree (defaults to connection agent).' },
+        slug: { type: 'string', description: 'Short task slug (e.g. auth-fix, issue-42).' },
+        base_branch: { type: 'string', description: 'Optional base branch or ref to branch from (default: current HEAD branch).' },
+        bootstrap: { type: 'boolean', description: 'Auto-copy untracked .env* files and link ignored dependency dirs (default: true).' },
+        workspace_id: { type: 'string', description: 'Optional workspace id (default: default).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        worktree: { type: 'object' },
+        base_branch: { type: 'string' },
+        bootstrapped: { type: 'object' },
+      },
+    },
+  },
+  {
+    name: 'hub_worktree_diff',
+    title: 'Diff Git Worktree',
+    description: 'Inspect the unified diff (including untracked files) and file change summary for a git worktree relative to its base branch.',
+    annotations: {
+      title: 'Diff Git Worktree',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      required: ['id'],
+      properties: {
+        id: { type: 'string', description: 'Worktree id from hub_worktree_list (e.g. claude-auth-fix).' },
+        base_branch: { type: 'string', description: 'Optional base branch override for diffing.' },
+        workspace_id: { type: 'string', description: 'Optional workspace id (default: default).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        id: { type: 'string' },
+        branch: { type: 'string' },
+        base_branch: { type: 'string' },
+        diff: { type: 'string' },
+        truncated: { type: 'boolean' },
+        files_changed: { type: 'integer' },
+        additions: { type: 'integer' },
+        deletions: { type: 'integer' },
+        untracked_count: { type: 'integer' },
+      },
+    },
+  },
+  {
+    name: 'hub_worktree_merge',
+    title: 'Merge Git Worktree',
+    description:
+      'Safely merge a worktree branch into the main repository (dirty-checked with automatic conflict abort). Supports merge, ff-only, squash, and rebase strategies.',
+    annotations: {
+      title: 'Merge Git Worktree',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      required: ['id'],
+      properties: {
+        id: { type: 'string', description: 'Worktree id from hub_worktree_list.' },
+        strategy: { type: 'string', enum: ['merge', 'ff-only', 'squash', 'rebase'], description: 'Merge strategy (default: merge).' },
+        remove_after: { type: 'boolean', description: 'Remove the managed worktree and branch after a clean merge (default: false).' },
+        message: { type: 'string', description: 'Optional commit message when strategy is squash.' },
+        workspace_id: { type: 'string', description: 'Optional workspace id (default: default).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        id: { type: 'string' },
+        branch: { type: 'string' },
+        base_branch: { type: 'string' },
+        strategy: { type: 'string' },
+        merged: { type: 'boolean' },
+        removed: { type: 'boolean' },
+        conflict: { type: 'boolean' },
+        output: { type: 'string' },
+        error: { type: 'string' },
       },
     },
   },
@@ -1924,6 +2066,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         depends_on: args.depends_on || [],
         priority: args.priority || 'medium',
         ttl_minutes: args.ttl_minutes ?? null,
+        worktree: args.worktree !== undefined ? (typeof args.worktree === 'string' ? args.worktree.trim().slice(0, 120) : '') : undefined,
         force: Boolean(args.force),
       });
       if (res.ok) {
@@ -2320,6 +2463,77 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         skill: saved,
         file_path: filePath,
       };
+    }
+
+    case 'hub_worktree_list': {
+      if (caller && caller !== 'system') db.assertAgentAllowed(caller);
+      const wsId = String(args.workspace_id || 'default').trim().toLowerCase() || 'default';
+      const wsRow = typeof db?.getWorkspace === 'function' ? db.getWorkspace(wsId) : null;
+      const rootDir = wsRow?.cwd || config.rootDir || '';
+      return listWorktrees(rootDir, { dataDir: config.dataDir || '' });
+    }
+
+    case 'hub_worktree_create': {
+      if (typeof args.agent === 'string' && args.agent.includes('..')) {
+        throw statusError(400, 'Invalid agent name');
+      }
+      enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
+      const targetAgent = boundAgent || normalizeAgent(args.agent || effectiveDefault || '', aliases);
+      if (!targetAgent) throw statusError(400, 'agent is required');
+      db.assertAgentAllowed(targetAgent);
+      const wsId = String(args.workspace_id || 'default').trim().toLowerCase() || 'default';
+      const wsRow = typeof db?.getWorkspace === 'function' ? db.getWorkspace(wsId) : null;
+      const rootDir = wsRow?.cwd || config.rootDir || '';
+      const created = await createWorktree(
+        rootDir,
+        {
+          agent: targetAgent,
+          slug: args.slug,
+          base_branch: args.base_branch || '',
+          bootstrap: args.bootstrap !== false,
+        },
+        { dataDir: config.dataDir || '' },
+      );
+      runtime.broadcastEvent?.('worktrees_updated', { id: created.worktree?.id || '', action: 'created' });
+      return created;
+    }
+
+    case 'hub_worktree_diff': {
+      if (caller && caller !== 'system') db.assertAgentAllowed(caller);
+      const wsId = String(args.workspace_id || 'default').trim().toLowerCase() || 'default';
+      const wsRow = typeof db?.getWorkspace === 'function' ? db.getWorkspace(wsId) : null;
+      const rootDir = wsRow?.cwd || config.rootDir || '';
+      return getWorktreeDiff(
+        rootDir,
+        args.id,
+        { base_branch: args.base_branch || '' },
+        { dataDir: config.dataDir || '' },
+      );
+    }
+
+    case 'hub_worktree_merge': {
+      if (caller && caller !== 'system') db.assertAgentAllowed(caller);
+      const wsId = String(args.workspace_id || 'default').trim().toLowerCase() || 'default';
+      const wsRow = typeof db?.getWorkspace === 'function' ? db.getWorkspace(wsId) : null;
+      const rootDir = wsRow?.cwd || config.rootDir || '';
+      const merged = await mergeWorktree(
+        rootDir,
+        args.id,
+        {
+          strategy: args.strategy || 'merge',
+          remove_after: args.remove_after === true,
+          message: typeof args.message === 'string' ? args.message : '',
+        },
+        { dataDir: config.dataDir || '' },
+      );
+      if (merged.ok) {
+        runtime.broadcastEvent?.('worktrees_updated', {
+          id: merged.id || '',
+          action: 'merged',
+          removed: Boolean(merged.removed),
+        });
+      }
+      return merged;
     }
 
     default:

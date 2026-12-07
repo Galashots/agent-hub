@@ -170,5 +170,5 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" mobile-release/* --clobber
           else
-            gh release create "$TAG" mobile-release/* --title "Agent Hub $TAG" --generate-notes
+            gh release create "$TAG" mobile-release/* --title "Agent Hub $TAG" --generate-notes || gh release upload "$TAG" mobile-release/* --clobber
           fi

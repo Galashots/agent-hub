@@ -58,3 +58,166 @@ export async function api(path, opts = {}) {
 
   return opts.allowConflict ? { status: res.status, data } : data;
 }
+
+function toQueryString(params = {}) {
+  const qs = new URLSearchParams();
+  for (const [key, value] of Object.entries(params || {})) {
+    if (value === undefined || value === null || value === '') continue;
+    qs.set(key, String(value));
+  }
+  const str = qs.toString();
+  return str ? `?${str}` : '';
+}
+
+/**
+ * Toggle relay gate mode ('auto' | 'review') on a channel.
+ * @param {string} channel
+ * @param {'auto'|'review'} relayMode
+ * @returns {Promise<{ ok: boolean, channel: string, relay_mode: 'auto'|'review' }>}
+ */
+export function setChannelRelayMode(channel, relayMode) {
+  const mode = String(relayMode || '').toLowerCase() === 'review' ? 'review' : 'auto';
+  return api(`/api/channels/${encodeURIComponent(String(channel || 'general'))}/relay-mode`, {
+    method: 'PATCH',
+    body: JSON.stringify({ relay_mode: mode }),
+  });
+}
+
+/**
+ * Fetch pending relay items waiting for human review.
+ * @param {{ channel?: string, workspace_id?: string, status?: string }} [opts]
+ * @returns {Promise<{ ok: boolean, relays: Array<object> }>}
+ */
+export function getPendingRelays(opts = {}) {
+  const qs = toQueryString({
+    status: opts.status || 'pending',
+    channel: opts.channel,
+    workspace_id: opts.workspace_id,
+  });
+  return api(`/api/relays${qs}`);
+}
+
+/**
+ * Approve a pending relay, optionally overriding the forwarded prompt body.
+ * @param {string|number} id
+ * @param {string} [editedBody]
+ * @returns {Promise<{ ok: boolean, relay: object, run_id?: string }>}
+ */
+export function approveRelay(id, editedBody) {
+  const payload = editedBody !== undefined ? { edited_body: String(editedBody) } : {};
+  return api(`/api/relays/${encodeURIComponent(String(id))}/approve`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * Drop a pending relay without waking the target agent.
+ * @param {string|number} id
+ * @returns {Promise<{ ok: boolean, relay: object }>}
+ */
+export function dropRelay(id) {
+  return api(`/api/relays/${encodeURIComponent(String(id))}/drop`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+/**
+ * Resume an agent paused by the 4-hop ceiling on a message sequence.
+ * @param {{ channel: string, seq: number, agent: string }} payload
+ * @returns {Promise<{ ok: boolean, queued?: boolean, run_id?: string }>}
+ */
+export function resumeHopCeiling({ channel, seq, agent } = {}) {
+  return api('/api/runners/resume-hop', {
+    method: 'POST',
+    body: JSON.stringify({
+      channel: String(channel || 'general'),
+      seq: Number(seq),
+      agent: String(agent || ''),
+    }),
+  });
+}
+
+/**
+ * Fetch unified "Needs You" inbox snapshot across relays, approvals, paused agents, leases, blind rounds & worktrees.
+ * @param {{ workspace_id?: string, channel?: string }} [opts]
+ * @returns {Promise<{ ok: boolean, total_count: number, pending_relays: Array<object>, pending_approvals: Array<object>, paused_agents: Array<object>, expiring_leases: Array<object>, ready_blind_rounds: Array<object>, unmerged_worktrees: Array<object> }>}
+ */
+export function getNeedsYou(opts = {}) {
+  const qs = toQueryString({
+    workspace_id: opts.workspace_id,
+    channel: opts.channel,
+  });
+  return api(`/api/needs-you${qs}`);
+}
+
+/**
+ * List open GitHub issues for the active git workspace via `gh`.
+ * @param {{ workspace?: string, channel?: string, state?: string, limit?: number }} [opts]
+ * @returns {Promise<{ ok: boolean, available: boolean, issues: Array<object> }>}
+ */
+export function getGitHubIssues(opts = {}) {
+  const qs = toQueryString({
+    workspace: opts.workspace,
+    channel: opts.channel,
+    state: opts.state,
+    limit: opts.limit,
+  });
+  return api(`/api/git/issues${qs}`);
+}
+
+/**
+ * List open GitHub pull requests and CI check summaries via `gh`.
+ * @param {{ workspace?: string, channel?: string, state?: string, limit?: number }} [opts]
+ * @returns {Promise<{ ok: boolean, available: boolean, prs: Array<object> }>}
+ */
+export function getGitHubPrs(opts = {}) {
+  const qs = toQueryString({
+    workspace: opts.workspace,
+    channel: opts.channel,
+    state: opts.state,
+    limit: opts.limit,
+  });
+  return api(`/api/git/prs${qs}`);
+}
+
+/**
+ * Fetch failing CI checks and review comments for a GitHub PR.
+ * @param {number|string} num
+ * @param {{ workspace?: string, channel?: string }} [opts]
+ * @returns {Promise<{ ok: boolean, pr: object, failedChecks: Array<object>, reviewComments: Array<object>, summaryMarkdown: string }>}
+ */
+export function getPrFeedback(num, opts = {}) {
+  const qs = toQueryString({
+    workspace: opts.workspace,
+    channel: opts.channel,
+  });
+  return api(`/api/git/prs/${encodeURIComponent(String(num))}/feedback${qs}`);
+}
+
+/**
+ * Launch an isolated worktree (or Blind Compare pair) to fix a GitHub issue.
+ * @param {number|string} num
+ * @param {{ agent?: string, agents?: string[], blind?: boolean, base_branch?: string, channel?: string, workspace?: string }} [payload]
+ * @returns {Promise<{ ok: boolean, worktree?: object, bootstrapped?: boolean, message?: object, blind_round?: object }>}
+ */
+export function startIssueWorktree(num, payload = {}) {
+  return api(`/api/git/issues/${encodeURIComponent(String(num))}/worktree`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * Post failing CI checks & review comments for a PR to an agent in a channel.
+ * @param {number|string} num
+ * @param {{ agent?: string, channel?: string, workspace?: string }} [payload]
+ * @returns {Promise<{ ok: boolean, message?: object, failedChecksCount?: number, reviewCommentsCount?: number }>}
+ */
+export function sendPrFeedback(num, payload = {}) {
+  return api(`/api/git/prs/${encodeURIComponent(String(num))}/send-feedback`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}

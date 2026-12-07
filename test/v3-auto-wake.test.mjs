@@ -1109,7 +1109,7 @@ test('v3.0.1 CLI hook-check, hook-watch (asyncRewake exit 2 + lockfile), install
   // Zero-stderr --version check
   const ver = spawnSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), 'agent-hub v3.3.0');
+  assert.equal(ver.stdout.trim(), 'agent-hub v3.4.0');
   assert.equal(ver.stderr, '', '--version must produce empty stderr');
 
   // hook-check fails open (exit 0) when Hub is offline
@@ -1889,5 +1889,129 @@ test('v3.3.0 applyHooksConfig & getHooksStatus install/uninstall PreToolUse leas
     assert.equal(statusAfterUninstall.clients['claude-code'].leaseGuardInstalled, false);
   } finally {
     rmSafe(fakeHome);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 11. v3.4.0 Worktree-Aware PreToolUse Lock Scoping
+// ---------------------------------------------------------------------------
+
+test('v3.4.0 PreToolUse worktree-aware lock scoping: same worktree denies, isolated worktrees do not block each other', async () => {
+  const ctx = await startWakeTestHub({ detectedClis: ['claude', 'codex'], runnersEnabled: false });
+  try {
+    // 1. Lease on 'main' (empty worktree defaults to 'main')
+    const mainLease = ctx.hub.db.claimTarget({
+      scope_key: 'wt:main-auth',
+      target: 'Main Auth',
+      owner: 'codex',
+      paths: ['src/auth/**'],
+      mode: 'exclusive',
+      ttl_minutes: 60,
+    });
+    assert.equal(mainLease.ok, true);
+
+    // 2. Lease scoped to isolated Hub worktree 'hub:codex-billing'
+    const hubLease = ctx.hub.db.claimTarget({
+      scope_key: 'wt:hub-billing',
+      target: 'Hub Billing',
+      owner: 'codex',
+      paths: ['src/billing/**'],
+      mode: 'exclusive',
+      worktree: 'hub:codex-billing',
+      ttl_minutes: 60,
+    });
+    assert.equal(hubLease.ok, true);
+    assert.equal(hubLease.claim.worktree, 'hub:codex-billing');
+
+    // 3. Lease scoped to isolated Runner worktree 'runner:codex'
+    const runnerLease = ctx.hub.db.claimTarget({
+      scope_key: 'wt:runner-jobs',
+      target: 'Runner Jobs',
+      owner: 'codex',
+      paths: ['src/jobs/**'],
+      mode: 'exclusive',
+      worktree: 'runner:codex',
+      ttl_minutes: 60,
+    });
+    assert.equal(runnerLease.ok, true);
+    assert.equal(runnerLease.claim.worktree, 'runner:codex');
+
+    const callPreTool = (cwd, filePath) =>
+      ctx.req(
+        'POST',
+        '/api/hooks/claude',
+        {
+          session_id: 'pre-wt-1',
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Edit',
+          cwd,
+          tool_input: { file_path: filePath },
+        },
+        { auth: false },
+      );
+
+    // Case A: Both on 'main' -> DENY
+    const mainVsMain = await callPreTool('C:\\repo', 'C:\\repo\\src\\auth\\tokens.mjs');
+    assert.equal(mainVsMain.status, 200);
+    assert.equal(mainVsMain.json.hookSpecificOutput?.permissionDecision, 'deny');
+
+    // Case B: Caller in isolated hub worktree vs 'main' lease -> ALLOW
+    const hubVsMain = await callPreTool(
+      'C:\\repo\\.agent-hub-worktrees\\claude-auth',
+      'C:\\repo\\.agent-hub-worktrees\\claude-auth\\src\\auth\\tokens.mjs',
+    );
+    assert.equal(hubVsMain.status, 200);
+    assert.deepEqual(hubVsMain.json, {}, 'isolated hub worktree must not be blocked by main lease');
+
+    // Case C: Caller in isolated runner worktree vs 'main' lease -> ALLOW
+    const runnerVsMain = await callPreTool(
+      '/data/runners/claude/worktree',
+      '/data/runners/claude/worktree/src/auth/tokens.mjs',
+    );
+    assert.equal(runnerVsMain.status, 200);
+    assert.deepEqual(runnerVsMain.json, {}, 'isolated runner worktree must not be blocked by main lease');
+
+    // Case D: Caller on 'main' vs isolated hub worktree lease -> ALLOW
+    const mainVsHub = await callPreTool('C:\\repo', 'C:\\repo\\src\\billing\\pay.mjs');
+    assert.equal(mainVsHub.status, 200);
+    assert.deepEqual(mainVsHub.json, {}, 'main worktree must not be blocked by isolated hub worktree lease');
+
+    // Case E: Caller in DIFFERENT hub worktree vs 'hub:codex-billing' lease -> ALLOW
+    const diffHub = await callPreTool(
+      'C:\\repo\\.agent-hub-worktrees\\claude-billing',
+      'src/billing/pay.mjs',
+    );
+    assert.equal(diffHub.status, 200);
+    assert.deepEqual(diffHub.json, {}, 'separate isolated hub worktrees must not block each other');
+
+    // Case F: Caller in SAME hub worktree ('hub:codex-billing') -> DENY
+    const sameHub = await callPreTool(
+      'C:\\repo\\.agent-hub-worktrees\\codex-billing',
+      'C:\\repo\\.agent-hub-worktrees\\codex-billing\\src\\billing\\pay.mjs',
+    );
+    assert.equal(sameHub.status, 200);
+    assert.equal(sameHub.json.hookSpecificOutput?.permissionDecision, 'deny');
+    assert.match(sameHub.json.hookSpecificOutput?.permissionDecisionReason || '', /hub:codex-billing/);
+
+    // Case G: Caller in SAME hub worktree (mixed case + nested subdir) -> DENY
+    const sameHubNested = await callPreTool(
+      'C:\\repo\\.AGENT-HUB-WORKTREES\\Codex-Billing\\src',
+      'src/billing/pay.mjs',
+    );
+    assert.equal(sameHubNested.status, 200);
+    assert.equal(sameHubNested.json.hookSpecificOutput?.permissionDecision, 'deny');
+
+    // Case H: Caller in DIFFERENT runner worktree vs 'runner:codex' lease -> ALLOW
+    const diffRunner = await callPreTool('/data/runners/claude/worktree', 'src/jobs/worker.mjs');
+    assert.equal(diffRunner.status, 200);
+    assert.deepEqual(diffRunner.json, {}, 'separate runner worktrees must not block each other');
+
+    // Case I: Caller in SAME runner worktree ('runner:codex') -> DENY
+    const sameRunner = await callPreTool('/data/runners/codex/worktree', 'src/jobs/worker.mjs');
+    assert.equal(sameRunner.status, 200);
+    assert.equal(sameRunner.json.hookSpecificOutput?.permissionDecision, 'deny');
+    assert.match(sameRunner.json.hookSpecificOutput?.permissionDecisionReason || '', /runner:codex/);
+  } finally {
+    await ctx.cleanup();
   }
 });

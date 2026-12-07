@@ -16,9 +16,12 @@ import {
   discardFiles,
   getGitDiff,
   getGitStatus,
+  getPrFeedback,
   getPrStatus,
   listBranches,
   listCheckpoints,
+  listGitHubIssues,
+  listGitHubPrs,
   pullBranch,
   pushBranch,
   resolveSafeRepoPath,
@@ -31,12 +34,17 @@ import {
 
 import {
   createWorktree,
+  detectWorktreeKey,
   getWorktreeDiff,
   listWorktrees,
   mergeWorktree,
   pruneCleanWorktrees,
   removeWorktree,
 } from '../src/worktrees.mjs';
+
+import { DEFAULT_ALIASES } from '../src/config.mjs';
+import { HubDB } from '../src/db.mjs';
+import { MCP_TOOLS, handleMcpRpc } from '../src/mcp-core.mjs';
 
 import {
   createTerminalManager,
@@ -996,4 +1004,471 @@ test('automations engine: cron ticks, overlap guard, retries, debounced file_wat
     false,
     'node_modules changes must be ignored',
   );
+});
+
+// ============================================================================
+// 5. v3.4.0 — Worktree Auto-Bootstrap, Key Detection, GitHub Issues/PRs & MCP Worktree Tools
+// ============================================================================
+
+test('worktrees v3.4: detectWorktreeKey pure string path classification (hub, runner, main)', () => {
+  assert.equal(detectWorktreeKey(''), 'main');
+  assert.equal(detectWorktreeKey(null), 'main');
+  assert.equal(detectWorktreeKey('/repo/project'), 'main');
+  assert.equal(detectWorktreeKey('C:\\Users\\dev\\repo'), 'main');
+
+  // Hub-managed worktrees (POSIX, Windows, mixed case, nested subdirs)
+  assert.equal(detectWorktreeKey('/repo/.agent-hub-worktrees/codex-auth'), 'hub:codex-auth');
+  assert.equal(detectWorktreeKey('C:\\repo\\.agent-hub-worktrees\\Claude-Fix\\src\\auth'), 'hub:claude-fix');
+  assert.equal(detectWorktreeKey('C:\\repo\\.AGENT-HUB-WORKTREES\\Gemini-PR-12\\'), 'hub:gemini-pr-12');
+
+  // Runner-managed worktrees (POSIX, Windows, mixed case, nested subdirs)
+  assert.equal(detectWorktreeKey('/tmp/data/runners/codex/worktree'), 'runner:codex');
+  assert.equal(detectWorktreeKey('C:\\data\\runners\\Claude-2\\worktree\\src'), 'runner:claude-2');
+  assert.equal(detectWorktreeKey('C:\\data\\Runners\\Opencode\\Worktree'), 'runner:opencode');
+
+  // Non-matching runner path or traversal segments must fall back safely to 'main'
+  assert.equal(detectWorktreeKey('/tmp/data/runners/codex/other'), 'main');
+  assert.equal(detectWorktreeKey('/repo/.agent-hub-worktrees/..'), 'main');
+  assert.equal(detectWorktreeKey('/repo/.agent-hub-worktrees/bad..id'), 'main');
+});
+
+test('worktrees v3.4: createWorktree auto-bootstrap copies untracked .env*, skips tracked/symlinks, links ignored deps', async (t) => {
+  const repoDir = await initTempRepo('ahub-v34-boot-');
+  const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ahub-v34-outside-'));
+  t.after(async () => {
+    await rmTemp(repoDir);
+    await rmTemp(outsideDir);
+  });
+
+  // Track .env (MUST be skipped by bootstrap because it is git-tracked!)
+  await fs.writeFile(path.join(repoDir, '.gitignore'), '.env.local\n.env.development\n.env.test\nnode_modules/\n.venv/\n', 'utf8');
+  await fs.writeFile(path.join(repoDir, '.env'), 'TRACKED_ENV=1\n', 'utf8');
+  await commitChanges(repoDir, { message: 'commit gitignore and tracked .env', stageAll: true });
+
+  // Untracked regular env files (MUST be copied)
+  await fs.writeFile(path.join(repoDir, '.env.local'), 'LOCAL_SECRET=hello-local\n', 'utf8');
+  await fs.writeFile(path.join(repoDir, '.env.development'), 'DEV_MODE=true\n', 'utf8');
+
+  // Symlinked .env.test (MUST be skipped!)
+  const outsideSecret = path.join(outsideDir, 'secret.txt');
+  await fs.writeFile(outsideSecret, 'DO_NOT_COPY=1\n', 'utf8');
+  let symlinkCreated = false;
+  try {
+    await fs.symlink(outsideSecret, path.join(repoDir, '.env.test'), 'file');
+    symlinkCreated = true;
+  } catch {
+    // Fallback to junction when Windows file symlinks require Developer Mode
+    await fs.symlink(outsideDir, path.join(repoDir, '.env.test'), 'junction');
+    symlinkCreated = true;
+  }
+  assert.equal(symlinkCreated, true);
+
+  // Ignored dependency dirs (MUST be linked)
+  await fs.mkdir(path.join(repoDir, 'node_modules', 'demo-pkg'), { recursive: true });
+  await fs.writeFile(path.join(repoDir, 'node_modules', 'demo-pkg', 'index.js'), 'export const v = 42;\n', 'utf8');
+  await fs.mkdir(path.join(repoDir, '.venv', 'bin'), { recursive: true });
+  await fs.writeFile(path.join(repoDir, '.venv', 'bin', 'marker.txt'), 'venv-ok\n', 'utf8');
+
+  // Non-ignored venv dir (MUST NOT be linked)
+  await fs.mkdir(path.join(repoDir, 'venv'), { recursive: true });
+  await fs.writeFile(path.join(repoDir, 'venv', 'unignored.txt'), 'nope\n', 'utf8');
+
+  // 1. Default bootstrap=true
+  const res = await createWorktree(repoDir, { agent: 'codex', slug: 'boot-on' });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.bootstrapped.copied, ['.env.local', '.env.development']);
+  assert.equal(res.bootstrapped.copied.includes('.env'), false, 'git-tracked .env must not be copied');
+  assert.equal(res.bootstrapped.copied.includes('.env.test'), false, 'symlinked .env.test must be skipped');
+  assert.deepEqual(res.bootstrapped.linked, ['node_modules', '.venv']);
+  assert.equal(res.bootstrapped.linked.includes('venv'), false, 'non-ignored venv dir must not be linked');
+
+  const wtPath = res.worktree.path;
+  assert.equal(await fs.readFile(path.join(wtPath, '.env.local'), 'utf8'), 'LOCAL_SECRET=hello-local\n');
+  assert.equal(await fs.readFile(path.join(wtPath, '.env.development'), 'utf8'), 'DEV_MODE=true\n');
+  await assert.rejects(() => fs.lstat(path.join(wtPath, '.env.test')), 'symlinked .env.test must not exist in worktree');
+  await assert.rejects(() => fs.lstat(path.join(wtPath, 'venv')), 'non-ignored venv must not be linked');
+
+  const nmStat = await fs.lstat(path.join(wtPath, 'node_modules'));
+  assert.equal(nmStat.isSymbolicLink(), true, 'node_modules must be linked as symlink/junction');
+  assert.equal(
+    await fs.readFile(path.join(wtPath, 'node_modules', 'demo-pkg', 'index.js'), 'utf8'),
+    'export const v = 42;\n',
+  );
+  assert.equal(await fs.readFile(path.join(wtPath, '.venv', 'bin', 'marker.txt'), 'utf8'), 'venv-ok\n');
+
+  // Removing the bootstrapped worktree must NOT delete repoDir/node_modules contents!
+  const rmRes = await removeWorktree(repoDir, 'codex-boot-on', { force: false });
+  assert.equal(rmRes.removed, true);
+  assert.equal(
+    await fs.readFile(path.join(repoDir, 'node_modules', 'demo-pkg', 'index.js'), 'utf8'),
+    'export const v = 42;\n',
+    'removing worktree must preserve source node_modules contents',
+  );
+
+  // 2. bootstrap: false disables copying and linking
+  const noBoot = await createWorktree(repoDir, { agent: 'codex', slug: 'boot-off', bootstrap: false });
+  assert.equal(noBoot.ok, true);
+  assert.deepEqual(noBoot.bootstrapped, { copied: [], linked: [] });
+  await assert.rejects(() => fs.lstat(path.join(noBoot.worktree.path, '.env.local')));
+  await assert.rejects(() => fs.lstat(path.join(noBoot.worktree.path, 'node_modules')));
+});
+
+test('git v3.4: listGitHubIssues, listGitHubPrs & getPrFeedback with mock gh CLI + validation + unavailable fallback', async (t) => {
+  const repoDir = await initTempRepo('ahub-v34-gh-');
+  const nonGitDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ahub-v34-nongit-'));
+  const binDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ahub-v34-ghbin-'));
+  t.after(async () => {
+    await rmTemp(repoDir);
+    await rmTemp(nonGitDir);
+    await rmTemp(binDir);
+  });
+
+  async function writeMockGh(name, scriptBody) {
+    const mjsPath = path.join(binDir, `${name}.mjs`);
+    await fs.writeFile(mjsPath, `#!/usr/bin/env node\n${scriptBody}\n`, 'utf8');
+    if (process.platform === 'win32') {
+      const cmdPath = path.join(binDir, `${name}.cmd`);
+      await fs.writeFile(cmdPath, `@echo off\r\nnode "%~dp0\\${name}.mjs" %*\r\n`, 'utf8');
+      return cmdPath;
+    }
+    await fs.chmod(mjsPath, 0o755);
+    return mjsPath;
+  }
+
+  const okGh = await writeMockGh(
+    'mock-gh-ok',
+    `
+const args = process.argv.slice(2);
+if (args[0] === 'issue' && args[1] === 'list') {
+  const limitIdx = args.indexOf('--limit');
+  const limitVal = limitIdx !== -1 ? args[limitIdx + 1] : '';
+  const stateIdx = args.indexOf('--state');
+  const stateVal = stateIdx !== -1 ? args[stateIdx + 1] : '';
+  const longBody = 'x'.repeat(2500);
+  process.stdout.write(JSON.stringify([
+    {
+      number: 42,
+      title: 'Fix auth race (state=' + stateVal + ',limit=' + limitVal + ')',
+      state: 'OPEN',
+      labels: [{ name: 'bug' }, { name: 'security' }],
+      author: { login: 'alice' },
+      updatedAt: '2026-12-07T10:00:00Z',
+      url: 'https://github.com/org/repo/issues/42',
+      body: longBody,
+    },
+  ]));
+  process.exit(0);
+}
+if (args[0] === 'pr' && args[1] === 'list') {
+  process.stdout.write(JSON.stringify([
+    {
+      number: 77,
+      title: 'Add worktree auto-bootstrap',
+      state: 'OPEN',
+      headRefName: 'feat/worktree-boot',
+      baseRefName: 'main',
+      author: { login: 'bob' },
+      updatedAt: '2026-12-07T11:00:00Z',
+      url: 'https://github.com/org/repo/pull/77',
+      isDraft: false,
+      reviewDecision: 'CHANGES_REQUESTED',
+      statusCheckRollup: [
+        { name: 'CI / unit', conclusion: 'SUCCESS' },
+        { name: 'CI / lint', conclusion: 'FAILURE' },
+        { name: 'CI / build', state: 'ERROR' },
+        { name: 'CI / e2e', conclusion: 'TIMED_OUT' },
+        { name: 'CI / security', conclusion: 'ACTION_REQUIRED' },
+        { name: 'CI / macos', conclusion: 'CANCELLED' },
+        { name: 'CI / deploy', status: 'IN_PROGRESS', conclusion: '' },
+      ],
+    },
+  ]));
+  process.exit(0);
+}
+if (args[0] === 'pr' && args[1] === 'view') {
+  process.stdout.write(JSON.stringify({
+    number: Number(args[2]),
+    title: 'Add worktree auto-bootstrap',
+    url: 'https://github.com/org/repo/pull/' + args[2],
+    headRefName: 'feat/worktree-boot',
+    baseRefName: 'main',
+    statusCheckRollup: [
+      { name: 'CI / unit', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/org/repo/runs/1' },
+      { name: 'CI / lint', conclusion: 'FAILURE', detailsUrl: 'https://github.com/org/repo/runs/2' },
+      { context: 'codeql', state: 'ERROR', targetUrl: 'https://github.com/org/repo/runs/3' },
+    ],
+    reviews: [
+      { author: { login: 'carol' }, body: '   ', submittedAt: '2026-12-07T11:05:00Z', state: 'COMMENTED' },
+      { author: { login: 'dave' }, body: 'Please guard symlink copies with lstat.', submittedAt: '2026-12-07T11:10:00Z', state: 'CHANGES_REQUESTED' },
+    ],
+    comments: [
+      { author: { login: 'eve' }, body: 'Lint failed on unused import.', createdAt: '2026-12-07T11:15:00Z' },
+    ],
+  }));
+  process.exit(0);
+}
+process.stderr.write('unexpected args: ' + args.join(' '));
+process.exit(1);
+`,
+  );
+
+  const unauthGh = await writeMockGh(
+    'mock-gh-unauth',
+    `process.stderr.write('You are not logged into any GitHub hosts. Run gh auth login to authenticate.'); process.exit(1);`,
+  );
+
+  // 1. listGitHubIssues: normalization, body truncation (2000 chars), state & limit clamping
+  const issuesRes = await listGitHubIssues(repoDir, { state: 'all', limit: 999, ghBin: okGh });
+  assert.equal(issuesRes.ok, true);
+  assert.equal(issuesRes.available, true);
+  assert.equal(issuesRes.issues.length, 1);
+  assert.equal(issuesRes.issues[0].number, 42);
+  assert.match(issuesRes.issues[0].title, /state=all,limit=50/);
+  assert.deepEqual(issuesRes.issues[0].labels, ['bug', 'security']);
+  assert.equal(issuesRes.issues[0].author, 'alice');
+  assert.equal(issuesRes.issues[0].body.length, 2000);
+
+  await assert.rejects(
+    () => listGitHubIssues(repoDir, { state: 'invalid', ghBin: okGh }),
+    (err) => err?.status === 400,
+  );
+
+  // Graceful unavailable cases (missing gh, unauthenticated gh, non-git dir)
+  const missingIssues = await listGitHubIssues(repoDir, { ghBin: 'gh-nonexistent-v34-test' });
+  assert.equal(missingIssues.ok, true);
+  assert.equal(missingIssues.available, false);
+  assert.deepEqual(missingIssues.issues, []);
+
+  const unauthIssues = await listGitHubIssues(repoDir, { ghBin: unauthGh });
+  assert.equal(unauthIssues.ok, true);
+  assert.equal(unauthIssues.available, false);
+  assert.match(unauthIssues.reason, /auth/i);
+  assert.deepEqual(unauthIssues.issues, []);
+
+  const nonGitIssues = await listGitHubIssues(nonGitDir, { ghBin: okGh });
+  assert.equal(nonGitIssues.ok, true);
+  assert.equal(nonGitIssues.available, false);
+  assert.deepEqual(nonGitIssues.issues, []);
+
+  // 2. listGitHubPrs: failedChecksCount counts FAILURE/ERROR/TIMED_OUT/ACTION_REQUIRED/CANCELLED
+  const prsRes = await listGitHubPrs(repoDir, { state: 'open', limit: 10, ghBin: okGh });
+  assert.equal(prsRes.ok, true);
+  assert.equal(prsRes.available, true);
+  assert.equal(prsRes.prs.length, 1);
+  assert.equal(prsRes.prs[0].number, 77);
+  assert.equal(prsRes.prs[0].author, 'bob');
+  assert.equal(prsRes.prs[0].failedChecksCount, 5);
+  assert.equal(prsRes.prs[0].checks.failed, 5);
+  assert.equal(prsRes.prs[0].checks.passed, 1);
+  assert.equal(prsRes.prs[0].checks.pending, 1);
+
+  await assert.rejects(
+    () => listGitHubPrs(repoDir, { state: 'bogus', ghBin: okGh }),
+    (err) => err?.status === 400,
+  );
+
+  const missingPrs = await listGitHubPrs(repoDir, { ghBin: 'gh-nonexistent-v34-test' });
+  assert.equal(missingPrs.ok, true);
+  assert.equal(missingPrs.available, false);
+  assert.deepEqual(missingPrs.prs, []);
+
+  // 3. getPrFeedback: strict prNumber validation, failedChecks, empty-review skip, summaryMarkdown
+  for (const badNum of [0, -1, 1.5, 10_000_000, '12abc', '12 --flag', '', null]) {
+    await assert.rejects(
+      () => getPrFeedback(repoDir, badNum, { ghBin: okGh }),
+      (err) => err?.status === 400,
+      `expected 400 for invalid prNumber=${JSON.stringify(badNum)}`,
+    );
+  }
+
+  const fb = await getPrFeedback(repoDir, 77, { ghBin: okGh });
+  assert.equal(fb.ok, true);
+  assert.equal(fb.available, true);
+  assert.equal(fb.pr.number, 77);
+  assert.equal(fb.failedChecks.length, 2);
+  assert.deepEqual(fb.failedChecks[0], {
+    name: 'CI / lint',
+    state: 'FAILURE',
+    link: 'https://github.com/org/repo/runs/2',
+  });
+  assert.deepEqual(fb.failedChecks[1], {
+    name: 'codeql',
+    state: 'ERROR',
+    link: 'https://github.com/org/repo/runs/3',
+  });
+  // Empty review from 'carol' MUST be skipped; 'dave' review + 'eve' comment kept in order
+  assert.equal(fb.reviewComments.length, 2);
+  assert.equal(fb.reviewComments[0].author, 'dave');
+  assert.equal(fb.reviewComments[0].state, 'CHANGES_REQUESTED');
+  assert.equal(fb.reviewComments[1].author, 'eve');
+  assert.equal(fb.reviewComments[1].state, 'COMMENT');
+  assert.match(fb.summaryMarkdown, /PR #77: Add worktree auto-bootstrap/);
+  assert.match(fb.summaryMarkdown, /CI \/ lint/);
+  assert.match(fb.summaryMarkdown, /Please guard symlink copies with lstat/);
+  assert.match(fb.summaryMarkdown, /Lint failed on unused import/);
+
+  const missingFb = await getPrFeedback(repoDir, 77, { ghBin: 'gh-nonexistent-v34-test' });
+  assert.equal(missingFb.ok, false);
+  assert.equal(missingFb.available, false);
+  assert.equal(missingFb.ghMissing, true);
+});
+
+test('mcp v3.4: 34 MCP tools including hub_worktree_list/create/diff/merge & hub_claim worktree arg', async (t) => {
+  const repoDir = await initTempRepo('ahub-v34-mcp-');
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ahub-v34-mcpdata-'));
+  const db = new HubDB(':memory:', { aliases: DEFAULT_ALIASES, defaultHuman: 'human' });
+  t.after(async () => {
+    db.close();
+    await rmTemp(repoDir);
+    await rmTemp(dataDir);
+  });
+
+  // Prepare an untracked .env.local to verify MCP hub_worktree_create returns bootstrapped summary
+  await fs.writeFile(path.join(repoDir, '.gitignore'), '.env.local\n', 'utf8');
+  await commitChanges(repoDir, { message: 'add gitignore', stageAll: true });
+  await fs.writeFile(path.join(repoDir, '.env.local'), 'MCP_BOOT=1\n', 'utf8');
+
+  const events = [];
+  const runtime = {
+    db,
+    config: {
+      hubName: 'Test Hub',
+      preset: 'coding',
+      rootDir: repoDir,
+      dataDir,
+      aliases: DEFAULT_ALIASES,
+      defaultHuman: 'human',
+    },
+    broadcastEvent: (ev, payload) => events.push({ ev, payload }),
+    getActiveWaiters: () => new Set(),
+    postAndBroadcast: (p) => ({ message: db.postMessage(p) }),
+    waitForMessages: async () => ({ woke: false, timeout: true, messages: [] }),
+  };
+
+  // 1. tools/list exposes 34 tools including the 4 worktree tools
+  assert.equal(MCP_TOOLS.length, 34);
+  const listRpc = await handleMcpRpc(runtime, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, 'claude');
+  const toolNames = new Set(listRpc.result.tools.map((tool) => tool.name));
+  assert.equal(listRpc.result.tools.length, 34);
+  for (const name of ['hub_worktree_list', 'hub_worktree_create', 'hub_worktree_diff', 'hub_worktree_merge']) {
+    assert.ok(toolNames.has(name), `expected MCP tool ${name}`);
+  }
+  const claimSchema = listRpc.result.tools.find((tool) => tool.name === 'hub_claim')?.inputSchema;
+  assert.equal(claimSchema?.properties?.worktree?.type, 'string');
+
+  // 2. hub_worktree_create
+  const createRpc = await handleMcpRpc(
+    runtime,
+    {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'hub_worktree_create', arguments: { agent: 'codex', slug: 'mcp-feat' } },
+    },
+    'codex',
+  );
+  assert.equal(createRpc.result.isError, false);
+  const created = createRpc.result.structuredContent;
+  assert.equal(created.ok, true);
+  assert.equal(created.worktree.id, 'codex-mcp-feat');
+  assert.deepEqual(created.bootstrapped.copied, ['.env.local']);
+
+  // 3. hub_worktree_list
+  const wtListRpc = await handleMcpRpc(
+    runtime,
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'hub_worktree_list', arguments: {} } },
+    'codex',
+  );
+  assert.equal(wtListRpc.result.isError, false);
+  assert.ok(wtListRpc.result.structuredContent.worktrees.some((w) => w.id === 'codex-mcp-feat'));
+
+  // 4. Write & commit a change in the worktree, then inspect via hub_worktree_diff
+  await fs.writeFile(path.join(created.worktree.path, 'feature.txt'), 'mcp worktree diff line\n', 'utf8');
+  const diffRpc = await handleMcpRpc(
+    runtime,
+    {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'hub_worktree_diff', arguments: { id: 'codex-mcp-feat' } },
+    },
+    'codex',
+  );
+  assert.equal(diffRpc.result.isError, false);
+  assert.equal(diffRpc.result.structuredContent.files_changed, 1);
+  assert.match(diffRpc.result.structuredContent.diff, /mcp worktree diff line/);
+
+  await runGit(['add', 'feature.txt'], created.worktree.path);
+  await runGit(['commit', '-m', 'add feature via mcp'], created.worktree.path);
+
+  // 5. hub_worktree_merge (squash + remove_after)
+  const mergeRpc = await handleMcpRpc(
+    runtime,
+    {
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: {
+        name: 'hub_worktree_merge',
+        arguments: {
+          id: 'codex-mcp-feat',
+          strategy: 'squash',
+          remove_after: true,
+          message: 'Merge mcp-feat cleanly',
+        },
+      },
+    },
+    'codex',
+  );
+  assert.equal(mergeRpc.result.isError, false);
+  assert.equal(mergeRpc.result.structuredContent.ok, true);
+  assert.equal(mergeRpc.result.structuredContent.merged, true);
+  assert.equal(mergeRpc.result.structuredContent.removed, true);
+  assert.equal(await fs.readFile(path.join(repoDir, 'feature.txt'), 'utf8'), 'mcp worktree diff line\n');
+
+  // 6. hub_claim passes optional worktree arg through to db.claimTarget & preserves it on update when omitted
+  const claimRpc = await handleMcpRpc(
+    runtime,
+    {
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: {
+        name: 'hub_claim',
+        arguments: {
+          scope_key: 'wt:auth',
+          target: 'Auth worktree scope',
+          owner: 'codex',
+          paths: ['src/auth/**'],
+          worktree: 'hub:codex-auth',
+        },
+      },
+    },
+    'codex',
+  );
+  assert.equal(claimRpc.result.isError, false);
+  assert.equal(claimRpc.result.structuredContent.ok, true);
+  assert.equal(claimRpc.result.structuredContent.claim.worktree, 'hub:codex-auth');
+
+  // Re-claiming without worktree preserves existing worktree
+  const claimUpdateRpc = await handleMcpRpc(
+    runtime,
+    {
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: {
+        name: 'hub_claim',
+        arguments: {
+          scope_key: 'wt:auth',
+          target: 'Auth worktree scope updated',
+          owner: 'codex',
+          paths: ['src/auth/**'],
+        },
+      },
+    },
+    'codex',
+  );
+  assert.equal(claimUpdateRpc.result.isError, false);
+  assert.equal(claimUpdateRpc.result.structuredContent.claim.worktree, 'hub:codex-auth');
 });

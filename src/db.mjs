@@ -278,7 +278,8 @@ export class HubDB {
         archived INTEGER NOT NULL DEFAULT 0,
         workspace_id TEXT NOT NULL DEFAULT 'default',
         display_name TEXT NOT NULL DEFAULT '',
-        members_restricted INTEGER NOT NULL DEFAULT 0
+        members_restricted INTEGER NOT NULL DEFAULT 0,
+        relay_mode TEXT NOT NULL DEFAULT 'auto'
       );
 
       CREATE TABLE IF NOT EXISTS messages (
@@ -365,6 +366,7 @@ export class HubDB {
         notes TEXT NOT NULL DEFAULT '',
         expires_at TEXT,
         workspace_id TEXT NOT NULL DEFAULT 'default',
+        worktree TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         UNIQUE(workspace_id, scope_key)
@@ -462,6 +464,7 @@ export class HubDB {
     this.addColumnIfMissing('channels', 'workspace_id', "TEXT NOT NULL DEFAULT 'default'");
     this.addColumnIfMissing('channels', 'display_name', "TEXT NOT NULL DEFAULT ''");
     this.addColumnIfMissing('channels', 'members_restricted', 'INTEGER NOT NULL DEFAULT 0');
+    this.addColumnIfMissing('channels', 'relay_mode', "TEXT NOT NULL DEFAULT 'auto'");
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_channels_workspace ON channels(workspace_id, name);');
     this.addColumnIfMissing('messages', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
     this.addColumnIfMissing('messages', 'edited_at', 'TEXT');
@@ -493,6 +496,7 @@ export class HubDB {
     this.addColumnIfMissing('claims', 'mode', "TEXT NOT NULL DEFAULT 'exclusive'");
     this.addColumnIfMissing('claims', 'depends_on_json', "TEXT NOT NULL DEFAULT '[]'");
     this.addColumnIfMissing('claims', 'priority', "TEXT NOT NULL DEFAULT 'medium'");
+    this.addColumnIfMissing('claims', 'worktree', "TEXT NOT NULL DEFAULT ''");
     this.addColumnIfMissing('findings', 'kind', "TEXT NOT NULL DEFAULT 'note'");
     this.addColumnIfMissing('findings', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
     this.addColumnIfMissing('findings', 'workspace_id', "TEXT NOT NULL DEFAULT 'default'");
@@ -722,6 +726,22 @@ export class HubDB {
         created_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_attachments_workspace ON attachments(workspace_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS pending_relays (
+        id TEXT PRIMARY KEY,
+        channel TEXT NOT NULL,
+        source_seq INTEGER NOT NULL,
+        from_agent TEXT NOT NULL,
+        target_agent TEXT NOT NULL,
+        original_body TEXT NOT NULL,
+        edited_body TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        hop INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_pending_relays_status_channel_created
+        ON pending_relays(status, channel, created_at);
     `);
   }
 
@@ -766,13 +786,14 @@ export class HubDB {
           mode TEXT NOT NULL DEFAULT 'exclusive',
           depends_on_json TEXT NOT NULL DEFAULT '[]',
           priority TEXT NOT NULL DEFAULT 'medium',
+          worktree TEXT NOT NULL DEFAULT '',
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
           UNIQUE(workspace_id, scope_key)
         );
         INSERT INTO claims_v3_migrated (
           id, scope_key, contest, target, owner, status, summary, notes, expires_at,
-          file_path, content_hash, workspace_id, paths_json, mode, depends_on_json, priority,
+          file_path, content_hash, workspace_id, paths_json, mode, depends_on_json, priority, worktree,
           created_at, updated_at
         )
         SELECT
@@ -782,6 +803,7 @@ export class HubDB {
           COALESCE(NULLIF(workspace_id, ''), 'default'),
           COALESCE(paths_json, '[]'), COALESCE(mode, 'exclusive'),
           COALESCE(depends_on_json, '[]'), COALESCE(priority, 'medium'),
+          COALESCE(worktree, ''),
           created_at, updated_at
         FROM claims;
         DROP TABLE claims;
@@ -1411,6 +1433,7 @@ export class HubDB {
       workspace_id: row.workspace_id || 'default',
       display_name: row.display_name || row.name,
       members_restricted: Boolean(row.members_restricted),
+      relay_mode: row.relay_mode === 'review' ? 'review' : 'auto',
       member_count: counts.member_count,
       kicked_count: counts.kicked_count,
     };
@@ -2041,6 +2064,7 @@ export class HubDB {
       workspace_id: wsId,
       display_name: row.display_name || row.name,
       members_restricted: Boolean(row.members_restricted),
+      relay_mode: row.relay_mode === 'review' ? 'review' : 'auto',
       member_count: counts.member_count,
       kicked_count: counts.kicked_count,
     };
@@ -2064,11 +2088,12 @@ export class HubDB {
     if (this.getChannel(b)) throw statusError(409, `#${nextDisplay || b} already exists`);
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db.prepare('INSERT INTO channels (name, topic, created_by, created_at, archived, workspace_id, display_name, members_restricted) SELECT ?, topic, created_by, created_at, archived, workspace_id, ?, members_restricted FROM channels WHERE name = ?').run(b, nextDisplay, a);
+      this.db.prepare('INSERT INTO channels (name, topic, created_by, created_at, archived, workspace_id, display_name, members_restricted, relay_mode) SELECT ?, topic, created_by, created_at, archived, workspace_id, ?, members_restricted, relay_mode FROM channels WHERE name = ?').run(b, nextDisplay, a);
       this.db.prepare('UPDATE messages SET channel = ? WHERE channel = ?').run(b, a);
       this.db.prepare('UPDATE channel_cursors SET channel = ? WHERE channel = ?').run(b, a);
       if (this.hasTable('channel_members')) this.db.prepare('UPDATE channel_members SET channel = ? WHERE channel = ?').run(b, a);
       if (this.hasTable('channel_worktrees')) this.db.prepare('UPDATE channel_worktrees SET channel = ? WHERE channel = ?').run(b, a);
+      if (this.hasTable('pending_relays')) this.db.prepare('UPDATE pending_relays SET channel = ? WHERE channel = ?').run(b, a);
       if (this.hasTable('runner_runs')) this.db.prepare('UPDATE runner_runs SET channel = ? WHERE channel = ?').run(b, a);
       if (this.hasTable('agent_memory')) this.db.prepare("UPDATE agent_memory SET channel = ? WHERE scope = 'room' AND channel = ?").run(b, a);
       if (this.hasTable('automations')) this.db.prepare('UPDATE automations SET channel = ? WHERE channel = ?').run(b, a);
@@ -2111,7 +2136,8 @@ export class HubDB {
     const nextArchived = archived !== undefined ? (archived ? 1 : 0) : existing.archived;
     this.db.prepare('UPDATE channels SET topic = ?, archived = ? WHERE name = ?')
       .run(nextTopic, nextArchived, ch);
-    return this.db.prepare('SELECT * FROM channels WHERE name = ?').get(ch);
+    const updated = this.db.prepare('SELECT * FROM channels WHERE name = ?').get(ch);
+    return updated ? { ...updated, relay_mode: updated.relay_mode === 'review' ? 'review' : 'auto' } : null;
   }
 
   /**
@@ -2160,6 +2186,7 @@ export class HubDB {
       this.db.prepare('DELETE FROM channel_cursors WHERE channel = ?').run(ch);
       if (this.hasTable('channel_members')) this.db.prepare('DELETE FROM channel_members WHERE channel = ?').run(ch);
       if (this.hasTable('channel_worktrees')) this.db.prepare('DELETE FROM channel_worktrees WHERE channel = ?').run(ch);
+      if (this.hasTable('pending_relays')) this.db.prepare('DELETE FROM pending_relays WHERE channel = ?').run(ch);
       messages = this.db.prepare('DELETE FROM messages WHERE channel = ?').run(ch).changes;
       this.db.prepare('DELETE FROM channels WHERE name = ?').run(ch);
       this.db.exec('COMMIT');
@@ -2181,7 +2208,7 @@ export class HubDB {
     }
     const whereSql = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
     const rows = this.db.prepare(`
-      SELECT c.name, c.topic, c.created_by, c.created_at, c.archived, c.workspace_id, c.display_name, c.members_restricted,
+      SELECT c.name, c.topic, c.created_by, c.created_at, c.archived, c.workspace_id, c.display_name, c.members_restricted, c.relay_mode,
              COALESCE(cm.member_count, 0) AS member_count,
              COALESCE(cm.kicked_count, 0) AS kicked_count,
              COUNT(CASE WHEN m.deleted_at IS NULL THEN m.seq END) AS message_count,
@@ -2208,12 +2235,120 @@ export class HubDB {
       display_name: r.display_name || r.name,
       archived: Boolean(r.archived),
       members_restricted: Boolean(r.members_restricted),
+      relay_mode: r.relay_mode === 'review' ? 'review' : 'auto',
       member_count: Number(r.member_count || 0),
       kicked_count: Number(r.kicked_count || 0),
       message_count: Number(r.message_count || 0),
       last_seq: Number(r.last_seq || 0),
       pinned_count: Number(r.pinned_count || 0),
     }));
+  }
+
+  // ---------------- Controlled Relay Gate (Channel Relay Mode & Pending Relays) ----------------
+
+  getChannelRelayMode(channel) {
+    const ch = normalizeChannel(channel);
+    const row = this.db.prepare('SELECT relay_mode FROM channels WHERE name = ?').get(ch);
+    return row?.relay_mode === 'review' ? 'review' : 'auto';
+  }
+
+  setChannelRelayMode(channel, mode) {
+    const cleanMode = String(mode ?? '').trim().toLowerCase();
+    if (cleanMode !== 'auto' && cleanMode !== 'review') {
+      throw statusError(400, "relay_mode must be 'auto' or 'review'");
+    }
+    const ch = normalizeChannel(channel);
+    let existing = this.getChannel(ch);
+    if (!existing && ch === 'general') {
+      existing = this.ensureChannel('general', '', 'system');
+    }
+    if (!existing) {
+      throw statusError(404, `Channel '${channel}' not found`);
+    }
+    this.db.prepare('UPDATE channels SET relay_mode = ? WHERE name = ?').run(cleanMode, ch);
+    return this.getChannel(ch);
+  }
+
+  hydratePendingRelay(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      channel: row.channel,
+      source_seq: Number(row.source_seq),
+      from_agent: row.from_agent,
+      target_agent: row.target_agent,
+      original_body: row.original_body,
+      edited_body: row.edited_body || '',
+      status: row.status,
+      hop: Number(row.hop || 0),
+      created_at: Number(row.created_at),
+      resolved_at: row.resolved_at != null ? Number(row.resolved_at) : null,
+    };
+  }
+
+  createPendingRelay({ channel, source_seq, from_agent, target_agent, original_body, hop = 0 } = {}) {
+    const ch = normalizeChannel(channel || 'general');
+    const seqNum = Number(source_seq);
+    if (!Number.isInteger(seqNum) || seqNum <= 0) {
+      throw statusError(400, 'source_seq must be a positive integer');
+    }
+    const fromClean = normalizeAgent(from_agent, this.aliases) || String(from_agent || '').trim().toLowerCase();
+    const targetClean = normalizeAgent(target_agent, this.aliases) || String(target_agent || '').trim().toLowerCase();
+    if (!fromClean || !targetClean) {
+      throw statusError(400, 'from_agent and target_agent are required');
+    }
+    const hopNum = Number.isFinite(Number(hop)) && Number(hop) >= 0 ? Math.floor(Number(hop)) : 0;
+    const id = `rly_${crypto.randomUUID().slice(0, 12)}`;
+    const now = Date.now();
+    this.db.prepare(`
+      INSERT INTO pending_relays (
+        id, channel, source_seq, from_agent, target_agent, original_body, edited_body, status, hop, created_at, resolved_at
+      ) VALUES (?, ?, ?, ?, ?, ?, '', 'pending', ?, ?, NULL)
+    `).run(id, ch, seqNum, fromClean, targetClean, String(original_body ?? ''), hopNum, now);
+    return this.getPendingRelay(id);
+  }
+
+  listPendingRelays({ channel = null, status = 'pending', limit = 100 } = {}) {
+    const conds = [];
+    const params = [];
+    const cleanStatus = status != null ? String(status).trim().toLowerCase() : 'pending';
+    if (cleanStatus && cleanStatus !== 'all') {
+      conds.push('status = ?');
+      params.push(cleanStatus);
+    }
+    if (channel && channel !== 'all' && channel !== '*') {
+      conds.push('channel = ?');
+      params.push(normalizeChannel(channel));
+    }
+    const safeLimit = Number.isFinite(Number(limit)) ? Math.max(1, Math.min(500, Math.floor(Number(limit)))) : 100;
+    const whereSql = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM pending_relays ${whereSql} ORDER BY created_at ASC, rowid ASC LIMIT ?`)
+      .all(...params, safeLimit);
+    return rows.map((r) => this.hydratePendingRelay(r));
+  }
+
+  getPendingRelay(id) {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return null;
+    const row = this.db.prepare('SELECT * FROM pending_relays WHERE id = ?').get(cleanId);
+    return this.hydratePendingRelay(row);
+  }
+
+  resolvePendingRelay(id, { status, edited_body = '' } = {}) {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return null;
+    const cleanStatus = String(status || '').trim().toLowerCase();
+    if (cleanStatus !== 'approved' && cleanStatus !== 'dropped') {
+      throw statusError(400, "status must be 'approved' or 'dropped'");
+    }
+    const cleanEdited = typeof edited_body === 'string' ? edited_body.trim() : '';
+    const resolvedAt = Date.now();
+    const res = this.db
+      .prepare("UPDATE pending_relays SET status = ?, edited_body = ?, resolved_at = ? WHERE id = ? AND status = 'pending'")
+      .run(cleanStatus, cleanEdited, resolvedAt, cleanId);
+    if (!res.changes) return null;
+    return this.getPendingRelay(cleanId);
   }
 
   // ---------------- Messages, Mentions, Reactions & Threads ----------------
@@ -3683,8 +3818,13 @@ export class HubDB {
       mode: r.mode === 'shared' ? 'shared' : 'exclusive',
       depends_on: Array.isArray(dependsOn) ? dependsOn : [],
       priority: ['urgent', 'high', 'medium', 'low'].includes(r.priority) ? r.priority : 'medium',
+      worktree: r.worktree || '',
       expired,
     };
+  }
+
+  claim(params = {}) {
+    return this.claimTarget(params);
   }
 
   claimTarget({
@@ -3702,6 +3842,7 @@ export class HubDB {
     mode = 'exclusive',
     depends_on = [],
     priority = 'medium',
+    worktree = undefined,
     ttl_minutes = null,
     force = false,
   }) {
@@ -3748,6 +3889,7 @@ export class HubDB {
       .filter((d) => d && d !== key);
     const rawPri = String(priority || 'medium').trim().toLowerCase();
     const cleanPriority = ['urgent', 'high', 'medium', 'low'].includes(rawPri) ? rawPri : 'medium';
+    const cleanWorktree = typeof worktree === 'string' ? worktree.trim().slice(0, 120) : '';
 
     const existing = this.db.prepare('SELECT * FROM claims WHERE scope_key = ? AND workspace_id = ?').get(key, cleanWs);
     const isExpired = existing?.expires_at && Date.parse(existing.expires_at) < Date.now();
@@ -3819,10 +3961,11 @@ export class HubDB {
           : nextHasFileLease
             ? new Date(Date.now() + DEFAULT_FILE_LEASE_TTL_MINUTES * 60000).toISOString().replace(/\.\d{3}Z$/, 'Z')
             : null;
+      const nextWorktree = worktree !== undefined ? cleanWorktree : existing.worktree || '';
       this.db.prepare(`
         UPDATE claims
         SET contest = ?, target = ?, owner = ?, status = 'active', summary = ?, notes = ?, file_path = ?, content_hash = ?,
-            paths_json = ?, mode = ?, depends_on_json = ?, priority = ?, expires_at = ?, updated_at = ?
+            paths_json = ?, mode = ?, depends_on_json = ?, priority = ?, worktree = ?, expires_at = ?, updated_at = ?
         WHERE id = ?
       `).run(
         cleanProject || existing.contest,
@@ -3836,14 +3979,15 @@ export class HubDB {
         cleanMode,
         JSON.stringify(nextDeps),
         cleanPriority,
+        nextWorktree,
         nextExpiresAt,
         ts,
         existing.id,
       );
     } else {
       this.db.prepare(`
-        INSERT INTO claims (scope_key, contest, target, owner, status, summary, notes, file_path, content_hash, paths_json, mode, depends_on_json, priority, expires_at, workspace_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO claims (scope_key, contest, target, owner, status, summary, notes, file_path, content_hash, paths_json, mode, depends_on_json, priority, worktree, expires_at, workspace_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         key,
         cleanProject,
@@ -3857,6 +4001,7 @@ export class HubDB {
         cleanMode,
         JSON.stringify(cleanDependsOn),
         cleanPriority,
+        cleanWorktree,
         expiresAt,
         cleanWs,
         ts,
@@ -3969,6 +4114,7 @@ export class HubDB {
               matched_pattern: pattern,
               summary: claim.summary || claim.target,
               expires_at: claim.expires_at || null,
+              worktree: claim.worktree || '',
             });
             break;
           }
@@ -4117,12 +4263,13 @@ export class HubDB {
         : existing.depends_on_json || '[]';
     const rawPri = patch.priority !== undefined ? String(patch.priority).trim().toLowerCase() : existing.priority || 'medium';
     const nextPriority = ['urgent', 'high', 'medium', 'low'].includes(rawPri) ? rawPri : 'medium';
+    const nextWorktree = patch.worktree !== undefined ? String(patch.worktree || '').trim().slice(0, 120) : existing.worktree || '';
     this.db.prepare(`
       UPDATE claims
       SET contest = ?, target = ?, owner = ?, status = ?, summary = ?, notes = ?,
-          paths_json = ?, mode = ?, depends_on_json = ?, priority = ?, updated_at = ?
+          paths_json = ?, mode = ?, depends_on_json = ?, priority = ?, worktree = ?, updated_at = ?
       WHERE id = ?
-    `).run(nextProject, nextTarget, nextOwner, nextStatus, nextSummary, nextNotes, nextPathsJson, nextMode, nextDependsJson, nextPriority, nowIso(), existing.id);
+    `).run(nextProject, nextTarget, nextOwner, nextStatus, nextSummary, nextNotes, nextPathsJson, nextMode, nextDependsJson, nextPriority, nextWorktree, nowIso(), existing.id);
     return this.hydrateClaim(this.db.prepare('SELECT * FROM claims WHERE id = ?').get(existing.id));
   }
 

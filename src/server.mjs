@@ -43,9 +43,12 @@ import {
   discardFiles,
   getGitDiff,
   getGitStatus,
+  getPrFeedback,
   getPrStatus,
   listBranches,
   listCheckpoints,
+  listGitHubIssues,
+  listGitHubPrs,
   pullBranch,
   pushBranch,
   resolveGitRoot,
@@ -1316,10 +1319,14 @@ export function createHubServer(options = {}) {
     }
     const wokenByWaiter = isSealedBlindReply ? new Set() : notifyWaiters(message);
     const runnerDeliveries = wake && !isSealedBlindReply ? routeToRunners(message) : [];
+    const pendingRelayAgents = new Set(
+      runnerDeliveries.filter((d) => d.status === 'pending_relay' && d.agent).map((d) => d.agent),
+    );
     let autoWakeDeliveries = [];
     if (autoWake) {
       if (!skipAutoWake && wake && !isSealedBlindReply) {
-        const awRes = autoWake.onMessage(message, { wokenByWaiter });
+        const wokenOrGated = pendingRelayAgents.size ? new Set([...wokenByWaiter, ...pendingRelayAgents]) : wokenByWaiter;
+        const awRes = autoWake.onMessage(message, { wokenByWaiter: wokenOrGated });
         if (Array.isArray(awRes)) autoWakeDeliveries = awRes;
       } else if (message.sender && message.sender !== 'system') {
         autoWake.markClaimed(message.sender, message.seq, { channel: message.channel, reason: 'posted' });
@@ -1349,6 +1356,8 @@ export function createHubServer(options = {}) {
       if (d.status === 'queued') {
         markDelivered(d.agent, d.paused ? 'managed_paused' : 'managed');
         if (d.paused) pausedQueued.push(d.agent);
+      } else if (d.status === 'pending_relay') {
+        markDelivered(d.agent, 'pending_relay');
       } else if (d.status === 'blocked') {
         markUndelivered(d.agent, d.reason || 'blocked');
       }
@@ -3223,8 +3232,13 @@ export function createHubServer(options = {}) {
         const repoHint = resolveWorktreeRepoRoot(body.workspace_id || '');
         const created = await createWorktree(
           repoHint,
-          { agent: body.agent, slug: body.slug, base_branch: body.base_branch || '' },
-          { env: options.runnerEnv || process.env },
+          {
+            agent: body.agent,
+            slug: body.slug,
+            base_branch: body.base_branch || '',
+            ...(body.bootstrap !== undefined ? { bootstrap: body.bootstrap !== false } : {}),
+          },
+          { env: options.runnerEnv || process.env, dataDir: config.dataDir },
         );
         broadcastEvent('worktrees_updated', { action: 'created', id: created.worktree.id, workspace_id: body.workspace_id || 'default' });
         return sendJson(res, 201, created);
@@ -3463,8 +3477,218 @@ export function createHubServer(options = {}) {
             base: body.base || '',
             draft: Boolean(body.draft),
             env: gitEnv,
+            ...(options.ghBin ? { ghBin: options.ghBin } : {}),
           });
           return sendJson(res, result.ok ? 201 : result.ghMissing ? 200 : 400, result);
+        }
+
+        const ghBinOpt = options.ghBin ? { ghBin: options.ghBin } : {};
+
+        if (req.method === 'GET' && pathname === '/api/git/issues') {
+          const target = await resolveTargetCwd({
+            cwd: urlObj.searchParams.get('cwd') || '',
+            channel: urlObj.searchParams.get('channel') || '',
+            workspace: urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || '',
+          });
+          const result = await listGitHubIssues(target.cwd, {
+            state: urlObj.searchParams.get('state') || 'open',
+            limit: urlObj.searchParams.get('limit') || 25,
+            env: gitEnv,
+            ...ghBinOpt,
+          });
+          return sendJson(res, 200, result);
+        }
+
+        if (req.method === 'GET' && pathname === '/api/git/prs') {
+          const target = await resolveTargetCwd({
+            cwd: urlObj.searchParams.get('cwd') || '',
+            channel: urlObj.searchParams.get('channel') || '',
+            workspace: urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || '',
+          });
+          const result = await listGitHubPrs(target.cwd, {
+            state: urlObj.searchParams.get('state') || 'open',
+            limit: urlObj.searchParams.get('limit') || 25,
+            env: gitEnv,
+            ...ghBinOpt,
+          });
+          return sendJson(res, 200, result);
+        }
+
+        const prFeedbackMatch = /^\/api\/git\/prs\/([^/]+)\/feedback$/.exec(pathname);
+        if (prFeedbackMatch && req.method === 'GET') {
+          const rawNum = prFeedbackMatch[1];
+          if (!/^[1-9]\d{0,6}$/.test(rawNum)) {
+            throw new HttpError(400, 'PR number must be a positive integer');
+          }
+          const num = Number(rawNum);
+          const target = await resolveTargetCwd({
+            cwd: urlObj.searchParams.get('cwd') || '',
+            channel: urlObj.searchParams.get('channel') || '',
+            workspace: urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || '',
+          });
+          const result = await getPrFeedback(target.cwd, num, { env: gitEnv, ...ghBinOpt });
+          return sendJson(res, 200, result);
+        }
+
+        const prSendFeedbackMatch = /^\/api\/git\/prs\/([^/]+)\/send-feedback$/.exec(pathname);
+        if (prSendFeedbackMatch && req.method === 'POST') {
+          const rawNum = prSendFeedbackMatch[1];
+          if (!/^[1-9]\d{0,6}$/.test(rawNum)) {
+            throw new HttpError(400, 'PR number must be a positive integer');
+          }
+          const num = Number(rawNum);
+          const body = await readJsonBody(req);
+          const cleanAgent = normalizeAgent(String(body.agent || '').trim().replace(/^@/, ''), config.aliases);
+          if (!cleanAgent || cleanAgent === 'system' || cleanAgent === config.defaultHuman) {
+            throw new HttpError(400, 'A valid target agent handle is required');
+          }
+          const targetChannel = normalizeChannel(body.channel || 'general');
+          const ch = db.getChannel(targetChannel) || (targetChannel === 'general' ? db.ensureChannel('general', '', 'system') : null);
+          if (!ch) throw new HttpError(404, `Channel '${targetChannel}' not found`);
+          if (ch.archived) throw new HttpError(409, `Channel '#${ch.name}' is archived`);
+
+          const target = await resolveTargetCwd(body);
+          const fb = await getPrFeedback(target.cwd, num, { env: gitEnv, ...ghBinOpt });
+          if (!fb || fb.available === false) {
+            return sendJson(res, fb?.ghMissing ? 200 : 400, {
+              ok: false,
+              available: false,
+              error: fb?.reason || 'GitHub CLI unavailable',
+              failedChecksCount: 0,
+              reviewCommentsCount: 0,
+            });
+          }
+          const failedChecksCount = Array.isArray(fb.failedChecks) ? fb.failedChecks.length : 0;
+          const reviewCommentsCount = Array.isArray(fb.reviewComments) ? fb.reviewComments.length : 0;
+          const summary =
+            String(fb.summaryMarkdown || '').trim() ||
+            `PR #${num} feedback (${failedChecksCount} failing check(s), ${reviewCommentsCount} review comment(s)).`;
+          const msgBody = `@${cleanAgent} Please address the latest CI & review feedback for PR #${num}:\n\n${summary}`;
+          const posted = postAndBroadcast({
+            channel: ch.name,
+            sender: config.defaultHuman,
+            to: [cleanAgent],
+            kind: 'chat',
+            subject: `PR #${num} feedback${fb.pr?.title ? `: ${fb.pr.title}` : ''}`.slice(0, 200),
+            body: msgBody,
+            meta: {
+              actor: actor === 'human' ? 'human' : 'api',
+              human: true,
+              pr_number: num,
+            },
+            wake: true,
+            client: 'web',
+          });
+          return sendJson(res, 201, {
+            ok: true,
+            message: posted.message,
+            failedChecksCount,
+            reviewCommentsCount,
+          });
+        }
+
+        const issueWorktreeMatch = /^\/api\/git\/issues\/([^/]+)\/worktree$/.exec(pathname);
+        if (issueWorktreeMatch && req.method === 'POST') {
+          const rawNum = issueWorktreeMatch[1];
+          if (!/^[1-9]\d{0,6}$/.test(rawNum)) {
+            throw new HttpError(400, 'Issue number must be a positive integer');
+          }
+          const num = Number(rawNum);
+          const body = await readJsonBody(req);
+          const cleanSingleAgent = normalizeAgent(String(body.agent || '').trim().replace(/^@/, ''), config.aliases);
+          const rawAgents = Array.isArray(body.agents) ? body.agents : [];
+          const cleanAgents = [
+            ...new Set(
+              rawAgents
+                .map((a) => normalizeAgent(String(a || '').trim().replace(/^@/, ''), config.aliases))
+                .filter((a) => a && a !== 'system' && a !== config.defaultHuman),
+            ),
+          ];
+          if (
+            cleanSingleAgent &&
+            !cleanAgents.includes(cleanSingleAgent) &&
+            cleanSingleAgent !== 'system' &&
+            cleanSingleAgent !== config.defaultHuman
+          ) {
+            cleanAgents.unshift(cleanSingleAgent);
+          }
+          const isBlind = body.blind === true && cleanAgents.length >= 2;
+          const primaryAgent = cleanSingleAgent || cleanAgents[0] || 'hub';
+          const targetChannel = normalizeChannel(body.channel || 'general');
+          const ch = db.getChannel(targetChannel) || (targetChannel === 'general' ? db.ensureChannel('general', '', 'system') : null);
+          if (!ch) throw new HttpError(404, `Channel '${targetChannel}' not found`);
+          if (ch.archived) throw new HttpError(409, `Channel '#${ch.name}' is archived`);
+
+          const repoHint = resolveWorktreeRepoRoot(body.workspace_id || body.workspace || ch.workspace_id);
+          let issueTitle = String(body.title || '').trim();
+          let issueUrl = String(body.url || '').trim();
+          let issueBody = String(body.body || '').trim();
+          if (!issueTitle) {
+            try {
+              const listed = await listGitHubIssues(repoHint, { state: 'all', limit: 50, env: gitEnv, ...ghBinOpt });
+              const found = (listed?.issues || []).find((i) => Number(i.number) === num);
+              if (found) {
+                issueTitle = found.title || '';
+                if (!issueUrl) issueUrl = found.url || '';
+                if (!issueBody) issueBody = found.body || '';
+              }
+            } catch {
+              /* best-effort issue lookup */
+            }
+          }
+          if (!issueTitle) issueTitle = `Issue #${num}`;
+
+          const created = await createWorktree(
+            repoHint,
+            {
+              agent: primaryAgent,
+              slug: `issue-${num}`,
+              base_branch: body.base_branch || '',
+              bootstrap: body.bootstrap !== false,
+            },
+            { env: gitEnv, dataDir: config.dataDir },
+          );
+          broadcastEvent('worktrees_updated', {
+            action: 'created',
+            id: created.worktree.id,
+            workspace_id: ch.workspace_id || 'default',
+          });
+
+          const mentionTargets = isBlind ? cleanAgents : primaryAgent !== 'hub' ? [primaryAgent] : [];
+          const mentionPrefix = mentionTargets.length ? `${mentionTargets.map((a) => `@${a}`).join(' ')} ` : '';
+          const briefLines = [
+            `${mentionPrefix}Work on GitHub Issue #${num}: **${issueTitle}**`,
+            ...(issueUrl ? [`URL: ${issueUrl}`] : []),
+            `Worktree: \`${created.worktree.path}\` (branch \`${created.worktree.branch}\`)`,
+          ];
+          if (issueBody) {
+            briefLines.push('', issueBody.slice(0, 2000));
+          }
+          const posted = postAndBroadcast({
+            channel: ch.name,
+            sender: config.defaultHuman,
+            to: mentionTargets,
+            kind: 'chat',
+            subject: `${isBlind ? 'Blind Compare — ' : ''}Issue #${num}: ${issueTitle}`.slice(0, 200),
+            body: briefLines.join('\n'),
+            meta: {
+              actor: actor === 'human' ? 'human' : 'api',
+              human: true,
+              issue_number: num,
+              worktree_id: created.worktree.id,
+              worktree_path: created.worktree.path,
+              ...(isBlind ? { compare: true, blind_compare: true } : {}),
+            },
+            wake: true,
+            client: 'web',
+          });
+          return sendJson(res, 201, {
+            ok: true,
+            worktree: created.worktree,
+            bootstrapped: created.bootstrapped || { copied: [], linked: [] },
+            message: posted.message,
+            blind_round: posted.message?.meta?.blind_round || null,
+          });
         }
 
         if (req.method === 'GET' && pathname === '/api/git/checkpoints') {
@@ -4641,6 +4865,194 @@ export function createHubServer(options = {}) {
         if (handled) return;
       }
 
+      // ---------------- v3.4 Controlled Relay Gate, Hop Resume & Unified Needs You ----------------
+      if (req.method === 'GET' && pathname === '/api/relays') {
+        requireOwner('Viewing pending relays is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const status = urlObj.searchParams.get('status') || 'pending';
+        const channel = urlObj.searchParams.get('channel') || null;
+        const limit = urlObj.searchParams.get('limit') || 100;
+        const relays = db.listPendingRelays({ channel, status, limit });
+        return sendJson(res, 200, { ok: true, relays });
+      }
+
+      const relayApproveMatch = /^\/api\/relays\/([^/]+)\/approve$/.exec(pathname);
+      if (relayApproveMatch && req.method === 'POST') {
+        requireOwner('Approving pending relays is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        let relayId;
+        try {
+          relayId = decodeURIComponent(relayApproveMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Malformed relay id');
+        }
+        if (!runner) throw new HttpError(404, 'Managed agents are disabled (AGENT_HUB_RUNNERS=0)');
+        const body = await readJsonBody(req).catch(() => ({}));
+        const result = runner.approveRelay(relayId, { edited_body: body.edited_body });
+        return sendJson(res, 200, result);
+      }
+
+      const relayDropMatch = /^\/api\/relays\/([^/]+)\/drop$/.exec(pathname);
+      if (relayDropMatch && req.method === 'POST') {
+        requireOwner('Dropping pending relays is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        let relayId;
+        try {
+          relayId = decodeURIComponent(relayDropMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Malformed relay id');
+        }
+        if (runner) {
+          return sendJson(res, 200, runner.dropRelay(relayId));
+        }
+        const existing = db.getPendingRelay(relayId);
+        if (!existing) throw new HttpError(404, `Pending relay '${relayId}' not found`);
+        if (existing.status !== 'pending') throw new HttpError(409, `Relay '${relayId}' is already '${existing.status}'`);
+        const relay = db.resolvePendingRelay(relayId, { status: 'dropped' });
+        if (!relay) throw new HttpError(409, `Relay '${relayId}' is no longer pending`);
+        broadcastEvent('relay_resolved', { relay, channel: relay.channel }, null, true);
+        return sendJson(res, 200, { ok: true, relay });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/runners/resume-hop') {
+        requireOwner('Resuming hop-ceiling pauses is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        if (!runner) throw new HttpError(404, 'Managed agents are disabled (AGENT_HUB_RUNNERS=0)');
+        const body = await readJsonBody(req);
+        const result = runner.resumeHopCeiling({
+          channel: body.channel || '',
+          seq: body.seq ?? null,
+          agent: body.agent || '',
+        });
+        return sendJson(res, 200, result);
+      }
+
+      if (req.method === 'GET' && pathname === '/api/needs-you') {
+        requireOwner('Viewing the Needs You inbox is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const wsId = urlObj.searchParams.get('workspace_id') || '';
+        const nowMs = Date.now();
+        const EXPIRING_WINDOW_MS = 15 * 60 * 1000;
+
+        const pending_relays = db.listPendingRelays({ status: 'pending', limit: 100 });
+        const pending_approvals =
+          runner?.store && typeof runner.store.listApprovals === 'function'
+            ? runner.store.listApprovals({ status: 'pending', limit: 100 })
+            : [];
+
+        const activeClaims = db.listClaims({ status: 'active' });
+        const claimsByOwner = new Map();
+        for (const c of activeClaims) {
+          if (!c.owner) continue;
+          if (!claimsByOwner.has(c.owner)) claimsByOwner.set(c.owner, []);
+          claimsByOwner.get(c.owner).push(c);
+        }
+        const formatLeaseBrief = (c) => ({
+          id: c.id,
+          scope: c.scope_key || (Array.isArray(c.paths) && c.paths[0]) || c.target || '',
+          scope_key: c.scope_key || '',
+          target: c.target || '',
+          paths: Array.isArray(c.paths) ? c.paths : [],
+          owner: c.owner,
+          expires_at: c.expires_at || null,
+          worktree: c.worktree || '',
+          expired: Boolean(c.expired),
+        });
+
+        const rawPaused = runner && typeof runner.getPausedAgents === 'function' ? runner.getPausedAgents() : [];
+        const paused_agents = rawPaused.map((entry) => {
+          const seenIds = new Set();
+          const active_leases = [];
+          const addForOwner = (ownerId) => {
+            if (!ownerId) return;
+            for (const c of claimsByOwner.get(ownerId) || []) {
+              if (seenIds.has(c.id)) continue;
+              seenIds.add(c.id);
+              active_leases.push(formatLeaseBrief(c));
+            }
+          };
+          addForOwner(entry.agent);
+          if (entry.reason === 'hop_ceiling' && entry.from && entry.from !== entry.agent) {
+            addForOwner(entry.from);
+          }
+          return { ...entry, active_leases };
+        });
+
+        const expiring_leases = activeClaims
+          .filter((c) => {
+            if (!c.expires_at) return false;
+            const expMs = Date.parse(c.expires_at);
+            return Number.isFinite(expMs) && expMs <= nowMs + EXPIRING_WINDOW_MS;
+          })
+          .map((c) => {
+            const expMs = Date.parse(c.expires_at);
+            return {
+              ...c,
+              scope: c.scope_key || (Array.isArray(c.paths) && c.paths[0]) || c.target || '',
+              remaining_ms: Math.max(0, expMs - nowMs),
+              expired: expMs <= nowMs,
+            };
+          })
+          .sort((a, b) => Date.parse(a.expires_at) - Date.parse(b.expires_at));
+
+        const activeBlindPrompts = db.getActiveBlindRounds();
+        const ready_blind_rounds = [];
+        for (const m of activeBlindPrompts) {
+          const round = m.meta?.blind_round;
+          if (!round || round.status !== 'sealed') continue;
+          const targets = Array.isArray(round.targets) ? round.targets : [];
+          const submitted = Array.isArray(round.submitted)
+            ? round.submitted
+            : Array.isArray(round.responded)
+              ? round.responded
+              : [];
+          const respondedCount = Number.isFinite(Number(round.responded_count))
+            ? Number(round.responded_count)
+            : submitted.length;
+          if (targets.length > 0 && respondedCount >= targets.length) {
+            ready_blind_rounds.push({
+              id: round.id,
+              seq: m.seq,
+              channel: m.channel,
+              subject: m.subject || '',
+              targets,
+              submitted,
+              responded_count: respondedCount,
+              status: round.status,
+              created_at: round.created_at || m.created_at,
+            });
+          }
+        }
+
+        let unmerged_worktrees = [];
+        try {
+          const repoHint = resolveWorktreeRepoRoot(wsId);
+          const wtListing = await listWorktrees(repoHint, {
+            env: options.runnerEnv || process.env,
+            dataDir: config.dataDir,
+          });
+          if (wtListing?.is_git && Array.isArray(wtListing.worktrees)) {
+            unmerged_worktrees = wtListing.worktrees.filter((wt) => !wt.is_main && Number(wt.ahead || 0) > 0);
+          }
+        } catch {
+          unmerged_worktrees = [];
+        }
+
+        const total_count =
+          pending_relays.length +
+          pending_approvals.length +
+          paused_agents.length +
+          expiring_leases.length +
+          ready_blind_rounds.length +
+          unmerged_worktrees.length;
+
+        return sendJson(res, 200, {
+          ok: true,
+          total_count,
+          pending_relays,
+          pending_approvals,
+          paused_agents,
+          expiring_leases,
+          ready_blind_rounds,
+          unmerged_worktrees,
+        });
+      }
+
       if (req.method === 'GET' && pathname === '/api/overview') {
         const requestedAgent = urlObj.searchParams.get('agent') || '';
         const agent = boundAgent ? requireBoundMatch(requestedAgent, 'agent') : requestedAgent;
@@ -5432,6 +5844,23 @@ export function createHubServer(options = {}) {
           compacted,
           note,
         });
+      }
+
+      const channelRelayModeMatch = /^\/api\/channels\/([^/]+)\/relay-mode$/.exec(pathname);
+      if (channelRelayModeMatch && req.method === 'PATCH') {
+        requireOwner('Changing channel relay mode is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        let chName;
+        try {
+          chName = decodeURIComponent(channelRelayModeMatch[1]);
+        } catch {
+          throw new HttpError(400, 'Malformed channel name');
+        }
+        const body = await readJsonBody(req);
+        const mode = body.relay_mode ?? body.mode;
+        const updated = db.setChannelRelayMode(chName, mode);
+        broadcastEvent('channel_updated', { channel: updated, name: updated.name, relay_mode: updated.relay_mode });
+        broadcastEvent('channels_updated', { channels: db.listChannels({ includeArchived: true }) });
+        return sendJson(res, 200, { ok: true, channel: updated, relay_mode: updated.relay_mode });
       }
 
       const channelMatch = /^\/api\/channels\/([^/]+)$/.exec(pathname);

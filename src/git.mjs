@@ -328,9 +328,17 @@ function execGitStdin(args, input, cwd, { env = process.env, timeout = GIT_TIMEO
 }
 
 function execGh(args, cwd, { env = process.env, timeout = GH_TIMEOUT_MS, maxBuffer = 4 * 1024 * 1024, ghBin = 'gh' } = {}) {
-  const resolved = IS_WIN && ghBin === 'gh' ? resolveCommand('gh', env) : null;
-  const bin = resolved?.file || ghBin;
-  const fullArgs = resolved?.prefixArgs?.length ? [...resolved.prefixArgs, ...args] : args;
+  let bin;
+  let fullArgs;
+  if (Array.isArray(ghBin) && ghBin.length > 0) {
+    bin = String(ghBin[0]);
+    fullArgs = [...ghBin.slice(1).map((a) => String(a)), ...args];
+  } else {
+    const rawBin = String(ghBin || 'gh');
+    const resolved = IS_WIN ? resolveCommand(rawBin, { env }) : null;
+    bin = resolved?.file || rawBin;
+    fullArgs = resolved?.prefixArgs?.length ? [...resolved.prefixArgs, ...args] : args;
+  }
   return new Promise((resolve) => {
     execFile(
       bin,
@@ -1567,6 +1575,294 @@ export async function createPr(cwd, { title, body = '', base = '', draft = false
     ok: true,
     url: urlMatch ? urlMatch[0] : '',
     output: out.slice(0, 1000),
+  };
+}
+
+const GH_ISSUE_STATES = new Set(['open', 'closed', 'all']);
+const GH_PR_STATES = new Set(['open', 'closed', 'merged', 'all']);
+const GH_FAILED_CHECK_VERDICTS = new Set(['FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'CANCELLED']);
+
+function clampGhLimit(rawLimit, fallback = 25) {
+  const n = Number(rawLimit);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(1, Math.min(50, Math.floor(n)));
+}
+
+function normalizeGhAuthor(author) {
+  if (!author) return '';
+  if (typeof author === 'string') return author.trim();
+  return String(author.login || author.name || '').trim();
+}
+
+function classifyGhUnavailableReason(res, fallback = 'GitHub CLI unavailable') {
+  if (res?.ghMissing) {
+    return 'GitHub CLI (gh) is not installed or not on PATH';
+  }
+  const raw = `${res?.stderr || ''}\n${res?.stdout || ''}`.trim();
+  if (/not logged into any github hosts|gh auth login|to get started with github cli|authentication/i.test(raw)) {
+    return 'GitHub CLI is not authenticated (run gh auth login)';
+  }
+  if (/not a git repository|none of the git remotes|no git remotes|could not resolve to a repository/i.test(raw)) {
+    return 'Repository is not linked to a GitHub remote';
+  }
+  return (raw || fallback).replace(/\s+/g, ' ').slice(0, 300);
+}
+
+export async function listGitHubIssues(cwd, { state = 'open', limit = 25, env = process.env, ghBin = 'gh' } = {}) {
+  const cleanState = String(state || 'open').trim().toLowerCase();
+  if (!GH_ISSUE_STATES.has(cleanState)) {
+    throw statusError(400, "state must be 'open', 'closed', or 'all'");
+  }
+  const cleanLimit = clampGhLimit(limit, 25);
+
+  const ctx = await resolveGitRoot(cwd, { env });
+  if (!ctx.isGit) {
+    return { ok: true, available: false, reason: 'Not a git repository', issues: [] };
+  }
+
+  const fields = 'number,title,state,labels,author,updatedAt,url,body';
+  const res = await execGh(
+    ['issue', 'list', '--state', cleanState, '--limit', String(cleanLimit), '--json', fields],
+    ctx.root,
+    { env, ghBin },
+  );
+  if (!res.ok) {
+    return {
+      ok: true,
+      available: false,
+      reason: classifyGhUnavailableReason(res, 'gh issue list unavailable'),
+      issues: [],
+    };
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(res.stdout || '[]');
+  } catch {
+    return { ok: true, available: false, reason: 'Failed to parse gh issue list output', issues: [] };
+  }
+  if (!Array.isArray(parsed)) {
+    return { ok: true, available: false, reason: 'Unexpected gh issue list output', issues: [] };
+  }
+
+  const issues = parsed.map((item) => ({
+    number: Number(item?.number) || 0,
+    title: String(item?.title || '').trim(),
+    state: String(item?.state || '').trim(),
+    labels: Array.isArray(item?.labels)
+      ? item.labels.map((l) => (typeof l === 'string' ? l.trim() : String(l?.name || '').trim())).filter(Boolean)
+      : [],
+    author: normalizeGhAuthor(item?.author),
+    updatedAt: String(item?.updatedAt || '').trim(),
+    url: String(item?.url || '').trim(),
+    body: String(item?.body || '').slice(0, 2000),
+  }));
+
+  return { ok: true, available: true, issues };
+}
+
+export async function listGitHubPrs(cwd, { state = 'open', limit = 25, env = process.env, ghBin = 'gh' } = {}) {
+  const cleanState = String(state || 'open').trim().toLowerCase();
+  if (!GH_PR_STATES.has(cleanState)) {
+    throw statusError(400, "state must be 'open', 'closed', 'merged', or 'all'");
+  }
+  const cleanLimit = clampGhLimit(limit, 25);
+
+  const ctx = await resolveGitRoot(cwd, { env });
+  if (!ctx.isGit) {
+    return { ok: true, available: false, reason: 'Not a git repository', prs: [] };
+  }
+
+  const fields = 'number,title,state,headRefName,baseRefName,author,updatedAt,url,isDraft,reviewDecision,statusCheckRollup';
+  const res = await execGh(
+    ['pr', 'list', '--state', cleanState, '--limit', String(cleanLimit), '--json', fields],
+    ctx.root,
+    { env, ghBin },
+  );
+  if (!res.ok) {
+    return {
+      ok: true,
+      available: false,
+      reason: classifyGhUnavailableReason(res, 'gh pr list unavailable'),
+      prs: [],
+    };
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(res.stdout || '[]');
+  } catch {
+    return { ok: true, available: false, reason: 'Failed to parse gh pr list output', prs: [] };
+  }
+  if (!Array.isArray(parsed)) {
+    return { ok: true, available: false, reason: 'Unexpected gh pr list output', prs: [] };
+  }
+
+  const prs = parsed.map((item) => {
+    const rollup = Array.isArray(item?.statusCheckRollup) ? item.statusCheckRollup : [];
+    let failedChecksCount = 0;
+    for (const chk of rollup) {
+      const verdict = String(chk?.conclusion || chk?.state || '').toUpperCase();
+      if (GH_FAILED_CHECK_VERDICTS.has(verdict)) {
+        failedChecksCount += 1;
+      }
+    }
+    const checks = summarizeStatusChecks(rollup);
+    return {
+      number: Number(item?.number) || 0,
+      title: String(item?.title || '').trim(),
+      state: String(item?.state || '').trim(),
+      headRefName: String(item?.headRefName || '').trim(),
+      baseRefName: String(item?.baseRefName || '').trim(),
+      author: normalizeGhAuthor(item?.author),
+      updatedAt: String(item?.updatedAt || '').trim(),
+      url: String(item?.url || '').trim(),
+      isDraft: Boolean(item?.isDraft),
+      reviewDecision: String(item?.reviewDecision || '').trim(),
+      failedChecksCount,
+      checks,
+    };
+  });
+
+  return { ok: true, available: true, prs };
+}
+
+export async function getPrFeedback(cwd, prNumber, { env = process.env, ghBin = 'gh' } = {}) {
+  const rawNum = typeof prNumber === 'number' ? String(prNumber) : String(prNumber ?? '').trim();
+  if (!/^[1-9]\d{0,6}$/.test(rawNum)) {
+    throw statusError(400, 'prNumber must be a positive integer between 1 and 9999999');
+  }
+  const num = Number(rawNum);
+  if (!Number.isSafeInteger(num) || num < 1 || num > 9_999_999) {
+    throw statusError(400, 'prNumber must be a positive integer between 1 and 9999999');
+  }
+
+  const ctx = await resolveGitRoot(cwd, { env });
+  if (!ctx.isGit) {
+    return {
+      ok: false,
+      available: false,
+      reason: 'Not a git repository',
+      pr: null,
+      failedChecks: [],
+      reviewComments: [],
+      summaryMarkdown: '',
+    };
+  }
+
+  const fields = 'number,title,url,headRefName,baseRefName,statusCheckRollup,comments,reviews';
+  const res = await execGh(['pr', 'view', String(num), '--json', fields], ctx.root, { env, ghBin });
+  if (!res.ok) {
+    return {
+      ok: false,
+      available: false,
+      ghMissing: Boolean(res.ghMissing),
+      reason: classifyGhUnavailableReason(res, `gh pr view #${num} failed`),
+      pr: null,
+      failedChecks: [],
+      reviewComments: [],
+      summaryMarkdown: '',
+    };
+  }
+
+  let raw;
+  try {
+    raw = JSON.parse(res.stdout || '{}');
+  } catch {
+    return {
+      ok: false,
+      available: false,
+      reason: 'Failed to parse gh pr view output',
+      pr: null,
+      failedChecks: [],
+      reviewComments: [],
+      summaryMarkdown: '',
+    };
+  }
+
+  const rollup = Array.isArray(raw?.statusCheckRollup) ? raw.statusCheckRollup : [];
+  const failedChecks = [];
+  for (const chk of rollup) {
+    const verdict = String(chk?.conclusion || chk?.state || '').toUpperCase();
+    if (!GH_FAILED_CHECK_VERDICTS.has(verdict)) continue;
+    failedChecks.push({
+      name: String(chk?.name || chk?.context || chk?.workflowName || 'check').trim(),
+      state: verdict,
+      link: String(chk?.detailsUrl || chk?.targetUrl || chk?.url || '').trim(),
+    });
+  }
+
+  const reviewComments = [];
+  for (const rev of Array.isArray(raw?.reviews) ? raw.reviews : []) {
+    const body = String(rev?.body || '').trim();
+    if (!body) continue;
+    reviewComments.push({
+      author: normalizeGhAuthor(rev?.author) || 'reviewer',
+      body: body.slice(0, 2000),
+      createdAt: String(rev?.submittedAt || rev?.createdAt || '').trim(),
+      state: String(rev?.state || 'COMMENTED').trim(),
+    });
+  }
+  for (const com of Array.isArray(raw?.comments) ? raw.comments : []) {
+    const body = String(com?.body || '').trim();
+    if (!body) continue;
+    reviewComments.push({
+      author: normalizeGhAuthor(com?.author) || 'commenter',
+      body: body.slice(0, 2000),
+      createdAt: String(com?.createdAt || '').trim(),
+      state: 'COMMENT',
+    });
+  }
+  reviewComments.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+
+  const pr = {
+    number: Number(raw?.number) || num,
+    title: String(raw?.title || '').trim(),
+    url: String(raw?.url || '').trim(),
+    headRefName: String(raw?.headRefName || '').trim(),
+    baseRefName: String(raw?.baseRefName || '').trim(),
+    checks: summarizeStatusChecks(rollup),
+  };
+
+  const mdLines = [];
+  const branchInfo = pr.headRefName && pr.baseRefName ? ` (\`${pr.headRefName}\` -> \`${pr.baseRefName}\`)` : '';
+  const heading = pr.url ? `[PR #${pr.number}: ${pr.title}](${pr.url})` : `PR #${pr.number}: ${pr.title}`;
+  mdLines.push(`### ${heading}${branchInfo}`);
+
+  if (failedChecks.length > 0) {
+    mdLines.push('', `**Failing CI Checks (${failedChecks.length})**`);
+    for (const chk of failedChecks.slice(0, 15)) {
+      const label = chk.link ? `[${chk.name}](${chk.link})` : chk.name;
+      mdLines.push(`- ${label}: \`${chk.state}\``);
+    }
+    if (failedChecks.length > 15) {
+      mdLines.push(`- ...and ${failedChecks.length - 15} more failing check(s)`);
+    }
+  } else {
+    mdLines.push('', 'No failing CI checks.');
+  }
+
+  if (reviewComments.length > 0) {
+    mdLines.push('', `**Review Comments (${reviewComments.length})**`);
+    for (const rc of reviewComments.slice(0, 15)) {
+      const snippet = rc.body.replace(/\s+/g, ' ').slice(0, 400);
+      const tag = rc.state ? ` [${rc.state}]` : '';
+      mdLines.push(`- **${rc.author}**${tag}: ${snippet}`);
+    }
+    if (reviewComments.length > 15) {
+      mdLines.push(`- ...and ${reviewComments.length - 15} more comment(s)`);
+    }
+  } else {
+    mdLines.push('', 'No review comments.');
+  }
+
+  return {
+    ok: true,
+    available: true,
+    pr,
+    failedChecks,
+    reviewComments,
+    summaryMarkdown: mdLines.join('\n'),
   };
 }
 

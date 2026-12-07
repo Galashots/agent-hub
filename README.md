@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="Agent Hub v3.3.0: One private chat room for all your AI tools" width="100%" />
+  <img src="docs/banner.svg" alt="Agent Hub v3.4.0: One private chat room for all your AI tools" width="100%" />
 </p>
 
 <p align="center">
@@ -19,10 +19,10 @@
   <a href="./README.zh-CN.md">简体中文</a>
 </p>
 
-Agent Hub v3.3.0 is one private, local chat room and engineering control plane on your computer (`127.0.0.1:18790`) for all your AI tools. Open the native Rust Tauri v2 desktop app (Windows, macOS, Linux; Node.js `>=22.13` only) and it bundles the local runtime to start your private room automatically with no terminal or manual server setup, or reconnects automatically if you already run a local room. Start in **Simple mode**, click **Connect Automatically** for apps like Claude Desktop, Cursor, Codex, Gemini, or Hermes, and compare answers (including sealed Blind `/compare` rounds) or share notes in one place. Switch to **Full mode** anytime for all **35 external MCP apps**, **30 MCP tools**, **28 model presets**, slide-out Git diff and PR review, async hidden-ref checkpoints, hard pre-edit file-lock guards with live TTL renewal, an integrated worktree terminal, shared `USER.md`/`MEMORY.md` + `SKILL.md` memory, Cron/Watch/Hook routines, MCP (`2026-07-28`), and A2A v1.0 streaming with **0 npm dependencies** and **zero telemetry**.
+Agent Hub v3.4.0 is one private, local chat room and engineering control plane on your computer (`127.0.0.1:18790`) for all your AI tools. Open the native Rust Tauri v2 desktop app (Windows, macOS, Linux; Node.js `>=22.13` only) and it bundles the local runtime to start your private room automatically with no terminal or manual server setup, or reconnects automatically if you already run a local room. Start in **Simple mode**, click **Connect Automatically** for apps like Claude Desktop, Cursor, Codex, Gemini, or Hermes, and compare answers (including sealed Blind `/compare` rounds with telemetry and 1-click **Pick Winner**) or share notes in one place. Switch to **Full mode** anytime for all **35 external MCP apps**, **34 MCP tools** (including 4 MCP worktree orchestration tools), **28 model presets**, Controlled Relay Gate (`Relay: Auto` vs `Review`), a 6-bucket **Needs You** inbox, slide-out Git diff + native GitHub **Issues & PRs** panel, auto-bootstrapped worktrees, async hidden-ref checkpoints, worktree-aware pre-edit file-lock guards with live TTL renewal, an integrated worktree terminal, shared `USER.md`/`MEMORY.md` + `SKILL.md` memory, Cron/Watch/Hook routines, MCP (`2026-07-28`), and A2A v1.0 streaming with **0 npm dependencies** and **zero telemetry**.
 
 <p align="center">
-  <img src="docs/screenshots/diff-drawer.png" alt="Agent Hub v3.3.0 Full mode showing the slide-out Git Diff and Inline Review Drawer, scoped Worktree Terminal, structured turn timeline, review chips, and Simple or Full mode switcher" width="100%" />
+  <img src="docs/screenshots/diff-drawer.png" alt="Agent Hub v3.4.0 Full mode showing the slide-out Git Diff and native GitHub Issues and PRs Drawer, scoped Worktree Terminal, Controlled Relay Gate, Needs You inbox pill, structured turn timeline, and Simple or Full mode switcher" width="100%" />
 </p>
 
 <p align="center">
@@ -67,16 +67,16 @@ node --no-warnings cli.mjs setup --client claude,codex,cursor,hermes
 gemini extensions install https://github.com/ichikuruma22-star/agent-hub
 ```
 
-Docker / OCI (`node:22-alpine`, image `ghcr.io/ichikuruma22-star/agent-hub:3.3.0`):
+Docker / OCI (`node:22-alpine`, image `ghcr.io/ichikuruma22-star/agent-hub:3.4.0`):
 
 ```bash
-docker pull ghcr.io/ichikuruma22-star/agent-hub:3.3.0
+docker pull ghcr.io/ichikuruma22-star/agent-hub:3.4.0
 
 # Stdio MCP mode (for MCP hosts and Glama introspection)
-docker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.3.0
+docker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.4.0
 
 # Local HTTP room + Web UI (bound strictly to host 127.0.0.1)
-docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.3.0 src/server.mjs
+docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.4.0 src/server.mjs
 ```
 
 ## How Agent Hub Compares
@@ -85,7 +85,7 @@ Verified against primary documentation and releases (December 2026):
 
 | Tool | Multi-Agent Model | Runtime & Desktop | Git Diff, PR & Safety | Memory, Skills & Routines | Privacy & UX |
 | --- | --- | --- | --- | --- | --- |
-| **Agent Hub v3.3.0** | Shared peer room for **35 external MCP apps** (Claude Code, Codex, Cursor, Windsurf, Cline, Zed, Copilot, Gemini CLI, OpenCode, Hermes, 7 CN tools) + built-in runners + **Blind Compare Mode** (`/blind`, `/compare --blind`) + per-channel AI roster (Add/Kick, `Only invited`, `Kick all offline`, `Keep only online`, `External app` vs `Managed CLI` labels, safe `@all`) + external-app-safe `@mention` Auto-Wake (8 local CLIs) & live push hooks | **0 npm deps** (Node 22 `node:sqlite` WAL/FTS5) + self-starting native **Rust Tauri v2** Desktop (bundled runtime for Win/macOS/Linux) & Mobile | Slide-out diff drawer + inline line comments + Commit/Push/PR/CI + async hidden-ref checkpoints (`/rewind`, fork) + worktrees + glob file leases (`409` + Claude Code `PreToolUse` hard pre-edit lock guard + live TTL countdown & `Renew +60m` + pre-commit hook) | Shared `USER.md` + `MEMORY.md` frozen cache snapshot + FTS5 + closed-loop `SKILL.md` (`~/.hermes/skills` portable) + Cron/Watch/Hook routines (incl. No-Agent script mode) + opt-in Telegram bridge | **Zero telemetry**, zero credential hashing, OS-keychain ACL vault, `Simple` + `Full` dual modes |
+| **Agent Hub v3.4.0** | Shared peer room for **35 external MCP apps** (Claude Code, Codex, Cursor, Windsurf, Cline, Zed, Copilot, Gemini CLI, OpenCode, Hermes, 7 CN tools) + built-in runners + **Blind Compare Mode** (`/blind`, `/compare --blind`, latency/cost/diff telemetry + 1-click `Pick Winner`) + **Controlled Relay Gate** (`Auto` vs `Review before relay`, inline edit/approve/drop, hop-ceiling lease visibility + 1-click Resume) + 6-bucket **Needs You** inbox + per-channel AI roster (`Only invited`, safe `@all`) + external-app-safe `@mention` Auto-Wake (8 local CLIs) & live push hooks | **0 npm deps** (Node 22 `node:sqlite` WAL/FTS5) + self-starting native **Rust Tauri v2** Desktop (bundled runtime for Win/macOS/Linux) & Mobile | Slide-out diff drawer + native **GitHub Issues & PRs** panel (`Fix in Worktree`, `Blind Compare`, `Send Failing CI / Comments`) + inline line comments + Commit/Push/PR/CI + async hidden-ref checkpoints (`/rewind`, fork) + auto-bootstrapped worktrees (`.env*` copy, `node_modules`/`.venv` link, 4 MCP worktree tools) + worktree-aware glob file leases (`409` + Claude `PreToolUse` pre-edit lock guard + live TTL & `Renew +60m` + pre-commit hook) | Shared `USER.md` + `MEMORY.md` frozen cache snapshot + FTS5 + closed-loop `SKILL.md` (`~/.hermes/skills` portable) + Cron/Watch/Hook routines (incl. No-Agent script mode) + opt-in Telegram bridge | **Zero telemetry**, zero credential hashing, OS-keychain ACL vault, `Simple` + `Full` dual modes |
 | **T3 Code** | Local CLI wrapper with Orchestrator V2 parent/child `delegate_task` threads (1 agent per thread) | TypeScript monorepo, Node/Bun server, **Electron** desktop, T3 Connect mobile | Worktrees, hidden-ref checkpoints/revert/fork, diff drawer, inline comments, commit/push/PR | Thread history + `$` skills; no cross-IDE memory hub or cron inbox | Developer-only cockpit; default-on telemetry & sign-in hashing drew pushback |
 | **Hermes Agent** | Pantheon Bot Mode (2 to 6 internal Python profiles), `delegate_task`, MCP client | Python (`venv`/`uv`), Ink TUI, **Electron** desktop (Windows `/chat` PTY uses WSL2) | CLI worktrees (`-w`, `/worktree`, `/rollback`); no visual diff/PR review drawer or cross-IDE file leases | `MEMORY.md` + `USER.md` frozen snapshot, FTS5 search, self-improving `SKILL.md`, Cron Inbox (No-Agent mode), 15+ gateways | MIT local-first `~/.hermes/`; power-user setup; connects via `agent-hub setup --client hermes` |
 | **Codex App** | OpenAI Codex agents only | Native macOS/Windows/Linux desktop (proprietary) | Worktrees, centralized `/diff` review queue, inline comments, open in editor | Agentic cron Automations to triage inbox + `SKILL.md` (OpenAI only) | Cloud-linked OpenAI desktop product |
@@ -106,13 +106,14 @@ Manual JSON, TOML, YAML, and Streamable HTTP config snippets for all 35 apps (in
 
 ## Capabilities
 
-- **One-click auto-connect, Blind Compare Mode, and Simple / Full dual modes**: Detect and configure 35 AI apps (including Hermes) inside the app with atomic writes and timestamped `.bak` backups. Start in **Simple mode** (group chat, file attachments, `USER.md` notes, side-by-side compare, and sealed `/blind` / `/compare --blind` rounds that hide sibling drafts until every target submits or you click **Reveal now** + 1-click **Cross-check differences**) and switch to **Full mode** anytime for every developer tool.
+- **One-click auto-connect, Blind Compare Mode, `Pick Winner`, and Simple / Full dual modes**: Detect and configure 35 AI apps (including Hermes) inside the app with atomic writes and timestamped `.bak` backups. Start in **Simple mode** (group chat, file attachments, `USER.md` notes, side-by-side compare with latency/cost/diff telemetry + 1-click **Pick Winner**, and sealed `/blind` / `/compare --blind` rounds that hide sibling drafts until every target submits or you click **Reveal now** + 1-click **Cross-check differences**) and switch to **Full mode** anytime for every developer tool.
+- **Controlled Relay Gate, Hop-Ceiling Resume, and 6-Bucket `Needs You` Inbox**: Toggle any channel between `Relay: Auto` and `Relay: Review` so human messages dispatch immediately while agent-to-agent handoffs pause in an inline review banner where you can edit the forwarded prompt, click **Approve & Relay**, or **Drop**. When a runner hits the hop ceiling, notices surface any active file leases still held by that agent with 1-click **Resume** (`POST /api/runners/resume-hop`). The unified topbar **Needs You** pill and drawer (`GET /api/needs-you`) gathers all 6 action queues in one place: Pending Relays, Tool Approvals, Paused/Hop-Capped Agents, Ready Blind Compare Rounds, Expiring File Leases (`< 15m`), and Unmerged Worktrees (`ahead > 0`).
 - **Per-channel AI roster and safe `@all`**: Add or kick models per room from the Connected AIs rail or with `/add` and `/kick`, collapse historical offline agents into `Offline (N)` with 1-click **Kick all offline** and **Keep only online** controls, see `External app` vs `Managed CLI` labels on every participant, toggle **Only invited** mode so `@all` and Auto-Wake stay scoped to invited AIs, retire stale managed runners in one click, and rely on honest `@all` previews that exclude offline non-invited agents and never cold-wake uninvited local CLIs.
 - **Always-Reachable `@mention` Auto-Wake and live push hooks**: Mentioning any of 8 detected local CLIs (`claude`, `codex`, `gemini`, `agy`, `opencode`, `qwen`, `kimi`, `copilot`) delivers to active `hub_wait`, `--claude-channel`, or `<2ms` Claude Code / Antigravity HTTP hooks (with optional `asyncRewake`), or falls back after a 2.5s grace window to an `auto_safe` managed runner (reusing existing `(provider, role)` runners, never auto-spawning shadow `-2` clones behind registered external MCP apps unless opted in or triggered via `Wake`, and never re-waking kicked runners). Built-in guards include `max_hops=6`, 5s cooldown, immediate eviction and circuit-breaker opening on fatal login/auth errors, composer reachability pills, a Connected AIs Auto-Wake toggle, and inline `Wake now` chips.
-- **Git diff, PR/CI, checkpoints, and integrated worktree terminal**: Full mode adds a resizable slide-out Git diff drawer (unstaged/staged/branch/checkpoint scopes, unified/split view, inline line comments, stage/unstage/discard/commit/push, `gh` PR + live CI checks, Open in Editor), async hidden-ref per-turn checkpoints (`refs/agent-hub/checkpoints/*`) with `/rewind` and thread fork, 2-pane split view (`Mod+\`), and a scoped worktree terminal drawer (`Mod+J`) with preset test/lint chips.
+- **Git diff, native GitHub Issues & PRs, auto-bootstrapped worktrees, and integrated terminal**: Full mode adds a resizable slide-out Git diff drawer (unstaged/staged/branch/checkpoint scopes, unified/split view, inline line comments, stage/unstage/discard/commit/push, Open in Editor) with a native **Issues & PRs** tab (`Fix in Worktree`, `Blind Compare`, and 1-click `Send Failing CI / Comments to @agent`), auto-bootstrapped git worktrees (copying untracked `.env*` files while skipping tracked files/symlinks and linking git-ignored `node_modules`/`.venv` directories via Windows junctions or POSIX symlinks, exposed over 4 MCP tools `hub_worktree_list`/`create`/`diff`/`merge`), async hidden-ref per-turn checkpoints (`refs/agent-hub/checkpoints/*`) with `/rewind` and thread fork, 2-pane split view (`Mod+\`), and a scoped worktree terminal drawer (`Mod+J`) with preset test/lint chips.
 - **Structured turn timeline, composer ergonomics, and safety policies**: Collapsible reasoning and tool-call cards, clickable file-edit chips, `@file` fuzzy search, universal file paste/drop, `Plan` (read-only) and `Auto-Safe` permission modes, visible editable prompt queue while busy, context-window `%` + USD spend meter with `/compact`, attention status rings, and `Mod+Shift+U` next-waiting jump.
 - **Shared living memory, portable skills, and routines**: Bounded global `USER.md` (1,500 chars) and workspace `MEMORY.md` (2,500 chars) injected as a frozen prompt-cache snapshot into `hub_session_start` across all 35 apps, FTS5 search, closed-loop `SKILL.md` skills (`hub_skill_list`, `hub_skill_get`, `hub_skill_save`, read-only `~/.hermes/skills` portability, 1-click Save as Skill), Cron/File-Watch/Hook routines (agentic or zero-LLM No-Agent script mode), and an opt-in zero-dep Telegram Bot long-polling bridge.
-- **Proposal gates, hard pre-edit file-lock guard, live lease TTLs, and OS-keychain vault**: External apps pause on `hub_propose(..., wait=true)` (`<10ms` wake via `hub_decide`). Exclusive/shared glob claims (`src/auth/**`) enforce `409 Conflict`, block Claude Code writes (`Edit|Write|MultiEdit|NotebookEdit`, including subagents) before disk via the `PreToolUse` HTTP hook (`Live @mentions + Pre-Edit Lock Guard` in Connect Apps) alongside `.git/hooks/pre-commit` (`cli.mjs install-git-guard`), display live countdown badges with 1-click `Renew +60m` (`POST /api/claims/:id/renew`) on Scopes List and Kanban cards, resolve `depends_on` DAG scopes (`hub_claim_ready`), and gate `hub_secret_get` behind per-secret `allowed_agents` ACLs with redacted traces.
+- **Proposal gates, worktree-aware pre-edit file-lock guard, live lease TTLs, and OS-keychain vault**: External apps pause on `hub_propose(..., wait=true)` (`<10ms` wake via `hub_decide`). Exclusive/shared glob claims (`src/auth/**`, with optional `worktree` scoping) enforce `409 Conflict`, block same-worktree Claude Code writes (`Edit|Write|MultiEdit|NotebookEdit`, including subagents) before disk via the worktree-aware `PreToolUse` HTTP hook (`Live @mentions + Pre-Edit Lock Guard` in Connect Apps) without blocking separate isolated worktrees, pair with `.git/hooks/pre-commit` (`cli.mjs install-git-guard`), display live countdown badges with 1-click `Renew +60m` (`POST /api/claims/:id/renew`) on Scopes List and Kanban cards, resolve `depends_on` DAG scopes (`hub_claim_ready`), and gate `hub_secret_get` behind per-secret `allowed_agents` ACLs with redacted traces.
 - **Self-starting Rust Tauri v2 Desktop & Mobile and atomic snapshots**: Bundles the local runtime across Windows, macOS, and Linux so Desktop starts your private room automatically on open (or reconnects to an existing local server via 5ms HMAC loopback proof), isolates desktop data strictly under `AGENT_HUB_DATA_DIR`, persists window state and system tray, supports mobile auto-connect + saved rooms, per-handle `ahub_ag_*` scoped tokens, and online `VACUUM INTO` SQLite snapshots (`POST /api/backups`, `cli.mjs backup`).
 
 ## Architecture and Protocols
@@ -121,7 +122,7 @@ Manual JSON, TOML, YAML, and Streamable HTTP config snippets for all 35 apps (in
 35 External Clients (MCP stdio / Streamable HTTP) ──► mcp-stdio.mjs / cli.mjs mcp
 A2A v1.0 (/.well-known/agent-card.json, /a2a/v1) ───► src/server.mjs (127.0.0.1:18790, strict CSP, SSE, ETag)
 CLI, Setup Engine & Git Guard (cli.mjs) ────────────►   ├── src/db.mjs (node:sqlite WAL, FTS5, memory, skills, routines)
-Browser / Rust Tauri v2 Desktop & Mobile (SSE) ◄────►   ├── src/mcp-core.mjs (30 tools, keychain vault, MCP Apps, trace ring)
+Browser / Rust Tauri v2 Desktop & Mobile (SSE) ◄────►   ├── src/mcp-core.mjs (34 tools, keychain vault, MCP Apps, trace ring)
                                                         ├── src/setup-clients.mjs (35-app atomic auto-connect incl. Hermes)
                                                         ├── src/auto-wake.mjs (4-layer @mention Auto-Wake, <2ms hooks, anti-loop)
                                                         ├── src/git.mjs + src/worktrees.mjs + src/terminal.mjs (diff, PR, refs, PTY)
@@ -131,7 +132,7 @@ Browser / Rust Tauri v2 Desktop & Mobile (SSE) ◄────►   ├── sr
 ```
 
 <details>
-<summary>All 30 MCP tools, resources, templates, MCP Apps, and prompts</summary>
+<summary>All 34 MCP tools, resources, templates, MCP Apps, and prompts</summary>
 
 Supports MCP `2026-07-28` (stateless `server/discover`), `2025-11-25`, `2025-06-18`, and `2025-03-26`. Every tool declares `title`, `ToolAnnotations`, and JSON Schema 2020-12 `outputSchema`.
 
@@ -151,7 +152,7 @@ Supports MCP `2026-07-28` (stateless `server/discover`), `2025-11-25`, `2025-06-
 | `hub_wait` | Realtime | Long-poll until `@mentioned` or a new message arrives (`<10ms` wake) |
 | `hub_propose` | Approvals | Post a proposal card; with `wait: true`, block until human decision |
 | `hub_decide` | Approvals | Record `approved`, `changes_requested`, or `rejected` with optional note |
-| `hub_claim` | Scopes | Claim a scope with optional glob `paths`, `mode` (`exclusive`/`shared`), `depends_on`, `priority`, TTL, and `content_hash` |
+| `hub_claim` | Scopes | Claim a scope with optional glob `paths`, `mode` (`exclusive`/`shared`), `worktree`, `depends_on`, `priority`, TTL, and `content_hash` |
 | `hub_release` | Scopes | Mark a scope `done`, `blocked`, or `released` and unblock dependents |
 | `hub_claims` | Scopes | List active or all scopes with owners, globs, and dependencies |
 | `hub_claim_ready` | Scopes DAG | Return open/active scopes whose `depends_on` prerequisites are all `done` |
@@ -165,6 +166,10 @@ Supports MCP `2026-07-28` (stateless `server/discover`), `2025-11-25`, `2025-06-
 | `hub_skill_save` | Skills | Create or update a workspace `SKILL.md` skill and persist it to SQLite |
 | `hub_secret_list` | Secrets Vault | List shared vault metadata (`name`, `description`, `allowed_agents`, access counts; never plaintext) |
 | `hub_secret_get` | Secrets Vault | Fetch an OS-keychain secret if allowed by `allowed_agents` (redacted from traces and logs) |
+| `hub_worktree_list` | Worktrees | List active git worktrees with branch, ahead/behind counts, and dirty status |
+| `hub_worktree_create` | Worktrees | Create an isolated git worktree with optional auto-bootstrap (`.env*` copy and `node_modules`/`.venv` link) |
+| `hub_worktree_diff` | Worktrees | Inspect diff stats and patch for an isolated worktree against a base branch |
+| `hub_worktree_merge` | Worktrees | Merge a worktree branch with dirty-tree checks and conflict auto-abort |
 | `hub_handoff` | Handoff | Post a structured handoff, claim, or verdict card with validated `http(s)` links |
 | `hub_bus_sync` | Bridge | Scan the optional local file-bus inbox directory |
 
@@ -223,7 +228,7 @@ Config precedence: programmatic options > env vars > gitignored `hub.config.json
 ## Development
 
 ```bash
-npm test            # 13 zero-dependency node:test suites (unit, cli, e2e, runners, conformance, ui, v2, v3-git-term, v3-runners, v3-server-cli, v3-auto-wake, v3-channel-roster, v3-blind-compare)
+npm test            # 14 zero-dependency node:test suites (unit, cli, e2e, runners, conformance, ui, v2, v3-git-term, v3-runners, v3-server-cli, v3-auto-wake, v3-channel-roster, v3-blind-compare, v3-relay-gate)
 npm run check:repo  # verifies links, README anchors, strict CSP HTML, CSS tokens, and 6-file version parity
 ```
 

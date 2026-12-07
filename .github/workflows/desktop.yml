@@ -116,5 +116,5 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-files/* --clobber
           else
-            gh release create "$TAG" release-files/* --title "Agent Hub $TAG" --generate-notes
+            gh release create "$TAG" release-files/* --title "Agent Hub $TAG" --generate-notes || gh release upload "$TAG" release-files/* --clobber
           fi

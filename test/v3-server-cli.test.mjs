@@ -169,7 +169,7 @@ test('v3.0 Desktop 5ms HMAC proof, synchronous hub.pid write, and EADDRINUSE exi
     assert.equal(healthRes.status, 200);
     const health = await healthRes.json();
     assert.equal(health.ok, true);
-    assert.equal(health.version, '3.3.0');
+    assert.equal(health.version, '3.4.0');
     assert.equal(health.pid, process.pid);
     assert.ok(typeof health.instance_id === 'string' && health.instance_id.length >= 16);
     assert.equal(health.proof, expectedProof);
@@ -719,11 +719,11 @@ test('v3.0 Self-improving skills, USER.md/MEMORY.md profiles (caps + disk sync) 
     assert.equal(savedFromMsg.json.skill.id, 'audit-checklist');
     assert.ok(fs.existsSync(savedFromMsg.json.file_path));
 
-    // MCP: verify 30 tools + progressive disclosure + hub_session_start memory/skills injection
-    assert.equal(MCP_TOOLS.length, 30);
+    // MCP: verify 34 tools + progressive disclosure + hub_session_start memory/skills injection
+    assert.equal(MCP_TOOLS.length, 34);
     const mcpList = await ctx.mcpRpc('tools/list');
     assert.equal(mcpList.status, 200);
-    assert.equal(mcpList.json.result.tools.length, 30);
+    assert.equal(mcpList.json.result.tools.length, 34);
     const toolNames = new Set(mcpList.json.result.tools.map((t) => t.name));
     assert.ok(toolNames.has('hub_skill_list'));
     assert.ok(toolNames.has('hub_skill_get'));
@@ -1666,6 +1666,64 @@ test('v3.3.0 POST /api/claims/:id/renew extends expires_at, broadcasts claims_up
     assert.equal(ctx.hub.db.renewClaim(claimId, { ttl_minutes: 60 }), null);
   } finally {
     sseAbort.abort();
+    await ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 14. v3.4.0 Route Smoke Checks (relay-mode, relays, needs-you, git issues/prs)
+// ---------------------------------------------------------------------------
+
+test('v3.4.0 Route smoke: channel relay-mode, relays list, needs-you empty inbox, and GitHub issues/prs graceful fallback', async () => {
+  const ctx = await startTestHub({ seed: true });
+  try {
+    // Owner-only guards on new v3.4 routes
+    assert.equal((await ctx.req('PATCH', '/api/channels/general/relay-mode', { relay_mode: 'review' }, { asOwner: false })).status, 403);
+    assert.equal((await ctx.req('GET', '/api/relays', undefined, { asOwner: false })).status, 403);
+    assert.equal((await ctx.req('GET', '/api/needs-you', undefined, { asOwner: false })).status, 403);
+    assert.equal((await ctx.req('GET', '/api/git/issues', undefined, { asOwner: false })).status, 403);
+    assert.equal((await ctx.req('GET', '/api/git/prs', undefined, { asOwner: false })).status, 403);
+
+    // Relay mode toggle roundtrip
+    const setReview = await ctx.req('PATCH', '/api/channels/general/relay-mode', { relay_mode: 'review' });
+    assert.equal(setReview.status, 200);
+    assert.equal(setReview.json.ok, true);
+    assert.equal(setReview.json.relay_mode, 'review');
+
+    const setAuto = await ctx.req('PATCH', '/api/channels/general/relay-mode', { relay_mode: 'auto' });
+    assert.equal(setAuto.status, 200);
+    assert.equal(setAuto.json.relay_mode, 'auto');
+
+    // Relays & Needs You empty state
+    const relays = await ctx.req('GET', '/api/relays?status=pending');
+    assert.equal(relays.status, 200);
+    assert.equal(relays.json.ok, true);
+    assert.deepEqual(relays.json.relays, []);
+
+    const needsYou = await ctx.req('GET', '/api/needs-you');
+    assert.equal(needsYou.status, 200);
+    assert.equal(needsYou.json.ok, true);
+    assert.equal(needsYou.json.total_count, 0);
+    assert.deepEqual(needsYou.json.pending_relays, []);
+    assert.deepEqual(needsYou.json.pending_approvals, []);
+    assert.deepEqual(needsYou.json.paused_agents, []);
+    assert.deepEqual(needsYou.json.expiring_leases, []);
+    assert.deepEqual(needsYou.json.ready_blind_rounds, []);
+    assert.deepEqual(needsYou.json.unmerged_worktrees, []);
+
+    // Non-git root degrades gracefully on /api/git/issues and /api/git/prs
+    const issues = await ctx.req('GET', '/api/git/issues');
+    assert.equal(issues.status, 200);
+    assert.equal(issues.json.ok, true);
+    assert.equal(issues.json.available, false);
+    assert.deepEqual(issues.json.issues, []);
+
+    const prs = await ctx.req('GET', '/api/git/prs');
+    assert.equal(prs.status, 200);
+    assert.equal(prs.json.ok, true);
+    assert.equal(prs.json.available, false);
+    assert.deepEqual(prs.json.prs, []);
+  } finally {
     await ctx.cleanup();
   }
 });

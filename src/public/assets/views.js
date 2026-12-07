@@ -1565,11 +1565,54 @@ function renderBlindRoundBar(blindRound, { submittedSet = null, inline = false }
   </div>`;
 }
 
+function renderCompareTelemetry(meta) {
+  if (!meta || typeof meta !== 'object') return '';
+  const pills = [];
+  const durMs = Number(meta.duration_ms ?? meta.elapsed_ms ?? meta.latency_ms ?? 0);
+  if (Number.isFinite(durMs) && durMs > 0) {
+    const durLabel = durMs >= 1000 ? `${(durMs / 1000).toFixed(1)}s` : `${Math.round(durMs)}ms`;
+    pills.push(
+      `<span class="compare-telemetry-pill is-latency" title="Elapsed latency">${iconSvg('clock')}<span>${escHtml(durLabel)}</span></span>`,
+    );
+  }
+  const costUsd = Number(meta.cost_usd ?? meta.costUsd ?? 0);
+  const inTok = Number(meta.input_tokens ?? meta.usage?.input_tokens ?? 0);
+  const outTok = Number(meta.output_tokens ?? meta.usage?.output_tokens ?? 0);
+  const totalTok = Number(meta.total_tokens ?? (inTok + outTok));
+  const hasCost = Number.isFinite(costUsd) && costUsd >= 0.0001;
+  const hasTok = Number.isFinite(totalTok) && totalTok > 0;
+  if (hasCost || hasTok) {
+    const costParts = [];
+    if (hasCost) costParts.push(`$${costUsd.toFixed(costUsd < 0.01 ? 4 : 2)}`);
+    if (hasTok) costParts.push(`${fmtSpendTok(totalTok)} tok`);
+    pills.push(
+      `<span class="compare-telemetry-pill is-cost" title="Token and cost usage">${iconSvg('dollar')}<span>${escHtml(costParts.join(' · '))}</span></span>`,
+    );
+  }
+  const diffAdded = Number(meta.diff_added ?? meta.additions ?? 0);
+  const diffDeleted = Number(meta.diff_deleted ?? meta.deletions ?? 0);
+  const diffFiles = Number(meta.diff_files ?? 0);
+  if (
+    (Number.isFinite(diffAdded) && diffAdded > 0) ||
+    (Number.isFinite(diffDeleted) && diffDeleted > 0) ||
+    (Number.isFinite(diffFiles) && diffFiles > 0)
+  ) {
+    const addN = Math.max(0, Math.round(Number.isFinite(diffAdded) ? diffAdded : 0));
+    const delN = Math.max(0, Math.round(Number.isFinite(diffDeleted) ? diffDeleted : 0));
+    pills.push(
+      `<span class="compare-telemetry-pill is-diff" title="Diff statistics">${iconSvg('gitDiff')}<span>+${addN} -${delN}</span></span>`,
+    );
+  }
+  if (!pills.length) return '';
+  return `<div class="compare-col-telemetry" aria-label="Run telemetry">${pills.join('')}</div>`;
+}
+
 /** Side-by-side Compare Deck for multi-agent /compare and /blind threads (strict CSP). */
 export function renderCompareDeck(root, replies = [], state = {}) {
   const blindRound = getBlindRound(root);
   const agents = getCompareTargets(root);
   if (agents.length < 2) return '';
+  const rootSeq = Number(root?.seq || 0);
   const knownAgents = (state.agents || []).map((a) => a.id);
   const replyByAgent = new Map();
   for (const r of replies || []) {
@@ -1635,14 +1678,22 @@ export function renderCompareDeck(root, replies = [], state = {}) {
             rep.meta.thinking ||
             rep.meta.thinking_summary),
       );
+      const telemetryHtml = renderCompareTelemetry(rep.meta);
       const meta = hasRepMeta ? renderRunMeta(rep.meta) : '';
+      const pickWinnerHtml = !isSealedRound
+        ? `<div class="compare-col-foot">
+             <button type="button" class="btn-primary btn-xs compare-pick-winner-btn" data-pick-compare-winner="${escHtml(key)}" data-compare-root="${rootSeq}" title="Select @${escHtml(key)} as winner for #${rootSeq}">${iconSvg('check')}<span>Pick Winner</span></button>
+           </div>`
+        : '';
       return `<article class="compare-col ${hue}${isRevealedRound ? ' compare-col-revealed' : ''}" data-seq="${Number(rep.seq)}">
         <div class="compare-col-head">
           <span class="compare-col-agent"><span class="compare-dot" aria-hidden="true"></span><strong>@${escHtml(key)}</strong></span>
           <span class="mono-meta">#${Number(rep.seq)} · ${escHtml(formatTime(rep.created_at))}</span>
         </div>
+        ${telemetryHtml}
         <div class="compare-col-body msg-body">${renderMarkdown(rep.body, knownAgents)}</div>
         ${meta}
+        ${pickWinnerHtml}
       </article>`;
     })
     .join('');
@@ -3877,4 +3928,341 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
     specialNote: 'Use `--list` to inspect all 35 supported apps and `--dry-run` before writing configs (automatic .bak backups included).',
     code: `# List all 35 supported apps & detected install status:\nnode "${cliPath}" setup --list\n\n# Auto-detect and configure installed AI clients (with .bak backups):\nnode "${cliPath}" setup --dry-run\n\n# Post to #general and wake @codex:\n${envPrefix}node "${cliPath}" post general --from ${cleanAgent} "@codex ready for review"\n\n# Block until mentioned (zero polling):\n${envPrefix}node "${cliPath}" wait ${cleanAgent} --timeout 60\n\n# Claim a glob-leased scope:\n${envPrefix}node "${cliPath}" claim auth-rotation --paths "src/auth/**" --owner ${cleanAgent} --project app\n\n# Export an interactive shareable HTML replay:\n${envPrefix}node "${cliPath}" export --format replay --out replay.html`,
   });
+}
+
+/* ==========================================================================
+   v3.4.0: Controlled Relay Gate Inline Cards & Unified "Needs You" Drawer
+   ========================================================================== */
+
+function readRelayDraft(drafts, id, fallback) {
+  const key = String(id ?? '');
+  if (drafts instanceof Map && drafts.has(key)) return String(drafts.get(key));
+  if (drafts && typeof drafts === 'object' && !(drafts instanceof Map) && Object.prototype.hasOwnProperty.call(drafts, key)) {
+    return String(drafts[key]);
+  }
+  return String(fallback ?? '');
+}
+
+function isBusyId(busyIds, id) {
+  if (!busyIds) return false;
+  if (busyIds instanceof Set) return busyIds.has(String(id));
+  if (Array.isArray(busyIds)) return busyIds.includes(String(id));
+  return false;
+}
+
+function renderRelayCardItem(relay, { showChannel = true, drafts = null, busyIds = null, contextPrefix = 'relay' } = {}) {
+  const id = String(relay?.id ?? '');
+  const fromAgent = String(relay?.from_agent || relay?.sender || 'agent').trim();
+  const targetAgent = String(relay?.target_agent || relay?.target || 'agent').trim();
+  const channel = String(relay?.channel || '').trim();
+  const hop = Number(relay?.hop || 0);
+  const sourceSeq = Number(relay?.source_seq || 0);
+  const initialBody = relay?.edited_body || relay?.original_body || relay?.body || '';
+  const bodyVal = readRelayDraft(drafts, id, initialBody);
+  const busy = isBusyId(busyIds, `relay:${id}`) || isBusyId(busyIds, id);
+  const safeId = `${contextPrefix}_${id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  const timeStr = relay?.created_at ? formatRelativeTime(relay.created_at) : '';
+
+  return `<article class="relay-gate-card" data-relay-id="${escHtml(id)}" role="region" aria-label="Pending relay from @${escHtml(fromAgent)} to @${escHtml(targetAgent)}">
+    <div class="relay-gate-head">
+      <div class="relay-gate-route">
+        <span class="relay-gate-badge">${iconSvg('shield')}<span>Relay Gate</span></span>
+        <strong class="relay-gate-agents">@${escHtml(fromAgent)} <span aria-hidden="true">-&gt;</span> @${escHtml(targetAgent)}</strong>
+        ${showChannel && channel ? `<span class="tag-pill">#${escHtml(channel)}</span>` : ''}
+        ${hop > 0 ? `<span class="tag-pill mono-meta">hop ${hop}</span>` : ''}
+        ${sourceSeq > 0 ? `<span class="mono-meta">#${sourceSeq}</span>` : ''}
+      </div>
+      ${timeStr ? `<span class="mono-meta">${escHtml(timeStr)}</span>` : ''}
+    </div>
+    <label class="sr-only" for="${escHtml(safeId)}">Edit relayed prompt from @${escHtml(fromAgent)} to @${escHtml(targetAgent)}</label>
+    <textarea id="${escHtml(safeId)}" class="field-textarea relay-edit-input" rows="2" data-relay-edit-input="${escHtml(id)}" placeholder="Edit prompt before forwarding to @${escHtml(targetAgent)}…">${escHtml(bodyVal)}</textarea>
+    <div class="relay-gate-actions">
+      <span class="mono-meta relay-gate-hint">Edit or approve before @${escHtml(targetAgent)} starts</span>
+      <div class="relay-gate-btns">
+        <button type="button" class="btn-danger btn-xs" data-drop-relay="${escHtml(id)}"${busy ? ' disabled' : ''}>Drop</button>
+        <button type="button" class="btn-primary btn-xs" data-approve-relay="${escHtml(id)}"${busy ? ' disabled' : ''}>Approve &amp; Relay</button>
+      </div>
+    </div>
+  </article>`;
+}
+
+/**
+ * Render inline Relay Gate cards pinned above the composer for the active channel (strict CSP).
+ */
+export function renderInlineRelayCards(relays = [], { channel = '', drafts = null, busyIds = null } = {}) {
+  const list = (Array.isArray(relays) ? relays : []).filter((r) => {
+    if (!r || r.id == null) return false;
+    if (r.status && String(r.status).toLowerCase() !== 'pending') return false;
+    if (channel && channel !== 'all' && r.channel && r.channel !== channel) return false;
+    return true;
+  });
+  if (!list.length) return '';
+  const showChannel = !channel || channel === 'all';
+  return `<div class="relay-gate-stack" role="region" aria-label="Pending relays awaiting approval">
+    ${list.map((r) => renderRelayCardItem(r, { showChannel, drafts, busyIds, contextPrefix: 'inline_relay' })).join('')}
+  </div>`;
+}
+
+function describePauseReason(entry) {
+  const raw = String(entry?.reason || entry?.pause_reason || entry?.kind || '').trim().toLowerCase();
+  if (/hop/.test(raw)) {
+    const hopN = Number(entry?.hop || entry?.hop_count || 4);
+    return { key: 'hop_ceiling', label: `${hopN}-hop ceiling`, tone: 'amber' };
+  }
+  if (/auth|login/.test(raw) || entry?.auth_paused) {
+    return { key: 'auth', label: 'Auth paused · /login', tone: 'red' };
+  }
+  if (/budget|spend|cap/.test(raw) || entry?.budget_paused) {
+    return { key: 'budget', label: 'Budget cap reached', tone: 'amber' };
+  }
+  if (/rate|429|quota|limit/.test(raw)) {
+    return { key: 'rate_limit', label: 'Rate limited', tone: 'amber' };
+  }
+  return { key: raw || 'paused', label: entry?.reason || entry?.pause_reason || 'Paused', tone: 'amber' };
+}
+
+/**
+ * Render the Unified "Needs You" Drawer body (up to 6 collapsible non-empty sections + clean All clear empty state).
+ */
+export function renderNeedsYouDrawer(data = {}, { nowMs = Date.now(), drafts = null, busyIds = null } = {}) {
+  const pendingRelays = Array.isArray(data?.pending_relays) ? data.pending_relays : [];
+  const pendingApprovals = Array.isArray(data?.pending_approvals) ? data.pending_approvals : [];
+  const pausedAgents = Array.isArray(data?.paused_agents) ? data.paused_agents : [];
+  const readyBlindRounds = Array.isArray(data?.ready_blind_rounds) ? data.ready_blind_rounds : [];
+  const expiringLeases = Array.isArray(data?.expiring_leases) ? data.expiring_leases : [];
+  const unmergedWorktrees = Array.isArray(data?.unmerged_worktrees) ? data.unmerged_worktrees : [];
+
+  const sections = [];
+
+  // 1. Pending Relays
+  if (pendingRelays.length) {
+    const itemsHtml = pendingRelays
+      .map((r) => renderRelayCardItem(r, { showChannel: true, drafts, busyIds, contextPrefix: 'ny_relay' }))
+      .join('');
+    sections.push(`<details class="ny-section ny-section-relays" open>
+      <summary class="ny-section-head">
+        <span class="ny-section-title">${iconSvg('shield')}<span>Pending Relays</span></span>
+        <span class="ny-section-count">${pendingRelays.length}</span>
+      </summary>
+      <div class="ny-section-list">${itemsHtml}</div>
+    </details>`);
+  }
+
+  // 2. Tool Approvals
+  if (pendingApprovals.length) {
+    const itemsHtml = pendingApprovals
+      .map((ap) => {
+        const id = String(ap?.id ?? '');
+        const agentId = String(ap?.agent_id || ap?.agent || 'agent');
+        const toolName = String(ap?.tool_name || ap?.tool || 'tool');
+        const summary = String(ap?.summary || ap?.command || ap?.description || '').trim();
+        const ch = String(ap?.channel || '').trim();
+        const busy = isBusyId(busyIds, `approval:${id}`);
+        return `<article class="ny-item ny-approval-item" data-ny-approval-id="${escHtml(id)}">
+          <div class="ny-item-top">
+            <div class="ny-item-title-group">
+              <strong class="ny-agent-handle">@${escHtml(agentId)}</strong>
+              <span class="tag-pill ny-tool-pill">${escHtml(toolName)}</span>
+              ${ch ? `<span class="tag-pill">#${escHtml(ch)}</span>` : ''}
+            </div>
+            ${ap?.created_at ? `<span class="mono-meta">${escHtml(formatRelativeTime(ap.created_at))}</span>` : ''}
+          </div>
+          ${summary ? `<div class="ny-item-summary"><code>${escHtml(summary)}</code></div>` : ''}
+          <div class="ny-item-actions">
+            <button type="button" class="btn-primary btn-xs" data-ny-approve-tool="${escHtml(id)}" data-decision="allow"${busy ? ' disabled' : ''}>Approve</button>
+            <button type="button" class="btn-danger btn-xs" data-ny-deny-tool="${escHtml(id)}" data-decision="deny"${busy ? ' disabled' : ''}>Deny</button>
+          </div>
+        </article>`;
+      })
+      .join('');
+    sections.push(`<details class="ny-section ny-section-approvals" open>
+      <summary class="ny-section-head">
+        <span class="ny-section-title">${iconSvg('lock')}<span>Tool Approvals</span></span>
+        <span class="ny-section-count">${pendingApprovals.length}</span>
+      </summary>
+      <div class="ny-section-list">${itemsHtml}</div>
+    </details>`);
+  }
+
+  // 3. Paused / Hop-Capped Agents
+  if (pausedAgents.length) {
+    const itemsHtml = pausedAgents
+      .map((p) => {
+        const agentId = String(p?.agent || p?.agent_id || p?.id || 'agent');
+        const reason = describePauseReason(p);
+        const ch = String(p?.channel || '').trim();
+        const seqVal = p?.seq ?? p?.source_seq ?? '';
+        const seqStr = seqVal !== '' && seqVal != null ? String(Number(seqVal)) : '';
+        const detail = String(p?.detail || p?.message || '').trim();
+        const leases = Array.isArray(p?.active_leases)
+          ? p.active_leases
+          : Array.isArray(p?.leases)
+            ? p.leases
+            : Array.isArray(p?.claims)
+              ? p.claims
+              : [];
+        const leaseKeys = leases.map((l) => String(l?.scope_key || l?.key || '')).filter(Boolean);
+        const hasLeases = leases.length > 0 || Number(p?.active_leases_count || p?.lease_count || 0) > 0;
+        const leasesHtml = leases.length
+          ? `<div class="ny-paused-leases">
+              <span class="mono-meta">Active file leases (${leases.length}):</span>
+              <div class="ny-lease-chips">${leases
+                .map((l) => {
+                  const lbl = l?.target || l?.scope_key || (Array.isArray(l?.paths) ? l.paths[0] : '') || 'scope';
+                  const pill = l?.expires_at || l?.expired ? renderLeaseTtlPill(l, nowMs) : '';
+                  return `<span class="ny-lease-chip"><code>${escHtml(String(lbl))}</code>${pill}</span>`;
+                })
+                .join('')}</div>
+            </div>`
+          : '';
+        const busyResume = isBusyId(busyIds, `resume:${agentId}`);
+        const busyRelease = isBusyId(busyIds, `release-leases:${agentId}`);
+        return `<article class="ny-item ny-paused-item" data-ny-paused-agent="${escHtml(agentId)}">
+          <div class="ny-item-top">
+            <div class="ny-item-title-group">
+              <strong class="ny-agent-handle">@${escHtml(agentId)}</strong>
+              <span class="tag-pill ny-pause-badge is-${escHtml(reason.tone)}">${escHtml(reason.label)}</span>
+              ${ch ? `<span class="tag-pill">#${escHtml(ch)}</span>` : ''}
+              ${seqStr ? `<span class="mono-meta">#${escHtml(seqStr)}</span>` : ''}
+            </div>
+            ${p?.updated_at || p?.created_at ? `<span class="mono-meta">${escHtml(formatRelativeTime(p.updated_at || p.created_at))}</span>` : ''}
+          </div>
+          ${detail ? `<div class="ny-item-desc">${escHtml(detail)}</div>` : ''}
+          ${leasesHtml}
+          <div class="ny-item-actions">
+            <button type="button" class="btn-primary btn-xs" data-resume-hop="${escHtml(agentId)}" data-resume-channel="${escHtml(ch)}" data-resume-seq="${escHtml(seqStr)}" data-resume-reason="${escHtml(reason.key)}"${busyResume ? ' disabled' : ''}>${iconSvg('play')}<span>Resume</span></button>
+            ${
+              hasLeases
+                ? `<button type="button" class="btn-secondary btn-xs" data-release-agent-leases="${escHtml(agentId)}" data-lease-keys="${escHtml(leaseKeys.join(','))}"${busyRelease ? ' disabled' : ''}>Release Leases</button>`
+                : ''
+            }
+          </div>
+        </article>`;
+      })
+      .join('');
+    sections.push(`<details class="ny-section ny-section-paused" open>
+      <summary class="ny-section-head">
+        <span class="ny-section-title">${iconSvg('zap')}<span>Paused / Hop-Capped Agents</span></span>
+        <span class="ny-section-count">${pausedAgents.length}</span>
+      </summary>
+      <div class="ny-section-list">${itemsHtml}</div>
+    </details>`);
+  }
+
+  // 4. Ready Blind Compare Rounds
+  if (readyBlindRounds.length) {
+    const itemsHtml = readyBlindRounds
+      .map((br) => {
+        const roundId = String(br?.id || br?.round_id || '');
+        const ch = String(br?.channel || '').trim();
+        const promptSeq = Number(br?.prompt_seq ?? br?.seq ?? 0);
+        const targets = Array.isArray(br?.targets) ? br.targets : [];
+        const submitted = Array.isArray(br?.submitted) ? br.submitted : [];
+        const submittedCount = targets.length
+          ? targets.filter((t) => submitted.includes(t)).length
+          : submitted.length;
+        const busy = isBusyId(busyIds, `blind:${roundId}`);
+        return `<article class="ny-item ny-blind-item" data-ny-blind-id="${escHtml(roundId)}">
+          <div class="ny-item-top">
+            <div class="ny-item-title-group">
+              <span class="tag-pill tag-blind-sealed">${iconSvg('eyeOff')}<span>Blind · ${submittedCount}/${targets.length || submittedCount}</span></span>
+              ${ch ? `<span class="tag-pill">#${escHtml(ch)}</span>` : ''}
+              ${promptSeq > 0 ? `<span class="mono-meta">#${promptSeq}</span>` : ''}
+            </div>
+            ${br?.created_at ? `<span class="mono-meta">${escHtml(formatRelativeTime(br.created_at))}</span>` : ''}
+          </div>
+          ${targets.length ? `<div class="ny-item-desc mono-meta">${targets.map((t) => `@${escHtml(String(t))}`).join(' · ')}</div>` : ''}
+          <div class="ny-item-actions">
+            <button type="button" class="btn-primary btn-xs" data-reveal-blind="${escHtml(roundId)}"${busy ? ' disabled' : ''}>${iconSvg('eye')}<span>Reveal Now</span></button>
+          </div>
+        </article>`;
+      })
+      .join('');
+    sections.push(`<details class="ny-section ny-section-blind" open>
+      <summary class="ny-section-head">
+        <span class="ny-section-title">${iconSvg('eye')}<span>Ready Blind Compare Rounds</span></span>
+        <span class="ny-section-count">${readyBlindRounds.length}</span>
+      </summary>
+      <div class="ny-section-list">${itemsHtml}</div>
+    </details>`);
+  }
+
+  // 5. Expiring File Leases (< 15m)
+  if (expiringLeases.length) {
+    const itemsHtml = expiringLeases
+      .map((c) => {
+        const claimId = String(c?.id ?? '');
+        const scopeKey = String(c?.scope_key || c?.key || '');
+        const target = String(c?.target || scopeKey || 'Scope');
+        const owner = String(c?.owner || 'agent');
+        const paths = parseStringList(c?.paths, c?.paths_json);
+        const busy = isBusyId(busyIds, `claim:${claimId || scopeKey}`);
+        return `<article class="ny-item ny-lease-item" data-ny-claim-id="${escHtml(claimId)}">
+          <div class="ny-item-top">
+            <div class="ny-item-title-group">
+              <strong>${escHtml(target)}</strong>
+              <span class="mono-meta">@${escHtml(owner)}</span>
+            </div>
+            ${renderLeaseTtlPill(c, nowMs)}
+          </div>
+          ${paths.length ? `<div class="scope-paths-row">${paths.map((p) => `<code class="scope-path-chip">${escHtml(p)}</code>`).join('')}</div>` : ''}
+          <div class="ny-item-actions">
+            ${claimId ? `<button type="button" class="btn-secondary btn-xs lease-renew-btn" data-renew-claim="${escHtml(claimId)}"${busy ? ' disabled' : ''}>${iconSvg('refresh')}<span>Renew +60m</span></button>` : ''}
+            ${scopeKey ? `<button type="button" class="btn-secondary btn-xs" data-ny-release-claim="${escHtml(scopeKey)}"${busy ? ' disabled' : ''}>Release</button>` : ''}
+          </div>
+        </article>`;
+      })
+      .join('');
+    sections.push(`<details class="ny-section ny-section-leases" open>
+      <summary class="ny-section-head">
+        <span class="ny-section-title">${iconSvg('clock')}<span>Expiring File Leases (&lt; 15m)</span></span>
+        <span class="ny-section-count">${expiringLeases.length}</span>
+      </summary>
+      <div class="ny-section-list">${itemsHtml}</div>
+    </details>`);
+  }
+
+  // 6. Unmerged Worktrees (ahead > 0)
+  if (unmergedWorktrees.length) {
+    const itemsHtml = unmergedWorktrees
+      .map((wt) => {
+        const wtId = String(wt?.id || wt?.slug || wt?.name || wt?.branch || '');
+        const branch = String(wt?.branch || wtId || 'worktree');
+        const ahead = Math.max(0, Number(wt?.ahead || 0));
+        const dirty = Math.max(0, Number(wt?.dirty_count || 0));
+        return `<article class="ny-item ny-worktree-item" data-ny-wt-id="${escHtml(wtId)}">
+          <div class="ny-item-top">
+            <div class="ny-item-title-group">
+              <span class="wt-branch-pill">${iconSvg('gitBranch')}<code>${escHtml(branch)}</code></span>
+              ${wt?.agent ? `<span class="tag-pill">@${escHtml(String(wt.agent))}</span>` : ''}
+            </div>
+            <div class="ny-wt-badges">
+              <span class="tag-pill ny-ahead-pill">+${ahead} ahead</span>
+              ${dirty > 0 ? `<span class="tag-pill sev-medium">${dirty} modified</span>` : ''}
+            </div>
+          </div>
+          <div class="ny-item-actions">
+            <button type="button" class="btn-secondary btn-xs" data-open-wt-diff="${escHtml(wtId)}" data-wt-branch="${escHtml(branch)}">${iconSvg('gitDiff')}<span>Review Diff</span></button>
+          </div>
+        </article>`;
+      })
+      .join('');
+    sections.push(`<details class="ny-section ny-section-worktrees" open>
+      <summary class="ny-section-head">
+        <span class="ny-section-title">${iconSvg('gitBranch')}<span>Unmerged Worktrees</span></span>
+        <span class="ny-section-count">${unmergedWorktrees.length}</span>
+      </summary>
+      <div class="ny-section-list">${itemsHtml}</div>
+    </details>`);
+  }
+
+  if (!sections.length) {
+    return `<div class="empty-state compact ny-all-clear">
+      <div class="ny-clear-icon" aria-hidden="true">${iconSvg('checkCircle')}</div>
+      <h3>All clear</h3>
+      <p>No pending relays, tool approvals, paused agents, ready blind rounds, expiring file leases, or unmerged worktrees need your attention right now.</p>
+    </div>`;
+  }
+
+  return `<div class="ny-sections">${sections.join('')}</div>`;
 }

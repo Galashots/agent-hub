@@ -18,15 +18,31 @@ import {
   renderConnectAppGrid,
   renderConnectDetails,
   renderFindingsList,
+  renderInlineRelayCards,
   renderMessageFeed,
   renderMessageHtml,
   renderMissionCard,
+  renderNeedsYouDrawer,
   renderPlaybookCards,
   renderRoomStage,
   renderRosterList,
   renderScopedTokensList,
   renderScopesKanban,
 } from '../src/public/assets/views.js';
+import { DIFF_SCOPES, renderDiffDrawer, renderGitHubIssuesAndPrs } from '../src/public/assets/diff-drawer.js';
+import {
+  approveRelay,
+  dropRelay,
+  getGitHubIssues,
+  getGitHubPrs,
+  getNeedsYou,
+  getPendingRelays,
+  getPrFeedback,
+  resumeHopCeiling,
+  sendPrFeedback,
+  setChannelRelayMode,
+  startIssueWorktree,
+} from '../src/public/assets/api.js';
 import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
 import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
 import {
@@ -2130,5 +2146,448 @@ test('v3.3.0 File-Lease TTL Countdown, 1-Click Renew +60m, Pre-Edit Lock Guard U
   assert.match(leaseSection, /\.connect-hooks-pill\.is-lease-guard\b/);
   for (const fm of leaseSection.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
     assert.ok(Number(fm[1]) >= 11, `v3.3.0 lease CSS font-size ${fm[1]}px must be >= 11px`);
+  }
+});
+
+test('v3.4.0 Unified Needs You Drawer renders all 6 sections, All clear empty state, XSS escaping & strict CSP', () => {
+  const now = Date.parse('2026-12-07T15:00:00Z');
+  const iso = (deltaMs) => new Date(now + deltaMs).toISOString();
+
+  // 1. Empty state renders clean All clear copy and zero sections
+  const emptyHtml = renderNeedsYouDrawer(
+    {
+      total_count: 0,
+      pending_relays: [],
+      pending_approvals: [],
+      paused_agents: [],
+      expiring_leases: [],
+      ready_blind_rounds: [],
+      unmerged_worktrees: [],
+    },
+    { nowMs: now },
+  );
+  assert.match(emptyHtml, /ny-all-clear/);
+  assert.match(emptyHtml, /All clear/);
+  assert.doesNotMatch(emptyHtml, /ny-section-head/);
+  assert.doesNotMatch(emptyHtml, /\sstyle=/i);
+  assert.doesNotMatch(emptyHtml, /\son[a-z]+=/i);
+
+  // 2. Populated drawer renders all 6 collapsible sections cleanly and escapes malicious inputs
+  const fullHtml = renderNeedsYouDrawer(
+    {
+      total_count: 6,
+      pending_relays: [
+        {
+          id: 'rel_42',
+          channel: 'backend',
+          source_seq: 118,
+          from_agent: 'claude',
+          target_agent: 'codex',
+          original_body: 'Check <script>xss()</script> edge case',
+          edited_body: null,
+          status: 'pending',
+          hop: 2,
+          created_at: iso(-30000),
+        },
+      ],
+      pending_approvals: [
+        {
+          id: 'apr_9',
+          run_id: 'run_9',
+          agent_id: 'codex',
+          tool_name: 'Bash',
+          summary: 'rm -rf <tmp>',
+          channel: 'backend',
+          created_at: iso(-20000),
+        },
+      ],
+      paused_agents: [
+        {
+          agent: 'gemini',
+          reason: 'hop_ceiling',
+          hop: 4,
+          channel: 'general',
+          seq: 205,
+          active_leases: [
+            { id: 77, scope_key: 'auth:oauth', target: 'src/auth/oauth.mjs', expires_at: iso(25 * 60000) },
+          ],
+          created_at: iso(-60000),
+        },
+      ],
+      ready_blind_rounds: [
+        {
+          id: 'bld_ready1',
+          channel: 'general',
+          prompt_seq: 310,
+          targets: ['claude', 'codex'],
+          submitted: ['claude', 'codex'],
+          status: 'sealed',
+          created_at: iso(-120000),
+        },
+      ],
+      expiring_leases: [
+        {
+          id: 88,
+          scope_key: 'db:schema',
+          target: 'src/db.mjs',
+          owner: 'claude',
+          paths: ['src/db.mjs'],
+          expires_at: iso(6 * 60000),
+          expired: false,
+        },
+      ],
+      unmerged_worktrees: [
+        {
+          id: 'wt_fix_12',
+          branch: 'agent/codex/issue-12',
+          agent: 'codex',
+          ahead: 3,
+          behind: 0,
+          dirty_count: 1,
+        },
+      ],
+    },
+    { nowMs: now, drafts: new Map([['rel_42', 'Edited prompt for <codex>']]) },
+  );
+
+  // Section 1: Pending Relays (with draft override, escaping, Approve & Relay + Drop)
+  assert.match(fullHtml, /Pending Relays/);
+  assert.match(fullHtml, /@claude[\s\S]*?-&gt;[\s\S]*?@codex/);
+  assert.match(fullHtml, /class="field-textarea relay-edit-input"[^>]*data-relay-edit-input="rel_42"[^>]*>Edited prompt for &lt;codex&gt;<\/textarea>/);
+  assert.match(fullHtml, /data-approve-relay="rel_42"[^>]*>Approve &amp; Relay<\/button>/);
+  assert.match(fullHtml, /data-drop-relay="rel_42"[^>]*>Drop<\/button>/);
+
+  // Section 2: Tool Approvals
+  assert.match(fullHtml, /Tool Approvals/);
+  assert.match(fullHtml, /rm -rf &lt;tmp&gt;/);
+  assert.match(fullHtml, /data-ny-approve-tool="apr_9"[^>]*>Approve<\/button>/);
+  assert.match(fullHtml, /data-ny-deny-tool="apr_9"[^>]*>Deny<\/button>/);
+
+  // Section 3: Paused / Hop-Capped Agents + active leases + Resume + Release Leases
+  assert.match(fullHtml, /Paused \/ Hop-Capped Agents/);
+  assert.match(fullHtml, /4-hop ceiling/);
+  assert.match(fullHtml, /src\/auth\/oauth\.mjs/);
+  assert.match(fullHtml, /data-resume-hop="gemini"[^>]*data-resume-channel="general"[^>]*data-resume-seq="205"/);
+  assert.match(fullHtml, /data-release-agent-leases="gemini"[^>]*data-lease-keys="auth:oauth"[^>]*>Release Leases<\/button>/);
+
+  // Section 4: Ready Blind Compare Rounds
+  assert.match(fullHtml, /Ready Blind Compare Rounds/);
+  assert.match(fullHtml, /Blind · 2\/2/);
+  assert.match(fullHtml, /data-reveal-blind="bld_ready1"[^>]*>[\s\S]*?Reveal Now/);
+
+  // Section 5: Expiring File Leases (< 15m)
+  assert.match(fullHtml, /Expiring File Leases/);
+  assert.match(fullHtml, /class="lease-ttl-pill is-soon"[^>]*>[\s\S]*?Expires in 6m/);
+  assert.match(fullHtml, /data-renew-claim="88"[^>]*>[\s\S]*?Renew \+60m/);
+  assert.match(fullHtml, /data-ny-release-claim="db:schema"[^>]*>Release<\/button>/);
+
+  // Section 6: Unmerged Worktrees
+  assert.match(fullHtml, /Unmerged Worktrees/);
+  assert.match(fullHtml, /agent\/codex\/issue-12/);
+  assert.match(fullHtml, /\+3 ahead/);
+  assert.match(fullHtml, /data-open-wt-diff="wt_fix_12"[^>]*>[\s\S]*?Review Diff/);
+
+  // Strict CSP & XSS hygiene
+  assert.equal(fullHtml.toLowerCase().includes('<script'), false);
+  assert.doesNotMatch(fullHtml, /\sstyle=/i);
+  assert.doesNotMatch(fullHtml, /\son[a-z]+=/i);
+
+  // 3. Partial data only renders non-empty sections
+  const partialHtml = renderNeedsYouDrawer({
+    pending_relays: [],
+    pending_approvals: [],
+    paused_agents: [],
+    ready_blind_rounds: [],
+    expiring_leases: [],
+    unmerged_worktrees: [{ id: 'wt_1', branch: 'feat/x', ahead: 2 }],
+  });
+  assert.match(partialHtml, /Unmerged Worktrees/);
+  assert.doesNotMatch(partialHtml, /Pending Relays|Tool Approvals|Paused \/ Hop-Capped|Ready Blind|Expiring File Leases/);
+});
+
+test('v3.4.0 Inline Relay Gate cards filter by channel, support edits/approve/drop, and preserve strict CSP', () => {
+  const relays = [
+    {
+      id: 'r_gen',
+      channel: 'general',
+      source_seq: 40,
+      from_agent: 'claude',
+      target_agent: 'codex',
+      original_body: 'Review auth <patch>',
+      status: 'pending',
+      hop: 1,
+      created_at: '2026-12-07T15:00:00Z',
+    },
+    {
+      id: 'r_other',
+      channel: 'security',
+      source_seq: 41,
+      from_agent: 'codex',
+      target_agent: 'gemini',
+      original_body: 'Other channel relay',
+      status: 'pending',
+      hop: 1,
+      created_at: '2026-12-07T15:01:00Z',
+    },
+    {
+      id: 'r_done',
+      channel: 'general',
+      source_seq: 39,
+      from_agent: 'claude',
+      target_agent: 'codex',
+      original_body: 'Already resolved',
+      status: 'approved',
+      hop: 1,
+      created_at: '2026-12-07T14:55:00Z',
+    },
+  ];
+
+  const genHtml = renderInlineRelayCards(relays, { channel: 'general' });
+  assert.match(genHtml, /class="relay-gate-card" data-relay-id="r_gen"/);
+  assert.match(genHtml, /Review auth &lt;patch&gt;/);
+  assert.match(genHtml, /class="field-textarea relay-edit-input"[^>]*data-relay-edit-input="r_gen"/);
+  assert.match(genHtml, /data-approve-relay="r_gen"/);
+  assert.match(genHtml, /data-drop-relay="r_gen"/);
+  assert.doesNotMatch(genHtml, /r_other/, 'filters out relays from other channels');
+  assert.doesNotMatch(genHtml, /r_done/, 'filters out non-pending relays');
+  assert.doesNotMatch(genHtml, /\sstyle=/i);
+  assert.doesNotMatch(genHtml, /\son[a-z]+=/i);
+
+  const allHtml = renderInlineRelayCards(relays, { channel: 'all' });
+  assert.match(allHtml, /r_gen/);
+  assert.match(allHtml, /r_other/);
+  assert.match(allHtml, /#security/);
+  assert.equal(renderInlineRelayCards(relays, { channel: 'empty-room' }), '');
+
+  // Regression: hydrated DB rows default edited_body to '' (empty string) and must fall back to original_body
+  const emptyEditedHtml = renderInlineRelayCards(
+    [{ id: 'r_empty_edit', channel: 'general', from_agent: 'claude', target_agent: 'codex', original_body: 'Fallback body text', edited_body: '', status: 'pending' }],
+    { channel: 'general' },
+  );
+  assert.match(emptyEditedHtml, /Fallback body text/, 'empty edited_body must fall back to original_body');
+});
+
+test('v3.4.0 Diff Drawer Issues & PRs tab renders GitHub Issues, PRs, CI badges, actions, and gh-unavailable fallback safely', () => {
+  assert.ok(DIFF_SCOPES.some((s) => s.id === 'github' && s.label === 'Issues & PRs'));
+
+  // 1. Unavailable state (gh not authenticated or not a GitHub repo)
+  const unavailHtml = renderDiffDrawer({
+    status: { isGit: true, branch: 'main', files: [] },
+    scope: 'github',
+    githubIssues: { ok: true, available: false, issues: [] },
+    githubPrs: { ok: true, available: false, prs: [] },
+  });
+  assert.match(unavailHtml, /data-diff-scope="github"[^>]*>Issues &amp; PRs<\/button>/);
+  assert.match(unavailHtml, /Run <code>gh auth login<\/code> in a GitHub repo to list issues and pull requests here\./);
+  assert.doesNotMatch(unavailHtml, /diff-drawer-footer/, 'commit footer hides on Issues & PRs tab');
+  assert.doesNotMatch(unavailHtml, /\sstyle=/i);
+  assert.doesNotMatch(unavailHtml, /\son[a-z]+=/i);
+
+  // 2. Populated Issues & PRs tab
+  const ghHtml = renderDiffDrawer({
+    status: { isGit: true, branch: 'main', files: [] },
+    scope: 'github',
+    githubAgents: ['claude', 'codex'],
+    githubSelectedAgent: 'codex',
+    githubCompareAgent: 'claude',
+    githubIssues: {
+      ok: true,
+      available: true,
+      issues: [
+        {
+          number: 42,
+          title: 'Fix <race> in relay gate',
+          state: 'OPEN',
+          labels: [{ name: 'bug' }, 'priority:high'],
+          author: { login: 'octocat' },
+          url: 'https://github.com/org/repo/issues/42',
+        },
+      ],
+    },
+    githubPrs: {
+      ok: true,
+      available: true,
+      prs: [
+        {
+          number: 77,
+          title: 'Add blind compare telemetry',
+          state: 'OPEN',
+          headRefName: 'feat/compare-v34',
+          baseRefName: 'main',
+          author: 'alice',
+          url: 'https://github.com/org/repo/pull/77',
+          isDraft: true,
+          reviewDecision: 'CHANGES_REQUESTED',
+          failedChecksCount: 2,
+        },
+      ],
+    },
+  });
+  assert.match(ghHtml, /#42/);
+  assert.match(ghHtml, /Fix &lt;race&gt; in relay gate/);
+  assert.match(ghHtml, /gh-label-pill">bug<\/span>/);
+  assert.match(ghHtml, /gh-label-pill">priority:high<\/span>/);
+  assert.match(ghHtml, /by octocat/);
+  assert.match(ghHtml, /data-gh-fix-issue="42"[^>]*>[\s\S]*?Fix in Worktree/);
+  assert.match(ghHtml, /data-gh-blind-issue="42"[^>]*>[\s\S]*?Blind Compare/);
+
+  assert.match(ghHtml, /#77/);
+  assert.match(ghHtml, /feat\/compare-v34 -&gt; main/);
+  assert.match(ghHtml, /gh-pr-draft">Draft<\/span>/);
+  assert.match(ghHtml, /gh-pr-changes">Changes requested<\/span>/);
+  assert.match(ghHtml, /gh-ci-fail-badge">2 failing checks<\/span>/);
+  assert.match(ghHtml, /data-gh-send-pr-feedback="77"[^>]*>[\s\S]*?Send Failing CI \/ Comments to @codex/);
+  assert.doesNotMatch(ghHtml, /\sstyle=/i);
+  assert.doesNotMatch(ghHtml, /\son[a-z]+=/i);
+
+  // Defense-in-depth: javascript: URL in GitHub issue/PR never becomes clickable
+  const unsafeGh = renderGitHubIssuesAndPrs({
+    issuesData: { available: true, issues: [{ number: 1, title: 'XSS', url: 'javascript:alert(1)' }] },
+    prsData: { available: true, prs: [] },
+  });
+  assert.doesNotMatch(unsafeGh, /javascript:/);
+});
+
+test('v3.4.0 Compare Deck renders telemetry pills (latency, cost, diff stats) & 1-click Pick Winner while protecting sealed blind replies', () => {
+  const uiState = {
+    channel: 'general',
+    agents: [agent('human'), agent('claude'), agent('codex')],
+    publicConfig: { defaultHuman: 'human' },
+    messages: [],
+  };
+  const normalRoot = {
+    seq: 990,
+    channel: 'general',
+    sender: 'human',
+    kind: 'chat',
+    body: '@claude @codex compare',
+    meta: { compare: { id: 'cmp_v34', agents: ['claude', 'codex'], prompt: 'compare' } },
+    created_at: '2026-12-07T15:10:00Z',
+  };
+  const replies = [
+    {
+      seq: 991,
+      sender: 'claude',
+      body: 'Approach A',
+      created_at: '2026-12-07T15:10:12Z',
+      meta: { duration_ms: 12400, cost_usd: 0.04, diff_added: 42, diff_deleted: 11, diff_files: 2 },
+    },
+    {
+      seq: 992,
+      sender: 'codex',
+      body: 'Approach B',
+      created_at: '2026-12-07T15:10:09Z',
+      meta: { duration_ms: 8200, cost_usd: 0.02, total_tokens: 3400 },
+    },
+  ];
+
+  const html = renderCompareDeck(normalRoot, replies, uiState);
+  assert.match(html, /compare-telemetry-pill is-latency[^>]*>[\s\S]*?12\.4s/);
+  assert.match(html, /compare-telemetry-pill is-cost[^>]*>[\s\S]*?\$0\.04/);
+  assert.match(html, /compare-telemetry-pill is-diff[^>]*>[\s\S]*?\+42 -11/);
+  assert.match(html, /compare-telemetry-pill is-latency[^>]*>[\s\S]*?8\.2s/);
+  assert.match(html, /compare-telemetry-pill is-cost[^>]*>[\s\S]*?\$0\.02 · 3\.4k tok/);
+  assert.match(html, /data-pick-compare-winner="claude" data-compare-root="990"[^>]*>[\s\S]*?Pick Winner/);
+  assert.match(html, /data-pick-compare-winner="codex" data-compare-root="990"[^>]*>[\s\S]*?Pick Winner/);
+  assert.doesNotMatch(html, /\sstyle=/i);
+  assert.doesNotMatch(html, /\son[a-z]+=/i);
+
+  // Sealed blind round must NOT leak telemetry pills or show Pick Winner before reveal
+  const sealedRoot = {
+    ...normalRoot,
+    seq: 995,
+    meta: {
+      compare: true,
+      blind_compare: true,
+      blind_round: { id: 'bld_tel1', targets: ['claude', 'codex'], submitted: ['claude'], status: 'sealed' },
+    },
+  };
+  const sealedReply = {
+    seq: 996,
+    sender: 'claude',
+    body: 'HIDDEN',
+    created_at: '2026-12-07T15:11:00Z',
+    meta: { blind_round_id: 'bld_tel1', blind_sealed: true, duration_ms: 9999, cost_usd: 0.12, diff_added: 50, diff_deleted: 5 },
+  };
+  const sealedHtml = renderCompareDeck(sealedRoot, [sealedReply], uiState);
+  assert.doesNotMatch(sealedHtml, /compare-col-telemetry/);
+  assert.doesNotMatch(sealedHtml, /data-pick-compare-winner/);
+});
+
+test('v3.4.0 API helpers, index.html markup, app.js wiring, strict CSP, CSS vars & font-sizes (>= 11px)', async () => {
+  // 1. Verify all 11 exported API helpers call exact locked contract endpoints & payloads
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null });
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  try {
+    await setChannelRelayMode('general', 'review');
+    await getPendingRelays({ channel: 'general' });
+    await approveRelay('rel_1', 'Edited prompt');
+    await dropRelay('rel_2');
+    await resumeHopCeiling({ channel: 'general', seq: 55, agent: 'codex' });
+    await getNeedsYou({ workspace_id: 'default' });
+    await getGitHubIssues({ workspace: 'default' });
+    await getGitHubPrs({ workspace: 'default' });
+    await getPrFeedback(12, { workspace: 'default' });
+    await startIssueWorktree(42, { agent: 'claude', blind: false, channel: 'general' });
+    await sendPrFeedback(12, { agent: 'codex', channel: 'general' });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  assert.equal(calls[0].method, 'PATCH');
+  assert.equal(calls[0].url, '/api/channels/general/relay-mode');
+  assert.deepEqual(calls[0].body, { relay_mode: 'review' });
+  assert.equal(calls[1].url, '/api/relays?status=pending&channel=general');
+  assert.equal(calls[2].url, '/api/relays/rel_1/approve');
+  assert.deepEqual(calls[2].body, { edited_body: 'Edited prompt' });
+  assert.equal(calls[3].url, '/api/relays/rel_2/drop');
+  assert.equal(calls[4].url, '/api/runners/resume-hop');
+  assert.deepEqual(calls[4].body, { channel: 'general', seq: 55, agent: 'codex' });
+  assert.equal(calls[5].url, '/api/needs-you?workspace_id=default');
+  assert.equal(calls[6].url, '/api/git/issues?workspace=default');
+  assert.equal(calls[7].url, '/api/git/prs?workspace=default');
+  assert.equal(calls[8].url, '/api/git/prs/12/feedback?workspace=default');
+  assert.equal(calls[9].url, '/api/git/issues/42/worktree');
+  assert.equal(calls[10].url, '/api/git/prs/12/send-feedback');
+
+  // 2. Verify index.html v3.4.0 elements & strict CSP
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(import.meta.dirname, '..');
+  const html = fs.readFileSync(path.join(root, 'src/public/index.html'), 'utf8');
+  assert.match(html, /id="needsYouBtn" class="needs-you-pill hidden"/);
+  assert.match(html, /id="approvalsPill" class="approvals-pill hidden"/);
+  assert.match(html, /id="relayModeBtn"/);
+  assert.match(html, /id="relayGateBanner"/);
+  assert.match(html, /id="needsYouDrawer"/);
+  assert.doesNotMatch(html, /\sstyle=/i);
+  assert.doesNotMatch(html, /\son[a-z]+=/i);
+
+  // 3. Verify app.js SSE listeners & winner posting wiring
+  const appJs = fs.readFileSync(path.join(root, 'src/public/assets/app.js'), 'utf8');
+  for (const evName of ['relay_pending', 'relay_resolved', 'hop_ceiling', 'channel_updated', 'claims_updated', 'blind_round_updated']) {
+    assert.match(appJs, new RegExp(`es\\.addEventListener\\('${evName}'`), `app.js wires ${evName} SSE`);
+  }
+  assert.match(appJs, /Winner selected for #\$\{seqNum\} — proceed with this approach\./);
+
+  // 4. Verify app.css zero undefined vars & all v3.4.0 font-sizes >= 11px
+  const css = fs.readFileSync(path.join(root, 'src/public/assets/app.css'), 'utf8');
+  const defs = new Set([...css.matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((m) => m[1]));
+  for (const m of css.matchAll(/var\((--[a-z0-9-]+)(?:,[^)]+)?\)/gi)) {
+    assert.ok(defs.has(m[1]), `app.css undefined CSS var ${m[1]}`);
+  }
+  const v340Section = css.slice(css.indexOf('v3.4.0: Unified "Needs You" Inbox'));
+  assert.ok(v340Section.length > 500, 'v3.4.0 CSS section exists');
+  assert.match(v340Section, /\.needs-you-pill\b/);
+  assert.match(v340Section, /\.relay-mode-pill\.is-review\b/);
+  assert.match(v340Section, /\.relay-gate-card\b/);
+  assert.match(v340Section, /\.compare-telemetry-pill\b/);
+  assert.match(v340Section, /\.gh-ci-fail-badge\b/);
+  for (const fm of v340Section.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
+    assert.ok(Number(fm[1]) >= 11, `v3.4.0 CSS font-size ${fm[1]}px must be >= 11px`);
   }
 });

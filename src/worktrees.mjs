@@ -28,6 +28,97 @@ export const WORKTREE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,100}$/i;
 export const BASE_BRANCH_RE = /^[a-z0-9][a-z0-9._/-]{0,120}$/i;
 
 const IS_WIN = process.platform === 'win32';
+const BOOTSTRAP_ENV_FILES = Object.freeze(['.env', '.env.local', '.env.development', '.env.test']);
+const BOOTSTRAP_DEP_DIRS = Object.freeze(['node_modules', '.venv', 'venv']);
+
+/**
+ * Pure string-only worktree key detector (zero FS access).
+ * - Paths containing `/.agent-hub-worktrees/<id>` (case-insensitive segment) -> `'hub:' + id.toLowerCase()`
+ * - Paths containing `/runners/<id>/worktree` (case-insensitive segments) -> `'runner:' + id.toLowerCase()`
+ * - Everything else -> `'main'`
+ */
+export function detectWorktreeKey(cwdPath) {
+  if (!cwdPath || typeof cwdPath !== 'string') return 'main';
+  const norm = cwdPath.trim().replace(/\\/g, '/');
+  if (!norm) return 'main';
+  const segments = norm.split('/').filter(Boolean);
+  for (let i = 0; i < segments.length; i++) {
+    if (segments[i].toLowerCase() === WORKTREE_DIR_NAME && i + 1 < segments.length) {
+      const id = segments[i + 1];
+      if (WORKTREE_ID_RE.test(id) && !id.includes('..')) {
+        return `hub:${id.toLowerCase()}`;
+      }
+    }
+  }
+  for (let i = 0; i < segments.length; i++) {
+    if (
+      segments[i].toLowerCase() === 'runners' &&
+      i + 2 < segments.length &&
+      segments[i + 2].toLowerCase() === 'worktree'
+    ) {
+      const id = segments[i + 1];
+      if (WORKTREE_ID_RE.test(id) && !id.includes('..')) {
+        return `runner:${id.toLowerCase()}`;
+      }
+    }
+  }
+  return 'main';
+}
+
+async function bootstrapWorktree(repoRoot, wtPath, env) {
+  const copied = [];
+  const linked = [];
+
+  // 1. Copy untracked regular local env files (never follow symlinks or overwrite existing/tracked files)
+  for (const name of BOOTSTRAP_ENV_FILES) {
+    try {
+      const src = path.join(repoRoot, name);
+      const dst = path.join(wtPath, name);
+      const srcStat = await fs.lstat(src);
+      if (!srcStat.isFile() || srcStat.isSymbolicLink()) continue;
+      const tracked = await execGit(['ls-files', '--error-unmatch', '--', name], repoRoot, { env });
+      if (tracked.ok) continue;
+      let dstExists = false;
+      try {
+        await fs.lstat(dst);
+        dstExists = true;
+      } catch {
+        dstExists = false;
+      }
+      if (dstExists) continue;
+      await fs.copyFile(src, dst, fs.constants.COPYFILE_EXCL);
+      copied.push(name);
+    } catch {
+      /* best-effort non-fatal */
+    }
+  }
+
+  // 2. Link git-ignored dependency directories (NTFS junction on Windows, dir symlink on POSIX)
+  for (const name of BOOTSTRAP_DEP_DIRS) {
+    try {
+      const src = path.join(repoRoot, name);
+      const dst = path.join(wtPath, name);
+      const srcStat = await fs.lstat(src);
+      if (!srcStat.isDirectory() || srcStat.isSymbolicLink()) continue;
+      const ignored = await execGit(['check-ignore', '-q', '--', name], repoRoot, { env });
+      if (!ignored.ok) continue;
+      let dstExists = false;
+      try {
+        await fs.lstat(dst);
+        dstExists = true;
+      } catch {
+        dstExists = false;
+      }
+      if (dstExists) continue;
+      await fs.symlink(src, dst, IS_WIN ? 'junction' : 'dir');
+      linked.push(name);
+    } catch {
+      /* best-effort non-fatal */
+    }
+  }
+
+  return { copied, linked };
+}
 
 async function pathExists(p) {
   try {
@@ -347,7 +438,7 @@ export async function listWorktrees(repoHint, { env = process.env, dataDir = '' 
 
 export async function createWorktree(
   repoHint,
-  { agent, slug, base_branch = '' } = {},
+  { agent, slug, base_branch = '', bootstrap = true } = {},
   { env = process.env, dataDir = '' } = {},
 ) {
   const cleanAgent = validateSlug(agent, 'agent').toLowerCase();
@@ -404,6 +495,9 @@ export async function createWorktree(
     throw statusError(500, `Failed to create worktree: ${(addRes.stderr || addRes.stdout || 'unknown git error').trim()}`);
   }
 
+  const bootstrapped =
+    bootstrap !== false ? await bootstrapWorktree(ctx.repo_root, wtPath, env) : { copied: [], linked: [] };
+
   const listing = await listWorktrees(ctx.repo_root, { env, dataDir });
   const created = listing.worktrees.find((w) => w.id === id) || {
     id,
@@ -421,7 +515,7 @@ export async function createWorktree(
     slug: cleanSlug,
     base_branch: baseRef,
   };
-  return { ok: true, worktree: created, base_branch: baseRef };
+  return { ok: true, worktree: created, base_branch: baseRef, bootstrapped };
 }
 
 export async function getWorktreeDiff(

@@ -4,6 +4,29 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-12-08
+
+### Added
+- **Controlled Relay Gate, Hop-Ceiling Lease Visibility, and 6-Bucket `Needs You` Inbox (`src/db.mjs`, `src/runners/manager.mjs`, `src/server.mjs`, `src/public/*`, `test/v3-relay-gate.test.mjs`)**:
+  - Added per-channel `relay_mode` (`auto` or `review`) via `PATCH /api/channels/:name/relay-mode` and topbar toggle `#relayModeBtn`. Human messages always dispatch immediately; in `review` channels, agent-to-agent dispatches queue in `pending_relays` with `relay_pending` SSE updates, inline `.relay-gate-card` edit/approve/drop banners, and `GET /api/relays`, `POST /api/relays/:id/approve`, and `POST /api/relays/:id/drop`.
+  - Upgraded hop-ceiling handling in `RunnerManager` to report active file leases held by the paused sender, broadcast `hop_ceiling` SSE events with lease details, and support 1-click resume at `hop = 0` via `POST /api/runners/resume-hop`.
+  - Added `GET /api/needs-you` and the topbar `Needs you` pill + drawer (`#needsYouBtn`, `#needsYouDrawer`) unifying 6 action buckets: Pending Relays, Tool Approvals, Paused/Hop-Capped Agents (with Resume and Release Leases), Ready Blind Compare Rounds (Reveal Now), Expiring File Leases (`< 15m`, Renew +60m / Release), and Unmerged Worktrees (`ahead > 0`, Review Diff).
+  - Added `test/v3-relay-gate.test.mjs` and wired it into `npm test`, expanding verification to **14** zero-dependency test suites.
+- **Worktree Auto-Bootstrap, Worktree-Aware `PreToolUse` Lock Scoping, and 4 MCP Worktree Tools (`src/worktrees.mjs`, `src/auto-wake.mjs`, `src/mcp-core.mjs`, `test/v3-git-term.test.mjs`, `test/v3-auto-wake.test.mjs`)**:
+  - Upgraded `createWorktree(..., { bootstrap: true })` to copy untracked regular `.env`/`.env.local`/`.env.development`/`.env.test` files (skipping symlinks and tracked files) and link git-ignored `node_modules`/`.venv`/`venv` directories (NTFS junctions on Windows, directory symlinks on POSIX).
+  - Added `detectWorktreeKey(cwdPath)` and additive `claims.worktree` storage so Claude Code's `PreToolUse` pre-edit lock guard keeps strict `deny` inside the same worktree while allowing edits across separate isolated worktrees.
+  - Added 4 MCP worktree orchestration tools (`hub_worktree_list`, `hub_worktree_create`, `hub_worktree_diff`, `hub_worktree_merge`), raising the MCP server tool count from 30 to 34, and added optional `worktree` scoping to `hub_claim`.
+- **Native GitHub Issues & PRs Panel and Side-by-Side Compare `Pick Winner` (`src/git.mjs`, `src/server.mjs`, `src/public/assets/diff-drawer.js`, `src/public/assets/views.js`, `src/public/assets/app.js`, `test/ui.test.mjs`)**:
+  - Added zero-dependency `gh` helpers (`listGitHubIssues`, `listGitHubPrs`, `getPrFeedback`) and REST routes (`GET /api/git/issues`, `GET /api/git/prs`, `GET /api/git/prs/:num/feedback`, `POST /api/git/issues/:num/worktree`, `POST /api/git/prs/:num/send-feedback`) with graceful fallback when `gh` is unavailable or unauthenticated.
+  - Added an `Issues & PRs` tab inside the Diff Drawer with 1-click `Fix in Worktree`, `Blind Compare`, and `Send Failing CI / Comments to @agent`.
+  - Added latency, cost/token, and diff-stat telemetry pills plus a 1-click `Pick Winner` action to Side-by-Side Compare columns (keeping sealed blind rounds protected until reveal).
+
+### Changed
+- **Release Upload Hardening, Synthetic `v3.4.0` Media, and Manifest Parity (`.github/workflows/*`, `docs/`, `desktop/*`, `mobile/*`, `README.md`, `README.zh-CN.md`)**:
+  - Hardened `.github/workflows/desktop.yml` and `.github/workflows/mobile.yml` release-upload fallback (`gh release create ... || gh release upload ... --clobber`) against concurrent tag-release creation races while keeping strict platform build gating.
+  - Regenerated synthetic, leak-free `v3.4.0` screenshots (`docs/screenshots/*.png`) and `docs/social-preview.png` (`1280x640`) from an isolated temporary demo hub.
+  - Synced `3.4.0` across `package.json`, `src/config.mjs`, `server.json` (`:3.4.0`), `gemini-extension.json`, `desktop/*`, `mobile/*`, Cargo lockfiles, welcome shells, Docker `:3.4.0` workflows/snippets, `scripts/demo.mjs`, and docs (`README.md`, `README.zh-CN.md`, `docs/index.html`, `docs/CLIENTS.md`, `docs/replay-demo.js`, `docs/banner.svg`, `docs/social-preview.svg`), and re-staged `desktop/runtime/`.
+
 ## [3.3.0] - 2026-12-07
 
 ### Added

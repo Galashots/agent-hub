@@ -162,9 +162,19 @@
             <span id="updateAvailableText">Update ready · Reload</span>
           </button>
 
+          <button type="button" id="needsYouBtn" class="needs-you-pill hidden" title="Needs You inbox: pending relays, approvals, paused agents, expiring leases, ready blind rounds &amp; unmerged worktrees" aria-label="Open Needs You inbox">
+            <span data-icon="bell"></span>
+            <span id="needsYouText">Needs you · 0</span>
+          </button>
+
           <button type="button" id="approvalsPill" class="approvals-pill hidden" title="Agents waiting for your approval (Ctrl+Shift+U)">
             <span data-icon="shield"></span>
             <span id="approvalsPillText"></span>
+          </button>
+
+          <button type="button" id="relayModeBtn" class="topbar-ghost-btn relay-mode-pill chat-only desktop-topbar-tool" aria-pressed="false" title="Toggle agent-to-agent relay gate: Auto forwards immediately, Review pauses for your approval">
+            <span data-icon="shield"></span>
+            <span id="relayModeLabel">Relay: Auto</span>
           </button>
 
           <button type="button" id="diffToggleBtn" class="topbar-ghost-btn chat-only desktop-topbar-tool hidden" data-dev-only="1" title="Git Diff, inline review &amp; PR drawer (Ctrl+Shift+D)" aria-label="Toggle Git diff drawer">
@@ -212,6 +222,10 @@
               <button type="button" id="mobileFiltersBtn" class="mobile-overflow-item chat-only" data-mobile-proxy="chatFiltersToggle" role="menuitem">
                 <span data-icon="sliders"></span>
                 <span>Filters</span>
+              </button>
+              <button type="button" id="mobileRelayModeBtn" class="mobile-overflow-item chat-only" data-mobile-proxy="relayModeBtn" role="menuitem">
+                <span data-icon="shield"></span>
+                <span id="mobileRelayModeLabel">Relay: Auto</span>
               </button>
               <button type="button" class="mobile-overflow-item" data-mobile-proxy="memoryBtn" role="menuitem">
                 <span data-icon="book"></span>
@@ -622,6 +636,7 @@
 
       <!-- COMPOSER -->
       <div id="composerWrap" class="composer-wrap">
+        <div id="relayGateBanner" class="relay-gate-banner hidden" role="region" aria-label="Pending agent relays"></div>
         <div id="roomActivity" class="room-activity hidden" role="group" aria-label="Current activity in this room"></div>
         <div id="promptQueueStrip" class="prompt-queue-strip hidden" data-dev-only="1" aria-label="Queued follow-up prompts"></div>
         <div id="kitchenBar" class="kitchen-bar-wrap hidden" aria-label="Active runner controls"></div>
@@ -1728,6 +1743,31 @@
         </button>
       </div>
       <div id="turnActionBody"></div>
+    </div>
+  </dialog>
+
+  <!-- NEEDS YOU UNIFIED INBOX DRAWER (v3.4.0) -->
+  <dialog id="needsYouDrawer" class="modal-dialog modal-wide needs-you-drawer" aria-labelledby="needsYouTitle">
+    <div class="modal-card needs-you-card">
+      <div class="modal-head">
+        <div>
+          <div class="needs-you-head-row">
+            <h2 id="needsYouTitle">Needs You</h2>
+            <span id="needsYouCountBadge" class="needs-you-count-badge">0</span>
+          </div>
+          <p class="modal-desc tight">Pending relays, tool approvals, paused agents, ready blind rounds, expiring leases, and unmerged worktrees.</p>
+        </div>
+        <div class="panel-head-actions">
+          <button type="button" id="refreshNeedsYouBtn" class="btn-secondary btn-xs" title="Refresh Needs You">
+            <span data-icon="refresh"></span>
+            <span>Refresh</span>
+          </button>
+          <button type="button" id="closeNeedsYouBtn" class="ghost-icon-btn" aria-label="Close Needs You drawer">
+            <span data-icon="close"></span>
+          </button>
+        </div>
+      </div>
+      <div id="needsYouBody" class="needs-you-body"></div>
     </div>
   </dialog>
 

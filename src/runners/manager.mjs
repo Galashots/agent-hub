@@ -302,6 +302,7 @@ export class RunnerManager {
     this.agents = new Map(); // id -> { config, session, sessionKey, queue, current, recentRuns, logs }
     this.live = new Map(); // run_id -> live view
     this.pendingApprovals = new Map(); // approval id -> { agentId, requestId, timer }
+    this.hopPauses = new Map(); // `${channel}:${target}` -> hop-ceiling pause record
     this.pendingDiffs = new Set(); // in-flight read-only git diff snapshots
     this.detectCache = null;
     this.liveModelsCache = new Map(); // providerId -> { at, result }
@@ -896,6 +897,12 @@ export class RunnerManager {
       }
       if (changed) this.#broadcastQueue(st);
     }
+    for (const [k, v] of [...this.hopPauses.entries()]) {
+      if (v.channel === from) {
+        this.hopPauses.delete(k);
+        this.hopPauses.set(`${to}:${v.target}`, { ...v, channel: to });
+      }
+    }
     this.#broadcastAgents();
   }
 
@@ -928,6 +935,9 @@ export class RunnerManager {
       for (const q of st.queue) if (q.msg.channel === name) this.store.updateRun(q.run.id, { status: 'not_started', error: `#${name} was deleted`, ended_at: nowIso() });
       st.queue = kept;
       if (removed) this.#broadcastQueue(st);
+    }
+    for (const [k, v] of [...this.hopPauses.entries()]) {
+      if (v.channel === name) this.hopPauses.delete(k);
     }
     this.#broadcastAgents();
     return stranded;
@@ -991,6 +1001,9 @@ export class RunnerManager {
     }
     const stopP = this.#stopAllSessions(st).catch(() => {});
     this.agents.delete(id);
+    for (const [k, v] of [...this.hopPauses.entries()]) {
+      if (v.target === id) this.hopPauses.delete(k);
+    }
     // Provider session goes; private notes and runs stay attached to the retired uid (history/provenance)
     // and are never visible to a later agent that reclaims this name.
     this.store.deleteAgentConfig(id, st.config.uid);
@@ -1625,6 +1638,310 @@ export class RunnerManager {
     return this.db.isAgentAllowedInChannel(channel, id, { workspaceId, isBroadcastAll });
   }
 
+  #isHumanSender(msg) {
+    const sender = String(msg?.sender || '').trim().toLowerCase();
+    const defaultHuman = String(this.config.defaultHuman || 'human').trim().toLowerCase();
+    if (msg?.meta?.human === true) return true;
+    if (msg?.meta?.actor === 'human' && sender === defaultHuman) return true;
+    if (sender === 'human' || sender === 'owner' || sender === 'user') return true;
+    if (sender && sender === defaultHuman && msg?.meta?.managed !== true) return true;
+    return false;
+  }
+
+  #handleHopCeiling(st, msg, hop) {
+    const sender = String(msg?.sender || '').trim();
+    const activeLeases =
+      typeof this.db.listClaims === 'function' && sender
+        ? this.db.listClaims({ status: 'active' }).filter((c) => c.owner === sender && !c.expired)
+        : [];
+    const scopePaths = [];
+    for (const c of activeLeases) {
+      const candidates =
+        Array.isArray(c.paths) && c.paths.length > 0
+          ? c.paths
+          : [c.file_path || c.target || c.scope_key].filter(Boolean);
+      for (const p of candidates) {
+        const clean = String(p || '').trim();
+        if (clean && !scopePaths.includes(clean)) scopePaths.push(clean);
+      }
+    }
+    const leaseNote =
+      activeLeases.length > 0
+        ? ` Active file leases still held by @${sender}: ${scopePaths
+            .slice(0, 4)
+            .map((p) => `\`${p}\``)
+            .join(', ')}${scopePaths.length > 4 ? ` (+${scopePaths.length - 4} more)` : ''} (release in Scopes or click Resume).`
+        : '';
+    this.#notice(
+      msg,
+      `\`${st.config.id}\` was not started: this conversation already passed ${this.maxHops} agent-to-agent hops. Mention it yourself to continue.${leaseNote}`,
+      st.config.id,
+    );
+    const leasePayload = activeLeases.map((c) => ({
+      id: c.id,
+      scope: c.scope_key || (Array.isArray(c.paths) && c.paths[0]) || c.target || '',
+      scope_key: c.scope_key || '',
+      target: c.target || '',
+      paths: Array.isArray(c.paths) ? c.paths : [],
+      owner: c.owner,
+      expires_at: c.expires_at || null,
+      worktree: c.worktree || '',
+    }));
+    const pauseKey = `${msg.channel}:${st.config.id}`;
+    this.hopPauses.set(pauseKey, {
+      channel: msg.channel,
+      seq: msg.seq ?? null,
+      from: sender,
+      target: st.config.id,
+      agent: st.config.id,
+      hop,
+      max_hops: this.maxHops,
+      maxHops: this.maxHops,
+      paused_at: nowIso(),
+      reason: `${this.maxHops}-hop ceiling reached (${sender ? `@${sender} -> ` : ''}@${st.config.id})`,
+      active_leases: leasePayload,
+    });
+    if (this.hopPauses.size > 200) {
+      const firstKey = this.hopPauses.keys().next().value;
+      if (firstKey) this.hopPauses.delete(firstKey);
+    }
+    this.#broadcast('hop_ceiling', {
+      channel: msg.channel,
+      seq: msg.seq ?? null,
+      from: sender,
+      target: st.config.id,
+      hop,
+      maxHops: this.maxHops,
+      active_leases: leasePayload,
+    });
+  }
+
+  /** Approve a queued agent-to-agent relay (optionally editing the forwarded body) and enqueue the target runner. */
+  approveRelay(id, { edited_body } = {}) {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) throw new RunnerHttpError(400, 'relay id is required');
+    const existing = typeof this.db.getPendingRelay === 'function' ? this.db.getPendingRelay(cleanId) : null;
+    if (!existing) throw new RunnerHttpError(404, `Pending relay '${cleanId}' not found`);
+    if (existing.status !== 'pending') {
+      throw new RunnerHttpError(409, `Relay '${cleanId}' is already '${existing.status}'`);
+    }
+    const st = this.agents.get(existing.target_agent);
+    if (!st) throw new RunnerHttpError(404, `managed agent '${existing.target_agent}' not found`);
+    if (!st.config.enabled) throw new RunnerHttpError(409, `managed agent '${existing.target_agent}' is disabled`);
+
+    const trimmedEdited = typeof edited_body === 'string' ? edited_body.trim() : '';
+    const relay = this.db.resolvePendingRelay(cleanId, { status: 'approved', edited_body: trimmedEdited });
+    if (!relay) throw new RunnerHttpError(409, `Relay '${cleanId}' is no longer pending`);
+    this.#broadcast('relay_resolved', { relay, channel: relay.channel }, true);
+
+    const finalBody = relay.edited_body || relay.original_body;
+    const sourceMsg = relay.source_seq && typeof this.db.getMessage === 'function' ? this.db.getMessage(relay.source_seq) : null;
+    const dispatchMsg = {
+      ...(sourceMsg
+        ? {
+            reply_to: sourceMsg.reply_to ?? null,
+            kind: sourceMsg.kind || 'chat',
+            subject: sourceMsg.subject || '',
+            files: sourceMsg.files || [],
+          }
+        : {}),
+      seq: relay.source_seq,
+      channel: relay.channel,
+      sender: relay.from_agent,
+      body: finalBody,
+      meta: {
+        ...(sourceMsg?.meta && typeof sourceMsg.meta === 'object' ? sourceMsg.meta : {}),
+        hop: relay.hop,
+        relay_approved: true,
+        relay_id: relay.id,
+      },
+    };
+    const enq = this.#enqueue(st, dispatchMsg, relay.hop);
+    return { ok: true, relay, run_id: enq?.run_id || null };
+  }
+
+  /** Drop (cancel) a queued agent-to-agent relay cleanly. */
+  dropRelay(id) {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) throw new RunnerHttpError(400, 'relay id is required');
+    const existing = typeof this.db.getPendingRelay === 'function' ? this.db.getPendingRelay(cleanId) : null;
+    if (!existing) throw new RunnerHttpError(404, `Pending relay '${cleanId}' not found`);
+    if (existing.status !== 'pending') {
+      throw new RunnerHttpError(409, `Relay '${cleanId}' is already '${existing.status}'`);
+    }
+    const relay = this.db.resolvePendingRelay(cleanId, { status: 'dropped' });
+    if (!relay) throw new RunnerHttpError(409, `Relay '${cleanId}' is no longer pending`);
+    this.#broadcast('relay_resolved', { relay, channel: relay.channel }, true);
+    return { ok: true, relay };
+  }
+
+  /** Resume a hop-ceiling paused target runner by re-enqueueing the blocked message at hop = 0. */
+  resumeHopCeiling({ channel = '', seq = null, agent = '' } = {}) {
+    const cleanAgent = String(agent || '').trim().toLowerCase().replace(/^@/, '');
+    if (!cleanAgent) throw new RunnerHttpError(400, 'agent is required');
+    const st = this.agents.get(cleanAgent);
+    if (!st) throw new RunnerHttpError(404, `managed agent '${cleanAgent}' not found`);
+    if (!st.config.enabled) throw new RunnerHttpError(409, `managed agent '${cleanAgent}' is disabled`);
+
+    let cleanChannel = String(channel || '').trim().replace(/^#/, '').toLowerCase();
+    let msg = null;
+
+    if (seq !== null && seq !== undefined && seq !== '') {
+      const numSeq = Number(seq);
+      if (!Number.isInteger(numSeq) || numSeq <= 0) {
+        throw new RunnerHttpError(400, 'seq must be a positive integer');
+      }
+      msg = typeof this.db.getMessage === 'function' ? this.db.getMessage(numSeq) : null;
+      if (!msg || msg.deleted_at) throw new RunnerHttpError(404, `message #${numSeq} not found`);
+      if (!cleanChannel) cleanChannel = msg.channel;
+    } else {
+      if (!cleanChannel) {
+        for (const p of this.hopPauses.values()) {
+          if (p.target === cleanAgent) {
+            cleanChannel = p.channel;
+            if (p.seq && typeof this.db.getMessage === 'function') {
+              const cand = this.db.getMessage(p.seq);
+              if (cand && !cand.deleted_at) msg = cand;
+            }
+            break;
+          }
+        }
+      }
+      if (!msg && cleanChannel) {
+        const paused = this.hopPauses.get(`${cleanChannel}:${cleanAgent}`);
+        if (paused?.seq && typeof this.db.getMessage === 'function') {
+          const cand = this.db.getMessage(paused.seq);
+          if (cand && !cand.deleted_at) msg = cand;
+        }
+        if (!msg && typeof this.db.readMessages === 'function') {
+          const recent = this.db.readMessages({ channel: cleanChannel, limit: 20 });
+          const nonNotice = recent.filter((m) => m.sender !== 'system' && !m.meta?.managed_notice);
+          msg = nonNotice[nonNotice.length - 1] || recent[recent.length - 1] || null;
+        }
+      }
+      if (!msg) {
+        throw new RunnerHttpError(404, cleanChannel ? `no message found in #${cleanChannel} to resume` : 'channel or seq is required');
+      }
+    }
+
+    this.hopPauses.delete(`${msg.channel}:${cleanAgent}`);
+    if (cleanChannel && cleanChannel !== msg.channel) {
+      this.hopPauses.delete(`${cleanChannel}:${cleanAgent}`);
+    }
+
+    const resumeMsg = {
+      ...msg,
+      meta: {
+        ...(msg.meta && typeof msg.meta === 'object' ? msg.meta : {}),
+        hop: 0,
+        hop_resumed: true,
+        manual_wake: true,
+      },
+    };
+    const enq = this.#enqueue(st, resumeMsg, 0);
+    return {
+      ok: Boolean(enq?.queued),
+      queued: Boolean(enq?.queued),
+      run_id: enq?.run_id || null,
+      channel: msg.channel,
+      seq: msg.seq,
+      agent: cleanAgent,
+      ...(enq?.reason ? { reason: enq.reason } : {}),
+    };
+  }
+
+  /** Collect currently paused/hop-capped managed runners for the unified Needs You aggregator. */
+  getPausedAgents() {
+    const out = [];
+    const now = Date.now();
+    for (const st of this.agents.values()) {
+      const id = st.config.id;
+      const displayName = st.config.display_name || id;
+      if (st.authPaused) {
+        out.push({
+          id,
+          agent: id,
+          display_name: displayName,
+          reason: 'auth',
+          detail: st.authPausedReason || 'Authentication error — sign in or rotate API key',
+          channel: '',
+          seq: null,
+          from: '',
+          hop: null,
+          max_hops: this.maxHops,
+          paused_at: st.lastErrorAt || null,
+          last_failed_run_id: st.lastFailedRunId || null,
+        });
+      } else if (st.budgetPaused) {
+        out.push({
+          id,
+          agent: id,
+          display_name: displayName,
+          reason: 'budget',
+          detail: st.budgetPausedReason || 'Budget cap reached',
+          channel: '',
+          seq: null,
+          from: '',
+          hop: null,
+          max_hops: this.maxHops,
+          paused_at: st.lastErrorAt || null,
+          last_failed_run_id: st.lastFailedRunId || null,
+        });
+      } else if (!st.current && st.lastError && ['rate_limit', 'quota', 'process_crash'].includes(st.lastErrorKind)) {
+        out.push({
+          id,
+          agent: id,
+          display_name: displayName,
+          reason: st.lastErrorKind === 'process_crash' ? 'crash' : 'rate_limit',
+          detail: st.lastError,
+          channel: '',
+          seq: null,
+          from: '',
+          hop: null,
+          max_hops: this.maxHops,
+          paused_at: st.lastErrorAt || null,
+          last_failed_run_id: st.lastFailedRunId || null,
+        });
+      } else {
+        const recentCount = (st.recentRuns || []).filter((t) => now - t < RATE_WINDOW_MS).length;
+        if (recentCount >= RATE_MAX_RUNS) {
+          out.push({
+            id,
+            agent: id,
+            display_name: displayName,
+            reason: 'rate_limit',
+            detail: `Rate-limited (${RATE_MAX_RUNS} runs per minute)`,
+            channel: '',
+            seq: null,
+            from: '',
+            hop: null,
+            max_hops: this.maxHops,
+            paused_at: nowIso(),
+            last_failed_run_id: st.lastFailedRunId || null,
+          });
+        }
+      }
+    }
+    for (const p of this.hopPauses.values()) {
+      const st = this.agents.get(p.target);
+      out.push({
+        id: p.target,
+        agent: p.target,
+        display_name: st?.config?.display_name || p.target,
+        reason: 'hop_ceiling',
+        detail: p.reason,
+        channel: p.channel,
+        seq: p.seq,
+        from: p.from,
+        hop: p.hop,
+        max_hops: p.max_hops,
+        paused_at: p.paused_at,
+        last_failed_run_id: null,
+      });
+    }
+    return out;
+  }
+
   /** Explicitly wake a managed runner (called by AutoWakeEngine; clears authPaused on manual_wake). */
   wakeAgent(id, msg) {
     if (this.closed || !msg || msg.deleted_at) return { ok: false, queued: false, reason: 'closed' };
@@ -1674,8 +1991,23 @@ export class RunnerManager {
     }
     const hop = Number(msg.meta?.hop || 0);
     if (hop >= this.maxHops) {
-      this.#notice(msg, `\`${st.config.id}\` was not started: this conversation already passed ${this.maxHops} agent-to-agent hops. Mention it yourself to continue.`, st.config.id);
+      this.#handleHopCeiling(st, msg, hop);
       return { ok: false, queued: false, reason: 'max_hops_reached' };
+    }
+    if (!isManualWake && msg.meta?.relay_approved !== true && !this.#isHumanSender(msg)) {
+      const relayMode = typeof this.db.getChannelRelayMode === 'function' ? this.db.getChannelRelayMode(msg.channel) : 'auto';
+      if (relayMode === 'review' && typeof this.db.createPendingRelay === 'function') {
+        const relay = this.db.createPendingRelay({
+          channel: msg.channel,
+          source_seq: msg.seq,
+          from_agent: msg.sender,
+          target_agent: st.config.id,
+          original_body: msg.body || '',
+          hop,
+        });
+        this.#broadcast('relay_pending', { relay, channel: relay.channel }, true);
+        return { ok: true, queued: false, status: 'pending_relay', relay_id: relay.id };
+      }
     }
     return this.#enqueue(st, msg, hop);
   }
@@ -1779,10 +2111,29 @@ export class RunnerManager {
       targets.add(pickLeastBusy(pool));
     }
 
+    const isHumanSender = this.#isHumanSender(msg);
+    const relayMode =
+      !isHumanSender && !isManualWake && msg.meta?.relay_approved !== true && typeof this.db.getChannelRelayMode === 'function'
+        ? this.db.getChannelRelayMode(msg.channel)
+        : 'auto';
+
     for (const st of targets) {
       if (hop >= this.maxHops) {
-        this.#notice(msg, `\`${st.config.id}\` was not started: this conversation already passed ${this.maxHops} agent-to-agent hops. Mention it yourself to continue.`, st.config.id);
+        this.#handleHopCeiling(st, msg, hop);
         deliveries.push({ agent: st.config.id, status: 'blocked', reason: 'max_hops_reached', via: 'managed' });
+        continue;
+      }
+      if (relayMode === 'review' && typeof this.db.createPendingRelay === 'function') {
+        const relay = this.db.createPendingRelay({
+          channel: msg.channel,
+          source_seq: msg.seq,
+          from_agent: msg.sender,
+          target_agent: st.config.id,
+          original_body: msg.body || '',
+          hop,
+        });
+        this.#broadcast('relay_pending', { relay, channel: relay.channel }, true);
+        deliveries.push({ agent: st.config.id, status: 'pending_relay', relay_id: relay.id, via: 'managed' });
         continue;
       }
       const res = this.#enqueue(st, msg, hop);
@@ -1829,6 +2180,7 @@ export class RunnerManager {
       return { ok: false, queued: false, reason: 'queue_full' };
     }
     st.recentRuns.push(now);
+    this.hopPauses.delete(`${msg.channel}:${st.config.id}`);
     const run = this.store.createRun({ agent_id: st.config.id, instance_uid: st.config.uid, channel: msg.channel, trigger_seq: msg.seq, hop });
     const mode = String(msg.meta?.delivery_mode || '').toLowerCase() === 'steer' ? 'steer' : 'queue';
     const rawOverrides = msg.meta?.overrides || msg.meta?.turn_overrides || null;
@@ -4349,6 +4701,7 @@ export class RunnerManager {
     clearInterval(this.autoUpdateTimer);
     for (const p of this.pendingApprovals.values()) clearTimeout(p.timer);
     this.pendingApprovals.clear();
+    this.hopPauses.clear();
     const stops = [];
     for (const st of this.agents.values()) {
       st.queue = [];

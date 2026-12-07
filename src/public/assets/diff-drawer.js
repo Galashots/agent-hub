@@ -10,6 +10,7 @@ export const DIFF_SCOPES = [
   { id: 'all', label: 'All' },
   { id: 'branch', label: 'Branch' },
   { id: 'checkpoint', label: 'Checkpoint' },
+  { id: 'github', label: 'Issues & PRs' },
 ];
 
 const STATUS_BADGE = {
@@ -160,6 +161,193 @@ function formatCiPill(pr) {
   return `<span class="diff-ci-pill ${stateCls}">${escHtml(`${num} · ${label}`)}</span>`;
 }
 
+function safeHttpUrl(raw) {
+  const s = String(raw || '').trim();
+  return /^https?:\/\/[^\s]+$/i.test(s) ? s : '';
+}
+
+function normalizeAuthor(author) {
+  if (!author) return '';
+  if (typeof author === 'string') return author.trim();
+  if (typeof author === 'object') return String(author.login || author.name || author.id || '').trim();
+  return '';
+}
+
+function normalizeLabels(labels) {
+  if (!Array.isArray(labels)) return [];
+  return labels
+    .map((l) => (typeof l === 'string' ? l.trim() : String(l?.name || l?.label || '').trim()))
+    .filter(Boolean);
+}
+
+function reviewDecisionBadge(decision) {
+  const raw = String(decision || '').trim().toUpperCase();
+  if (!raw) return '';
+  if (raw === 'APPROVED') return '<span class="tag-pill gh-pr-approved">Approved</span>';
+  if (raw === 'CHANGES_REQUESTED') return '<span class="tag-pill gh-pr-changes">Changes requested</span>';
+  if (raw === 'REVIEW_REQUIRED') return '<span class="tag-pill gh-pr-review">Review required</span>';
+  return `<span class="tag-pill">${escHtml(raw.toLowerCase().replace(/_/g, ' '))}</span>`;
+}
+
+/**
+ * Render the native GitHub Issues & PRs tab body inside the Diff Drawer (strict CSP).
+ */
+export function renderGitHubIssuesAndPrs({
+  issuesData = null,
+  prsData = null,
+  agents = [],
+  selectedAgent = '',
+  compareAgent = '',
+  loading = false,
+  busyAction = '',
+  error = '',
+} = {}) {
+  if (loading && !issuesData && !prsData) {
+    return '<div class="diff-empty-note mono-meta">Loading GitHub issues and pull requests…</div>';
+  }
+  const unavailable =
+    (issuesData && issuesData.available === false) ||
+    (prsData && prsData.available === false);
+  if (unavailable) {
+    return `<div class="empty-state compact diff-gh-unavailable">
+      <h3>GitHub CLI not connected</h3>
+      <p>Run <code>gh auth login</code> in a GitHub repo to list issues and pull requests here.</p>
+    </div>`;
+  }
+
+  const agentList = [...new Set((Array.isArray(agents) ? agents : []).map((a) => String(a || '').trim()).filter(Boolean))];
+  const primaryAgent = (selectedAgent && agentList.includes(selectedAgent) ? selectedAgent : selectedAgent || agentList[0] || 'claude').trim();
+  const secondaryFallback = agentList.find((a) => a !== primaryAgent) || (primaryAgent === 'codex' ? 'claude' : 'codex');
+  const secondAgent = (compareAgent && compareAgent !== primaryAgent ? compareAgent : secondaryFallback).trim();
+  const selectableAgents = [...new Set([primaryAgent, secondAgent, ...agentList])].filter(Boolean);
+
+  const issues = Array.isArray(issuesData)
+    ? issuesData
+    : Array.isArray(issuesData?.issues)
+      ? issuesData.issues
+      : [];
+  const prs = Array.isArray(prsData)
+    ? prsData
+    : Array.isArray(prsData?.prs)
+      ? prsData.prs
+      : [];
+
+  const agentBarHtml = `<div class="diff-gh-agent-bar">
+    <label class="diff-gh-agent-field">
+      <span class="mono-meta">Target AI</span>
+      <select class="field-select compact" data-gh-agent-select="1" aria-label="Target agent for issue worktree and PR feedback">
+        ${selectableAgents
+          .map((id) => `<option value="${escHtml(id)}"${id === primaryAgent ? ' selected' : ''}>@${escHtml(id)}</option>`)
+          .join('')}
+      </select>
+    </label>
+    <label class="diff-gh-agent-field">
+      <span class="mono-meta">Compare with</span>
+      <select class="field-select compact" data-gh-compare-agent-select="1" aria-label="Second agent for blind compare">
+        ${selectableAgents
+          .map((id) => `<option value="${escHtml(id)}"${id === secondAgent ? ' selected' : ''}>@${escHtml(id)}</option>`)
+          .join('')}
+      </select>
+    </label>
+  </div>`;
+
+  const issuesCardsHtml = issues.length
+    ? issues
+        .map((issue) => {
+          const num = Number(issue?.number || 0);
+          const title = String(issue?.title || `Issue #${num}`);
+          const url = safeHttpUrl(issue?.url);
+          const author = normalizeAuthor(issue?.author);
+          const labels = normalizeLabels(issue?.labels);
+          const fixBusy = busyAction === `issue-${num}`;
+          const blindBusy = busyAction === `issue-blind-${num}`;
+          const numHtml = url
+            ? `<a class="gh-item-num" href="${escHtml(url)}" target="_blank" rel="noopener noreferrer">#${num}</a>`
+            : `<span class="gh-item-num">#${num}</span>`;
+          const labelsHtml = labels.length
+            ? `<div class="gh-label-row">${labels.slice(0, 6).map((l) => `<span class="tag-pill gh-label-pill">${escHtml(l)}</span>`).join('')}</div>`
+            : '';
+          return `<article class="gh-item-card" data-gh-issue="${num}">
+            <div class="gh-item-head">
+              <div class="gh-item-title-row">
+                ${numHtml}
+                <strong class="gh-item-title">${escHtml(title)}</strong>
+              </div>
+              ${author ? `<span class="mono-meta">by ${escHtml(author)}</span>` : ''}
+            </div>
+            ${labelsHtml}
+            <div class="gh-item-actions">
+              <button type="button" class="btn-primary btn-xs" data-gh-fix-issue="${num}"${fixBusy ? ' disabled' : ''}>${iconSvg('gitBranch')}<span>${fixBusy ? 'Starting…' : 'Fix in Worktree'}</span></button>
+              <button type="button" class="btn-secondary btn-xs" data-gh-blind-issue="${num}"${blindBusy ? ' disabled' : ''}>${iconSvg('eyeOff')}<span>${blindBusy ? 'Launching…' : 'Blind Compare'}</span></button>
+            </div>
+          </article>`;
+        })
+        .join('')
+    : '<div class="diff-empty-note mono-meta">No open issues found.</div>';
+
+  const prsCardsHtml = prs.length
+    ? prs
+        .map((pr) => {
+          const num = Number(pr?.number || 0);
+          const title = String(pr?.title || `PR #${num}`);
+          const url = safeHttpUrl(pr?.url);
+          const author = normalizeAuthor(pr?.author);
+          const headRef = String(pr?.headRefName || '').trim();
+          const baseRef = String(pr?.baseRefName || '').trim();
+          const failedCount = Math.max(0, Number(pr?.failedChecksCount || 0));
+          const feedbackBusy = busyAction === `pr-feedback-${num}`;
+          const numHtml = url
+            ? `<a class="gh-item-num" href="${escHtml(url)}" target="_blank" rel="noopener noreferrer">#${num}</a>`
+            : `<span class="gh-item-num">#${num}</span>`;
+          const branchText = headRef ? (baseRef ? `${headRef} -> ${baseRef}` : headRef) : '';
+          const draftPill = pr?.isDraft ? '<span class="tag-pill gh-pr-draft">Draft</span>' : '';
+          const reviewPill = reviewDecisionBadge(pr?.reviewDecision);
+          const failPill =
+            failedCount > 0
+              ? `<span class="tag-pill gh-ci-fail-badge">${failedCount} failing ${failedCount === 1 ? 'check' : 'checks'}</span>`
+              : '';
+          return `<article class="gh-item-card" data-gh-pr="${num}">
+            <div class="gh-item-head">
+              <div class="gh-item-title-row">
+                ${numHtml}
+                <strong class="gh-item-title">${escHtml(title)}</strong>
+              </div>
+              ${author ? `<span class="mono-meta">by ${escHtml(author)}</span>` : ''}
+            </div>
+            <div class="gh-pr-meta-row">
+              ${branchText ? `<span class="gh-branch-pill">${iconSvg('gitBranch')}<code>${escHtml(branchText)}</code></span>` : ''}
+              ${draftPill}
+              ${reviewPill}
+              ${failPill}
+            </div>
+            <div class="gh-item-actions">
+              <button type="button" class="btn-secondary btn-xs gh-send-feedback-btn" data-gh-send-pr-feedback="${num}"${feedbackBusy ? ' disabled' : ''}>${iconSvg('send')}<span>${feedbackBusy ? 'Sending…' : `Send Failing CI / Comments to @${escHtml(primaryAgent)}`}</span></button>
+            </div>
+          </article>`;
+        })
+        .join('')
+    : '<div class="diff-empty-note mono-meta">No open pull requests found.</div>';
+
+  return `<div class="diff-gh-pane" role="region" aria-label="GitHub Issues and Pull Requests">
+    ${error ? `<div class="form-error" role="alert">${escHtml(error)}</div>` : ''}
+    ${agentBarHtml}
+    <section class="diff-gh-section" aria-label="Open GitHub Issues">
+      <div class="diff-gh-section-head">
+        <h3>Open Issues</h3>
+        <span class="mono-meta">${issues.length}</span>
+      </div>
+      <div class="diff-gh-list">${issuesCardsHtml}</div>
+    </section>
+    <section class="diff-gh-section" aria-label="Open GitHub Pull Requests">
+      <div class="diff-gh-section-head">
+        <h3>Open Pull Requests</h3>
+        <span class="mono-meta">${prs.length}</span>
+      </div>
+      <div class="diff-gh-list">${prsCardsHtml}</div>
+    </section>
+  </div>`;
+}
+
 /**
  * Render the complete Slide-Out Git Diff, Inline Review & Commit/Push/PR/CI Drawer body.
  */
@@ -180,8 +368,16 @@ export function renderDiffDrawer({
   busyAction = '',
   error = '',
   diffChips = [],
+  githubIssues = null,
+  githubPrs = null,
+  githubLoading = false,
+  githubError = '',
+  githubAgents = [],
+  githubSelectedAgent = '',
+  githubCompareAgent = '',
 } = {}) {
-  if (status && status.isGit === false) {
+  const isGithubTab = scope === 'github';
+  if (status && status.isGit === false && !isGithubTab) {
     return `<div class="empty-state compact">
       <h3>Not a Git workspace</h3>
       <p>Point this session at a Git repository in Session Settings to inspect diffs, attach inline review comments, commit, push, or open PRs.</p>
@@ -339,28 +535,25 @@ export function renderDiffDrawer({
   const stagedCount = statusFiles.filter((f) => f.staged).length;
   const unstagedCount = statusFiles.filter((f) => f.unstaged || f.untracked).length;
 
-  return `<div class="diff-drawer-shell kitchen-diff-box">
-    <div class="diff-drawer-top">
-      <div class="diff-branch-row">
-        ${branchSelectHtml}
-        ${syncMeta ? `<span class="tag-pill mono-meta">${escHtml(syncMeta)}</span>` : ''}
-        ${ciPillHtml}
-        <span class="flex-1"></span>
-        <button type="button" class="ghost-icon-btn" data-diff-refresh="1" title="Refresh git status &amp; diff" aria-label="Refresh diff">${iconSvg('refresh')}</button>
-        ${activeFilePath ? `<button type="button" class="btn-secondary btn-xs" data-open-file="${escHtml(activeFilePath)}" title="Open ${escHtml(activeFilePath)} in external editor">${iconSvg('externalLink')}<span>Editor</span></button>` : ''}
-      </div>
-      <div class="diff-scope-row">
-        <div class="diff-scope-tabs" role="tablist" aria-label="Diff scope">${scopeTabsHtml}</div>
-        <div class="segmented-toggle diff-mode-toggle" role="group" aria-label="Diff layout">
+  const modeToggleHtml = !isGithubTab
+    ? `<div class="segmented-toggle diff-mode-toggle" role="group" aria-label="Diff layout">
           <button type="button" class="segmented-btn${viewMode === 'unified' ? ' active' : ''}" data-diff-view="unified" aria-pressed="${viewMode === 'unified' ? 'true' : 'false'}">Unified</button>
           <button type="button" class="segmented-btn${viewMode === 'split' ? ' active' : ''}" data-diff-view="split" aria-pressed="${viewMode === 'split' ? 'true' : 'false'}">Split</button>
-        </div>
-      </div>
-      ${checkpointPickerHtml}
-      ${error ? `<div class="form-error" role="alert">${escHtml(error)}</div>` : ''}
-    </div>
+        </div>`
+    : '';
 
-    <div class="diff-drawer-body">
+  const bodyHtml = isGithubTab
+    ? `<div class="diff-drawer-body diff-drawer-body-gh">${renderGitHubIssuesAndPrs({
+        issuesData: githubIssues,
+        prsData: githubPrs,
+        agents: githubAgents,
+        selectedAgent: githubSelectedAgent,
+        compareAgent: githubCompareAgent,
+        loading: githubLoading || loading,
+        busyAction,
+        error: githubError,
+      })}</div>`
+    : `<div class="diff-drawer-body">
       <div class="diff-file-pane">
         <div class="diff-file-toolbar">
           <input type="search" class="field-input compact diff-file-filter" data-diff-filter="1" value="${escHtml(fileFilter)}" placeholder="Filter ${mergedFiles.length} files…" aria-label="Filter changed files" />
@@ -377,9 +570,10 @@ export function renderDiffDrawer({
         </div>
         ${diffCodeHtml}
       </div>
-    </div>
+    </div>`;
 
-    <div class="diff-drawer-footer">
+  const footerHtml = !isGithubTab
+    ? `<div class="diff-drawer-footer">
       ${prFormHtml}
       <form class="diff-commit-row" data-diff-commit-form="1">
         <input type="text" name="message" class="field-input compact flex-1" value="${escHtml(commitMessage)}" maxlength="200" placeholder="Commit message…" aria-label="Git commit message" />
@@ -388,6 +582,27 @@ export function renderDiffDrawer({
         <button type="button" class="btn-secondary btn-xs" data-diff-pull="1"${busyAction === 'pull' ? ' disabled' : ''} title="Pull latest from upstream">Pull</button>
         ${prBtnHtml}
       </form>
+    </div>`
+    : '';
+
+  return `<div class="diff-drawer-shell kitchen-diff-box">
+    <div class="diff-drawer-top">
+      <div class="diff-branch-row">
+        ${branchSelectHtml}
+        ${syncMeta ? `<span class="tag-pill mono-meta">${escHtml(syncMeta)}</span>` : ''}
+        ${ciPillHtml}
+        <span class="flex-1"></span>
+        <button type="button" class="ghost-icon-btn" data-diff-refresh="1" title="Refresh git status, diff &amp; GitHub" aria-label="Refresh diff">${iconSvg('refresh')}</button>
+        ${!isGithubTab && activeFilePath ? `<button type="button" class="btn-secondary btn-xs" data-open-file="${escHtml(activeFilePath)}" title="Open ${escHtml(activeFilePath)} in external editor">${iconSvg('externalLink')}<span>Editor</span></button>` : ''}
+      </div>
+      <div class="diff-scope-row">
+        <div class="diff-scope-tabs" role="tablist" aria-label="Diff scope">${scopeTabsHtml}</div>
+        ${modeToggleHtml}
+      </div>
+      ${checkpointPickerHtml}
+      ${error ? `<div class="form-error" role="alert">${escHtml(error)}</div>` : ''}
     </div>
+    ${bodyHtml}
+    ${footerHtml}
   </div>`;
 }

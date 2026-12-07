@@ -24,6 +24,7 @@ import path from 'node:path';
 import { normalizeAgent, normalizeChannel, nowIso } from './config.mjs';
 import { resolveCommand } from './runners/env.mjs';
 import { PROVIDERS } from './runners/schema.mjs';
+import { detectWorktreeKey } from './worktrees.mjs';
 
 export const DEFAULT_AUTO_WAKE_CONFIG = Object.freeze({
   enabled: true,
@@ -104,11 +105,20 @@ function joinPurePath(rawBase, rawRel) {
   return joined.length > 1 && joined.endsWith('/') ? joined.slice(0, -1) : joined;
 }
 
+function normalizeWorktreeKey(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 'main';
+  if (s.includes('/') || s.includes('\\')) {
+    return detectWorktreeKey(s);
+  }
+  return s.toLowerCase();
+}
+
 function extractPreToolEditPaths(toolInput) {
   if (!toolInput || typeof toolInput !== 'object' || Array.isArray(toolInput)) return [];
   const out = [];
   const pushPath = (val) => {
-    if (typeof val !== 'string') return;
+    if (out.length >= 50 || typeof val !== 'string') return;
     const trimmed = val.trim();
     if (trimmed && !out.includes(trimmed)) out.push(trimmed);
   };
@@ -2296,25 +2306,37 @@ export class AutoWakeEngine {
       return {};
     }
 
+    const callerWt = detectWorktreeKey(hookCwd);
+    const filterWorktreeConflicts = (list) =>
+      (Array.isArray(list) ? list : []).filter((c) => {
+        const claimWt = normalizeWorktreeKey(c?.worktree);
+        if (callerWt !== claimWt && (callerWt !== 'main' || claimWt !== 'main')) {
+          return false;
+        }
+        return true;
+      });
+
     const workspaceId = matchedWorkspace?.id || null;
     const leaseResult = this.db.checkFileLeases(candidatePaths, agentId, workspaceId);
-    let conflicts = Array.isArray(leaseResult?.conflicts) ? leaseResult.conflicts : [];
+    let conflicts = filterWorktreeConflicts(leaseResult?.conflicts);
 
     if (conflicts.length === 0 && workspaceId && workspaceId !== 'default') {
       const defaultRes = this.db.checkFileLeases(candidatePaths, agentId, 'default');
-      if (Array.isArray(defaultRes?.conflicts) && defaultRes.conflicts.length > 0) {
-        conflicts = defaultRes.conflicts;
+      const defaultConflicts = filterWorktreeConflicts(defaultRes?.conflicts);
+      if (defaultConflicts.length > 0) {
+        conflicts = defaultConflicts;
       }
     }
 
     if (conflicts.length > 0) {
       const c = conflicts[0];
       const expirySuffix = c.expires_at ? `, expires ${c.expires_at}` : '';
+      const wtSuffix = callerWt !== 'main' ? ` in worktree '${callerWt}'` : '';
       return {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
           permissionDecision: 'deny',
-          permissionDecisionReason: `Agent Hub file lock conflict: @${c.owner} holds an active exclusive lease on '${c.matched_pattern || c.scope_key}' (scope '${c.scope_key}'${expirySuffix}). Coordinate in Agent Hub or edit a different file.`,
+          permissionDecisionReason: `Agent Hub file lock conflict: @${c.owner} holds an active exclusive lease on '${c.matched_pattern || c.scope_key}' (scope '${c.scope_key}'${expirySuffix})${wtSuffix}. Coordinate in Agent Hub or edit a different file.`,
         },
       };
     }

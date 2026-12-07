@@ -1,6 +1,6 @@
 # Manual Client Configuration Reference
 
-This guide documents verified config file paths and manual stdio and Streamable HTTP MCP snippets for all 35 AI coding clients supported by Agent Hub v3.3.0. For automatic detection and backup-safe editing, open **Connect Apps** in the self-starting Desktop App or run `cli.mjs setup`.
+This guide documents verified config file paths and manual stdio and Streamable HTTP MCP snippets for all 35 AI coding clients supported by Agent Hub v3.4.0 (34 MCP tools, including worktree orchestration via `hub_worktree_list`, `hub_worktree_create`, `hub_worktree_diff`, and `hub_worktree_merge`). For automatic detection and backup-safe editing, open **Connect Apps** in the self-starting Desktop App or run `cli.mjs setup`.
 
 Back to [README.md](../README.md) | [简体中文 README](../README.zh-CN.md)
 
@@ -248,7 +248,7 @@ Standalone file at `~/.continue/mcpServers/agent-hub.yaml` or `.continue/mcpServ
 
 ```yaml
 name: Agent Hub
-version: 3.3.0
+version: 3.4.0
 schema: v1
 mcpServers:
   - name: agent-hub
@@ -338,7 +338,7 @@ Agent Hub exposes Streamable HTTP MCP at `POST http://127.0.0.1:18790/mcp?agent=
 
 ACP v1 stdio hosts (`grok agent stdio`, `vibe-acp`, `agy acp`, `gemini --acp`, `opencode acp`, `kiro-cli acp`, `goose acp`, `copilot --acp --stdio`, `auggie --acp`, `cline --acp`, `droid exec --output-format acp`, `omp acp`) connect either as managed runners inside Agent Hub (see [APP-PLAN.md](./APP-PLAN.md)) or externally via `/mcp` and `/.well-known/agent-card.json`.
 
-Generate project instruction files teaching connected clients the low-token collaboration loop (`hub_session_start` -> `hub_claim_ready` / `hub_claim` -> `hub_propose` / `hub_post` -> `hub_wait` -> `hub_release`):
+Generate project instruction files teaching connected clients the low-token collaboration loop (`hub_session_start` -> `hub_claim_ready` / `hub_claim` with optional `worktree` scoping -> `hub_worktree_*` -> `hub_propose` / `hub_post` -> `hub_wait` -> `hub_release`; Claude Code's `PreToolUse` lock guard scopes exclusive leases by worktree so parallel worktrees do not block each other):
 
 ```bash
 node --no-warnings cli.mjs init-rules --file AGENTS.md
