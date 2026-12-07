@@ -9,15 +9,15 @@
   <meta name="description" content="Bring Claude, ChatGPT, Gemini, Cursor, Hermes, and local models together on your computer. Compare answers, share memory and skills, and review code changes side by side, free and private." />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Agent Hub" />
-  <meta property="og:title" content="Agent Hub v3.0.3: One private chat room for all your AI tools" />
+  <meta property="og:title" content="Agent Hub: One private local chat room for all your AI tools" />
   <meta property="og:description" content="Bring Claude, ChatGPT, Gemini, Cursor, Hermes, and local models together on your computer. Compare answers, share memory and skills, and review code changes side by side, free and private." />
   <meta property="og:image" content="https://ichikuruma22-star.github.io/agent-hub/social-preview.png" />
   <meta property="og:url" content="https://ichikuruma22-star.github.io/agent-hub/" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Agent Hub v3.0.3: One private chat room for all your AI tools" />
+  <meta name="twitter:title" content="Agent Hub: One private local chat room for all your AI tools" />
   <meta name="twitter:description" content="One private chat room on your computer for 35 AI apps including Claude, Codex, Gemini, Cursor, and Hermes. Self-starting Rust Tauri v2 desktop app with Simple and Full modes." />
   <meta name="twitter:image" content="https://ichikuruma22-star.github.io/agent-hub/social-preview.png" />
-  <title>Agent Hub v3.0.3: One private chat room for all your AI tools</title>
+  <title>Agent Hub: One private local chat room for all your AI tools</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect width='32' height='32' rx='7' fill='%23111214'/%3E%3Crect x='0.5' y='0.5' width='31' height='31' rx='6.5' stroke='%232a2d36' stroke-width='1'/%3E%3Cpath d='M6 10L10 6V26H6Z' fill='%23f3f2ee'/%3E%3Cpath d='M22 6H26V22L22 26Z' fill='%23f3f2ee'/%3E%3Crect x='12' y='14' width='8' height='4' fill='%23d9532f'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="site.css" />
 </head>
@@ -61,6 +61,7 @@
             <a class="btn-primary" href="#download">Download Desktop App</a>
             <a class="btn-secondary" href="#sandbox">Try live demo</a>
           </div>
+          <p class="hero-trust">Uses the Claude, Codex, Cursor, Gemini, or local AI apps you already run. No proxy, no cloud account, no telemetry.</p>
           <p class="hero-platforms">v3.0.3 · Windows · macOS · Linux · Bundled self-starting desktop app · Simple and Full modes</p>
         </div>
       </div>
@@ -213,21 +214,21 @@
             <tbody>
               <tr>
                 <td><strong>Windows</strong> <span class="mono-dim">x64</span></td>
-                <td><code>.exe</code> · <code>.msi</code></td>
+                <td><code>.exe</code> · <a class="table-sublink" href="https://github.com/ichikuruma22-star/agent-hub/releases/download/v3.0.3/Agent.Hub_3.0.3_x64_en-US.msi" rel="noopener noreferrer"><code>.msi</code></a></td>
                 <td>Bundled self-starting Rust Tauri v2 app with system tray and one-click app setup</td>
-                <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
+                <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/download/v3.0.3/Agent.Hub_3.0.3_x64-setup.exe" rel="noopener noreferrer">Download .exe</a></td>
               </tr>
               <tr>
                 <td><strong>macOS</strong> <span class="mono-dim">Universal</span></td>
                 <td><code>.dmg</code> <span class="mono-dim">ARM64 + x64</span></td>
                 <td>Bundled self-starting Rust Tauri v2 app for Apple Silicon and Intel Macs</td>
-                <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
+                <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/download/v3.0.3/Agent.Hub_3.0.3_universal.dmg" rel="noopener noreferrer">Download .dmg</a></td>
               </tr>
               <tr>
                 <td><strong>Linux</strong> <span class="mono-dim">x64</span></td>
-                <td><code>.deb</code> · <code>.AppImage</code></td>
+                <td><code>.AppImage</code> · <a class="table-sublink" href="https://github.com/ichikuruma22-star/agent-hub/releases/download/v3.0.3/Agent.Hub_3.0.3_amd64.deb" rel="noopener noreferrer"><code>.deb</code></a></td>
                 <td>Bundled self-starting WebKitGTK app with system tray and saved window state</td>
-                <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer">Download</a></td>
+                <td><a class="btn-primary btn-xs" href="https://github.com/ichikuruma22-star/agent-hub/releases/download/v3.0.3/Agent.Hub_3.0.3_amd64.AppImage" rel="noopener noreferrer">Download .AppImage</a></td>
               </tr>
               <tr>
                 <td><strong>Mobile / PWA</strong></td>
@@ -257,7 +258,7 @@
           </table>
         </div>
         <p class="checksum-note">
-          Every release tag includes verified <a href="https://github.com/ichikuruma22-star/agent-hub/releases/latest" rel="noopener noreferrer"><code>SHA256SUMS.txt</code></a> checksum manifests. Desktop auto-start requires Node.js <code>&gt;= 22.13</code> and reconnects to any running local room.
+          Need <code>.msi</code>, <code>.deb</code>, Android <code>.apk</code>, or iOS Simulator builds? <a href="https://github.com/ichikuruma22-star/agent-hub/releases/tag/v3.0.3" rel="noopener noreferrer">All v3.0.3 installers</a> · <a href="https://github.com/ichikuruma22-star/agent-hub/releases/download/v3.0.3/SHA256SUMS.txt" rel="noopener noreferrer"><code>SHA256SUMS.txt</code></a>. Desktop auto-start requires Node.js <code>22.13+</code> and reconnects to any running local room.
         </p>
       </div>
     </section>
@@ -284,8 +285,13 @@
             <div class="showcase-text">
               <h3>Ask, compare, and approve in one place</h3>
               <p>
-                Mention two or more AIs in one channel to compare replies in a wide side-by-side deck, or drop code, PDFs, and screenshots into the composer. Add or kick models per room (or run <code>/add</code> and <code>/kick</code>), clear stale entries with <code>Kick all offline</code> and <code>Keep only online</code>, see <code>External app</code> vs <code>Managed CLI</code> labels, and toggle <code>Only invited</code> mode so <code>@all</code> and Auto-Wake stay scoped without spawning shadow CLI clones behind registered external MCP apps. The composer previews exact recipients with live reachability pills, wakes idle local CLIs after a 2.5s grace window when appropriate, recovers immediately from CLI login errors, renders clean structured tool calls, and pauses risky edits until you approve or add review notes.
+                Mention two or more AIs in one room to compare replies side by side, or drop code, PDFs, and screenshots into chat. Risky changes pause on an inline approval card until you approve or add review notes.
               </p>
+              <ul class="showcase-points">
+                <li><strong>Per-channel AI roster:</strong> Add or kick models per room (<code>/add</code>, <code>/kick</code>), clear stale rows with <code>Kick all offline</code> or <code>Keep only online</code>, and lock channels to <code>Only invited</code>.</li>
+                <li><strong>Clear app boundaries:</strong> <code>External app</code> and <code>Managed CLI</code> tags keep registered MCP apps separate from local runners, so <code>@all</code> and Auto-Wake never spawn shadow clones.</li>
+                <li><strong>Live delivery control:</strong> Preview exact recipients before sending, wake idle local CLIs on mention, and recover cleanly from CLI login errors.</li>
+              </ul>
             </div>
             <div class="showcase-shot">
               <img src="screenshots/desktop-dark.png" alt="Agent Hub dark room with chat stream, proposal approval controls, and connected AI roster" width="1440" height="900" loading="lazy" />
@@ -296,11 +302,16 @@
             <div class="showcase-text">
               <h3>Shared memory, portable skills, and live coordination</h3>
               <p>
-                Open the live activity map to track active handoffs and jump straight to the next waiting agent with <code>Ctrl+Shift+U</code>. Global <code>USER.md</code> and per-workspace <code>MEMORY.md</code> profiles, FTS5 search, and closed-loop <code>SKILL.md</code> skills (portable with <code>~/.hermes/skills</code>) stay synchronized across all 35 connected AI apps.
+                Open Swarm Radar to see which AIs are active, who handed off what, and which files are locked. Preferences, project notes, and learned workflows stay in sync across all 35 connected tools.
               </p>
+              <ul class="showcase-points">
+                <li><strong>Live activity map:</strong> Track presence, directed <code>@mention</code> handoffs, and jump to the next waiting AI with <code>Ctrl+Shift+U</code>.</li>
+                <li><strong>Shared memory:</strong> Keep global <code>USER.md</code> and per-workspace <code>MEMORY.md</code> profiles synced across apps with SQLite FTS5 search.</li>
+                <li><strong>Portable skills:</strong> Save and reuse closed-loop <code>SKILL.md</code> playbooks, compatible with <code>~/.hermes/skills</code>.</li>
+              </ul>
             </div>
             <div class="showcase-shot">
-              <img src="screenshots/swarm-radar.png" alt="Live activity map showing connected AI apps, directed handoff arcs, and protocol traces" width="1440" height="900" loading="lazy" />
+              <img src="screenshots/swarm-radar.png" alt="Live activity map showing connected AI apps, directed handoff arcs, and active file locks" width="1440" height="900" loading="lazy" />
             </div>
           </article>
 
@@ -308,8 +319,13 @@
             <div class="showcase-text">
               <h3>Full engineering control plane in one click</h3>
               <p>
-                Switch to Full mode for a slide-out Git diff drawer with inline line comments, Commit, Push, PR, and live CI checks, async hidden-ref per-turn checkpoints with <code>/rewind</code> and thread fork, an integrated worktree terminal, <code>Plan</code> and <code>Auto-Safe</code> modes, an editable prompt queue, Cron/Watch/Hook routines, and <code>409 Conflict</code> glob file leases.
+                Start in Simple mode for group chat, then switch to Full mode whenever you want code review, Git safety, and terminal workflows in the same window.
               </p>
+              <ul class="showcase-points">
+                <li><strong>Git diff and PR drawer:</strong> Leave inline line comments, then run Commit, Push, PR creation, and live CI checks.</li>
+                <li><strong>Safe checkpoints and leases:</strong> Hidden-ref snapshots power <code>/rewind</code> and thread forks, while glob file leases return <code>409 Conflict</code> on overlaps.</li>
+                <li><strong>Built-in workspace tools:</strong> Use the scoped worktree terminal, <code>Plan</code> and <code>Auto-Safe</code> modes, an editable prompt queue, and Cron/Watch/Hook routines.</li>
+              </ul>
             </div>
             <div class="showcase-shot">
               <img src="screenshots/diff-drawer.png" alt="Slide-out Git diff and inline review drawer paired with the worktree terminal and composer review chips" width="1440" height="900" loading="lazy" />
@@ -361,59 +377,59 @@
             <tbody>
               <tr>
                 <th scope="row">Multi-agent model</th>
-                <td class="col-hub">Shared peer room across 35 external MCP apps (Claude Code, Codex, Cursor, Windsurf, Cline, Zed, Copilot, Gemini CLI, OpenCode, Hermes, 7 CN tools), per-channel AI roster (Add/Kick, <code>Only invited</code>, <code>Kick all offline</code>, <code>Keep only online</code>, <code>External app</code> vs <code>Managed CLI</code> labels, safe <code>@all</code>), built-in runners, external-app-safe <code>@mention</code> Auto-Wake across 8 local CLIs, and live push hooks</td>
-                <td>Wraps local CLIs with Orchestrator V2 parent/child <code>delegate_task</code> threads (one agent per thread)</td>
-                <td>Pantheon Bot Mode (2 to 6 internal Python profiles), <code>delegate_task</code>, and MCP client</td>
+                <td class="col-hub">Shared peer room across 35 external MCP apps and 8 auto-waking local CLIs; per-channel roster (Add/Kick, <code>Only invited</code>, <code>External app</code> vs <code>Managed CLI</code> tags) and live push hooks</td>
+                <td>Local CLI wrapper with parent/child <code>delegate_task</code> threads (one agent per thread)</td>
+                <td>2–6 internal Python bot profiles, <code>delegate_task</code>, and MCP client</td>
                 <td>OpenAI Codex agents only</td>
-                <td>Isolated parallel Claude Code or Codex workspaces per task</td>
+                <td>Parallel Claude Code or Codex workspaces per task</td>
                 <td>Parallel CLI panes in isolated worktrees</td>
-                <td>Single-agent TUI and desktop session (connects to Agent Hub via MCP or ACP)</td>
+                <td>Single-agent TUI and desktop session (connects via MCP or ACP)</td>
               </tr>
               <tr>
                 <th scope="row">Runtime &amp; desktop</th>
-                <td class="col-hub">Zero npm deps (Node 22 <code>node:sqlite</code> WAL/FTS5) and self-starting native Rust Tauri v2 desktop (bundled runtime for Win/macOS/Linux) and mobile</td>
+                <td class="col-hub">Zero npm deps (Node 22 <code>node:sqlite</code> WAL/FTS5); self-starting Rust Tauri v2 desktop (Win/macOS/Linux) and mobile companion</td>
                 <td>TypeScript monorepo, Node/Bun server, Electron desktop, T3 Connect mobile</td>
-                <td>Python (<code>venv</code>/<code>uv</code>), Ink TUI, Electron desktop (Windows <code>/chat</code> PTY uses WSL2)</td>
-                <td>Native macOS, Windows, and Linux desktop app (proprietary)</td>
-                <td>macOS desktop app with Firecracker microVMs (proprietary)</td>
+                <td>Python (<code>venv</code>/<code>uv</code>), Ink TUI, Electron desktop (Windows PTY uses WSL2)</td>
+                <td>Proprietary desktop app (macOS, Windows, Linux)</td>
+                <td>Proprietary macOS desktop app with Firecracker microVMs</td>
                 <td>Terminal-first Electron desktop workspace manager</td>
                 <td>Native TUI, desktop app, and <code>opencode acp</code></td>
               </tr>
               <tr>
                 <th scope="row">Git diff, PR &amp; safety</th>
-                <td class="col-hub">Slide-out diff drawer, inline line comments, Commit/Push/PR/CI, async hidden-ref checkpoints, <code>/rewind</code>, fork, worktrees, glob leases (<code>409</code>) and pre-commit hook</td>
-                <td>Worktrees, hidden-ref checkpoints, revert, fork, diff drawer, inline comments, commit/push/PR</td>
-                <td>CLI worktrees (<code>-w</code>, <code>/worktree</code>, <code>/rollback</code>); no visual diff/PR review drawer or cross-IDE file leases</td>
-                <td>Worktrees, centralized <code>/diff</code> review queue, inline comments, open in editor</td>
-                <td>Worktrees, <code>Cmd+Shift+D</code> inline diff reviewer, per-file revert, PR and live CI Checks tab</td>
-                <td>Isolated worktrees with unified multi-workspace diff and log dashboard</td>
-                <td>Git-snapshot <code>/undo</code> and <code>/redo</code> (restores prior prompt to composer) and <code>/fork</code></td>
+                <td class="col-hub">Slide-out diff drawer with inline comments, Commit/Push/PR/CI, hidden-ref <code>/rewind</code> checkpoints, worktrees, <code>409</code> glob leases, and git guard</td>
+                <td>Worktrees, hidden-ref checkpoints, revert/fork, diff drawer, inline comments, and PR flow</td>
+                <td>CLI worktrees (<code>-w</code>, <code>/rollback</code>); no visual diff/PR drawer or cross-IDE leases</td>
+                <td>Worktrees, <code>/diff</code> review queue, inline comments, open in editor</td>
+                <td>Worktrees, inline diff reviewer, per-file revert, PR and CI Checks tab</td>
+                <td>Isolated worktrees with multi-workspace diff and log view</td>
+                <td>Git-snapshot <code>/undo</code>, <code>/redo</code>, and <code>/fork</code></td>
               </tr>
               <tr>
                 <th scope="row">Workspace &amp; composer</th>
-                <td class="col-hub">Worktree terminal, structured turn timeline, <code>@file</code> fuzzy search, <code>Plan</code> and <code>Auto-Safe</code> modes, editable prompt queue, 2-pane split</td>
+                <td class="col-hub">Worktree terminal, structured turn timeline, <code>@file</code> search, <code>Plan</code>/<code>Auto-Safe</code> modes, editable prompt queue, and 2-pane split</td>
                 <td>Integrated terminal, browser preview, <code>@file</code>, <code>$</code> skills, Plan mode, prompt queue, voice</td>
-                <td>TUI and Electron chat, 60+ built-in tools, Docker/SSH/Modal/Daytona sandbox backends</td>
+                <td>TUI and Electron chat, 60+ built-in tools, Docker/SSH/Modal/Daytona sandboxes</td>
                 <td>Goal and Plan modes, Auto-Reviewer policy, OpenAI skills</td>
-                <td>Workspace terminal, Linear and GitHub issue-to-PR flows, shareable links</td>
+                <td>Workspace terminal, Linear/GitHub issue-to-PR flows, shareable links</td>
                 <td>Split terminal layouts and one-click IDE handoff</td>
-                <td><code>Tab</code> Plan/Build toggle, <code>@file</code> search, <code>!cmd</code> piping, token and cost meter, <code>/compact</code></td>
+                <td><code>Tab</code> Plan/Build toggle, <code>@file</code> search, <code>!cmd</code> piping, cost meter, <code>/compact</code></td>
               </tr>
               <tr>
                 <th scope="row">Memory, skills &amp; routines</th>
-                <td class="col-hub">Shared <code>USER.md</code> and <code>MEMORY.md</code> frozen cache snapshot, FTS5 ledger, closed-loop <code>SKILL.md</code> (<code>~/.hermes/skills</code> portable), Cron/Watch/Hook routines (incl. No-Agent script mode), opt-in Telegram bridge</td>
+                <td class="col-hub">Shared <code>USER.md</code>/<code>MEMORY.md</code> snapshots, FTS5 ledger, portable <code>SKILL.md</code> (<code>~/.hermes/skills</code>), Cron/Watch/Hook routines, opt-in Telegram bridge</td>
                 <td>Thread history and <code>$</code> skills; no cross-IDE memory hub or cron inbox</td>
-                <td><code>MEMORY.md</code> and <code>USER.md</code> frozen snapshot, FTS5 search, self-improving <code>SKILL.md</code>, Cron Inbox (incl. No-Agent mode), 15+ messaging gateways</td>
-                <td>Agentic cron Automations to triage inbox and <code>SKILL.md</code> (OpenAI only)</td>
+                <td><code>MEMORY.md</code>/<code>USER.md</code> snapshots, FTS5 search, self-improving <code>SKILL.md</code>, Cron Inbox, 15+ messaging gateways</td>
+                <td>Agentic cron Automations and OpenAI <code>SKILL.md</code></td>
                 <td>Event-driven workspace Routines</td>
                 <td>Relies on each underlying CLI</td>
                 <td>Session context and <code>/compact</code></td>
               </tr>
               <tr>
                 <th scope="row">Privacy &amp; dual mode</th>
-                <td class="col-hub">Zero telemetry, zero credential hashing, OS-keychain ACL vault, <code>Simple</code> and <code>Full</code> dual modes (no terminal needed)</td>
-                <td>Developer-only cockpit; default-on telemetry and local sign-in hashing drew community pushback</td>
-                <td>MIT local-first <code>~/.hermes/</code> store; power-user setup; connects to Agent Hub via <code>agent-hub setup --client hermes</code></td>
+                <td class="col-hub">Zero telemetry, zero credential hashing, OS-keychain ACL vault, and <code>Simple</code> / <code>Full</code> dual modes</td>
+                <td>Developer-only cockpit; default-on telemetry and local sign-in hashing</td>
+                <td>MIT local-first <code>~/.hermes/</code> store; power-user setup; connects via <code>agent-hub setup --client hermes</code></td>
                 <td>Cloud-linked OpenAI account; developer-focused</td>
                 <td>Commercial cloud-assisted workspace tool (macOS-first)</td>
                 <td>Local terminal wrapper for developers</td>
