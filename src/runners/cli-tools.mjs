@@ -4,10 +4,11 @@
 
 import { spawn } from 'node:child_process';
 import { buildChildEnv, killTree, resolveCommand } from './env.mjs';
+import { acpPresetById } from './presets.mjs';
 import { PROVIDERS, redactSecrets } from './schema.mjs';
 
 const MODEL_ID_RE = /^[A-Za-z0-9._:/@\-[\]]{1,120}$/;
-const ANSI_RE = /\x1B\[[0-9;]*[A-Za-z]/g;
+const ANSI_RE = /\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)|\x1B\[[0-9;?]*[ -/]*[@-~]/g;
 const BINARY_CACHE_TTL_MS = 60_000;
 const presetBinaryCache = new Map();
 
@@ -47,6 +48,13 @@ export const CLI_TOOL_SPECS = Object.freeze({
     updateArgs: null,
     modelsArgs: Object.freeze(['models']),
     updateNote: 'Update via your package manager; live models discovered via `grok models`.',
+  }),
+  opencode: Object.freeze({
+    id: 'opencode',
+    label: 'OpenCode',
+    updateArgs: null,
+    modelsArgs: Object.freeze(['models']),
+    updateNote: 'Update via your package manager; live models discovered via `opencode models`.',
   }),
   qwen: Object.freeze({
     id: 'qwen',
@@ -360,7 +368,7 @@ export function discoverCodexAppServerModels(cmd, { env = process.env, timeoutMs
 export async function discoverCliModels(providerId, cmd, { env = process.env, timeoutMs = 15000 } = {}) {
   const pid = String(providerId || '').trim().toLowerCase();
   const spec = CLI_TOOL_SPECS[pid];
-  const preset = PROVIDERS[pid];
+  const preset = PROVIDERS[pid] || acpPresetById(pid);
   const checkedAt = new Date().toISOString();
 
   if (!preset) {

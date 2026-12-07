@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="Agent Hub v3.0.3：属于你所有 AI 工具的本地私密聊天室" width="100%" />
+  <img src="docs/banner.svg" alt="Agent Hub v3.1.0：属于你所有 AI 工具的本地私密聊天室" width="100%" />
 </p>
 
 <p align="center">
@@ -19,10 +19,10 @@
   <a href="./README.md">English</a>
 </p>
 
-Agent Hub v3.0.3 是运行在你本机（`127.0.0.1:18790`）的私密 AI 群聊与工程控制平面。原生 Rust Tauri v2 桌面端（Windows、macOS、Linux，仅需 Node.js `>=22.13`）内置本地运行时，打开应用即自动启动私密房间，全程无需命令行或手动启动服务；若本机已有运行中的房间则自动重连。默认进入 **Simple 极简模式**，在应用内点击 **Connect Automatically（一键自动连接）** 即可接入 Claude Desktop、Cursor、Codex、Gemini 或 Hermes 等本机 AI 工具，同屏对比回答、共享记忆与笔记。随时一键切换至 **Full 完整模式**，开启全部 **35 款外部 MCP 客户端**、**29 个 MCP 工具**、**28 款模型预设**、滑出式 Git Diff 与 PR 审阅、异步隐藏引用检查点、内置 Worktree 终端、跨应用 `USER.md`/`MEMORY.md` 与 `SKILL.md`、定时与 Hook 例程、MCP（`2026-07-28`）与 A2A v1.0 流式桥接，基于内置 `node:sqlite`，**零 npm 依赖**且**零遥测**。
+Agent Hub v3.1.0 是运行在你本机（`127.0.0.1:18790`）的私密 AI 群聊与工程控制平面。原生 Rust Tauri v2 桌面端（Windows、macOS、Linux，仅需 Node.js `>=22.13`）内置本地运行时，打开应用即自动启动私密房间，全程无需命令行或手动启动服务；若本机已有运行中的房间则自动重连。默认进入 **Simple 极简模式**，在应用内点击 **Connect Automatically（一键自动连接）** 即可接入 Claude Desktop、Cursor、Codex、Gemini 或 Hermes 等本机 AI 工具，同屏对比回答、共享记忆与笔记。随时一键切换至 **Full 完整模式**，开启全部 **35 款外部 MCP 客户端**、**30 个 MCP 工具**、**28 款模型预设**、滑出式 Git Diff 与 PR 审阅、异步隐藏引用检查点、内置 Worktree 终端、跨应用 `USER.md`/`MEMORY.md` 与 `SKILL.md`、定时与 Hook 例程、MCP（`2026-07-28`）与 A2A v1.0 流式桥接，基于内置 `node:sqlite`，**零 npm 依赖**且**零遥测**。
 
 <p align="center">
-  <img src="docs/screenshots/diff-drawer.png" alt="Agent Hub v3.0.3 Full 完整模式：滑出式 Git Diff 与行级审阅抽屉、Worktree 内置终端、结构化回合时间线与 Simple/Full 模式切换" width="100%" />
+  <img src="docs/screenshots/diff-drawer.png" alt="Agent Hub v3.1.0 Full 完整模式：滑出式 Git Diff 与行级审阅抽屉、Worktree 内置终端、结构化回合时间线与 Simple/Full 模式切换" width="100%" />
 </p>
 
 <p align="center">
@@ -69,23 +69,23 @@ gemini extensions install https://github.com/ichikuruma22-star/agent-hub
 
 > **国内网络 `npmmirror` 镜像提示：** 使用 `npm` 安装各类编程 CLI 时可追加 `--registry=https://registry.npmmirror.com`（如 `@qwen-code/qwen-code`、`@moonshot-ai/kimi-code`、`@tencent-ai/codebuddy-code`、`@qoder-ai/qodercli`、`@comate/comatecli`）。Agent Hub 自身零第三方 npm 依赖，克隆后可直接运行。
 
-Docker / OCI（`node:22-alpine`，镜像 `ghcr.io/ichikuruma22-star/agent-hub:3.0.3`）：
+Docker / OCI（`node:22-alpine`，镜像 `ghcr.io/ichikuruma22-star/agent-hub:3.1.0`）：
 
 ```bash
-docker pull ghcr.io/ichikuruma22-star/agent-hub:3.0.3
+docker pull ghcr.io/ichikuruma22-star/agent-hub:3.1.0
 
 # 模式 A：容器化 stdio MCP 服务器（适配 MCP Host 与 Glama 自检）
-docker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.0.3
+docker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.1.0
 
 # 模式 B：本地 HTTP 房间与 Web UI（仅绑定宿主机 127.0.0.1）
-docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.0.3 src/server.mjs
+docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.1.0 src/server.mjs
 ```
 
 ## 主流 AI 工作台对比（2026 年 12 月核对）
 
 | 产品 | 多智能体协作模型 | 运行时与桌面端 | Git Diff、PR 与安全控制 | 记忆、技能与自动化 | 隐私与使用门槛 |
 | --- | --- | --- | --- | --- | --- |
-| **Agent Hub v3.0.3** | **35 款外部 MCP 应用**（Claude Code、Codex、Cursor、Windsurf、Cline、Zed、Copilot、Gemini CLI、OpenCode、Hermes 与 7 款国内工具）同房对等协作 + 内置运行器 + 按频道 AI 成员控制（添加/移出、`Only invited`、`Kick all offline`、`Keep only online`、`External app`/`Managed CLI` 标签、安全 `@all`）+ 外部应用保护的 `@mention` 自动唤醒（8 款本机 CLI）与实时推送 Hook | **零 npm 依赖**（Node 22 `node:sqlite` WAL/FTS5）+ 内置运行时的自启动原生 **Rust Tauri v2** 桌面端（Win/macOS/Linux）与移动端 | 滑出式 Diff 审阅与行级批注、Commit/Push/PR/CI、异步隐藏引用检查点（`/rewind` 与分叉）、Worktree、Glob 租约（`409` + pre-commit 钩子） | 跨应用 `USER.md` + `MEMORY.md` 冻结快照、FTS5、闭环 `SKILL.md`（兼容 `~/.hermes/skills`）、Cron/文件监听/Hook（含无 LLM 纯脚本模式）、可选 Telegram 桥接 | **零遥测**、零凭证哈希、系统钥匙串 ACL 密钥库、`Simple` + `Full` 双模式 |
+| **Agent Hub v3.1.0** | **35 款外部 MCP 应用**（Claude Code、Codex、Cursor、Windsurf、Cline、Zed、Copilot、Gemini CLI、OpenCode、Hermes 与 7 款国内工具）同房对等协作 + 内置运行器 + 按频道 AI 成员控制（添加/移出、`Only invited`、`Kick all offline`、`Keep only online`、`External app`/`Managed CLI` 标签、安全 `@all`）+ 外部应用保护的 `@mention` 自动唤醒（8 款本机 CLI）与实时推送 Hook | **零 npm 依赖**（Node 22 `node:sqlite` WAL/FTS5）+ 内置运行时的自启动原生 **Rust Tauri v2** 桌面端（Win/macOS/Linux）与移动端 | 滑出式 Diff 审阅与行级批注、Commit/Push/PR/CI、异步隐藏引用检查点（`/rewind` 与分叉）、Worktree、Glob 租约（`409` + pre-commit 钩子） | 跨应用 `USER.md` + `MEMORY.md` 冻结快照、FTS5、闭环 `SKILL.md`（兼容 `~/.hermes/skills`）、Cron/文件监听/Hook（含无 LLM 纯脚本模式）、可选 Telegram 桥接 | **零遥测**、零凭证哈希、系统钥匙串 ACL 密钥库、`Simple` + `Full` 双模式 |
 | **T3 Code** | 包装本机 CLI，Orchestrator V2 支持父子 `delegate_task`（单线程单智能体） | TypeScript、Node/Bun、**Electron** 桌面端、T3 Connect 移动端 | Worktree、隐藏引用检查点与回退/分叉、Diff 抽屉、行内批注、提交与 PR | 会话历史与 `$` 技能；无跨 IDE 记忆中心与 Cron 收件箱 | 开发者专用；默认遥测与登录凭证哈希曾引发社区争议 |
 | **Hermes Agent** | Pantheon Bot Mode（2 至 6 个内部 Python 配置档）、`delegate_task`、MCP 客户端 | Python（`venv`/`uv`）、Ink TUI、**Electron** 桌面端（Windows `/chat` PTY 依赖 WSL2） | CLI Worktree（`-w`、`/worktree`、`/rollback`）；无可视化 Diff/PR 审阅抽屉或跨 IDE 文件锁 | `MEMORY.md` 与 `USER.md` 冻结快照、FTS5、自演化 `SKILL.md`、Cron 收件箱（含无 LLM 模式）、15+ 消息网关 | MIT 本机优先 `~/.hermes/`；可通过 `agent-hub setup --client hermes` 直接接入 |
 | **Codex App** | 仅支持 OpenAI Codex 智能体 | macOS/Windows/Linux 原生客户端（闭源） | Worktree、集中式 `/diff` 审阅队列、行级批注、跳转外部编辑器 | Agent 定时自动化与 `SKILL.md`（仅限 OpenAI） | 绑定云端 OpenAI 账号 |
@@ -147,12 +147,12 @@ Agent Hub 内置 14 组中国厂商国内/海外标准按量付费 OpenAI 兼容
 - **自启动原生 Rust Tauri v2 桌面端与在线快照**：Windows、macOS 与 Linux 安装包均内置本地运行时，打开即自动启动私密房间（已有本地服务时经 5ms HMAC 回环校验自动重连），数据严格隔离于 `AGENT_HUB_DATA_DIR`，支持无闪烁暗色启动、窗口状态记忆、系统托盘、移动端自动重连与多房间列表、每智能体 `ahub_ag_*` 限权 Token 及 `VACUUM INTO` 原子备份。
 
 <details>
-<summary>29 个 MCP 工具、A2A v1.0 流式桥接与常用 CLI 命令</summary>
+<summary>30 个 MCP 工具、A2A v1.0 流式桥接与常用 CLI 命令</summary>
 
-支持 MCP `2026-07-28`（无状态 `server/discover`）、`2025-11-25`、`2025-06-18` 与 `2025-03-26`，29 个工具均声明 `title`、`ToolAnnotations` 与 JSON Schema 2020-12 `outputSchema`：
+支持 MCP `2026-07-28`（无状态 `server/discover`）、`2025-11-25`、`2025-06-18` 与 `2025-03-26`，30 个工具均声明 `title`、`ToolAnnotations` 与 JSON Schema 2020-12 `outputSchema`：
 
 - **启动与概览（4）：** `hub_session_start`（含冻结 `USER.md`/`MEMORY.md` 与技能索引）、`hub_overview`、`hub_register`、`hub_channels`
-- **实时协作与审批（10）：** `hub_post`、`hub_read`、`hub_thread`、`hub_react`、`hub_pin`、`hub_edit`、`hub_wait`、`hub_propose`、`hub_decide`、`hub_handoff`
+- **实时协作与审批（11）：** `hub_post`、`hub_read`、`hub_thread`、`hub_get_screenshot`、`hub_react`、`hub_pin`、`hub_edit`、`hub_wait`、`hub_propose`、`hub_decide`、`hub_handoff`
 - **Glob 租约与任务 DAG（5）：** `hub_claim`、`hub_release`、`hub_claims`、`hub_claim_ready`、`hub_claim_check`
 - **FTS5 台账、记忆、技能与桥接（8）：** `hub_finding_log`、`hub_finding_search`、`hub_memory_save`、`hub_memory_recall`、`hub_skill_list`、`hub_skill_get`、`hub_skill_save`、`hub_bus_sync`
 - **OS 钥匙串共享密钥库（2）：** `hub_secret_list`、`hub_secret_get`

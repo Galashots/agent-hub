@@ -38,7 +38,8 @@ export function isUnclaimedPlaceholder(db, row, activeWaiters = new Set()) {
 export function handleStatus(handle, { db, aliases, defaultHuman, managed, activeWaiters = new Set() }) {
   const h = String(handle || '').toLowerCase();
   if (RESERVED_HANDLES.has(h) || h === defaultHuman) return { free: false, kind: 'reserved', detail: `@${h} is reserved` };
-  const target = normalizeAgentWithAliases(h, aliases);
+  // Allow `agy` as a first-class Antigravity CLI handle even if legacy aliases map agy -> gemini
+  const target = h === 'agy' ? 'agy' : normalizeAgentWithAliases(h, aliases);
   if (target !== h) return { free: false, kind: 'alias', detail: `@${h} is an alias of @${target}` };
   if (managed.has(h)) return { free: false, kind: 'managed', detail: `@${h} is a managed agent here` };
   for (const cfg of managed.values()) {
@@ -46,8 +47,12 @@ export function handleStatus(handle, { db, aliases, defaultHuman, managed, activ
   }
   const row = db.getAgent(h);
   if (row) {
-    if (row.metadata?.instance_uid && row.metadata?.managed === false) {
-      return { free: false, kind: 'retired', detail: `@${h} belonged to a deleted managed agent; pass reclaim to reuse the name with a fresh identity` };
+    if (
+      (row.metadata?.instance_uid && row.metadata?.managed === false) ||
+      row.metadata?.retired_at ||
+      row.metadata?.removed_at
+    ) {
+      return { free: false, kind: 'retired', detail: `@${h} belonged to a deleted or removed agent; pass reclaim to reuse the name with a fresh identity` };
     }
     if (isUnclaimedPlaceholder(db, row, activeWaiters)) return { free: true, kind: 'placeholder', detail: `@${h} is an unused roster placeholder` };
     return { free: false, kind: 'external', detail: `@${h} is already used by a connected agent (${row.client || 'mcp'})` };

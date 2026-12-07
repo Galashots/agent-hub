@@ -158,6 +158,149 @@ test('screenshots stay private, survive restarts, and are exported before deleti
   }
 });
 
+test('MCP reads, threads, waits, and inbox files deliver authorized screenshots with bounded image blocks', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-mcp-images-'));
+  const busDir = path.join(dataDir, 'bus');
+  fs.mkdirSync(path.join(busDir, 'inbox', 'viewer'), { recursive: true });
+  const token = 'fixture-token';
+  const hub = createHubServer({ host: '127.0.0.1', port: 0, dataDir, busDir, token,
+    defaultHuman: 'owner', seed: false, bridgeEnabled: true, runnersEnabled: false });
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aS7sAAAAASUVORK5CYII=';
+  const gif = 'R0lGODdhAgACAIEAAAAA/wAAAAAAAAAAACwAAAAAAgACAAAIBgABCAQQEAA7';
+  const webp = 'UklGRjoAAABXRUJQVlA4IC4AAACQAQCdASoCAAIAAUAmJaACdLoAA5gA/vtV4/+lwf/S4P/pcH/pcH8bss4bpAAA';
+  try {
+    const { url } = await hub.listen();
+    hub.db.upsertAgent({ id: 'viewer', status: 'online' });
+    const scopedToken = hub.db.createParticipantToken({ agent_id: 'viewer' }).token;
+    const ownerHeaders = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+    const scopedHeaders = { Authorization: `Bearer ${scopedToken}`, 'Content-Type': 'application/json' };
+    const post = async (body) => {
+      const response = await fetch(`${url}/api/messages`, { method: 'POST',
+        headers: { ...ownerHeaders, 'X-Hub-Screenshot': body.screenshots ? '1' : '0' },
+        body: JSON.stringify({ sender: 'sender', channel: 'general', ...body }) });
+      assert.equal(response.status, 201);
+      return (await response.json()).message;
+    };
+    const mcpCall = async (name, args = {}) => {
+      const response = await fetch(`${url}/mcp`, { method: 'POST', headers: scopedHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
+      assert.equal(response.status, 200);
+      return (await response.json()).result;
+    };
+    const imageBlocks = (result) => result.content.filter((block) => block.type === 'image');
+
+    const root = await post({ body: 'gallery for viewer', to: ['viewer'], screenshots: [png, gif, webp] });
+    const screenshotDir = path.join(dataDir, 'screenshots');
+    assert.equal(fs.existsSync(path.join(screenshotDir, `${root.seq}_2.webp`)), true, 'new screenshots are cached on post');
+    const read = await mcpCall('hub_read', { since_seq: root.seq - 1, limit: 1 });
+    assert.equal(read.isError, false);
+    assert.deepEqual(imageBlocks(read).map((block) => block.mimeType), ['image/png', 'image/gif', 'image/webp']);
+    assert.deepEqual(imageBlocks(read).map((block) => block.data), [png, gif, webp]);
+    assert.deepEqual(JSON.parse(read.content[0].text), read.structuredContent);
+    const metadata = read.structuredContent.messages[0].screenshots;
+    assert.deepEqual(metadata.map(({ index, path: filePath }) => [index, filePath]), [
+      [0, path.join(screenshotDir, `${root.seq}_0.png`)],
+      [1, path.join(screenshotDir, `${root.seq}_1.gif`)],
+      [2, path.join(screenshotDir, `${root.seq}_2.webp`)],
+    ]);
+    for (const item of metadata) {
+      assert.equal(item.delivery, 'image');
+      assert.deepEqual(fs.readFileSync(item.path), Buffer.from([png, gif, webp][item.index], 'base64'));
+    }
+    const inbox = fs.readdirSync(path.join(busDir, 'inbox', 'viewer'))
+      .map((name) => fs.readFileSync(path.join(busDir, 'inbox', 'viewer', name), 'utf8'))
+      .find((body) => body.includes(`hub_seq: ${root.seq}`));
+    assert.ok(inbox);
+    const inboxMetadata = JSON.parse(/^screenshots: (.+)$/m.exec(inbox)[1]);
+    assert.deepEqual(inboxMetadata, metadata.map(({ index, mime, bytes, path: filePath }) => ({ index, mime, bytes, path: filePath })));
+
+    const plain = await post({ body: 'no image' });
+    const plainRead = await mcpCall('hub_read', { since_seq: root.seq, limit: 1 });
+    assert.deepEqual(plainRead.structuredContent.messages[0].screenshots, []);
+    assert.deepEqual(imageBlocks(plainRead), []);
+    assert.equal(plainRead.content.length, 1);
+
+    const reply = await post({ body: 'reply image', reply_to: root.seq, screenshots: [gif] });
+    const thread = await mcpCall('hub_thread', { seq: reply.seq });
+    assert.deepEqual([thread.structuredContent.root.seq, ...thread.structuredContent.replies.map((m) => m.seq)], [root.seq, reply.seq]);
+    assert.deepEqual(imageBlocks(thread).map((block) => block.data), [png, gif, webp, gif]);
+
+    const waited = await post({ body: 'wait image', to: ['viewer'], screenshots: [webp] });
+    const wait = await mcpCall('hub_wait', { since_seq: reply.seq, timeout_seconds: 1 });
+    assert.deepEqual(wait.structuredContent.messages.map((m) => m.seq), [waited.seq]);
+    assert.deepEqual(imageBlocks(wait).map((block) => block.data), [webp]);
+
+    const deleted = await post({ body: 'delete image', to: ['viewer'], screenshots: [png] });
+    const deletedPath = path.join(screenshotDir, `${deleted.seq}_0.png`);
+    assert.equal(fs.existsSync(deletedPath), true);
+    assert.equal((await fetch(`${url}/api/messages/${deleted.seq}`, { method: 'DELETE', headers: ownerHeaders })).status, 200);
+    assert.equal(fs.existsSync(deletedPath), false);
+    const deletedThread = await mcpCall('hub_thread', { seq: deleted.seq });
+    assert.deepEqual(deletedThread.structuredContent.root.screenshots, []);
+    assert.deepEqual(imageBlocks(deletedThread), []);
+
+    hub.db.upsertAgent({ id: 'viewer', metadata: { excluded_channels: ['private'] } });
+    const hidden = await post({ channel: 'private', body: 'private image', to: ['viewer'], reply_to: root.seq, screenshots: [png] });
+    assert.equal(fs.existsSync(path.join(screenshotDir, `${hidden.seq}_0.png`)), true);
+    const filtered = await mcpCall('hub_read', { channel: 'all', since_seq: hidden.seq - 1 });
+    assert.equal(filtered.structuredContent.messages.some((m) => m.seq === hidden.seq), false);
+    assert.deepEqual(imageBlocks(filtered), []);
+    const filteredThread = await mcpCall('hub_thread', { seq: root.seq });
+    assert.equal(filteredThread.structuredContent.replies.some((m) => m.seq === hidden.seq), false);
+    assert.equal((await mcpCall('hub_thread', { seq: hidden.seq })).isError, true);
+    assert.equal((await mcpCall('hub_wait', { channel: 'private', timeout_seconds: 1 })).isError, true);
+    assert.equal((await fetch(`${url}/api/messages/${root.seq}/screenshot`, { headers: scopedHeaders })).status, 200);
+    assert.equal((await fetch(`${url}/api/messages/${hidden.seq}/screenshot`, { headers: scopedHeaders })).status, 403);
+    assert.equal((await mcpCall('hub_get_screenshot', { seq: hidden.seq, index: 0 })).isError, true);
+    const resourceCall = async (seq) => {
+      const response = await fetch(`${url}/mcp`, { method: 'POST', headers: scopedHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri: `hub://threads/${seq}` } }) });
+      assert.equal(response.status, 200);
+      return await response.json();
+    };
+    const resourceThread = await resourceCall(root.seq);
+    assert.equal(JSON.parse(resourceThread.result.contents[0].text).replies.some((m) => m.seq === hidden.seq), false);
+    assert.equal((await resourceCall(hidden.seq)).error.code, -32003);
+
+    const nextSeq = hub.db.getLatestSeq() + 1;
+    const stale = Buffer.from(png, 'base64');
+    stale[20] ^= 1;
+    fs.writeFileSync(path.join(screenshotDir, `${nextSeq}_0.png`), stale);
+    const capped = hub.db.postMessage({ channel: 'general', sender: 'sender', body: 'eight screenshots',
+      screenshots: Array.from({ length: 8 }, () => ({ mime: 'image/png', image: Buffer.from(png, 'base64') })) });
+    assert.equal(capped.seq, nextSeq);
+    assert.deepEqual(fs.readFileSync(path.join(screenshotDir, `${capped.seq}_0.png`)), Buffer.from(png, 'base64'));
+    fs.unlinkSync(path.join(screenshotDir, `${capped.seq}_7.png`)); // Simulate a pre-cache legacy image.
+    const capResult = await mcpCall('hub_read', { since_seq: capped.seq - 1 });
+    assert.equal(imageBlocks(capResult).length, 6);
+    assert.deepEqual(capResult.structuredContent.messages[0].screenshots.map((item) => item.delivery),
+      ['image', 'image', 'image', 'image', 'image', 'image', 'omitted', 'omitted']);
+    assert.deepEqual(capResult.structuredContent.messages[0].screenshots.slice(6).map((item) => item.omit_reason), ['image_limit', 'image_limit']);
+    assert.equal(capResult.structuredContent.messages[0].screenshots[7].path, null);
+    assert.equal(fs.existsSync(path.join(screenshotDir, `${capped.seq}_7.png`)), false);
+    const fetched = await mcpCall('hub_get_screenshot', { seq: capped.seq, index: 7 });
+    assert.deepEqual(imageBlocks(fetched).map((block) => block.data), [png]);
+    assert.equal(fs.existsSync(fetched.structuredContent.screenshot.path), true);
+
+    const large = Buffer.alloc(5 * 1024 * 1024);
+    large.write('GIF89a'); large.writeUInt16LE(1, 6); large.writeUInt16LE(1, 8); large[large.length - 1] = 0x3b;
+    const byteCapped = hub.db.postMessage({ channel: 'general', sender: 'sender', body: 'large screenshots',
+      screenshots: [{ mime: 'image/gif', image: large }, { mime: 'image/gif', image: large }] });
+    fs.unlinkSync(path.join(screenshotDir, `${byteCapped.seq}_1.gif`)); // Simulate a pre-cache legacy image.
+    const byteResult = await mcpCall('hub_read', { since_seq: byteCapped.seq - 1 });
+    assert.equal(imageBlocks(byteResult).length, 1);
+    assert.equal(byteResult.structuredContent.messages[0].screenshots[1].omit_reason, 'byte_limit');
+    assert.equal(byteResult.structuredContent.messages[0].screenshots[1].path, null);
+    assert.equal(fs.existsSync(path.join(screenshotDir, `${byteCapped.seq}_1.gif`)), false);
+    const fetchedLarge = await mcpCall('hub_get_screenshot', { seq: byteCapped.seq, index: 1 });
+    assert.equal(imageBlocks(fetchedLarge).length, 1);
+    assert.equal(fs.existsSync(fetchedLarge.structuredContent.screenshot.path), true);
+  } finally {
+    await hub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test('browser sessions are stable across restarts and distinct for each Hub data directory', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-cookie-test-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

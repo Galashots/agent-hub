@@ -14,9 +14,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   VERSION,
+  acquireStartupLock,
   ensureDataDir,
   loadConfig,
   readExistingToken,
+  rotateLogIfLarge,
 } from './src/config.mjs';
 import {
   CLIENT_ALIASES,
@@ -153,6 +155,87 @@ export function parseFlags(args) {
   return { flags, pos };
 }
 
+const LOOPBACK_HOST_LITERALS = new Map([
+  ['127.0.0.1', '127.0.0.1'],
+  ['localhost', 'localhost'],
+  ['::1', '[::1]'],
+  ['[::1]', '[::1]'],
+  ['0.0.0.0', '127.0.0.1'],
+]);
+const HANDLE_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789_-';
+const TOKEN_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=-';
+
+function stripTrailingSlashes(raw) {
+  const s = String(raw || '');
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end -= 1;
+  return end === s.length ? s : s.slice(0, end);
+}
+
+function sanitizeAgentHandle(raw, fallback = 'human') {
+  const cleaned = String(raw || '').trim().toLowerCase().replace(/^@/, '');
+  let out = '';
+  for (let i = 0; i < cleaned.length && out.length < 48; i++) {
+    const idx = HANDLE_ALPHABET.indexOf(cleaned[i]);
+    if (idx !== -1) out += HANDLE_ALPHABET[idx];
+  }
+  return out || fallback;
+}
+
+function sanitizeAuthToken(raw) {
+  const s = String(raw || '').trim();
+  if (s.length < 1 || s.length > 512) return '';
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const idx = TOKEN_ALPHABET.indexOf(s[i]);
+    if (idx === -1) return '';
+    out += TOKEN_ALPHABET[idx];
+  }
+  return out;
+}
+
+function buildValidatedLocalHubUrl(rawHost, rawPort) {
+  const portNum = Number(rawPort);
+  const safePort = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? portNum : 18790;
+  const hostKey = String(rawHost || '').trim().toLowerCase();
+  const literalLoopback = LOOPBACK_HOST_LITERALS.get(hostKey);
+  if (literalLoopback) {
+    return `http://${literalLoopback}:${safePort}`;
+  }
+  // Support explicit numeric IPv4 LAN bind addresses via validated octets (0..255)
+  const parts = hostKey.split('.');
+  if (parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p))) {
+    const octets = parts.map((p) => Number.parseInt(p, 10));
+    if (octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      return `http://${octets[0]}.${octets[1]}.${octets[2]}.${octets[3]}:${safePort}`;
+    }
+  }
+  return `http://127.0.0.1:${safePort}`;
+}
+
+function parseValidatedHubUrl(rawUrl, fallbackUrl = 'http://127.0.0.1:18790') {
+  const candidate = stripTrailingSlashes(String(rawUrl || '').trim());
+  if (!candidate) return fallbackUrl;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(`Invalid Agent Hub URL: ${candidate}`);
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+    throw new Error(`Unsupported Agent Hub URL: ${candidate}`);
+  }
+  const proto = parsed.protocol === 'https:' ? 'https:' : 'http:';
+  const hostKey = parsed.hostname.toLowerCase();
+  const literalLoopback = LOOPBACK_HOST_LITERALS.get(hostKey);
+  const portPart = parsed.port ? `:${Number.parseInt(parsed.port, 10)}` : '';
+  const pathPart = parsed.pathname && parsed.pathname !== '/' ? stripTrailingSlashes(parsed.pathname) : '';
+  if (literalLoopback) {
+    return `${proto}//${literalLoopback}${portPart}${pathPart}`;
+  }
+  return stripTrailingSlashes(`${parsed.origin}${pathPart}`);
+}
+
 function resolveRuntime(flags = {}) {
   const config = loadConfig({
     dataDir: flags['data-dir'] || undefined,
@@ -161,14 +244,17 @@ function resolveRuntime(flags = {}) {
     port: flags.port !== undefined ? Number(flags.port) : undefined,
     host: flags.host || undefined,
   });
-  let baseUrl = String(flags.url || process.env.AGENT_HUB_URL || config.baseUrl);
-  while (baseUrl.endsWith('/')) baseUrl = baseUrl.slice(0, -1);
+  config.defaultHuman = sanitizeAgentHandle(config.defaultHuman, 'human');
+  const explicitUrl = String(flags.url || process.env.AGENT_HUB_URL || '').trim();
+  const baseUrl = explicitUrl
+    ? parseValidatedHubUrl(explicitUrl)
+    : buildValidatedLocalHubUrl(config.host, config.port);
   return { config, baseUrl };
 }
 
-async function isHealthy(baseUrl) {
+async function isHealthy(baseUrl, timeoutMs = 2500) {
   try {
-    const r = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(1200) });
+    const r = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(timeoutMs) });
     return r.ok ? await r.json() : null;
   } catch {
     return null;
@@ -176,44 +262,58 @@ async function isHealthy(baseUrl) {
 }
 
 async function ensureRunning({ config, baseUrl }) {
-  const h = await isHealthy(baseUrl);
+  const h = await isHealthy(baseUrl, 2500);
   if (h) return h;
-  ensureDataDir(config.dataDir);
-  const u = new URL(baseUrl);
-  const logFd = fs.openSync(config.logPath, 'a');
-  const child = spawn(process.execPath, ['--no-warnings', SERVER_SCRIPT], {
-    cwd: config.rootDir,
-    env: {
-      ...process.env,
-      AGENT_HUB_HOST: u.hostname,
-      AGENT_HUB_PORT: u.port || String(config.port),
-      AGENT_HUB_DATA_DIR: config.dataDir,
-      AGENT_HUB_PRESET: config.preset,
-      ...(config.configPath ? { AGENT_HUB_CONFIG: config.configPath } : {}),
-    },
-    detached: true,
-    stdio: ['ignore', logFd, logFd],
-    windowsHide: true,
-  });
-  child.unref();
-  try {
-    fs.closeSync(logFd);
-  } catch {
-    /* ignore */
-  }
+  await new Promise((r) => setTimeout(r, 250));
+  const h2 = await isHealthy(baseUrl, 2500);
+  if (h2) return h2;
 
-  const deadline = Date.now() + 8000;
-  while (Date.now() < deadline) {
-    const check = await isHealthy(baseUrl);
-    if (check) return check;
-    await new Promise((r) => setTimeout(r, 150));
+  ensureDataDir(config.dataDir);
+  const lock = acquireStartupLock(config.dataDir);
+  try {
+    if (lock.acquired) {
+      const recheck = await isHealthy(baseUrl, 1500);
+      if (recheck) return recheck;
+      const u = new URL(baseUrl);
+      rotateLogIfLarge(config.logPath);
+      const logFd = fs.openSync(config.logPath, 'a');
+      const child = spawn(process.execPath, ['--no-warnings', SERVER_SCRIPT], {
+        cwd: config.rootDir,
+        env: {
+          ...process.env,
+          AGENT_HUB_HOST: u.hostname,
+          AGENT_HUB_PORT: u.port || String(config.port),
+          AGENT_HUB_DATA_DIR: config.dataDir,
+          AGENT_HUB_PRESET: config.preset,
+          ...(config.configPath ? { AGENT_HUB_CONFIG: config.configPath } : {}),
+        },
+        detached: true,
+        stdio: ['ignore', logFd, logFd],
+        windowsHide: true,
+      });
+      child.unref();
+      try {
+        fs.closeSync(logFd);
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const check = await isHealthy(baseUrl, 2000);
+      if (check) return check;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  } finally {
+    lock.release();
   }
   throw new Error(`Failed to start Agent Hub at ${baseUrl}. Check ${config.logPath}`);
 }
 
 async function api(rt, method, endpoint, body = null, { autoStart = true } = {}) {
   if (autoStart) await ensureRunning(rt);
-  const token = readExistingToken(rt.config);
+  const token = sanitizeAuthToken(readExistingToken(rt.config));
   const res = await fetch(`${rt.baseUrl}${endpoint}`, {
     method,
     headers: {
@@ -283,29 +383,39 @@ export function initRulesFile({ dir = process.cwd(), file = 'AGENTS.md', force =
   const dest = path.resolve(dir, file);
   const block = buildAgentRulesBlock();
 
-  if (!fs.existsSync(dest)) {
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.writeFileSync(dest, `# Agent Coordination Rules\n\n${block}\n`, 'utf8');
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  try {
+    fs.writeFileSync(dest, `# Agent Coordination Rules\n\n${block}\n`, { encoding: 'utf8', flag: 'wx' });
     return { status: 'created', path: dest };
+  } catch (err) {
+    if (err?.code !== 'EEXIST') throw err;
   }
 
-  const existing = fs.readFileSync(dest, 'utf8');
-  const startIdx = existing.indexOf(RULES_START_MARKER);
-  const endIdx = existing.indexOf(RULES_END_MARKER);
+  const fd = fs.openSync(dest, 'r+');
+  try {
+    const existing = fs.readFileSync(fd, 'utf8');
+    const startIdx = existing.indexOf(RULES_START_MARKER);
+    const endIdx = existing.indexOf(RULES_END_MARKER);
 
-  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
-    if (!force) {
-      return { status: 'unchanged', path: dest, reason: 'Agent Hub rules block already present (pass --force to update)' };
+    let updated;
+    let status;
+    if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+      if (!force) {
+        return { status: 'unchanged', path: dest, reason: 'Agent Hub rules block already present (pass --force to update)' };
+      }
+      updated = `${existing.slice(0, startIdx)}${block}${existing.slice(endIdx + RULES_END_MARKER.length)}`;
+      status = 'updated';
+    } else {
+      const trimmed = existing.replace(/\s+$/, '');
+      updated = trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`;
+      status = 'appended';
     }
-    const updated = `${existing.slice(0, startIdx)}${block}${existing.slice(endIdx + RULES_END_MARKER.length)}`;
-    fs.writeFileSync(dest, updated, 'utf8');
-    return { status: 'updated', path: dest };
+    fs.ftruncateSync(fd, 0);
+    fs.writeSync(fd, updated, 0, 'utf8');
+    return { status, path: dest };
+  } finally {
+    fs.closeSync(fd);
   }
-
-  const trimmed = existing.replace(/\s+$/, '');
-  const updated = trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`;
-  fs.writeFileSync(dest, updated, 'utf8');
-  return { status: 'appended', path: dest };
 }
 
 // ---------------------------------------------------------------------------
@@ -329,22 +439,24 @@ function resolveGitHooksDir(repoDir) {
   }
 
   const dotGit = path.join(cwd, '.git');
-  if (fs.existsSync(dotGit)) {
-    const stat = fs.statSync(dotGit);
-    if (stat.isDirectory()) return path.join(dotGit, 'hooks');
-    if (stat.isFile()) {
-      const content = fs.readFileSync(dotGit, 'utf8');
-      const m = /^gitdir:\s*(.+)$/im.exec(content);
-      if (m) {
-        const gitDir = path.resolve(cwd, m[1].trim());
-        // Worktrees share hooks in commondir when present
-        const commonDirFile = path.join(gitDir, 'commondir');
-        if (fs.existsSync(commonDirFile)) {
-          const commonRel = fs.readFileSync(commonDirFile, 'utf8').trim();
-          return path.join(path.resolve(gitDir, commonRel), 'hooks');
-        }
-        return path.join(gitDir, 'hooks');
+  try {
+    const content = fs.readFileSync(dotGit, 'utf8');
+    const m = /^gitdir:\s*(.+)$/im.exec(content);
+    if (m) {
+      const gitDir = path.resolve(cwd, m[1].trim());
+      // Worktrees share hooks in commondir when present
+      const commonDirFile = path.join(gitDir, 'commondir');
+      try {
+        const commonRel = fs.readFileSync(commonDirFile, 'utf8').trim();
+        if (commonRel) return path.join(path.resolve(gitDir, commonRel), 'hooks');
+      } catch {
+        /* no commondir file */
       }
+      return path.join(gitDir, 'hooks');
+    }
+  } catch (err) {
+    if (err?.code === 'EISDIR' || (process.platform === 'win32' && err?.code === 'EPERM')) {
+      return path.join(dotGit, 'hooks');
     }
   }
 
@@ -370,19 +482,28 @@ export function installGitGuard({ dir = process.cwd(), force = false, uninstall 
   const hookPath = path.join(hooksDir, 'pre-commit');
 
   if (uninstall) {
-    if (!fs.existsSync(hookPath)) {
-      return { ok: true, status: 'unchanged', path: hookPath, reason: 'No pre-commit hook found' };
+    let existing = null;
+    try {
+      existing = fs.readFileSync(hookPath, 'utf8');
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        return { ok: true, status: 'unchanged', path: hookPath, reason: 'No pre-commit hook found' };
+      }
+      throw err;
     }
-    const existing = fs.readFileSync(hookPath, 'utf8');
     if (!existing.includes(GIT_GUARD_MARKER)) {
       throw new Error(`Refusing to remove non-Agent-Hub pre-commit hook at ${hookPath}`);
     }
-    fs.unlinkSync(hookPath);
+    try {
+      fs.unlinkSync(hookPath);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
     return { ok: true, status: 'removed', path: hookPath };
   }
 
   let backup = null;
-  if (fs.existsSync(hookPath)) {
+  try {
     const existing = fs.readFileSync(hookPath, 'utf8');
     if (!existing.includes(GIT_GUARD_MARKER)) {
       if (!force) {
@@ -392,6 +513,8 @@ export function installGitGuard({ dir = process.cwd(), force = false, uninstall 
       }
       backup = backupFile(hookPath);
     }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
   }
 
   const posixCli = path.resolve(cliPath).replace(/\\/g, '/').replace(/'/g, "'\\''");
@@ -452,20 +575,23 @@ function openBrowserUrl(targetUrl) {
     return false;
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-  if (/[&|<>^"`\r\n]/.test(targetUrl)) return false;
-  const opener =
-    process.platform === 'win32'
-      ? ['cmd', ['/c', 'start', '', targetUrl]]
-      : process.platform === 'darwin'
-        ? ['open', [targetUrl]]
-        : ['xdg-open', [targetUrl]];
+  const safeUrl = parsed.href;
+  if (/[&|<>^"`\r\n\0]/.test(safeUrl)) return false;
+  const spawnOpts = {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    shell: false,
+  };
   try {
-    const child = spawn(opener[0], opener[1], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-      shell: false,
-    });
+    let child;
+    if (process.platform === 'win32') {
+      child = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', safeUrl], spawnOpts);
+    } else if (process.platform === 'darwin') {
+      child = spawn('open', [safeUrl], spawnOpts);
+    } else {
+      child = spawn('xdg-open', [safeUrl], spawnOpts);
+    }
     child.on('error', () => {});
     child.unref();
     return true;
@@ -1187,12 +1313,19 @@ function isPidAlive(pid) {
   }
 }
 
-function acquireHookWatchLock(agent, sessionId) {
+function acquireHookWatchLock(agent, sessionId, dataDir = '') {
   const key = crypto.createHash('sha256').update(`${agent}:${sessionId}`).digest('hex').slice(0, 16);
-  const lockPath = path.join(os.tmpdir(), `agent-hub-hook-watch-${key}.lock`);
+  const lockBaseDir = dataDir ? path.resolve(String(dataDir)) : path.join(os.homedir(), '.agent-hub');
+  const lockDir = path.join(lockBaseDir, 'locks');
+  try {
+    fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+  } catch {
+    return null;
+  }
+  const lockPath = path.join(lockDir, `hook-watch-${key}.lock`);
 
   const tryCreate = () => {
-    fs.writeFileSync(lockPath, `${process.pid}\n`, { encoding: 'utf8', flag: 'wx' });
+    fs.writeFileSync(lockPath, `${process.pid}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
     return true;
   };
 
@@ -1263,10 +1396,11 @@ async function runHookCheck(rt, flags) {
   if (agent) qs.set('agent', agent);
   if (event) qs.set('event', event);
   const query = qs.toString() ? `?${qs.toString()}` : '';
-  const token = readExistingToken(rt.config);
+  const token = sanitizeAuthToken(readExistingToken(rt.config));
+  const safeBaseUrl = parseValidatedHubUrl(rt.baseUrl);
 
   try {
-    const res = await fetch(`${rt.baseUrl}${endpoint}${query}`, {
+    const res = await fetch(`${safeBaseUrl}${endpoint}${query}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1306,13 +1440,13 @@ async function runHookWatch(rt, flags) {
   const timeoutSec = Math.max(1, Math.min(Number(flags.timeout || 550) || 550, 3600));
   const explicitSince = flags.since !== undefined ? Number(flags.since) : null;
 
-  const lockPath = acquireHookWatchLock(agent, sessionId);
+  const lockPath = acquireHookWatchLock(agent, sessionId, rt.config.dataDir);
   if (!lockPath) {
     // Another watcher is already active for this (agent, sessionId) — exit 0 cleanly
     return;
   }
 
-  const token = readExistingToken(rt.config);
+  const token = sanitizeAuthToken(readExistingToken(rt.config));
   const qs = new URLSearchParams({
     push_agent: agent,
     push_kind: 'hook_watch',
@@ -1324,7 +1458,8 @@ async function runHookWatch(rt, flags) {
 
   let u;
   try {
-    u = new URL(`${rt.baseUrl}/events?${qs.toString()}`);
+    const safeBaseUrl = parseValidatedHubUrl(rt.baseUrl);
+    u = new URL(`${safeBaseUrl}/events?${qs.toString()}`);
   } catch {
     releaseHookWatchLock(lockPath);
     return;
@@ -1759,7 +1894,8 @@ export async function main(argv = process.argv.slice(2)) {
         return;
       }
       for (const w of list) {
-        const dirtyTag = w.dirty ? `dirty(${w.changed_files || 0})` : 'clean';
+        const count = Number(w.dirty_count ?? w.changed_files ?? 0);
+        const dirtyTag = count > 0 || w.dirty ? `dirty(${count})` : 'clean';
         console.log(`  ${w.id.padEnd(28)} [${dirtyTag.padEnd(10)}] ${w.branch || '(detached)'} -> ${w.path}`);
       }
       return;
@@ -1854,17 +1990,33 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (cmd === 'stop') {
-    if (!fs.existsSync(rt.config.pidPath)) {
-      console.log('No PID file found.');
-      return;
+    let rawPid;
+    try {
+      rawPid = fs.readFileSync(rt.config.pidPath, 'utf8').trim();
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        console.log('No PID file found.');
+        return;
+      }
+      throw err;
     }
-    const pid = Number(fs.readFileSync(rt.config.pidPath, 'utf8').trim());
+    const pid = Number(rawPid);
     if (pid) {
+      const h = await isHealthy(rt.baseUrl, 1200);
+      if (h && h.pid && Number(h.pid) !== pid) {
+        console.log(`PID file (${pid}) does not match live Hub PID (${h.pid}); refusing to signal unrelated process.`);
+        return;
+      }
       try {
         process.kill(pid);
         console.log(`Stopped Agent Hub (pid=${pid})`);
       } catch (e) {
         console.log(`Could not signal pid ${pid}: ${e.message}`);
+      }
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        if (!(await isHealthy(rt.baseUrl, 500))) break;
+        await new Promise((r) => setTimeout(r, 150));
       }
     }
     try {
@@ -1965,6 +2117,10 @@ export async function main(argv = process.argv.slice(2)) {
     const m = data.message;
     const woke = (data.bus_delivered || []).map((d) => `@${d.agent}`).join(', ');
     console.log(`Posted #${m.seq} to #${m.channel} as @${m.sender}${woke ? ` (bus wake -> ${woke})` : ''}`);
+    const deliveryWarnings = data.delivery?.warnings || data.warnings || [];
+    for (const w of deliveryWarnings) {
+      console.log(`  [WARN] ${w}`);
+    }
     return;
   }
 
@@ -1984,9 +2140,10 @@ export async function main(argv = process.argv.slice(2)) {
 
     if (flags.wait) {
       await ensureRunning(rt);
-      const token = readExistingToken(rt.config);
+      const token = sanitizeAuthToken(readExistingToken(rt.config));
+      const safeBaseUrl = parseValidatedHubUrl(rt.baseUrl);
       const timeoutSec = Math.max(1, Math.min(Number(flags.timeout || 120), 300));
-      const mcpRes = await fetch(`${rt.baseUrl}/mcp?agent=${encodeURIComponent(from)}`, {
+      const mcpRes = await fetch(`${safeBaseUrl}/mcp?agent=${encodeURIComponent(from)}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2098,6 +2255,11 @@ export async function main(argv = process.argv.slice(2)) {
     if (flags.pinned) qs.set('pinned', 'true');
     if (flags.query) qs.set('query', flags.query);
     if (flags.limit) qs.set('limit', String(flags.limit));
+    if (flags.agent) {
+      qs.set('agent', String(flags.agent));
+    } else if (flags['mark-read'] !== true) {
+      qs.set('mark_read', 'false');
+    }
     const { data } = await api(rt, 'GET', `/api/messages?${qs.toString()}`);
     if (asJson) return console.log(JSON.stringify(data, null, 2));
     for (const m of data.messages) {
@@ -2386,6 +2548,7 @@ export async function main(argv = process.argv.slice(2)) {
     const { DatabaseSync } = await import('node:sqlite');
     const srcDb = new DatabaseSync(srcDbPath);
     try {
+      srcDb.exec('PRAGMA busy_timeout = 10000;');
       srcDb.prepare('VACUUM INTO ?').run(destDbPath);
     } finally {
       srcDb.close();

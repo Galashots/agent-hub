@@ -103,7 +103,7 @@ const ANSI_256_BASE16_BG = Object.freeze([
 // Unsafe terminal control sequences stripped before SGR tokenization:
 // OSC (BEL or ST), DCS/SOS/PM/APC, non-SGR CSI, charset selects, and single-char ESC.
 const UNSAFE_ESC_RE =
-  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[PX^_][\s\S]*?(?:\x1b\\|\x07|$)|\x1b\[[0-?]*[ -/]*[@-LN-Za-ln-z~]|\x1b[()][A-Za-z0-9]|\x1b[@-Z\\-_=>78]/g;
+  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[PX^_][\s\S]*?(?:\x1b\\|\x07|$)|\x1b\[[0-?]*[ -/]*[@A-LN-Za-ln-z~]|\x1b[()][A-Za-z0-9]|\x1b[@A-Z\\\]^_\-=>78]/g;
 const SGR_RE = /\x1b\[([0-9;]*)m/g;
 // Strip stray C0/C1 control chars except \t (0x09) and \n (0x0a)
 const STRAY_CTRL_RE = /[\x00-\x08\x0b-\x1f\x7f]/g;
@@ -239,24 +239,29 @@ async function exists(p) {
 }
 
 async function readTextSafe(p, maxBytes = 128 * 1024) {
+  let fh;
   try {
-    const st = await fs.stat(p);
+    fh = await fs.open(p, 'r');
+    const st = await fh.stat();
     if (!st.isFile() || st.size > maxBytes) return null;
-    return await fs.readFile(p, 'utf8');
+    return await fh.readFile({ encoding: 'utf8' });
   } catch {
     return null;
+  } finally {
+    await fh?.close().catch(() => {});
   }
 }
 
 async function detectPackageManager(cwd) {
-  const [hasPnpm, hasYarn, hasBun] = await Promise.all([
+  const [hasPnpm, hasYarn, hasBunB, hasBunText] = await Promise.all([
     exists(path.join(cwd, 'pnpm-lock.yaml')),
     exists(path.join(cwd, 'yarn.lock')),
-    Promise.any([exists(path.join(cwd, 'bun.lockb')), exists(path.join(cwd, 'bun.lock'))]).catch(() => false),
+    exists(path.join(cwd, 'bun.lockb')),
+    exists(path.join(cwd, 'bun.lock')),
   ]);
   if (hasPnpm) return 'pnpm';
   if (hasYarn) return 'yarn';
-  if (hasBun) return 'bun';
+  if (hasBunB || hasBunText) return 'bun';
   return 'npm';
 }
 
@@ -356,19 +361,103 @@ export async function detectPresets(cwd) {
 // ---------------- Destructive Command Guard & Safe Execution ----------------
 
 const DESTRUCTIVE_TERMINAL_RES = [
-  { re: /\brm\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*\s+)+(?:\/|~|\$HOME|\*|\.\.)(?:\s|$|[;&|])/i, reason: 'recursive delete targeting root, home, or wildcard' },
-  { re: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*\s+-[a-zA-Z]*f[a-zA-Z]*\s+(?:\/|~|\*|\.\.)(?:\s|$|[;&|])/i, reason: 'recursive delete targeting root, home, or wildcard' },
+  { re: /\brm\s+(?:-[a-eg-qs-zA-EG-QS-Z]*[rf][a-zA-Z]*\s+)+(?:\/|~|\$HOME|\*|\.\.)(?:\s|$|[;&|])/i, reason: 'recursive delete targeting root, home, or wildcard' },
+  { re: /\brm\s+-[a-qs-zA-QS-Z]*r[a-zA-Z]*\s+-[a-eg-zA-EG-Z]*f[a-zA-Z]*\s+(?:\/|~|\*|\.\.)(?:\s|$|[;&|])/i, reason: 'recursive delete targeting root, home, or wildcard' },
   { re: /\b(?:mkfs(?:\.[a-z0-9]+)?|fdisk|parted|wipefs)\b/i, reason: 'disk formatting/partitioning command' },
   { re: /\bdd\b[^\n]*\bof=\/dev\/(?:sd|nvme|hd|vd|disk|xvd)/i, reason: 'raw block device write' },
   { re: /\bformat\s+[a-z]:/i, reason: 'Windows volume format command' },
   { re: /\b(?:shutdown|reboot|poweroff|halt)\b/i, reason: 'system shutdown/reboot command' },
   { re: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, reason: 'fork bomb pattern' },
   { re: /\bRemove-Item\b[^\n]*(?:-Recurse|-Force)[^\n]*(?:[A-Za-z]:\\(?:\s|$|["'])|\/(?:\s|$|["'])|\$HOME|~)/i, reason: 'destructive recursive Remove-Item' },
-  { re: /\b(?:rd|rmdir)\s+\/s\s+\/q\s+(?:[A-Za-z]:\\|\/)/i, reason: 'destructive recursive directory wipe' },
-  { re: /\bgit(?:\.exe)?\s+push\b[^\n]*(?:--force|-f)\b/i, reason: 'force push to remote' },
+  { re: /\b(?:rd|rmdir)\s+(?:\/s\s+\/q|\/q\s+\/s)\s+(?:[A-Za-z]:\\|\/)/i, reason: 'destructive recursive directory wipe' },
+  { re: /\bgit(?:\.exe)?\s+push\b[^\n]*(?:--force(?!=|-with-lease|-if-includes)(?:\s|$)|-f(?:\s|$))/i, reason: 'force push to remote' },
 ];
 
-const SHELL_META_RE = /[|&;<>`$()\n\r*?{}~]/;
+const SHELL_META_CHAR_RE = /[|&;<>`$()\n\r*?{}~]/;
+
+// Static allowlist of direct developer toolchain binaries (resolved cleanly without a shell).
+const SAFE_DIRECT_BINARIES = new Map([
+  ['node', 'node'],
+  ['npm', 'npm'],
+  ['npx', 'npx'],
+  ['pnpm', 'pnpm'],
+  ['yarn', 'yarn'],
+  ['bun', 'bun'],
+  ['deno', 'deno'],
+  ['git', 'git'],
+  ['gh', 'gh'],
+  ['cargo', 'cargo'],
+  ['rustc', 'rustc'],
+  ['rustup', 'rustup'],
+  ['go', 'go'],
+  ['python', 'python'],
+  ['python3', 'python3'],
+  ['pip', 'pip'],
+  ['pip3', 'pip3'],
+  ['pytest', 'pytest'],
+  ['uv', 'uv'],
+  ['ruff', 'ruff'],
+  ['mypy', 'mypy'],
+  ['make', 'make'],
+  ['cmake', 'cmake'],
+  ['mvn', 'mvn'],
+  ['gradle', 'gradle'],
+  ['dotnet', 'dotnet'],
+  ['ruby', 'ruby'],
+  ['bundle', 'bundle'],
+  ['php', 'php'],
+  ['composer', 'composer'],
+  ['tsc', 'tsc'],
+  ['eslint', 'eslint'],
+  ['prettier', 'prettier'],
+  ['vitest', 'vitest'],
+  ['jest', 'jest'],
+  ['biome', 'biome'],
+  ['docker', 'docker'],
+  ['kubectl', 'kubectl'],
+  ['terraform', 'terraform'],
+  ['rg', 'rg'],
+  ['fd', 'fd'],
+  ['grep', 'grep'],
+  ['find', 'find'],
+  ['ls', 'ls'],
+  ['cat', 'cat'],
+  ['head', 'head'],
+  ['tail', 'tail'],
+  ['wc', 'wc'],
+  ['sort', 'sort'],
+  ['uniq', 'uniq'],
+  ['diff', 'diff'],
+  ['echo', 'echo'],
+  ['pwd', 'pwd'],
+  ['which', 'which'],
+  ['where', 'where'],
+  ['true', 'true'],
+  ['false', 'false'],
+  ['jq', 'jq'],
+  ['sed', 'sed'],
+  ['awk', 'awk'],
+  ['tr', 'tr'],
+  ['cut', 'cut'],
+  ['tee', 'tee'],
+  ['xargs', 'xargs'],
+  ['sleep', 'sleep'],
+  ['date', 'date'],
+  ['uname', 'uname'],
+  ['whoami', 'whoami'],
+  ['env', 'env'],
+  ['claude', 'claude'],
+  ['codex', 'codex'],
+  ['gemini', 'gemini'],
+  ['agy', 'agy'],
+  ['opencode', 'opencode'],
+  ['qwen', 'qwen'],
+  ['kimi', 'kimi'],
+  ['copilot', 'copilot'],
+]);
+
+const ALLOWED_POSIX_SHELLS = Object.freeze(['/bin/sh', '/bin/bash', '/bin/zsh']);
+const TIMEOUT_WATCHDOG_TICK_MS = 100;
 
 export function destructiveTerminalReason(command) {
   const cmd = String(command || '').trim();
@@ -385,6 +474,10 @@ function tokenizeSimpleCommand(cmdStr) {
   for (let i = 0; i < cmdStr.length; i++) {
     const ch = cmdStr[i];
     if (quote) {
+      if (quote === '"' && (ch === '$' || ch === '`')) {
+        // Double-quoted variable/command expansion must run in the shell
+        return null;
+      }
       if (ch === '\\' && quote === '"' && i + 1 < cmdStr.length && (cmdStr[i + 1] === '"' || cmdStr[i + 1] === '\\')) {
         cur += cmdStr[++i];
       } else if (ch === quote) {
@@ -396,6 +489,8 @@ function tokenizeSimpleCommand(cmdStr) {
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
+    } else if (SHELL_META_CHAR_RE.test(ch)) {
+      return null;
     } else if (/\s/.test(ch)) {
       if (cur.length > 0) {
         tokens.push(cur);
@@ -408,6 +503,69 @@ function tokenizeSimpleCommand(cmdStr) {
   if (quote) return null; // unclosed quote -> fall back to shell parser
   if (cur.length > 0) tokens.push(cur);
   return tokens;
+}
+
+function resolveStaticDirectBinary(rawBin, childEnv, resolveCommandFn) {
+  const s = String(rawBin || '').trim();
+  if (!s) return null;
+  const isNodeSelf = IS_WIN ? s.toLowerCase() === process.execPath.toLowerCase() : s === process.execPath;
+  if (isNodeSelf) {
+    return { file: process.execPath, prefixArgs: [] };
+  }
+  if (s.includes('/') || s.includes('\\')) return null;
+  const key = s.toLowerCase().replace(/\.(?:exe|cmd|bat|com)$/i, '');
+  const literalBin = SAFE_DIRECT_BINARIES.get(key);
+  if (!literalBin || typeof resolveCommandFn !== 'function') return null;
+  const resolved = resolveCommandFn(literalBin, { env: childEnv });
+  if (!resolved?.file) return null;
+  return { file: resolved.file, prefixArgs: Array.isArray(resolved.prefixArgs) ? resolved.prefixArgs : [] };
+}
+
+function spawnDirectProcess(file, args, { cwd, env }) {
+  return spawn(file, args, {
+    cwd,
+    env,
+    shell: false,
+    windowsHide: true,
+    detached: !IS_WIN,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+async function resolveAllowedPosixShell() {
+  for (const shellPath of ALLOWED_POSIX_SHELLS) {
+    if (await exists(shellPath)) return shellPath;
+  }
+  return ALLOWED_POSIX_SHELLS[0];
+}
+
+async function spawnAllowedShellProcess(cmdStr, { cwd, env }) {
+  if (IS_WIN) {
+    // Static system shell (never reading untrusted ComSpec); pass command cleanly over stdin with shell: false
+    const child = spawn('cmd.exe', ['/d', '/q', '/k', '@echo off'], {
+      cwd,
+      env,
+      shell: false,
+      windowsHide: true,
+      detached: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(`${cmdStr}\r\nexit %ERRORLEVEL%\r\n`);
+    return child;
+  }
+  const posixShell = await resolveAllowedPosixShell();
+  const child = spawn(posixShell, ['-s'], {
+    cwd,
+    env,
+    shell: false,
+    windowsHide: true,
+    detached: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  child.stdin?.on('error', () => {});
+  child.stdin?.end(`${cmdStr}\n`);
+  return child;
 }
 
 function killProcessTreeSafely(child, killTreeFn) {
@@ -576,40 +734,21 @@ export function createTerminalManager({
     );
 
     const childEnv = buildChildEnv({ FORCE_COLOR: '1', CLICOLOR_FORCE: '1' }, baseEnv);
-    let spawnFile = '';
-    let spawnArgs = [];
+    let directExec = null;
 
     if (isArrayCmd && command.length > 0) {
-      const bin = String(command[0]);
-      const rest = command.slice(1).map((a) => String(a ?? ''));
-      const resolved = typeof resolveCommand === 'function' ? resolveCommand(bin, { env: childEnv }) : null;
-      if (resolved?.file) {
-        spawnFile = resolved.file;
-        spawnArgs = [...(resolved.prefixArgs || []), ...rest];
-      } else {
-        spawnFile = bin;
-        spawnArgs = rest;
+      const resolved = resolveStaticDirectBinary(command[0], childEnv, resolveCommand);
+      if (resolved) {
+        const rest = command.slice(1).map((a) => String(a ?? ''));
+        directExec = { file: resolved.file, args: [...resolved.prefixArgs, ...rest] };
       }
-    } else if (!SHELL_META_RE.test(cmdStr)) {
+    } else {
       const tokens = tokenizeSimpleCommand(cmdStr);
-      if (tokens && tokens.length > 0 && typeof resolveCommand === 'function') {
-        const resolved = resolveCommand(tokens[0], { env: childEnv });
-        if (resolved?.file) {
-          spawnFile = resolved.file;
-          spawnArgs = [...(resolved.prefixArgs || []), ...tokens.slice(1)];
+      if (tokens && tokens.length > 0) {
+        const resolved = resolveStaticDirectBinary(tokens[0], childEnv, resolveCommand);
+        if (resolved) {
+          directExec = { file: resolved.file, args: [...resolved.prefixArgs, ...tokens.slice(1)] };
         }
-      }
-    }
-
-    let useWindowsVerbatim = false;
-    if (!spawnFile) {
-      if (IS_WIN) {
-        spawnFile = childEnv.ComSpec || 'cmd.exe';
-        spawnArgs = ['/d', '/s', '/c', `"${cmdStr}"`];
-        useWindowsVerbatim = true;
-      } else {
-        spawnFile = '/bin/sh';
-        spawnArgs = ['-c', cmdStr];
       }
     }
 
@@ -657,7 +796,7 @@ export function createTerminalManager({
       if (record.settled) return;
       record.settled = true;
       if (record.timer) {
-        clearTimeout(record.timer);
+        clearInterval(record.timer);
         record.timer = null;
       }
       record.child = null;
@@ -691,15 +830,9 @@ export function createTerminalManager({
 
     let child;
     try {
-      child = spawn(spawnFile, spawnArgs, {
-        cwd: resolvedCwd,
-        env: childEnv,
-        shell: false,
-        windowsHide: true,
-        windowsVerbatimArguments: useWindowsVerbatim,
-        detached: !IS_WIN,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      child = directExec
+        ? spawnDirectProcess(directExec.file, directExec.args, { cwd: resolvedCwd, env: childEnv })
+        : await spawnAllowedShellProcess(cmdStr, { cwd: resolvedCwd, env: childEnv });
     } catch (err) {
       appendChunk(record, 'system', `Failed to start command: ${err.message}\n`);
       finalize(1, null);
@@ -721,14 +854,22 @@ export function createTerminalManager({
       status: 'running',
     });
 
-    record.timer = setTimeout(() => {
-      if (record.settled) return;
+    const deadlineMs = startedMs + effectiveTimeout;
+    record.timer = setInterval(() => {
+      if (record.settled) {
+        clearInterval(record.timer);
+        record.timer = null;
+        return;
+      }
+      if (Date.now() < deadlineMs) return;
+      clearInterval(record.timer);
+      record.timer = null;
       record.timedOut = true;
       appendChunk(record, 'system', `\n[Process timed out after ${effectiveTimeout}ms]\n`);
       killProcessTreeSafely(child, killTree);
       const hardFinish = setTimeout(() => finalize(null, 'SIGKILL'), 2000);
       hardFinish.unref?.();
-    }, effectiveTimeout);
+    }, TIMEOUT_WATCHDOG_TICK_MS);
     record.timer.unref?.();
 
     child.stdout?.on('data', (chunk) => appendChunk(record, 'stdout', chunk.toString('utf8')));
@@ -752,13 +893,21 @@ export function createTerminalManager({
     appendChunk(r, 'system', '\n[Process stopped by user]\n');
     const child = r.child;
     killProcessTreeSafely(child, killTree);
+    const stopWaitMs = IS_WIN ? 8000 : 2500;
     await Promise.race([
       r.donePromise,
       new Promise((resolve) => {
-        const t = setTimeout(resolve, 2500);
+        const t = setTimeout(resolve, stopWaitMs);
         t.unref?.();
       }),
     ]);
+    if (!r.settled) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* ignore */
+      }
+    }
     return toPublic(r);
   }
 

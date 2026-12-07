@@ -165,6 +165,8 @@ export class RunnerStore {
     this.hub.addColumnIfMissing('runner_runs', 'timeline_json', "TEXT NOT NULL DEFAULT ''");
     this.hub.addColumnIfMissing('runner_runs', 'checkpoint_before', "TEXT NOT NULL DEFAULT ''");
     this.hub.addColumnIfMissing('runner_runs', 'checkpoint_after', "TEXT NOT NULL DEFAULT ''");
+    this.hub.addColumnIfMissing('runner_runs', 'model', "TEXT NOT NULL DEFAULT ''");
+    this.hub.addColumnIfMissing('runner_runs', 'error_kind', "TEXT NOT NULL DEFAULT ''");
     this.hub.addColumnIfMissing('runner_approvals', 'instance_uid', "TEXT NOT NULL DEFAULT ''");
     this.hub.addColumnIfMissing('runner_approvals', 'protected', 'INTEGER NOT NULL DEFAULT 0');
     this.hub.addColumnIfMissing('agent_memory', 'owner_uid', "TEXT NOT NULL DEFAULT ''");
@@ -321,6 +323,8 @@ export class RunnerStore {
       'timeline_json',
       'checkpoint_before',
       'checkpoint_after',
+      'model',
+      'error_kind',
     ];
     const sets = [];
     const vals = [];
@@ -338,7 +342,7 @@ export class RunnerStore {
     return (
       this.db
         .prepare(
-          "SELECT id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, cost_usd, input_tokens, output_tokens, cached_tokens, context_used, context_window, checkpoint_before, checkpoint_after, error, started_at, ended_at, CASE WHEN diff_json != '' THEN 1 ELSE 0 END AS has_diff, CASE WHEN output_json != '' THEN 1 ELSE 0 END AS has_output, CASE WHEN timeline_json != '' THEN 1 ELSE 0 END AS has_timeline FROM runner_runs WHERE id = ?",
+          "SELECT id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, model, error_kind, cost_usd, input_tokens, output_tokens, cached_tokens, context_used, context_window, checkpoint_before, checkpoint_after, error, started_at, ended_at, CASE WHEN diff_json != '' THEN 1 ELSE 0 END AS has_diff, CASE WHEN output_json != '' THEN 1 ELSE 0 END AS has_output, CASE WHEN timeline_json != '' THEN 1 ELSE 0 END AS has_timeline FROM runner_runs WHERE id = ?",
         )
         .get(id) || null
     );
@@ -390,7 +394,7 @@ export class RunnerStore {
   listRuns({ agent = null, limit = 50 } = {}) {
     const lim = Math.max(1, Math.min(Number(limit) || 50, 200));
     const cols =
-      "id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, cost_usd, input_tokens, output_tokens, cached_tokens, context_used, context_window, checkpoint_before, checkpoint_after, error, started_at, ended_at, CASE WHEN diff_json != '' THEN 1 ELSE 0 END AS has_diff, CASE WHEN output_json != '' THEN 1 ELSE 0 END AS has_output, CASE WHEN timeline_json != '' THEN 1 ELSE 0 END AS has_timeline";
+      "id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, model, error_kind, cost_usd, input_tokens, output_tokens, cached_tokens, context_used, context_window, checkpoint_before, checkpoint_after, error, started_at, ended_at, CASE WHEN diff_json != '' THEN 1 ELSE 0 END AS has_diff, CASE WHEN output_json != '' THEN 1 ELSE 0 END AS has_output, CASE WHEN timeline_json != '' THEN 1 ELSE 0 END AS has_timeline";
     if (agent) return this.db.prepare(`SELECT ${cols} FROM runner_runs WHERE agent_id = ? ORDER BY started_at DESC LIMIT ?`).all(agent, lim);
     return this.db.prepare(`SELECT ${cols} FROM runner_runs ORDER BY started_at DESC LIMIT ?`).all(lim);
   }

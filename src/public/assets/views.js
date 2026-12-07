@@ -627,6 +627,7 @@ export function renderRosterList(
     channelRoster = null,
     addSectionOpen = false,
     offlineSectionOpen = false,
+    buckets: precomputedBuckets = null,
   } = {},
 ) {
   const emptyCtaHtml = `<div class="roster-empty-cta">
@@ -640,7 +641,7 @@ export function renderRosterList(
   const reachAgents = Array.isArray(reachability?.agents) ? reachability.agents : [];
   const reachById = new Map(reachAgents.filter((r) => r?.id).map((r) => [String(r.id).toLowerCase(), r]));
   const masterAutoWakeOff = reachability != null && reachability.auto_wake_enabled === false;
-  const buckets = computeRoomRosterBuckets(agents, managed, defaultHuman, { reachability, channel, channelRoster });
+  const buckets = precomputedBuckets || computeRoomRosterBuckets(agents, managed, defaultHuman, { reachability, channel, channelRoster });
   const availDetails = buckets.roster?.available_details || null;
   const chDisplay = channelLabel || channel || 'general';
   const kickLabel = uiMode === 'simple' ? 'Remove' : 'Kick';
@@ -724,15 +725,15 @@ export function renderRosterList(
           : `<button type="button" class="ghost-icon-btn agent-remove-btn" data-remove-agent="${escHtml(a.id)}" title="Remove @${escHtml(a.id)} from Hub" aria-label="Remove @${escHtml(a.id)} from Hub">${iconSvg('close')}</button>`
         : '';
       const badgesHtml = `${!roomMode ? originTag : ''}${stateFlag}${excludedBadge}`;
-      const actionBtnsHtml = `${!roomMode ? wakeBtn : ''}${a.id !== defaultHuman ? `<button type="button" class="ghost-icon-btn agent-inspect-btn" data-inspect-agent="${escHtml(a.id)}" title="Inspect @${escHtml(a.id)} runner &amp; session" aria-label="Inspect @${escHtml(a.id)}">${iconSvg('sliders')}</button>` : ''}${a.id !== defaultHuman && !removed ? `<button type="button" class="ghost-icon-btn agent-mention-btn" data-insert-mention="${escHtml(a.id)}" title="Mention @${escHtml(a.id)}" aria-label="Mention @${escHtml(a.id)}">@</button>` : ''}${externalActionBtn}${configBtn}`;
+      const deleteRunnerBtn = managedAgent && !removed && !retired
+        ? `<button type="button" class="roster-delete-btn" data-delete-runner="${escHtml(a.id)}" title="Delete built-in runner @${escHtml(a.id)} permanently (click twice to confirm)">Delete</button>`
+        : '';
+      const actionBtnsHtml = `${!roomMode ? wakeBtn : ''}${a.id !== defaultHuman ? `<button type="button" class="ghost-icon-btn agent-inspect-btn" data-inspect-agent="${escHtml(a.id)}" title="Inspect @${escHtml(a.id)} runner &amp; session" aria-label="Inspect @${escHtml(a.id)}">${iconSvg('sliders')}</button>` : ''}${a.id !== defaultHuman && !removed ? `<button type="button" class="ghost-icon-btn agent-mention-btn" data-insert-mention="${escHtml(a.id)}" title="Mention @${escHtml(a.id)}" aria-label="Mention @${escHtml(a.id)}">@</button>` : ''}${externalActionBtn}${!roomMode ? deleteRunnerBtn : ''}${configBtn}`;
       const invitedTag = roomMode && membership === 'member'
         ? '<span class="roster-status-tag is-invited">Invited</span>'
         : '';
       const kickBtn = roomMode && !isHumanOrSys && !removed && !retired
         ? `<button type="button" class="roster-kick-btn" data-kick-agent="${escHtml(a.id)}" title="${escHtml(kickLabel)} @${escHtml(a.id)} from #${escHtml(chDisplay)} (stops active run here)">${escHtml(kickLabel)}</button>`
-        : '';
-      const deleteRunnerBtn = roomMode && managedAgent && !removed && !retired
-        ? `<button type="button" class="roster-delete-btn" data-delete-runner="${escHtml(a.id)}" title="Delete built-in runner @${escHtml(a.id)} permanently (click twice to confirm)">Delete</button>`
         : '';
       const roomActionsRow = roomMode && (originTag || invitedTag || wakeBtn || kickBtn || deleteRunnerBtn)
         ? `<div class="agent-room-actions">
@@ -947,6 +948,16 @@ export function renderRosterList(
         : `<div class="roster-room-empty">No active AIs in #${escHtml(chDisplay)} yet. Click <strong>+ Add AI</strong> to invite one.</div>`);
 
     const offlineAuthPausedCount = buckets.offlineInRoomAgents.filter((item) => item.authPaused).length;
+    const offlineGhostCount = buckets.offlineInRoomAgents.filter((item) => {
+      const a = item.agent;
+      if (!a || a.id === defaultHuman || a.id === 'system') return false;
+      if (isManaged(a) || isRemoved(a) || isRetired(a)) return false;
+      const low = String(a.id).toLowerCase();
+      return !availDetails?.[low]?.managed;
+    }).length;
+    const cleanupGhostsBtn = offlineGhostCount > 0
+      ? `<button type="button" class="btn-secondary btn-xs roster-cleanup-ghosts-btn" data-cleanup-ghosts="1" title="Remove ${offlineGhostCount} stale offline external ${offlineGhostCount === 1 ? 'agent' : 'agents'} from Hub">Clean up ghosts (${offlineGhostCount})</button>`
+      : '';
     const offlineHtml = buckets.offlineCount > 0
       ? `<details id="rosterOfflineSection" class="roster-collapsed roster-offline-group"${offlineSectionOpen ? ' open' : ''}>
            <summary class="roster-group roster-offline-summary">
@@ -954,7 +965,10 @@ export function renderRosterList(
            </summary>
            <div class="roster-offline-bar">
              <span class="roster-offline-hint">Skipped by @all</span>
-             <button type="button" class="btn-secondary btn-xs roster-kick-offline-btn" data-kick-offline="1" title="Kick all ${buckets.offlineCount} offline non-invited agents from #${escHtml(chDisplay)}">Kick all offline (${buckets.offlineCount})</button>
+             <div class="roster-offline-bar-btns">
+               ${cleanupGhostsBtn}
+               <button type="button" class="btn-secondary btn-xs roster-kick-offline-btn" data-kick-offline="1" title="Kick all ${buckets.offlineCount} offline non-invited agents from #${escHtml(chDisplay)}">Kick all offline (${buckets.offlineCount})</button>
+             </div>
            </div>
            ${buckets.offlineInRoomAgents.length > 0
              ? buckets.offlineInRoomAgents.map((item) => card(item.agent, { roomMode: true, membership: item.membership, isOfflineGroup: true })).join('')
@@ -982,7 +996,15 @@ export function renderRosterList(
     return activeHtml + offlineHtml + notInRoomHtml + secondaryConnectCta + othersBlock;
   }
 
-  const group = (title, list) => (list.length ? `<h3 class="roster-group">${title} <span class="mono-meta">${list.length}</span></h3>${list.map((a) => card(a)).join('')}` : '');
+  const externalGhostCount = buckets.external.filter((a) => {
+    if (!a || a.id === defaultHuman || a.id === 'system' || isManaged(a) || isRemoved(a) || isRetired(a)) return false;
+    const low = String(a.id).toLowerCase();
+    return presence(a, managed[a.id], reachById.get(low), availDetails?.[low]) === 'offline';
+  }).length;
+  const externalGhostBar = externalGhostCount > 0
+    ? `<div class="roster-offline-bar"><span class="roster-offline-hint">${externalGhostCount} offline external</span><button type="button" class="btn-secondary btn-xs roster-cleanup-ghosts-btn" data-cleanup-ghosts="1" title="Remove ${externalGhostCount} stale offline external ${externalGhostCount === 1 ? 'agent' : 'agents'} from Hub">Clean up ghosts (${externalGhostCount})</button></div>`
+    : '';
+  const group = (title, list, extra = '') => (list.length ? `<h3 class="roster-group">${title} <span class="mono-meta">${list.length}</span></h3>${extra}${list.map((a) => card(a)).join('')}` : '');
   const readyBlock = buckets.readyOnMention.length
     ? `<h3 class="roster-group">Ready on @mention <span class="mono-meta">${buckets.readyOnMention.length}</span></h3>${buckets.readyOnMention.map(renderReadyCliCard).join('')}`
     : '';
@@ -994,7 +1016,7 @@ export function renderRosterList(
            <button type="button" class="btn-secondary btn-xs" data-roster-action="agents">${iconSvg('plus')}<span>Add Built-in AI</span></button>
          </div>`
       : '';
-  return leadEmpty + group('In this app', buckets.inApp) + group('Connected apps', buckets.external) + readyBlock + secondaryConnectCta + othersBlock;
+  return leadEmpty + group('In this app', buckets.inApp) + group('Connected apps', buckets.external, externalGhostBar) + readyBlock + secondaryConnectCta + othersBlock;
 }
 
 function wakeStatusEntriesForSeq(state, seq) {
@@ -1003,7 +1025,19 @@ function wakeStatusEntriesForSeq(state, seq) {
     : state?.wakeStatusBySeq?.[seq];
   if (!raw) return [];
   const entries = raw instanceof Map ? [...raw.values()] : Object.values(raw);
-  return entries.filter((e) => e && e.agent && ['grace', 'waking', 'failed'].includes(String(e.phase || '').toLowerCase()));
+  return entries.filter((e) => e && e.agent && ['grace', 'waking', 'failed', 'blocked'].includes(String(e.phase || '').toLowerCase()));
+}
+
+function deliveryForSeq(state, seq) {
+  const raw = state?.deliveryBySeq instanceof Map
+    ? state.deliveryBySeq.get(Number(seq))
+    : state?.deliveryBySeq?.[seq];
+  if (!raw || typeof raw !== 'object') return null;
+  const delivered = Array.isArray(raw.delivered) ? raw.delivered : [];
+  const undelivered = Array.isArray(raw.undelivered) ? raw.undelivered : [];
+  const warnings = Array.isArray(raw.warnings) ? raw.warnings : [];
+  if (!delivered.length && !undelivered.length && !warnings.length) return null;
+  return { delivered, undelivered, warnings };
 }
 
 export function computeMessageWakeState(m, state) {
@@ -1028,13 +1062,16 @@ export function computeMessageWakeState(m, state) {
 
 export function renderMessageWakeStrip(m, state) {
   const { entries, nudgeTargets } = computeMessageWakeState(m, state);
-  if (!entries.length && !nudgeTargets.length) return '';
+  const delivery = deliveryForSeq(state, m.seq);
+  if (!entries.length && !nudgeTargets.length && !delivery) return '';
   const ch = m.channel || '';
   const chips = [];
+  const shownAgents = new Set();
   for (const entry of entries) {
     const phase = String(entry.phase || '').toLowerCase();
     const agentId = String(entry.agent || '');
     const targetCh = entry.channel || ch;
+    shownAgents.add(agentId.toLowerCase());
     if (phase === 'grace') {
       chips.push(
         `<div class="msg-wake-chip is-grace" data-wake-phase="grace" data-wake-chip-agent="${escHtml(agentId)}">
@@ -1050,6 +1087,13 @@ export function renderMessageWakeStrip(m, state) {
           <span class="msg-wake-text">Waking <strong>@${escHtml(agentId)}</strong>…</span>
         </div>`,
       );
+    } else if (phase === 'blocked') {
+      chips.push(
+        `<div class="msg-wake-chip is-blocked" data-wake-phase="blocked" data-wake-chip-agent="${escHtml(agentId)}">
+          <span class="reach-dot reach-dot-blocked" aria-hidden="true"></span>
+          <span class="msg-wake-text"><strong>@${escHtml(agentId)}</strong> blocked${entry.reason ? ` · ${escHtml(entry.reason)}` : ''}</span>
+        </div>`,
+      );
     } else if (phase === 'failed') {
       chips.push(
         `<div class="msg-wake-chip is-failed" data-wake-phase="failed" data-wake-chip-agent="${escHtml(agentId)}">
@@ -1060,6 +1104,44 @@ export function renderMessageWakeStrip(m, state) {
       );
     }
   }
+  if (delivery) {
+    for (const u of delivery.undelivered) {
+      const aid = String(u?.agent || '').trim();
+      if (!aid || shownAgents.has(aid.toLowerCase())) continue;
+      shownAgents.add(aid.toLowerCase());
+      const reason = String(u?.reason || '').trim();
+      chips.push(
+        `<div class="msg-wake-chip msg-delivery-chip is-warn" data-delivery-agent="${escHtml(aid)}">
+          <span class="reach-dot reach-dot-blocked" aria-hidden="true"></span>
+          <span class="msg-wake-text"><strong>@${escHtml(aid)}</strong> not woken${reason ? ` · ${escHtml(reason)}` : ''}</span>
+        </div>`,
+      );
+    }
+    const freshDelivered = delivery.delivered.filter((d) => d?.agent && !shownAgents.has(String(d.agent).toLowerCase()));
+    if (freshDelivered.length) {
+      const summary = freshDelivered
+        .map((d) => `<strong>@${escHtml(d.agent)}</strong>${d.status && d.status !== 'queued' ? ` (${escHtml(d.status)})` : ''}`)
+        .join(', ');
+      chips.push(
+        `<div class="msg-wake-chip msg-delivery-chip is-delivered">
+          <span class="reach-dot reach-dot-online" aria-hidden="true"></span>
+          <span class="msg-wake-text">Queued ${summary}</span>
+        </div>`,
+      );
+    }
+    if (!delivery.undelivered.length && delivery.warnings.length) {
+      for (const w of delivery.warnings.slice(0, 3)) {
+        const text = String(w || '').trim();
+        if (!text) continue;
+        chips.push(
+          `<div class="msg-wake-chip msg-delivery-chip is-warn">
+            <span class="reach-dot reach-dot-blocked" aria-hidden="true"></span>
+            <span class="msg-wake-text">${escHtml(text)}</span>
+          </div>`,
+        );
+      }
+    }
+  }
   for (const agentId of nudgeTargets) {
     chips.push(
       `<div class="msg-wake-chip is-nudge" data-wake-phase="nudge" data-wake-chip-agent="${escHtml(agentId)}">
@@ -1067,13 +1149,18 @@ export function renderMessageWakeStrip(m, state) {
       </div>`,
     );
   }
+  if (!chips.length) return '';
   return `<div class="msg-wake-strip" data-wake-strip-seq="${Number(m.seq)}" role="status" aria-live="polite">${chips.join('')}</div>`;
 }
 
-export function renderMessageHtml(m, state, { grouped = false, inThread = false } = {}) {
-  const knownAgents = state.agents.map((a) => a.id);
+export function renderMessageHtml(
+  m,
+  state,
+  { grouped = false, inThread = false, knownAgents: precomputedKnownAgents = null, agentsById = null, channelsByName = null } = {},
+) {
+  const knownAgents = precomputedKnownAgents || state.agents.map((a) => a.id);
   const hue = agentHueClass(m.sender);
-  const author = state.agents.find((a) => a.id === m.sender) || { id: m.sender || 'system' };
+  const author = (agentsById ? agentsById.get(m.sender) : state.agents.find((a) => a.id === m.sender)) || { id: m.sender || 'system' };
   const card = ['handoff', 'decision', 'alert', 'proposal'].includes(m.kind);
   const recorded = m.delivered_to?.map((d) => d.agent) || [];
   const declared = m.edited_at ? m.to || [] : [...(m.to || []), ...(m.mentions || [])];
@@ -1083,7 +1170,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
   const severityBadge = /^(critical|high|medium|low)$/i.test(severity || '') ? `<span class="tag-pill">${escHtml(severity)}</span>` : '';
   const currentActor = state.currentSender || state.publicConfig.defaultHuman || 'human';
 
-  const msgCh = (state.channels || []).find((c) => c.name === m.channel);
+  const msgCh = channelsByName ? channelsByName.get(m.channel) : (state.channels || []).find((c) => c.name === m.channel);
   const chBadge =
     !inThread && state.channel === 'all'
       ? `<button type="button" class="tag-pill clickable" data-switch-ch="${escHtml(m.channel)}">#${escHtml(msgCh?.display_name || m.channel)}</button>`
@@ -1122,9 +1209,8 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
         .map((att) => {
           const fname = String(att.filename || att.name || 'attachment');
           const sizeStr = att.size ? ` (${att.size >= 1024 ? `${(att.size / 1024).toFixed(1)} KB` : `${att.size} B`})` : '';
-          const href = att.id ? `/api/attachments/${encodeURIComponent(att.id)}` : '';
-          return href
-            ? `<a class="file-chip" href="${escHtml(href)}" target="_blank" rel="noopener noreferrer" download="${escHtml(fname)}">${iconSvg('paperclip')}<span>${escHtml(fname)}${escHtml(sizeStr)}</span></a>`
+          return att.id
+            ? `<button type="button" class="file-chip" data-download-attachment="${escHtml(att.id)}" data-download-name="${escHtml(fname)}" title="Download ${escHtml(fname)}">${iconSvg('paperclip')}<span>${escHtml(fname)}${escHtml(sizeStr)}</span></button>`
             : `<span class="file-chip">${iconSvg('paperclip')}<span>${escHtml(fname)}${escHtml(sizeStr)}</span></span>`;
         })
         .join('')}</div>`
@@ -1174,7 +1260,7 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
   const runMetaHtml = hasRunMeta ? renderRunMeta(m.meta, { uiMode: state.uiMode || 'full', seq: m.seq }) : '';
   const turnActionsHtml = !inThread && !m.deleted_at ? renderTurnActionsBar(m) : '';
   const wakeState = !inThread && !m.deleted_at ? computeMessageWakeState(m, state) : { entries: [], nudgeTargets: [] };
-  const wakeStripHtml = !inThread && !m.deleted_at ? renderMessageWakeStrip(m, state) : '';
+  const wakeStripHtml = !m.deleted_at ? renderMessageWakeStrip(m, state) : '';
   const wakeActionBtnsHtml = !inThread && wakeState.nudgeTargets.length
     ? wakeState.nudgeTargets
         .map(
@@ -1218,7 +1304,10 @@ export function renderMessageHtml(m, state, { grouped = false, inThread = false 
         ${m.subject ? `<div class="msg-subject">${escHtml(m.subject)}</div>` : ''}
         ${m.meta?.handoff ? renderHandoffCard(m.meta.handoff) : ''}
         <div class="msg-body">${renderMarkdown(m.body, knownAgents)}</div>
-        ${proposalHtml}${ackHtml}${screenshotHtml}${filesHtml}
+        ${proposalHtml}${ackHtml}
+        ${runMetaHtml}
+        ${screenshotHtml}${attachmentsHtml}${filesHtml}
+        ${wakeStripHtml}
         ${threadFooter}
       </article>
     `;
@@ -1640,9 +1729,12 @@ export function renderMessageFeed(messages, state) {
     `;
   }
 
-  let html = '';
+  const parts = [];
   let lastDate = '';
   let prev = null;
+  const knownAgents = state.agents.map((a) => a.id);
+  const agentsById = new Map(state.agents.map((a) => [a.id, a]));
+  const channelsByName = new Map((state.channels || []).map((c) => [c.name, c]));
   const unreadDividerSeq =
     state.channel !== 'all' &&
     !state.search?.trim() &&
@@ -1656,13 +1748,13 @@ export function renderMessageFeed(messages, state) {
   for (const m of messages) {
     const dateLabel = formatDateLabel(m.created_at);
     if (dateLabel && dateLabel !== lastDate) {
-      html += `<div class="date-divider"><span>${escHtml(dateLabel)}</span></div>`;
+      parts.push(`<div class="date-divider"><span>${escHtml(dateLabel)}</span></div>`);
       lastDate = dateLabel;
       prev = null;
     }
 
     if (unreadDividerSeq != null && Number(m.seq) === unreadDividerSeq) {
-      html += `<div class="unread-divider" role="separator" aria-label="New messages"><span>New messages</span></div>`;
+      parts.push(`<div class="unread-divider" role="separator" aria-label="New messages"><span>New messages</span></div>`);
       prev = null;
     }
 
@@ -1680,10 +1772,10 @@ export function renderMessageFeed(messages, state) {
         curMs - prevMs < 3 * 60 * 1000,
     );
 
-    html += renderMessageHtml(m, state, { grouped });
+    parts.push(renderMessageHtml(m, state, { grouped, knownAgents, agentsById, channelsByName }));
     prev = m;
   }
-  return html;
+  return parts.join('');
 }
 
 function parseStringList(arr, jsonFallback) {

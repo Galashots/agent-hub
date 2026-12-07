@@ -50,7 +50,7 @@ export function buildBoardModel({
   }
 
   const team = agents
-    .filter((a) => a.id !== 'system' && a.id !== defaultHuman && !a.metadata?.retired_at)
+    .filter((a) => a.id !== 'system' && a.id !== defaultHuman && !a.metadata?.retired_at && !a.metadata?.removed_at)
     .map((a) => {
       const m = managed[a.id] || null;
       const run = runByAgent.get(a.id) || null;

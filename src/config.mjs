@@ -8,7 +8,7 @@ import { getPreset } from './presets.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..');
 export const PUBLIC_DIR = path.join(__dirname, 'public');
-export const VERSION = '3.0.3';
+export const VERSION = '3.1.0';
 
 export const SUPPORTED_SETUP_CLIENTS = [
   // Core (9)
@@ -166,7 +166,11 @@ export function deterministicAgentColor(agentId) {
 function readJsonFileIfExists(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return null;
   const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-  return JSON.parse(raw);
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Invalid JSON in ${filePath}: ${err.message}`);
+  }
 }
 
 /**
@@ -246,6 +250,9 @@ export function loadConfig(options = {}) {
         : fileConfig.port !== undefined && fileConfig.port !== ''
           ? Number(fileConfig.port)
           : 18790;
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid Agent Hub port: ${options.port ?? envPortRaw ?? fileConfig.port}`);
+  }
 
   const aliases = {
     ...DEFAULT_ALIASES,
@@ -420,6 +427,79 @@ export function normalizeChannel(name) {
   return cleaned || 'general';
 }
 
+const IGNORED_MENTION_ANNOTATIONS = new Set([
+  'param',
+  'returns',
+  'return',
+  'override',
+  'media',
+  'import',
+  'deprecated',
+  'type',
+  'typedef',
+  'ts-ignore',
+  'ts-expect-error',
+  'ts-nocheck',
+  'ts-check',
+  'dev',
+  'notice',
+  'inheritdoc',
+  'author',
+  'license',
+  'keyframes',
+  'layer',
+  'supports',
+  'charset',
+  'tailwind',
+  'apply',
+  'property',
+  'font-face',
+  'page',
+  'namespace',
+  'see',
+  'example',
+  'throws',
+  'throw',
+  'async',
+  'default',
+  'readonly',
+  'private',
+  'protected',
+  'public',
+  'internal',
+  'template',
+  'callback',
+  'satisfies',
+  'link',
+  'todo',
+  'fixme',
+  'note',
+  'version',
+  'since',
+  'suppress',
+  'jsx',
+  'vite-ignore',
+  'webpackignore',
+  'eslint',
+  'prettier-ignore',
+  'classmethod',
+  'staticmethod',
+  'dataclass',
+  'pytest',
+  'abstractmethod',
+  'derive',
+  'cfg',
+  'allow',
+  'warn',
+  'deny',
+  'test',
+  'tokio',
+  'serde',
+  'natspec',
+  'title',
+  'custom',
+]);
+
 export function extractMentions(text, explicitTo = [], { aliases = DEFAULT_ALIASES, knownAgents = [], defaultHuman = 'human' } = {}) {
   const found = new Set();
   let mentionAll = false;
@@ -448,6 +528,8 @@ export function extractMentions(text, explicitTo = [], { aliases = DEFAULT_ALIAS
     if (meta?.role) idToRole.set(id, String(meta.role).toLowerCase());
   }
   const unresolved = [];
+  const unknownSet = new Set();
+  const roleSet = new Set(idToRole.values());
 
   const list = Array.isArray(explicitTo)
     ? explicitTo
@@ -491,6 +573,11 @@ export function extractMentions(text, explicitTo = [], { aliases = DEFAULT_ALIAS
         found.add(aliases[raw]);
       } else if (knownSet.has(raw)) {
         found.add(raw);
+      } else {
+        const afterChar = stripped[m.index + m[0].length] || '';
+        if (!roleSet.has(raw) && afterChar !== '/' && afterChar !== '*' && !IGNORED_MENTION_ANNOTATIONS.has(raw)) {
+          unknownSet.add(raw);
+        }
       }
     }
   }
@@ -501,7 +588,7 @@ export function extractMentions(text, explicitTo = [], { aliases = DEFAULT_ALIAS
     }
   }
 
-  return { mentions: [...found], mentionAll, unresolved };
+  return { mentions: [...found], mentionAll, unresolved, unknown: [...unknownSet] };
 }
 
 export function ensureDataDir(dataDir) {
@@ -549,4 +636,93 @@ export function timingSafeTokenEqual(provided, expected) {
 
 export function nowIso() {
   return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+/**
+ * Cross-process startup lockfile so concurrent MCP/CLI launchers never stampede
+ * into duplicate server spawns and EADDRINUSE log spam.
+ */
+export function acquireStartupLock(dataDir, { staleMs = 15000 } = {}) {
+  ensureDataDir(dataDir);
+  const lockPath = path.join(dataDir, 'hub.start.lock');
+  const payload = JSON.stringify({ pid: process.pid, ts: Date.now() });
+  const tryCreate = () => {
+    fs.writeFileSync(lockPath, `${payload}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  };
+  let acquired = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      tryCreate();
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') break;
+      let stale = false;
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf8');
+        const info = JSON.parse(raw);
+        const age = Date.now() - Number(info?.ts || 0);
+        if (age > staleMs || !isPidAlive(Number(info?.pid))) stale = true;
+      } catch {
+        try {
+          const st = fs.statSync(lockPath);
+          if (Date.now() - st.mtimeMs > staleMs) stale = true;
+        } catch {
+          stale = true;
+        }
+      }
+      if (!stale) break;
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        break;
+      }
+    }
+  }
+  return {
+    acquired,
+    lockPath,
+    release() {
+      if (!acquired) return;
+      acquired = false;
+      try {
+        const cur = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        if (Number(cur?.pid) === process.pid) fs.unlinkSync(lockPath);
+      } catch {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch {
+          /* ignore */
+        }
+      }
+    },
+  };
+}
+
+export function rotateLogIfLarge(logPath, maxBytes = 5 * 1024 * 1024) {
+  if (!logPath) return false;
+  try {
+    const st = fs.statSync(logPath);
+    if (st.size < maxBytes) return false;
+    const backup = `${logPath}.1`;
+    try {
+      fs.unlinkSync(backup);
+    } catch {
+      /* ignore */
+    }
+    fs.renameSync(logPath, backup);
+    return true;
+  } catch {
+    return false;
+  }
 }

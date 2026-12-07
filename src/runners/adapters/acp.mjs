@@ -94,7 +94,7 @@ function formatAcpDiffBlock(block) {
 }
 
 export class AcpSession extends EventEmitter {
-  constructor({ provider = 'acp', config, command, cwd, env, resumeSessionId = null, hubMcp = null, systemPrompt = '' }) {
+  constructor({ provider = 'acp', config, command, cwd, env, resumeSessionId = null, hubMcp = null, extraMcpServers = [], systemPrompt = '' }) {
     super();
     this.persistent = true;
     this.provider = provider;
@@ -104,6 +104,7 @@ export class AcpSession extends EventEmitter {
     this.env = env;
     this.sessionId = resumeSessionId || null;
     this.hubMcp = hubMcp;
+    this.extraMcpServers = Array.isArray(extraMcpServers) ? extraMcpServers : [];
     this.systemPrompt = systemPrompt || '';
     this.child = null;
     this.exited = false;
@@ -122,6 +123,9 @@ export class AcpSession extends EventEmitter {
     this.currentModeId = '';
     this.activeModel = config.model || '';
     this.activeEffort = config.effort || '';
+    this.activeApprovalMode = config.approvalMode || 'ask';
+    this.stderrTail = '';
+    this.exitFallbackTimer = null;
     this.turnThinking = '';
     this.lastUsage = null;
     this.emittedText = false;
@@ -145,6 +149,11 @@ export class AcpSession extends EventEmitter {
     this.exited = false;
     this.initialized = false;
     this.sessionReady = false;
+    this.stderrTail = '';
+    if (this.exitFallbackTimer) {
+      clearTimeout(this.exitFallbackTimer);
+      this.exitFallbackTimer = null;
+    }
     const child = spawn(this.command.file, args, {
       cwd: this.cwd,
       env: this.env,
@@ -156,15 +165,19 @@ export class AcpSession extends EventEmitter {
     child.stdin.on('error', () => {});
     const rl = readline.createInterface({ input: child.stdout });
     rl.on('line', (line) => this.#onLine(line));
-    child.stderr.on('data', (d) => this.emit('log', { stream: 'stderr', text: String(d).slice(0, 4000) }));
+    child.stderr.on('data', (d) => {
+      const chunk = String(d);
+      this.stderrTail = (this.stderrTail + chunk).slice(-2048);
+      this.emit('log', { stream: 'stderr', text: chunk.slice(0, 4000) });
+    });
     child.on('error', (err) => {
       this.emit('log', { stream: 'spawn', text: err.message });
       this.#onExit(null, null, err.message);
     });
     child.on('close', (code, signal) => this.#onExit(code, signal));
     child.on('exit', (code, signal) => {
-      const t = setTimeout(() => this.#onExit(code, signal), 2000);
-      t.unref?.();
+      this.exitFallbackTimer = setTimeout(() => this.#onExit(code, signal), 2000);
+      this.exitFallbackTimer.unref?.();
     });
   }
 
@@ -183,6 +196,8 @@ export class AcpSession extends EventEmitter {
     try {
       await this.#ensureSession();
       const overrides = turnOpts?.overrides && typeof turnOpts.overrides === 'object' ? turnOpts.overrides : null;
+      this.activeApprovalMode =
+        overrides?.planMode === true ? 'plan' : overrides?.approvalMode || this.config.approvalMode || 'ask';
       if (overrides) {
         const nextMode = overrides.planMode === true ? 'plan' : overrides.approvalMode || null;
         if (nextMode && this.availableModes.length) {
@@ -196,35 +211,17 @@ export class AcpSession extends EventEmitter {
           }
         }
         if (overrides.model && overrides.model !== this.activeModel) {
-          this.activeModel = overrides.model;
-          const modelOpt = this.configOptions.find((o) => o?.category === 'model' || o?.id === 'model');
-          if (modelOpt) {
-            await this.#request(
-              'session/set_config_option',
-              { sessionId: this.sessionId, configId: modelOpt.id, value: overrides.model },
-              5000,
-            ).catch(() => {});
-          }
+          await this.#applyModel(overrides.model);
         }
         if (overrides.effort && overrides.effort !== this.activeEffort) {
-          this.activeEffort = overrides.effort;
-          const effortOpt = this.configOptions.find(
-            (o) => o?.category === 'reasoning_effort' || o?.id === 'effort' || o?.id === 'reasoning_effort',
-          );
-          if (effortOpt) {
-            await this.#request(
-              'session/set_config_option',
-              { sessionId: this.sessionId, configId: effortOpt.id, value: overrides.effort },
-              5000,
-            ).catch(() => {});
-          }
+          await this.#applyEffort(overrides.effort);
         }
       }
+      const hadInstructions = this.sentInstructions;
       const text =
-        !this.sentInstructions && this.systemPrompt
+        !hadInstructions && this.systemPrompt
           ? `<instructions>\n${this.systemPrompt}\n</instructions>\n\n${rawText}`
           : rawText;
-      this.sentInstructions = true;
       const prompt = [{ type: 'text', text }];
       for (const img of Array.isArray(turnOpts?.images) ? turnOpts.images : []) {
         if (img?.base64 && img?.mime) {
@@ -245,7 +242,8 @@ export class AcpSession extends EventEmitter {
         this.emit('thinking', { text: this.turnThinking.trim() });
       }
       const stopReason = String(res?.stopReason || 'end_turn');
-      const ok = stopReason !== 'cancelled' && stopReason !== 'error';
+      const ok = stopReason !== 'cancelled' && stopReason !== 'error' && stopReason !== 'refusal';
+      if (ok) this.sentInstructions = true;
       const combinedDiff = this.turnDiffs.join('\n');
       const usage = res?.usage || this.lastUsage || null;
       const model = this.activeModel || this.config.model || '';
@@ -296,9 +294,14 @@ export class AcpSession extends EventEmitter {
         this.initialized = true;
       }
       if (!this.sessionReady) {
-        const mcpServers = this.hubMcp
-          ? [{ name: 'agent-hub', command: this.hubMcp.command, args: this.hubMcp.args, env: [] }]
-          : [];
+        const mcpServers = [];
+        if (this.hubMcp) {
+          mcpServers.push({ name: 'agent-hub', command: this.hubMcp.command, args: this.hubMcp.args, env: [] });
+        }
+        for (const extra of this.extraMcpServers) {
+          if (!extra || !extra.name || extra.name === 'agent-hub') continue;
+          mcpServers.push(extra);
+        }
         const caps = this.initResult?.agentCapabilities || {};
         const sessCaps = caps.sessionCapabilities || caps.session_capabilities || {};
         let res = null;
@@ -333,31 +336,46 @@ export class AcpSession extends EventEmitter {
               .catch(() => {});
           }
         }
-        // Best-effort model selection when the ACP server advertises a model config option.
+        // Best-effort model & effort selection when the ACP server advertises config options or session/set_model.
         const configOpts = Array.isArray(res?.configOptions) ? res.configOptions : [];
         this.configOptions = configOpts;
+        const modelOpt = configOpts.find((o) => o?.category === 'model' || o?.id === 'model');
+        const rawModels = Array.isArray(res?.models?.availableModels)
+          ? res.models.availableModels
+          : Array.isArray(modelOpt?.options)
+            ? modelOpt.options
+            : [];
+        const availableModels = rawModels
+          .map((m) => {
+            if (typeof m === 'string') return { id: m, label: m };
+            const id = String(m?.modelId || m?.id || m?.value || '').trim();
+            if (!id) return null;
+            return { id, label: String(m?.name || m?.label || id).trim() };
+          })
+          .filter(Boolean);
+        if (res?.models?.currentModelId && !this.config.model) {
+          this.activeModel = String(res.models.currentModelId);
+        }
         if (this.config.model) {
-          const modelOpt = configOpts.find((o) => o?.category === 'model' || o?.id === 'model');
-          if (modelOpt) {
-            await this.#request(
-              'session/set_config_option',
-              { sessionId: this.sessionId, configId: modelOpt.id, value: this.config.model },
-              5000,
-            ).catch(() => {});
-          }
+          await this.#applyModel(this.config.model);
+        }
+        if (this.config.effort) {
+          await this.#applyEffort(this.config.effort);
         }
 
         const info = this.initResult?.agentInfo || {};
         this.emit('session', {
           sessionId: this.sessionId,
-          model: this.config.model || '',
+          model: this.activeModel || this.config.model || '',
           inventory: {
             version: info.version || '',
             agent: info.name || this.provider,
-            model: this.config.model || '',
+            model: this.activeModel || this.config.model || '',
             cwd: this.cwd,
             permissionMode: this.config.approvalMode,
             transport: 'acp',
+            ...(availableModels.length ? { availableModels } : {}),
+            ...(mcpServers.length ? { mcpServers: mcpServers.map((s) => ({ name: s.name, status: 'configured' })) } : {}),
             at: new Date().toISOString(),
           },
         });
@@ -367,6 +385,54 @@ export class AcpSession extends EventEmitter {
       await this.startPromise;
     } finally {
       this.startPromise = null;
+    }
+  }
+
+  async #applyModel(modelId) {
+    const clean = String(modelId || '').trim();
+    if (!clean) return false;
+    const modelOpt = this.configOptions.find((o) => o?.category === 'model' || o?.id === 'model');
+    if (modelOpt) {
+      try {
+        await this.#request(
+          'session/set_config_option',
+          { sessionId: this.sessionId, configId: modelOpt.id, value: clean },
+          5000,
+        );
+        this.activeModel = clean;
+        return true;
+      } catch (err) {
+        this.emit('log', { stream: 'warning', text: `ACP set_config_option(model=${clean}) failed: ${err.message}` });
+      }
+    }
+    try {
+      await this.#request('session/set_model', { sessionId: this.sessionId, modelId: clean }, 5000);
+      this.activeModel = clean;
+      return true;
+    } catch (err) {
+      this.emit('log', { stream: 'warning', text: `ACP set_model(${clean}) failed: ${err.message}` });
+      return false;
+    }
+  }
+
+  async #applyEffort(effort) {
+    const clean = String(effort || '').trim();
+    if (!clean) return false;
+    const effortOpt = this.configOptions.find(
+      (o) => o?.category === 'reasoning_effort' || o?.id === 'effort' || o?.id === 'reasoning_effort',
+    );
+    if (!effortOpt) return false;
+    try {
+      await this.#request(
+        'session/set_config_option',
+        { sessionId: this.sessionId, configId: effortOpt.id, value: clean },
+        5000,
+      );
+      this.activeEffort = clean;
+      return true;
+    } catch (err) {
+      this.emit('log', { stream: 'warning', text: `ACP set_config_option(effort=${clean}) failed: ${err.message}` });
+      return false;
     }
   }
 
@@ -475,8 +541,18 @@ export class AcpSession extends EventEmitter {
       if (!pending) return;
       if (pending.timer) clearTimeout(pending.timer);
       this.pendingRpc.delete(msg.id);
-      if (msg.error) pending.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
-      else pending.resolve(msg.result);
+      if (msg.error) {
+        const base = msg.error.message || JSON.stringify(msg.error);
+        const data = msg.error.data;
+        const extra =
+          data === undefined || data === null
+            ? ''
+            : typeof data === 'string'
+              ? data
+              : data?.message || data?.detail || JSON.stringify(data);
+        const fullErr = extra && !base.includes(extra) ? `${base}: ${String(extra).slice(0, 400)}` : base;
+        pending.reject(new Error(fullErr));
+      } else pending.resolve(msg.result);
       return;
     }
 
@@ -495,7 +571,7 @@ export class AcpSession extends EventEmitter {
     if (msg.method === 'session/request_permission') {
       const options = Array.isArray(params.options) ? params.options : [];
       // Read-only mode never prompts and denies tool permission requests outright.
-      if (this.config.approvalMode === 'read-only') {
+      if (this.activeApprovalMode === 'read-only') {
         const reject = pickAcpPermissionOption(options, { behavior: 'deny' });
         const outcome = reject ? { outcome: 'selected', optionId: reject.optionId } : { outcome: 'cancelled' };
         this.#write({ jsonrpc: '2.0', id: msg.id, result: { outcome } });
@@ -627,10 +703,23 @@ export class AcpSession extends EventEmitter {
   #onExit(code, signal, errMessage = null) {
     if (this.exited) return;
     this.exited = true;
+    if (this.exitFallbackTimer) {
+      clearTimeout(this.exitFallbackTimer);
+      this.exitFallbackTimer = null;
+    }
     this.initialized = false;
     this.sessionReady = false;
     this.pendingPermissions.clear();
-    const exitErr = new Error(errMessage || `${this.provider} ACP exited (code ${code ?? 'null'}${signal ? `, ${signal}` : ''})`);
+    const tail = this.stderrTail
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(-3)
+      .join(' | ')
+      .slice(0, 400);
+    const baseMsg = errMessage || `${this.provider} ACP exited (code ${code ?? 'null'}${signal ? `, ${signal}` : ''})`;
+    const exitErr = new Error(tail && !baseMsg.includes(tail) ? `${baseMsg}: ${tail}` : baseMsg);
     for (const [id, p] of this.pendingRpc.entries()) {
       if (p.timer) clearTimeout(p.timer);
       this.pendingRpc.delete(id);
@@ -638,11 +727,16 @@ export class AcpSession extends EventEmitter {
     }
     if (this.busy) {
       this.busy = false;
+      const model = this.activeModel || this.config.model || '';
+      const costUsd = estimateTurnCost(model, this.lastUsage, { provider: this.provider, preset: this.config.preset });
       this.emit('turn_end', {
         ok: false,
         resultText: this.turnText,
-        costUsd: 0,
-        usage: null,
+        costUsd,
+        usage: this.lastUsage,
+        lastStepUsage: this.lastUsage,
+        contextWindow: getContextWindow(model, { provider: this.provider, preset: this.config.preset }),
+        model,
         sessionId: this.sessionId,
         diff: this.turnDiffs.join('\n'),
         error: exitErr.message,

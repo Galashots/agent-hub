@@ -225,6 +225,14 @@ function buildProviderRequest({ kind, url, token = '', chat_id = '', event, titl
   }
 
   // Generic JSON webhook
+  let safeDetails = details;
+  if (details && typeof details === 'object') {
+    try {
+      safeDetails = JSON.parse(redactSecrets(JSON.stringify(details)).replace(/\/bot[^/\s"]+/gi, '/bot[redacted]'));
+    } catch {
+      safeDetails = {};
+    }
+  }
   return {
     targetUrl: url,
     headers: {
@@ -237,12 +245,12 @@ function buildProviderRequest({ kind, url, token = '', chat_id = '', event, titl
       title: safeTitle,
       body: safeBody,
       timestamp: ts,
-      details,
+      details: safeDetails,
     }),
   };
 }
 
-async function assertResolvedHostSafe(rawUrl) {
+export async function assertResolvedHostSafe(rawUrl) {
   const parsed = new URL(rawUrl);
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (isLoopbackHostname(host) || net.isIP(host)) return;
@@ -317,11 +325,14 @@ export async function sendWebhookNotification({
     };
   } catch (err) {
     const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+    const safeErr = redactSecrets(String(err?.message || err))
+      .replace(/\/bot[^/\s]+/gi, '/bot[redacted]')
+      .slice(0, 240);
     return {
       ok: false,
       kind,
       status: 0,
-      error: isTimeout ? 'Webhook request timed out after 5s' : String(err?.message || err).slice(0, 240),
+      error: isTimeout ? 'Webhook request timed out after 5s' : safeErr,
     };
   }
 }

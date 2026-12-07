@@ -47,9 +47,7 @@ function cleanRuntimeDir() {
     fs.rmSync(path.join(RUNTIME_DIR, entry.name), { recursive: true, force: true });
   }
   const gitignorePath = path.join(RUNTIME_DIR, '.gitignore');
-  if (!fs.existsSync(gitignorePath) || fs.readFileSync(gitignorePath, 'utf8') !== GITIGNORE_CONTENT) {
-    fs.writeFileSync(gitignorePath, GITIGNORE_CONTENT, 'utf8');
-  }
+  fs.writeFileSync(gitignorePath, GITIGNORE_CONTENT, 'utf8');
 }
 
 let copiedFiles = 0;
@@ -80,18 +78,26 @@ cleanRuntimeDir();
 
 for (const rel of TOP_LEVEL_FILES) {
   const srcPath = path.join(ROOT, rel);
-  if (!fs.existsSync(srcPath)) {
-    throw new Error(`Required runtime file missing: ${rel}`);
+  try {
+    copyFile(srcPath, path.join(RUNTIME_DIR, rel));
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      throw new Error(`Required runtime file missing: ${rel}`);
+    }
+    throw err;
   }
-  copyFile(srcPath, path.join(RUNTIME_DIR, rel));
 }
 
 for (const rel of TOP_LEVEL_DIRS) {
   const srcDir = path.join(ROOT, rel);
-  if (!fs.existsSync(srcDir)) {
-    throw new Error(`Required runtime directory missing: ${rel}`);
+  try {
+    copyTree(srcDir, path.join(RUNTIME_DIR, rel));
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      throw new Error(`Required runtime directory missing: ${rel}`);
+    }
+    throw err;
   }
-  copyTree(srcDir, path.join(RUNTIME_DIR, rel));
 }
 
 const requiredStaged = [

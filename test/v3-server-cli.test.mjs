@@ -169,7 +169,7 @@ test('v3.0 Desktop 5ms HMAC proof, synchronous hub.pid write, and EADDRINUSE exi
     assert.equal(healthRes.status, 200);
     const health = await healthRes.json();
     assert.equal(health.ok, true);
-    assert.equal(health.version, '3.0.3');
+    assert.equal(health.version, '3.1.0');
     assert.equal(health.pid, process.pid);
     assert.ok(typeof health.instance_id === 'string' && health.instance_id.length >= 16);
     assert.equal(health.proof, expectedProof);
@@ -719,11 +719,11 @@ test('v3.0 Self-improving skills, USER.md/MEMORY.md profiles (caps + disk sync) 
     assert.equal(savedFromMsg.json.skill.id, 'audit-checklist');
     assert.ok(fs.existsSync(savedFromMsg.json.file_path));
 
-    // MCP: verify 29 tools + progressive disclosure + hub_session_start memory/skills injection
-    assert.equal(MCP_TOOLS.length, 29);
+    // MCP: verify 30 tools + progressive disclosure + hub_session_start memory/skills injection
+    assert.equal(MCP_TOOLS.length, 30);
     const mcpList = await ctx.mcpRpc('tools/list');
     assert.equal(mcpList.status, 200);
-    assert.equal(mcpList.json.result.tools.length, 29);
+    assert.equal(mcpList.json.result.tools.length, 30);
     const toolNames = new Set(mcpList.json.result.tools.map((t) => t.name));
     assert.ok(toolNames.has('hub_skill_list'));
     assert.ok(toolNames.has('hub_skill_get'));
@@ -1431,11 +1431,20 @@ test('v3.0.1 Bundled Desktop runtime: AGENT_HUB_DATA_DIR auto-creates data/token
     const expectedProof = crypto.createHmac('sha256', token).update(nonce).digest('hex');
     assert.equal(health.proof, expectedProof, '/health?nonce= proof must match HMAC-SHA256(secret.token, nonce)');
 
+    // Validate auto-generated token strictly against allowed token alphabet before authenticating over loopback
+    const SAFE_TOKEN_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=-';
+    let safeToken = '';
+    for (let i = 0; i < token.length; i++) {
+      const idx = SAFE_TOKEN_CHARS.indexOf(token[i]);
+      assert.notEqual(idx, -1, 'auto-generated secret.token must contain only safe token characters');
+      safeToken += SAFE_TOKEN_CHARS[idx];
+    }
+
     // Authenticate and exercise write endpoints (attachments, USER.md, MEMORY.md, skills, backups)
-    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+    const loginRes = await fetch(`http://127.0.0.1:${port}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token }),
+      body: JSON.stringify({ token: safeToken }),
     });
     assert.equal(loginRes.status, 200);
     const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];

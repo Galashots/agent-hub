@@ -124,7 +124,7 @@ async function startTestHub(extra = {}) {
 // 1. MCP 2026-07-28, Annotations/OutputSchema, Templates, Subscribe, Complete & SEP-1865 Apps
 // ---------------------------------------------------------------------------
 
-test('v2 MCP 2026-07-28: server/discover, -32022 version errors, stateless /mcp, 26 annotated tools, templates, subscribe, complete, MCP App & hub_session_start', async () => {
+test('v2 MCP 2026-07-28: server/discover, -32022 version errors, stateless /mcp, 27 annotated tools, templates, subscribe, complete, MCP App & hub_session_start', async () => {
   const ctx = await startTestHub();
   try {
     // 1a. Stateless server/discover (2026-07-28) without Mcp-Session-Id
@@ -170,9 +170,9 @@ test('v2 MCP 2026-07-28: server/discover, -32022 version errors, stateless /mcp,
     assert.equal(statelessTools.headers.get('mcp-session-id'), null, 'stateless 2026-07-28 must not require or issue Mcp-Session-Id');
     assert.equal(statelessTools.headers.get('mcp-protocol-version'), '2026-07-28');
 
-    // 1d. All 26 tools have title + annotations + outputSchema
+    // 1d. All 30 tools have title + annotations + outputSchema
     const tools = statelessTools.json.result.tools;
-    assert.equal(tools.length, 29, `expected exactly 29 MCP tools, got ${tools.length}`);
+    assert.equal(tools.length, 30, `expected exactly 30 MCP tools, got ${tools.length}`);
     for (const tool of tools) {
       assert.equal(typeof tool.title, 'string', `${tool.name} missing title`);
       assert.ok(tool.title.trim().length > 0, `${tool.name} title empty`);
@@ -1854,7 +1854,7 @@ test('v2.2 34-App Setup & Formatters: idempotent round-trip + .bak + sibling pre
       assert.equal(pingMsg.error, undefined);
       assert.deepEqual(pingMsg.result, {});
       assert.equal(toolsMsg.error, undefined);
-      assert.equal(toolsMsg.result.tools.length, 29);
+      assert.equal(toolsMsg.result.tools.length, 30);
       assert.ok(toolsMsg.result.tools.some((t) => t.name === 'hub_post'));
       assert.ok(toolsMsg.result.tools.some((t) => t.name === 'hub_session_start'));
       assert.ok(toolsMsg.result.tools.some((t) => t.name === 'hub_secret_list'));
@@ -2171,7 +2171,7 @@ test('v2.2 Presets: 28 MODEL_PRESETS pass checkTerms() with valid groups, 10 ACP
 
 test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dockerfile & README.md Glama + zh-CN links', () => {
   const serverJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'server.json'), 'utf8'));
-  assert.equal(serverJson.version, '3.0.3');
+  assert.equal(serverJson.version, '3.1.0');
   assert.equal(serverJson.version, VERSION);
   assert.ok(
     typeof serverJson.description === 'string' && serverJson.description.length > 0 && serverJson.description.length <= 100,
@@ -2179,10 +2179,10 @@ test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dock
   );
   assert.equal(serverJson.repository?.id, '1472760710');
   assert.equal(serverJson.packages?.[0]?.registryType, 'oci');
-  assert.match(serverJson.packages?.[0]?.identifier || '', /:3\.0\.3$/);
+  assert.match(serverJson.packages?.[0]?.identifier || '', /:3\.1\.0$/);
 
   const geminiExt = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'gemini-extension.json'), 'utf8'));
-  assert.equal(geminiExt.version, '3.0.3');
+  assert.equal(geminiExt.version, '3.1.0');
   assert.equal(geminiExt.version, VERSION);
   assert.equal(geminiExt.mcpServers?.['agent-hub']?.cwd, '${extensionPath}');
 
@@ -3023,18 +3023,18 @@ test('v2.2.1 About API, opt-in update check (mocked, zero network), UI modal mar
 });
 
 // ---------------------------------------------------------------------------
-// 19. v2.3.0 Shared Secrets Vault (26 MCP tools, ACLs, trace redaction & REST)
+// 19. v2.3.0 Shared Secrets Vault (27 MCP tools, ACLs, trace redaction & REST)
 // ---------------------------------------------------------------------------
 
-test('v2.3.0 Shared Secrets Vault: 26 MCP tools, legacy ["*"] & scoped allowed_agents ACLs, mcpTraces redaction, reveal no-store & CRUD', async () => {
+test('v2.3.0 Shared Secrets Vault: 27 MCP tools, legacy ["*"] & scoped allowed_agents ACLs, mcpTraces redaction, reveal no-store & CRUD', async () => {
   const ctx = await startTestHub();
   try {
-    // 19a. Verify 26 MCP tools including hub_secret_list and hub_secret_get
-    assert.equal(MCP_TOOLS.length, 29);
+    // 19a. Verify 30 MCP tools including hub_secret_list and hub_secret_get
+    assert.equal(MCP_TOOLS.length, 30);
     const toolsList = await ctx.mcpRpc('tools/list', {}, { protocolVersion: '2026-07-28' });
     assert.equal(toolsList.status, 200);
     const toolNames = new Set(toolsList.json.result.tools.map((t) => t.name));
-    assert.equal(toolsList.json.result.tools.length, 29);
+    assert.equal(toolsList.json.result.tools.length, 30);
     assert.ok(toolNames.has('hub_secret_list'));
     assert.ok(toolNames.has('hub_secret_get'));
 
@@ -3200,7 +3200,7 @@ test('v2.3.0 Shared Secrets Vault: 26 MCP tools, legacy ["*"] & scoped allowed_a
     // Verify /api/about counts.secrets reflects 3 stored secrets
     const aboutBeforeDel = await (await fetch(`${ctx.url}/api/about`, { headers: ctx.bearer })).json();
     assert.equal(aboutBeforeDel.counts.secrets, 3);
-    assert.equal(aboutBeforeDel.counts.mcp_tools, 29);
+    assert.equal(aboutBeforeDel.counts.mcp_tools, 30);
 
     // 19h. DELETE /api/secrets/:name removes metadata + keychain value
     const delRes = await fetch(`${ctx.url}/api/secrets/scoped_secret`, {

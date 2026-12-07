@@ -56,6 +56,28 @@ export function resolveActiveChef(draftText, { selectedChefId = null, managedAge
   return managedAgents.find((a) => a.config.enabled !== false) || managedAgents[0];
 }
 
+function buildChefModelList(c, s, providerInfo) {
+  const p = (providerInfo?.providers || []).find((x) => x.id === c.provider) || null;
+  const preset =
+    c.provider === 'acp' && c.preset
+      ? (providerInfo?.acpPresets || providerInfo?.presets || []).find((x) => x.id === c.preset) || null
+      : null;
+  const collected = [];
+  const push = (id) => {
+    const clean = String(id || '').trim();
+    if (clean && !collected.includes(clean)) collected.push(clean);
+  };
+  for (const m of s?.available_models || []) push(typeof m === 'string' ? m : m?.id);
+  for (const m of preset?.liveModels || []) push(typeof m === 'string' ? m : m?.id);
+  for (const m of p?.liveModels || []) push(typeof m === 'string' ? m : m?.id);
+  for (const m of c.fallbackModels || []) push(m);
+  for (const m of preset?.models || []) push(m);
+  for (const m of p?.models || []) push(m);
+  const modelChoices = collected.length ? ['', ...collected] : [];
+  const modelList = [...new Set([c.model || '', ...modelChoices])];
+  return { p, modelChoices, modelList };
+}
+
 /**
  * Render the compact inline Kitchen Bar above the room composer.
  * Only shows controls that the selected chef's native harness supports (no fake/disabled clutter).
@@ -76,14 +98,23 @@ export function renderKitchenBar({
 } = {}) {
   if (!runnersEnabled) return '';
 
-  // Simple mode: zero developer clutter. When built-in AIs exist, show a single quiet chip.
+  // Simple mode: zero developer clutter. When built-in AIs exist, show a quiet chip + 1-click model picker.
   if (uiMode === 'simple') {
     if (!managedAgents.length || !chef) return '';
     const c = chef.config;
-    const p = (providerInfo?.providers || []).find((x) => x.id === c.provider) || null;
+    const s = chef.state || {};
+    const { p, modelChoices, modelList } = buildChefModelList(c, s, providerInfo);
     const modelDisp = c.model || p?.label || PROVIDER_KITCHEN_LABEL[c.provider] || c.provider;
+    const simpleModelControl = modelChoices.length > 1
+      ? `<select class="kitchen-select kitchen-simple-model" data-kitchen-field="model" data-chef-id="${escHtml(c.id)}" aria-label="Model for @${escHtml(c.id)}" title="Switch model for @${escHtml(c.id)}">
+           ${modelList.map((m) => `<option value="${escHtml(m)}" ${m === (c.model || '') ? 'selected' : ''}>${escHtml(m || 'Default model')}</option>`).join('')}
+         </select>`
+      : modelDisp
+        ? ` (${escHtml(modelDisp)})`
+        : '';
     return `<div class="kitchen-bar kitchen-bar-simple" data-active-chef="${escHtml(c.id)}">
-      <span class="kitchen-simple-text">Using: <strong>@${escHtml(c.id)}</strong>${modelDisp ? ` (${escHtml(modelDisp)})` : ''}</span>
+      <span class="kitchen-simple-text">Using: <strong>@${escHtml(c.id)}</strong>${modelChoices.length > 1 ? '' : simpleModelControl}</span>
+      ${modelChoices.length > 1 ? simpleModelControl : ''}
       <span class="kitchen-simple-sep" aria-hidden="true">·</span>
       <button type="button" class="kitchen-simple-change" data-open-agents="1">Change</button>
     </div>`;
@@ -115,7 +146,7 @@ export function renderKitchenBar({
   if (!chef) return '';
   const c = chef.config;
   const s = chef.state || {};
-  const p = (providerInfo?.providers || []).find((x) => x.id === c.provider) || null;
+  const { p, modelChoices, modelList } = buildChefModelList(c, s, providerInfo);
   const hue = agentHueClass(c.id);
 
   const chefOpts = managedAgents
@@ -125,9 +156,6 @@ export function renderKitchenBar({
     })
     .join('');
 
-  const liveIds = Array.isArray(p?.liveModels) ? p.liveModels.map((m) => m.id).filter(Boolean) : [];
-  const modelChoices = liveIds.length ? ['', ...liveIds] : p?.models?.length ? p.models : [];
-  const modelList = [...new Set([c.model || '', ...modelChoices])];
   const modelControl = modelChoices.length
     ? `<select class="kitchen-select" data-kitchen-field="model" data-chef-id="${escHtml(c.id)}" aria-label="Model for @${escHtml(c.id)}" title="Model">
          ${modelList.map((m) => `<option value="${escHtml(m)}" ${m === (c.model || '') ? 'selected' : ''}>${escHtml(m || 'Default model')}</option>`).join('')}
@@ -214,6 +242,14 @@ export function renderKitchenBar({
       ? `<button type="button" class="kitchen-ctx-pill${liveCtxPct >= 80 ? ' is-warn' : ''}" data-compact-agent="${escHtml(c.id)}" title="Context ${Math.round(liveCtxPct)}% used — click to compact session (/compact)">${iconSvg('scissors')}<span>ctx ${Math.min(100, Math.max(0, Math.round(liveCtxPct)))}%</span></button>`
       : '';
 
+  const mcpLoads = Array.isArray(s.mcp?.loads) ? s.mcp.loads : [];
+  const mcpFailedCount = Array.isArray(s.mcp?.health?.failed) ? s.mcp.health.failed.length : 0;
+  const mcpSuppressedCount = Number(s.mcp?.suppressed_count || (Array.isArray(s.mcp?.off) ? s.mcp.off.length : 0));
+  const mcpHasWarn = mcpFailedCount > 0 || (!c.inheritUserMcp && mcpSuppressedCount > 0);
+  const mcpBadge = s.mcp
+    ? `<button type="button" class="kitchen-mcp-pill${mcpHasWarn ? ' is-warn' : ''}" data-inspect-agent="${escHtml(c.id)}" title="${escHtml(mcpFailedCount > 0 ? `${mcpFailedCount} MCP server failed to connect` : !c.inheritUserMcp && mcpSuppressedCount > 0 ? `${mcpLoads.length} loaded · ${mcpSuppressedCount} user MCP server(s) off (click to inspect)` : `Loaded MCP servers: ${mcpLoads.join(', ') || 'Hub MCP only'}`)}"><span>MCP: ${mcpLoads.length}</span>${mcpHasWarn ? '<span class="mcp-status-dot is-warn" aria-hidden="true"></span>' : ''}</button>`
+    : '';
+
   return `<div class="kitchen-bar ${hue}" data-active-chef="${escHtml(c.id)}">
     <div class="kitchen-bar-controls">
       <label class="sr-only" for="kitchenChefSelect">Active runner</label>
@@ -225,6 +261,7 @@ export function renderKitchenBar({
       ${planToggle}
       ${modeControl}
       ${worktreeControl}
+      ${mcpBadge}
       ${budgetTag}
       ${sessionTag}
     </div>
@@ -794,6 +831,47 @@ export function renderKitchenInspector({
     ${hubActionHtml}
   </div>${excludedRestoreBar}`;
 
+  // Dedicated MCP Servers health panel for managed agents
+  let mcpSection = '';
+  if (c && s?.mcp) {
+    const loads = Array.isArray(s.mcp.loads) ? s.mcp.loads : [];
+    const offList = Array.isArray(s.mcp.off)
+      ? s.mcp.off
+      : Array.isArray(s.mcp.suppressed_non_hub)
+        ? s.mcp.suppressed_non_hub
+        : [];
+    const failedSet = new Set((s.mcp.health?.failed || []).map((x) => String(typeof x === 'string' ? x : x?.name || '').toLowerCase()).filter(Boolean));
+    const missingSet = new Set((s.mcp.health?.missing || []).map((x) => String(typeof x === 'string' ? x : x?.name || '').toLowerCase()).filter(Boolean));
+    const items = [];
+    for (const name of loads) {
+      const low = String(name).toLowerCase();
+      const cls = failedSet.has(low) ? 'is-failed' : missingSet.has(low) ? 'is-warn' : 'is-ok';
+      const label = failedSet.has(low) ? 'Failed' : missingSet.has(low) ? 'Missing' : 'Connected';
+      items.push(`<li class="mcp-health-item"><span class="mcp-status-dot ${cls}" aria-hidden="true"></span><span class="mcp-health-name">${escHtml(name)}</span><span class="mono-meta">${label}</span></li>`);
+    }
+    for (const f of s.mcp.health?.failed || []) {
+      const name = typeof f === 'string' ? f : f?.name || '';
+      if (!name || loads.some((l) => String(l).toLowerCase() === name.toLowerCase())) continue;
+      const err = typeof f === 'object' && f?.error ? ` · ${f.error}` : '';
+      items.push(`<li class="mcp-health-item"><span class="mcp-status-dot is-failed" aria-hidden="true"></span><span class="mcp-health-name">${escHtml(name)}</span><span class="mono-meta">Failed${escHtml(err.slice(0, 80))}</span></li>`);
+    }
+    for (const name of offList) {
+      items.push(`<li class="mcp-health-item is-off"><span class="mcp-status-dot is-off" aria-hidden="true"></span><span class="mcp-health-name">${escHtml(name)}</span><span class="mono-meta">Off</span></li>`);
+    }
+    const notesHtml = Array.isArray(s.mcp.notes) && s.mcp.notes.length
+      ? `<p class="mono-meta mcp-health-note">${escHtml(s.mcp.notes[0])}</p>`
+      : '';
+    const enableUserMcpBtn = !c.inheritUserMcp && (offList.length > 0 || Number(s.mcp.suppressed_count || 0) > 0)
+      ? `<div class="mcp-health-actions"><button type="button" class="btn-secondary btn-xs" data-enable-user-mcp="${escHtml(agent.id)}">Enable Inherit User MCP (${offList.length || s.mcp.suppressed_count})</button></div>`
+      : '';
+    mcpSection = `<section class="kitchen-section">
+      <h3 class="kitchen-sec-title">MCP Servers <span class="mono-meta">${loads.length} active${offList.length ? ` · ${offList.length} off` : ''}</span></h3>
+      <ul class="mcp-health-list">${items.length ? items.join('') : '<li class="mono-meta">Hub MCP only</li>'}</ul>
+      ${notesHtml}
+      ${enableUserMcpBtn}
+    </section>`;
+  }
+
   // Active claims owned by this agent
   const activeClaims = claims.filter((cl) => cl.owner === agent.id && cl.status === 'active');
   const claimsHtml = activeClaims.length
@@ -849,6 +927,9 @@ export function renderKitchenInspector({
       const outBtn = r.has_output
         ? `<button type="button" class="tag-pill clickable${selectedOutputRunId === r.id ? ' active' : ''}" data-view-run-output="${escHtml(r.id)}">${selectedOutputRunId === r.id ? 'Hide output' : 'Output'}</button>`
         : '';
+      const retryBtn = r.status === 'error'
+        ? `<button type="button" class="tag-pill clickable" data-inspector-retry-run="${escHtml(r.id)}" title="Retry this failed turn">Retry</button>`
+        : '';
       const diffHtml = selectedDiffRunId === r.id && selectedDiff ? renderRunDiff(selectedDiff, { runId: r.id }) : '';
       const outHtml = selectedOutputRunId === r.id && selectedOutput ? renderRunOutput(selectedOutput) : '';
       return `<li class="kitchen-list-item">
@@ -856,6 +937,7 @@ export function renderKitchenInspector({
           <div class="kitchen-run-top">
             <span class="tag-pill st-${escHtml(r.status === 'done' ? 'active' : r.status === 'error' ? 'blocked' : 'open')}">${escHtml(r.status)}</span>
             ${jump}
+            ${retryBtn}
             ${diffBtn}
             ${outBtn}
             <span class="mono-meta">${escHtml(meta)}</span>
@@ -946,6 +1028,7 @@ export function renderKitchenInspector({
       <h3 class="kitchen-sec-title">Native harness</h3>
       <div class="kitchen-specs">${specsHtml}</div>
     </section>
+    ${mcpSection}
     ${liveHtml}
     <section class="kitchen-section">
       <h3 class="kitchen-sec-title">Active scopes <span class="mono-meta">${activeClaims.length}</span></h3>

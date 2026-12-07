@@ -84,20 +84,43 @@ export function removeTomlSection(content, sectionName) {
   const raw = String(content || '');
   if (!raw.trim()) return { content: raw, removed: false };
   const eol = raw.includes('\r\n') ? '\r\n' : '\n';
-  const lines = raw.replace(/\r\n/g, '\n').split('\n');
+  let lines = raw.replace(/\r\n/g, '\n').split('\n');
   if (lines.length && lines[lines.length - 1] === '') lines.pop();
 
-  const range = findTomlSectionRange(lines, sectionName);
-  if (!range) return { content: raw, removed: false };
+  const targetNorm = normalizeTomlHeader(sectionName);
+  let removed = false;
+  // Remove exact section AND any nested subtables (e.g. [mcp_servers.agent-hub.env]).
+  while (true) {
+    let foundIdx = -1;
+    let foundEnd = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const m = /^\s*\[([^\[\]]+)\]\s*(?:#.*)?$/.exec(lines[i]);
+      if (!m) continue;
+      const h = normalizeTomlHeader(m[1]);
+      if (h === targetNorm || h.startsWith(`${targetNorm}.`)) {
+        foundIdx = i;
+        foundEnd = lines.length;
+        for (let j = i + 1; j < lines.length; j++) {
+          if (/^\s*\[/.test(lines[j])) {
+            foundEnd = j;
+            break;
+          }
+        }
+        break;
+      }
+    }
+    if (foundIdx === -1) break;
+    removed = true;
+    const before = lines.slice(0, foundIdx);
+    const after = lines.slice(foundEnd);
+    while (before.length && before[before.length - 1].trim() === '') before.pop();
+    while (after.length && after[0].trim() === '') after.shift();
+    lines = before.length && after.length ? [...before, '', ...after] : [...before, ...after];
+  }
 
-  const before = lines.slice(0, range.start);
-  const after = lines.slice(range.end);
-  while (before.length && before[before.length - 1].trim() === '') before.pop();
-  while (after.length && after[0].trim() === '') after.shift();
-
-  const nextLines = before.length && after.length ? [...before, '', ...after] : [...before, ...after];
-  if (!nextLines.length) return { content: '', removed: true };
-  return { content: `${nextLines.join(eol)}${eol}`, removed: true };
+  if (!removed) return { content: raw, removed: false };
+  if (!lines.length) return { content: '', removed: true };
+  return { content: `${lines.join(eol)}${eol}`, removed: true };
 }
 
 // ---------------------------------------------------------------------------
@@ -725,27 +748,51 @@ export function resolveSetupClientId(raw) {
   return Object.prototype.hasOwnProperty.call(CLIENT_ALIASES, key) ? CLIENT_ALIASES[key] : null;
 }
 
-export function backupFile(filePath) {
-  if (!fs.existsSync(filePath)) return null;
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  let bakPath = `${filePath}.bak-${stamp}`;
-  let suffix = 1;
-  while (fs.existsSync(bakPath)) {
-    bakPath = `${filePath}.bak-${stamp}-${suffix++}`;
-  }
-  fs.copyFileSync(filePath, bakPath);
-  return bakPath;
+function stripTrailingSlashes(raw) {
+  const s = String(raw || '');
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end -= 1;
+  return end === s.length ? s : s.slice(0, end);
 }
 
-export function readJsonObject(filePath) {
-  if (!fs.existsSync(filePath)) return {};
-  const raw = stripJsonc(fs.readFileSync(filePath, 'utf8')).trim();
+function parseJsonObjectRaw(rawText, filePath) {
+  const raw = stripJsonc(rawText).trim();
   if (!raw) return {};
   const parsed = JSON.parse(raw);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(`Expected JSON object in ${filePath}`);
   }
   return parsed;
+}
+
+export function backupFile(filePath) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  let bakPath = `${filePath}.bak-${stamp}`;
+  for (let suffix = 1; suffix <= 1000; suffix++) {
+    try {
+      fs.copyFileSync(filePath, bakPath, fs.constants.COPYFILE_EXCL);
+      return bakPath;
+    } catch (err) {
+      if (err?.code === 'ENOENT') return null;
+      if (err?.code === 'EEXIST') {
+        bakPath = `${filePath}.bak-${stamp}-${suffix}`;
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error(`Could not allocate backup filename for ${filePath}`);
+}
+
+export function readJsonObject(filePath) {
+  let rawText;
+  try {
+    rawText = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') return {};
+    throw err;
+  }
+  return parseJsonObjectRaw(rawText, filePath);
 }
 
 function containerKeyForJsonFormat(format) {
@@ -762,27 +809,26 @@ function containerKeyForJsonFormat(format) {
  * user configs never break status inspection.
  */
 export function isClientConfigured(targetPath, format = 'json-mcpServers') {
+  let fd = null;
   try {
     if (!targetPath || typeof targetPath !== 'string') return false;
-    if (!fs.existsSync(targetPath)) return false;
-    if (!fs.statSync(targetPath).isFile()) return false;
+    fd = fs.openSync(targetPath, 'r');
+    if (!fs.fstatSync(fd).isFile()) return false;
+    const raw = fs.readFileSync(fd, 'utf8');
 
     if (format === 'toml-codex') {
-      const raw = fs.readFileSync(targetPath, 'utf8');
       if (!raw.trim()) return false;
       const lines = raw.replace(/\r\n/g, '\n').split('\n');
       return findTomlSectionRange(lines, 'mcp_servers.agent-hub') !== null;
     }
 
     if (format === 'toml-vibe') {
-      const raw = fs.readFileSync(targetPath, 'utf8');
       if (!raw.trim()) return false;
       const lines = raw.replace(/\r\n/g, '\n').split('\n');
       return findTomlArrayTableRange(lines, 'mcp_servers', 'name', 'agent-hub') !== null;
     }
 
     if (format === 'yaml-goose') {
-      const raw = fs.readFileSync(targetPath, 'utf8');
       if (!raw.trim()) return false;
       const lines = raw.replace(/\r\n/g, '\n').split('\n');
       const block = findGooseExtensionsBlock(lines);
@@ -791,13 +837,11 @@ export function isClientConfigured(targetPath, format = 'json-mcpServers') {
     }
 
     if (format === 'yaml-continue') {
-      const raw = fs.readFileSync(targetPath, 'utf8');
       if (!raw.trim()) return false;
       return /^\s*mcpServers\s*:/m.test(raw) && /\bagent-hub\b/.test(raw);
     }
 
     if (format === 'yaml-hermes') {
-      const raw = fs.readFileSync(targetPath, 'utf8');
       if (!raw.trim()) return false;
       const lines = raw.replace(/\r\n/g, '\n').split('\n');
       const block = findHermesMcpServersBlock(lines);
@@ -809,7 +853,7 @@ export function isClientConfigured(targetPath, format = 'json-mcpServers') {
     }
 
     // JSON / JSONC formats
-    const data = readJsonObject(targetPath);
+    const data = parseJsonObjectRaw(raw, targetPath);
     const containerKey = containerKeyForJsonFormat(format);
     const bucket = data[containerKey];
     return Boolean(
@@ -820,6 +864,14 @@ export function isClientConfigured(targetPath, format = 'json-mcpServers') {
     );
   } catch {
     return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
   }
 }
 
@@ -1395,11 +1447,13 @@ export function computeClientMutation({ targetPath, format, nodePath, stdioArgs,
     const current = exists ? fs.readFileSync(targetPath, 'utf8') : '';
     if (uninstall) {
       if (!exists) return { changed: false, exists, nextContent: current, preview: '(file not found)' };
-      const { content: nextContent, removed } = removeHermesMcpServer(current, 'agent_hub');
+      const r1 = removeHermesMcpServer(current, 'agent_hub');
+      const r2 = removeHermesMcpServer(r1.content, 'agent-hub');
+      const removed = r1.removed || r2.removed;
       return {
         changed: removed,
         exists,
-        nextContent,
+        nextContent: r2.content,
         preview: removed ? '- remove mcp_servers.agent_hub' : '(not configured)',
       };
     }
@@ -1461,10 +1515,24 @@ export function computeClientMutation({ targetPath, format, nodePath, stdioArgs,
 }
 
 function writeFileAtomically(targetPath, content) {
-  const tmpPath = `${targetPath}.${process.pid}.tmp`;
+  const rand = Math.random().toString(16).slice(2, 10);
+  const tmpPath = `${targetPath}.${process.pid}.${rand}.tmp`;
   try {
     fs.writeFileSync(tmpPath, content, 'utf8');
-    fs.renameSync(tmpPath, targetPath);
+    let renamed = false;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        fs.renameSync(tmpPath, targetPath);
+        renamed = true;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (!['EPERM', 'EACCES', 'EBUSY'].includes(err?.code)) break;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (attempt + 1));
+      }
+    }
+    if (!renamed) throw lastErr;
   } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
@@ -1796,23 +1864,21 @@ export function getHooksStatus({ hubUrl = '', cliPath = '', homeDir = os.homedir
   let claudeIncludeAsyncRewake = false;
   const claudeEvents = [];
   try {
-    if (fs.existsSync(claudePath)) {
-      const data = readJsonObject(claudePath);
-      const hooks = data?.hooks && typeof data.hooks === 'object' ? data.hooks : {};
-      for (const ev of ['UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionStart']) {
-        const { matched } = filterEventRules(hooks[ev], isAgentHubClaudeHookEntry);
-        if (matched.length > 0) {
-          claudeEvents.push(ev);
-          if (ev === 'SessionStart' && matched.some((h) => h.asyncRewake === true)) {
-            claudeIncludeAsyncRewake = true;
-          }
+    const data = readJsonObject(claudePath);
+    const hooks = data?.hooks && typeof data.hooks === 'object' ? data.hooks : {};
+    for (const ev of ['UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionStart']) {
+      const { matched } = filterEventRules(hooks[ev], isAgentHubClaudeHookEntry);
+      if (matched.length > 0) {
+        claudeEvents.push(ev);
+        if (ev === 'SessionStart' && matched.some((h) => h.asyncRewake === true)) {
+          claudeIncludeAsyncRewake = true;
         }
       }
-      claudeInstalled =
-        claudeEvents.includes('UserPromptSubmit') ||
-        claudeEvents.includes('PostToolUse') ||
-        claudeEvents.includes('Stop');
     }
+    claudeInstalled =
+      claudeEvents.includes('UserPromptSubmit') ||
+      claudeEvents.includes('PostToolUse') ||
+      claudeEvents.includes('Stop');
   } catch {
     claudeInstalled = false;
   }
@@ -1822,15 +1888,13 @@ export function getHooksStatus({ hubUrl = '', cliPath = '', homeDir = os.homedir
   let agyInstalled = false;
   const agyEvents = [];
   try {
-    if (fs.existsSync(agyPath)) {
-      const data = readJsonObject(agyPath);
-      const hooks = data?.hooks && typeof data.hooks === 'object' ? data.hooks : {};
-      for (const ev of ['PreInvocation', 'Stop']) {
-        const { matched } = filterEventRules(hooks[ev], isAgentHubAntigravityHookEntry);
-        if (matched.length > 0) agyEvents.push(ev);
-      }
-      agyInstalled = agyEvents.includes('PreInvocation') || agyEvents.includes('Stop');
+    const data = readJsonObject(agyPath);
+    const hooks = data?.hooks && typeof data.hooks === 'object' ? data.hooks : {};
+    for (const ev of ['PreInvocation', 'Stop']) {
+      const { matched } = filterEventRules(hooks[ev], isAgentHubAntigravityHookEntry);
+      if (matched.length > 0) agyEvents.push(ev);
     }
+    agyInstalled = agyEvents.includes('PreInvocation') || agyEvents.includes('Stop');
   } catch {
     agyInstalled = false;
   }
@@ -1875,13 +1939,23 @@ export function applyHooksConfig({
     throw new Error(`Unsupported hooks action '${action}' (expected 'install' or 'uninstall')`);
   }
 
-  const baseUrl = String(hubUrl || 'http://127.0.0.1:18790').replace(/\/+$/, '');
+  const baseUrl = stripTrailingSlashes(hubUrl || 'http://127.0.0.1:18790');
   const resolvedCliPath = cliPath ? normalizePosixPath(cliPath) : normalizePosixPath(path.join(loadConfig().rootDir, 'cli.mjs'));
   const paths = resolveHooksPaths({ homeDir });
   const targetPath = paths[canonicalClient];
-  const exists = fs.existsSync(targetPath);
-  const currentRaw = exists ? fs.readFileSync(targetPath, 'utf8') : '';
-  const data = exists ? readJsonObject(targetPath) : {};
+  let exists = true;
+  let currentRaw = '';
+  try {
+    currentRaw = fs.readFileSync(targetPath, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      exists = false;
+      currentRaw = '';
+    } else {
+      throw err;
+    }
+  }
+  const data = exists ? parseJsonObjectRaw(currentRaw, targetPath) : {};
 
   if (!data.hooks || typeof data.hooks !== 'object' || Array.isArray(data.hooks)) {
     data.hooks = {};

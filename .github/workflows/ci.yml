@@ -6,21 +6,76 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        node-version: [22, 24]
-    runs-on: ${{ matrix.os }}
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      all: ${{ steps.filter.outputs.all }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF" == refs/tags/* ]]; then
+            echo "Tag push detected; running full CI."
+            echo "all=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE="$PR_BASE"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            BASE="$PUSH_BEFORE"
+          else
+            BASE=""
+          fi
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            echo "Base commit unavailable (new branch, force push, or manual trigger); running full CI."
+            echo "all=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED="$(git diff --name-only "$BASE" HEAD)"
+          if [ -z "$CHANGED" ]; then
+            echo "No changed files resolved; defaulting to full CI."
+            echo "all=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Changed files:"
+          printf '%s\n' "$CHANGED"
+          if grep -Eivq '^(docs/|.*\.md$)' <<< "$CHANGED"; then
+            echo "Code or config files changed; running full CI."
+            echo "all=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Pure docs/markdown changes detected; running fast repo-integrity check only."
+            echo "all=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  repo-integrity:
+    name: Repo integrity & secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node-version }}
-      - name: Run zero-dependency test suite
-        run: npm test
+          node-version: '24'
       - name: Verify repository links, anchors, CSP & version parity
         run: npm run check:repo
       - name: Verify no leaked tokens or private local files
@@ -35,9 +90,30 @@ jobs:
             exit 1
           fi
 
+  test:
+    needs: [changes]
+    if: needs.changes.outputs.all == 'true'
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node-version: [22, 24]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Run zero-dependency test suite
+        run: npm test
+
   desktop-rust:
-    name: Desktop Rust (test + clippy)
+    name: Desktop Rust (Linux test + clippy)
+    needs: [changes]
+    if: needs.changes.outputs.all == 'true'
     runs-on: ubuntu-22.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -74,3 +150,37 @@ jobs:
         run: |
           cargo test
           cargo clippy --all-targets -- -D warnings
+
+  desktop-rust-windows:
+    name: Desktop Rust (Windows test + clippy)
+    needs: [changes]
+    if: needs.changes.outputs.all == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Cache Cargo registry and build targets
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop/target
+          key: ${{ runner.os }}-cargo-desktop-${{ hashFiles('desktop/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-desktop-
+      - name: Prepare desktop assets
+        shell: bash
+        run: |
+          node scripts/prepare-desktop.mjs
+          node scripts/stage-desktop-runtime.mjs
+      - name: Run Rust unit tests (desktop)
+        working-directory: desktop
+        run: cargo test
+      - name: Run Clippy lints (desktop)
+        working-directory: desktop
+        run: cargo clippy --all-targets -- -D warnings

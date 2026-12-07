@@ -60,17 +60,23 @@ function formatInline(raw, knownAgents = []) {
         return `<code>${escHtml(seg.slice(1, -1))}</code>`;
       }
       let out = escHtml(seg);
+      const linkHolders = [];
+      const holdLink = (html) => {
+        const token = `\x00LNK${linkHolders.length}\x00`;
+        linkHolders.push(html);
+        return token;
+      };
 
-      // Markdown links [label](https://...)
-      out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) => {
-        return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      // Markdown links [label](https://...) allowing balanced parentheses inside URLs
+      out = out.replace(/\[([^\]]+)\]\((https?:\/\/(?:[^\s()]+|\([^\s()]*\))+)\)/g, (_m, label, url) => {
+        return holdLink(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
       });
 
       // Bare URLs (trimming trailing sentence punctuation cleanly)
       out = out.replace(/(^|[\s(])(https?:\/\/[^\s<]+)/g, (_m, lead, rawUrl) => {
         const { url, trail } = splitBareUrlTrailing(rawUrl);
         if (!url || url === 'http://' || url === 'https://') return `${lead}${rawUrl}`;
-        return `${lead}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>${trail}`;
+        return `${lead}${holdLink(`<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`)}${trail}`;
       });
 
       // Bold, strikethrough & italic
@@ -85,6 +91,10 @@ function formatInline(raw, knownAgents = []) {
 
       // Clickable #seq message references (e.g. #42)
       out = out.replace(/(^|[\s(])#(\d{1,7})\b/g, '$1<button type="button" class="seq-ref-btn" data-jump-seq="$2">#$2</button>');
+
+      if (linkHolders.length) {
+        out = out.replace(/\x00LNK(\d+)\x00/g, (_m, i) => linkHolders[Number(i)] || '');
+      }
 
       return out;
     })
@@ -215,25 +225,39 @@ function renderBlocks(text, knownAgents) {
 
 export function renderMarkdown(rawText, knownAgents = []) {
   const raw = String(rawText ?? '');
+  const renderCodeBlock = (langRaw, codeRaw) => {
+    const lang = (langRaw || 'text').trim();
+    const code = String(codeRaw || '').replace(/\n$/, '');
+    return (
+      `<div class="code-block-wrap">` +
+        `<div class="code-block-head">` +
+          `<span>${escHtml(lang)}</span>` +
+          `<button type="button" class="msg-act-btn" data-copy-code="true">Copy</button>` +
+        `</div>` +
+        `<pre><code>${escHtml(code)}</code></pre>` +
+      `</div>`
+    );
+  };
   const parts = raw.split(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g);
   const out = [];
 
   for (let i = 0; i < parts.length; i += 3) {
     const prose = parts[i];
-    if (prose) out.push(renderBlocks(prose, knownAgents));
+    if (prose) {
+      // Handle an unclosed trailing code fence gracefully during live streaming
+      const isLast = i + 2 >= parts.length;
+      const openFence = isLast ? /(?:^|\n)```([a-zA-Z0-9_+-]*)\n?([\s\S]*)$/.exec(prose) : null;
+      if (openFence) {
+        const before = prose.slice(0, openFence.index);
+        if (before) out.push(renderBlocks(before, knownAgents));
+        out.push(renderCodeBlock(openFence[1], openFence[2]));
+      } else {
+        out.push(renderBlocks(prose, knownAgents));
+      }
+    }
 
     if (i + 2 < parts.length) {
-      const lang = (parts[i + 1] || 'text').trim();
-      const code = parts[i + 2].replace(/\n$/, '');
-      out.push(
-        `<div class="code-block-wrap">` +
-          `<div class="code-block-head">` +
-            `<span>${escHtml(lang)}</span>` +
-            `<button type="button" class="msg-act-btn" data-copy-code="true">Copy</button>` +
-          `</div>` +
-          `<pre><code>${escHtml(code)}</code></pre>` +
-        `</div>`,
-      );
+      out.push(renderCodeBlock(parts[i + 1], parts[i + 2]));
     }
   }
   return out.join('');

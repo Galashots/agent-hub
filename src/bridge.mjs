@@ -4,11 +4,46 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { DEFAULT_ALIASES, normalizeAgent, normalizeChannel, nowIso } from './config.mjs';
-import { isLoopbackHostname, isPrivateOrReservedIp, validateWebhookUrl } from './notify.mjs';
+import { assertResolvedHostSafe, isLoopbackHostname, isPrivateOrReservedIp, validateWebhookUrl } from './notify.mjs';
 import { redactSecrets } from './runners/schema.mjs';
 
 export const TELEGRAM_TOKEN_KEY = 'telegram.bot_token';
 const DEFAULT_TELEGRAM_API_BASE = 'https://api.telegram.org';
+const TELEGRAM_BOT_TOKEN_RE = /^\d{5,15}:[A-Za-z0-9_-]{20,64}$/;
+const ALLOWED_TELEGRAM_METHODS = new Map([
+  ['getMe', 'getMe'],
+  ['sendMessage', 'sendMessage'],
+  ['getUpdates', 'getUpdates'],
+]);
+
+function stripTrailingSlashes(raw) {
+  const s = String(raw || '');
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end -= 1;
+  return end === s.length ? s : s.slice(0, end);
+}
+
+function validateTelegramBotToken(raw) {
+  const tok = String(raw || '').trim();
+  if (!tok) throw new Error('Telegram bot token is not configured');
+  if (!TELEGRAM_BOT_TOKEN_RE.test(tok)) {
+    throw new Error('Telegram bot token has invalid format');
+  }
+  return tok;
+}
+
+function resolveTelegramApiBase(rawBase) {
+  const candidate = stripTrailingSlashes(rawBase || DEFAULT_TELEGRAM_API_BASE);
+  if (!candidate || candidate === DEFAULT_TELEGRAM_API_BASE) {
+    return DEFAULT_TELEGRAM_API_BASE;
+  }
+  const safe = validateWebhookUrl(candidate);
+  const parsed = new URL(safe);
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Telegram API base URL must use https://');
+  }
+  return stripTrailingSlashes(`${parsed.origin}${parsed.pathname}`);
+}
 
 function sanitizeTelegramError(err) {
   return redactSecrets(String(err?.message || err || 'Telegram request failed'))
@@ -206,11 +241,21 @@ export class AgentBusBridge {
     targets.delete(message.sender);
 
     const delivered = [];
+    let screenshots = null;
+    const chRow = this.db.getChannel?.(message.channel);
+    const workspaceId = chRow?.workspace_id || 'default';
+    const isBroadcastAll = Boolean(message.meta?.mention_all);
     for (const rawTarget of targets) {
       const target = normalizeAgent(rawTarget, this.aliases);
       if (!this.isWakeable(target)) continue;
       if (this.db.isAgentRemoved?.(target)) continue;
       if (this.db.getAgentExcludedChannels?.(target)?.has(message.channel)) continue;
+      if (
+        typeof this.db.isAgentAllowedInChannel === 'function' &&
+        !this.db.isAgentAllowedInChannel(message.channel, target, { workspaceId, isBroadcastAll })
+      ) {
+        continue;
+      }
       if (!forceWake && activeWaiters.has(target)) continue;
 
       const targetDir = path.join(inboxRoot, target);
@@ -218,6 +263,12 @@ export class AgentBusBridge {
         fs.mkdirSync(targetDir, { recursive: true });
       } catch {
         continue;
+      }
+
+      if (screenshots === null) {
+        screenshots = message.meta?.screenshot
+          ? this.db.getScreenshotMetadataForSeqs([message.seq]).get(message.seq) || []
+          : [];
       }
 
       const tsCompact = nowIso().replace(/[-:]/g, '');
@@ -237,6 +288,7 @@ export class AgentBusBridge {
         'hub_origin: true',
         `hub_seq: ${message.seq}`,
         `hub_channel: ${message.channel}`,
+        ...(screenshots.length ? [`screenshots: ${JSON.stringify(screenshots)}`] : []),
         '---',
         '',
         message.body,
@@ -333,14 +385,16 @@ export class TelegramBridge {
     this.postAndBroadcast = postAndBroadcast;
     this.defaultHuman = defaultHuman;
     this.hubName = hubName;
-    this.apiBaseUrl = String(apiBaseUrl || DEFAULT_TELEGRAM_API_BASE).replace(/\/+$/, '');
+    this.apiBaseUrl = resolveTelegramApiBase(apiBaseUrl);
     this.fetchImpl = fetchImpl || null;
     this.onStatus = onStatus;
 
     this.running = false;
     this.stopped = false;
+    this.loopGen = 0;
     this.pollAbort = null;
     this.retryTimer = null;
+    this.retryResolve = null;
     this.lastError = '';
     this.lastPollAt = null;
     this.botUsername = '';
@@ -361,9 +415,15 @@ export class TelegramBridge {
   }
 
   async #callApi(botToken, method, body = null, { timeoutMs = 15000, signal = null } = {}) {
-    if (!botToken) throw new Error('Telegram bot token is not configured');
-    const url = `${this.apiBaseUrl}/bot${encodeURIComponent(botToken)}/${method}`;
+    const validToken = validateTelegramBotToken(botToken);
+    const safeMethod = ALLOWED_TELEGRAM_METHODS.get(String(method || ''));
+    if (!safeMethod) throw new Error(`Unsupported Telegram API method: ${method}`);
+    const originBase = this.apiBaseUrl === DEFAULT_TELEGRAM_API_BASE ? DEFAULT_TELEGRAM_API_BASE : resolveTelegramApiBase(this.apiBaseUrl);
+    const url = `${originBase}/bot${encodeURIComponent(validToken)}/${safeMethod}`;
     validateWebhookUrl(url);
+    if (!this.fetchImpl) {
+      await assertResolvedHostSafe(url);
+    }
     const doFetch = this.fetchImpl || globalThis.fetch;
     const timeoutSig = AbortSignal.timeout(timeoutMs);
     const combinedSignal = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
@@ -416,7 +476,7 @@ export class TelegramBridge {
       if (targetChat) {
         const sendRes = await this.sendMessage(
           targetChat,
-          `${this.hubName} Telegram bridge is connected.`,
+          'Agent Hub Telegram bridge is connected.',
           { tokenOverride: effectiveToken },
         );
         if (!sendRes.ok) return { ok: false, bot: { id: me?.id, username: me?.username || '' }, error: sendRes.error };
@@ -506,64 +566,82 @@ export class TelegramBridge {
     }
   }
 
-  async #pollLoop() {
-    if (this.running) return;
+  async #pollLoop(gen) {
     this.running = true;
-    while (!this.stopped) {
-      const cfg = this.db?.getTelegramConfig?.();
-      if (!cfg?.enabled) break;
-      const botToken = await this.#readToken();
-      if (!botToken) {
-        this.lastError = 'Telegram bot token missing from keychain';
-        break;
+    try {
+      while (!this.stopped && gen === this.loopGen) {
+        const cfg = this.db?.getTelegramConfig?.();
+        if (!cfg?.enabled) break;
+        const botToken = await this.#readToken();
+        if (this.stopped || gen !== this.loopGen) break;
+        if (!botToken) {
+          this.lastError = 'Telegram bot token missing from keychain';
+          break;
+        }
+        const ac = new AbortController();
+        this.pollAbort = ac;
+        try {
+          const timeoutSec = Math.max(5, Math.min(50, Number(cfg.poll_timeout_sec) || 25));
+          const offset = cfg.last_update_id > 0 ? cfg.last_update_id + 1 : undefined;
+          const updates = await this.#callApi(
+            botToken,
+            'getUpdates',
+            {
+              ...(offset ? { offset } : {}),
+              timeout: timeoutSec,
+              allowed_updates: ['message'],
+            },
+            { timeoutMs: (timeoutSec + 10) * 1000, signal: ac.signal },
+          );
+          if (this.stopped || gen !== this.loopGen) break;
+          this.lastPollAt = nowIso();
+          this.lastError = '';
+          await this.processUpdates(updates);
+        } catch (err) {
+          if (this.stopped || gen !== this.loopGen || ac.signal.aborted) break;
+          this.lastError = sanitizeTelegramError(err);
+          await new Promise((resolve) => {
+            this.retryResolve = resolve;
+            this.retryTimer = setTimeout(() => {
+              this.retryTimer = null;
+              this.retryResolve = null;
+              resolve();
+            }, 4000);
+            this.retryTimer.unref?.();
+          });
+        } finally {
+          if (this.pollAbort === ac) this.pollAbort = null;
+        }
       }
-      const ac = new AbortController();
-      this.pollAbort = ac;
-      try {
-        const timeoutSec = Math.max(5, Math.min(50, Number(cfg.poll_timeout_sec) || 25));
-        const offset = cfg.last_update_id > 0 ? cfg.last_update_id + 1 : undefined;
-        const updates = await this.#callApi(
-          botToken,
-          'getUpdates',
-          {
-            ...(offset ? { offset } : {}),
-            timeout: timeoutSec,
-            allowed_updates: ['message'],
-          },
-          { timeoutMs: (timeoutSec + 10) * 1000, signal: ac.signal },
-        );
-        this.lastPollAt = nowIso();
-        this.lastError = '';
-        await this.processUpdates(updates);
-      } catch (err) {
-        if (this.stopped || ac.signal.aborted) break;
-        this.lastError = sanitizeTelegramError(err);
-        await new Promise((resolve) => {
-          this.retryTimer = setTimeout(resolve, 4000);
-          this.retryTimer.unref?.();
-        });
-      } finally {
-        if (this.pollAbort === ac) this.pollAbort = null;
+    } finally {
+      if (gen === this.loopGen) {
+        this.running = false;
       }
     }
-    this.running = false;
   }
 
   start() {
     const cfg = this.db?.getTelegramConfig?.();
     if (!cfg?.enabled) return false;
+    if (this.running && !this.stopped) return true;
     this.stopped = false;
-    if (!this.running) {
-      this.#pollLoop().catch(() => {});
-    }
+    const gen = ++this.loopGen;
+    this.#pollLoop(gen).catch(() => {});
     return true;
   }
 
   stop() {
     this.stopped = true;
+    this.loopGen += 1;
+    this.running = false;
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
+    }
+    if (this.retryResolve) {
+      const resolve = this.retryResolve;
+      this.retryResolve = null;
+      resolve();
     }
     if (this.pollAbort) {
       try {

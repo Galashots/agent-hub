@@ -235,7 +235,7 @@ export function renderTerminalDrawer({
       </div>
     </div>
     ${presetsHtml ? `<div class="term-preset-row" role="group" aria-label="Workspace command presets">${presetsHtml}</div>` : ''}
-    <pre class="term-drawer-output" id="termDrawerOutput" role="log" aria-live="polite">${renderAnsiChunks(chunksForRun(activeRun))}</pre>
+    <pre class="term-drawer-output" id="termDrawerOutput" data-term-output="1" role="log" aria-live="polite">${renderAnsiChunks(chunksForRun(activeRun))}</pre>
     <form class="term-drawer-form" data-term-form="1" autocomplete="off">
       <span class="term-prompt-sigil mono-meta" aria-hidden="true">$</span>
       <input id="termCmdInput" type="text" class="field-input compact mono-input flex-1" name="command" placeholder="Run a command in this workspace (↑/↓ for history)…" aria-label="Terminal command" />

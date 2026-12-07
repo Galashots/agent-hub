@@ -1,14 +1,21 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import zlib from 'node:zlib';
 import { parseBusMarkdown } from '../src/bridge.mjs';
-import { extractMentions, loadConfig } from '../src/config.mjs';
+import { acquireStartupLock, extractMentions, loadConfig, rotateLogIfLarge } from '../src/config.mjs';
 import { HubDB, buildSafeFtsQuery } from '../src/db.mjs';
 import { renderMarkdown } from '../src/public/assets/markdown.js';
 import { parseAgyModelsOutput, parseCodexModelListResult } from '../src/runners/cli-tools.mjs';
+import { resolveCommand } from '../src/runners/env.mjs';
+import { classifyTurnError } from '../src/runners/manager.mjs';
 import { normalizeAgentConfig } from '../src/runners/schema.mjs';
+import { RunnerStore } from '../src/runners/store.mjs';
+import { planUserMcp, readAgyServerMap, readCodexMcp, readOpenCodeMcp } from '../src/runners/user-mcp.mjs';
+import { createHubServer } from '../src/server.mjs';
 
 test('channel deletion exports the same messages it removes while another writer is active', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-channel-export-'));
@@ -426,4 +433,480 @@ test('Phase 9: guarded Timed Full Auto (yolo) works on Codex app-server and Anti
   });
   assert.equal(agy.approvalMode, 'yolo');
   assert.ok(agy.yoloExpiresAt && Date.parse(agy.yoloExpiresAt) > Date.now());
+});
+
+test('Batch 1-3 hardening: startup lockfile, log rotation, mention annotations, per-channel cursors, placeholder clearing, and Windows POSIX shim exclusion', (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-b13-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  // 1. Cross-process startup lockfile prevents stampede and recovers stale dead-PID locks
+  const lock1 = acquireStartupLock(tmpDir);
+  assert.equal(lock1.acquired, true);
+  const lock2 = acquireStartupLock(tmpDir);
+  assert.equal(lock2.acquired, false, 'active lock blocks concurrent launcher');
+  lock1.release();
+  assert.equal(fs.existsSync(lock1.lockPath), false);
+
+  fs.writeFileSync(lock1.lockPath, JSON.stringify({ pid: 99999999, ts: Date.now() - 60_000 }) + '\n', 'utf8');
+  const lock3 = acquireStartupLock(tmpDir, { staleMs: 5000 });
+  assert.equal(lock3.acquired, true, 'stale/dead-PID lock is reclaimed automatically');
+  lock3.release();
+
+  // 2. Log rotation triggers above maxBytes and leaves smaller logs intact
+  const logFile = path.join(tmpDir, 'hub.log');
+  fs.writeFileSync(logFile, 'x'.repeat(200), 'utf8');
+  assert.equal(rotateLogIfLarge(logFile, 500), false);
+  assert.equal(rotateLogIfLarge(logFile, 100), true);
+  assert.equal(fs.existsSync(`${logFile}.1`), true);
+  assert.equal(fs.existsSync(logFile), false);
+
+  // 3. extractMentions ignores code annotations (@override/@param) and surfaces unknown handles
+  const known = ['claude', 'codex'];
+  const parsed = extractMentions('Use @override and @param foo, ping @claude and @ghost-bot', [], { knownAgents: known });
+  assert.deepEqual(parsed.mentions, ['claude']);
+  assert.deepEqual(parsed.unknown, ['ghost-bot']);
+  assert.equal(parsed.mentionAll, false);
+
+  // 4. Per-channel cursors stay isolated and registerAgent clears placeholder metadata
+  const db = new HubDB(':memory:');
+  t.after(() => db.close());
+  db.ensureChannel('general');
+  db.ensureChannel('audit');
+  db.upsertAgent({ id: 'coder', client: 'auto', metadata: { placeholder: true } });
+  assert.equal(db.getAgent('coder')?.metadata?.placeholder, true);
+  db.upsertAgent({ id: 'coder', client: 'codex-cli', status: 'online' });
+  assert.equal(Boolean(db.getAgent('coder')?.metadata?.placeholder), false, 'real registration clears placeholder flag');
+
+  const m1 = db.postMessage({ channel: 'general', sender: 'human', body: 'hi general' });
+  const m2 = db.postMessage({ channel: 'audit', sender: 'human', body: 'hi audit' });
+  db.setChannelCursor('coder', 'general', m1.seq);
+  assert.equal(db.getChannelCursor('coder', 'general'), m1.seq);
+  assert.equal(db.getChannelCursor('coder', 'audit'), 0, 'updating #general cursor never clobbers #audit cursor');
+  db.setChannelCursor('coder', 'audit', m2.seq);
+  assert.equal(db.getChannelCursor('coder', 'audit'), m2.seq);
+
+  // 5. On win32, resolveCommand skips extensionless POSIX #!/bin/sh npm shims and unwraps .cmd -> node script.js
+  const binDir = path.join(tmpDir, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  const scriptFile = path.join(binDir, 'real-cli.js');
+  fs.writeFileSync(scriptFile, '#!/usr/bin/env node\nconsole.log("ok");\n', 'utf8');
+  fs.writeFileSync(path.join(binDir, 'faketool'), '#!/bin/sh\necho posix\n', 'utf8');
+  fs.writeFileSync(path.join(binDir, 'faketool.cmd'), '@ECHO off\r\nnode "%dp0%\\real-cli.js" %*\r\n', 'utf8');
+  const resolvedBare = resolveCommand('faketool', { env: { PATH: binDir }, platform: 'win32' });
+  assert.equal(resolvedBare?.file, process.execPath);
+  assert.deepEqual(resolvedBare?.prefixArgs, [scriptFile]);
+  const resolvedExplicit = resolveCommand(path.join(binDir, 'faketool'), { env: { PATH: binDir }, platform: 'win32' });
+  assert.equal(resolvedExplicit?.file, process.execPath, 'explicit extensionless path rejects #!/bin/sh POSIX shim and falls through to .cmd');
+  assert.deepEqual(resolvedExplicit?.prefixArgs, [scriptFile]);
+});
+
+test('Batch 4 hardening: classifyTurnError, universal fallbackModels, and user-mcp OpenCode/Codex/Agy parsing', (t) => {
+  // 1. Error classification across all recovery categories
+  const quotaErr = classifyTurnError('Error 402: Insufficient quota / credit balance exhausted');
+  assert.equal(quotaErr.kind, 'quota');
+  assert.equal(quotaErr.retryable, true);
+  assert.equal(quotaErr.switchModelSuggested, true);
+  assert.equal(classifyTurnError('HTTP 429 Too Many Requests: rate limit exceeded').kind, 'rate_limit');
+  assert.equal(classifyTurnError('401 Unauthorized: please run /login to authenticate').kind, 'auth');
+  assert.equal(classifyTurnError('404 model_not_found: model "foo-99" does not exist').kind, 'model_unavailable');
+  assert.equal(classifyTurnError('Turn timed out after 120s').kind, 'timeout');
+  assert.equal(classifyTurnError('Process exited unexpectedly with code 137').kind, 'process_crash');
+  assert.equal(classifyTurnError('Some unexpected failure').kind, 'unknown');
+
+  // 2. fallbackModels is accepted for ALL providers, not just openai-compat
+  for (const [provider, extra] of [
+    ['claude', {}],
+    ['codex', {}],
+    ['acp', { preset: 'opencode' }],
+    ['antigravity', { agyAccount: 'enterprise' }],
+    ['openai-compat', { baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama3' }],
+  ]) {
+    const cfg = normalizeAgentConfig({
+      id: `fb-${provider}`,
+      provider,
+      fallbackModels: ['backup-model-a', 'backup-model-b'],
+      ...extra,
+    });
+    assert.deepEqual(cfg.fallbackModels, ['backup-model-a', 'backup-model-b'], `${provider} preserves fallbackModels`);
+  }
+
+  // 3. user-mcp parses Codex inline comments + project config, OpenCode MCP servers, and Agy config precedence
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-umcp-home-'));
+  const fakeCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-umcp-cwd-'));
+  t.after(() => {
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+    fs.rmSync(fakeCwd, { recursive: true, force: true });
+  });
+  const env = { HOME: fakeHome, USERPROFILE: fakeHome, APPDATA: path.join(fakeHome, 'AppData', 'Roaming') };
+
+  // Codex: user global with inline # comments + project override
+  fs.mkdirSync(path.join(fakeHome, '.codex'), { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeHome, '.codex', 'config.toml'),
+    [
+      '[mcp_servers.acme-studio]',
+      'command = "npx" # inline comment must not corrupt value',
+      'args = ["-y", "acme-mcp"] # trailing comment',
+      'enabled = true # active',
+      '[mcp_servers.local-hub]',
+      'url = "http://127.0.0.1:19999/mcp"',
+    ].join('\n'),
+    'utf8',
+  );
+  fs.mkdirSync(path.join(fakeCwd, '.codex'), { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeCwd, '.codex', 'config.toml'),
+    '[mcp_servers.repo-tool]\ncommand = "node"\nargs = ["tool.mjs"]\n',
+    'utf8',
+  );
+  const codexEntries = readCodexMcp(env, fakeCwd, { hubPort: 19999 });
+  const studioCodex = codexEntries.find((e) => e.name === 'acme-studio');
+  assert.ok(studioCodex && studioCodex.enabled && !studioCodex.hub);
+  assert.equal(studioCodex.entry.command, 'npx');
+  assert.ok(codexEntries.find((e) => e.name === 'repo-tool'), 'project .codex/config.toml is discovered');
+  assert.equal(codexEntries.find((e) => e.name === 'local-hub')?.hub, true, 'hubPort identifies local Agent Hub entry');
+
+  // Agy: ~/.gemini/config/mcp_config.json overrides ~/.gemini/antigravity/mcp_config.json
+  fs.mkdirSync(path.join(fakeHome, '.gemini', 'antigravity'), { recursive: true });
+  fs.mkdirSync(path.join(fakeHome, '.gemini', 'config'), { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeHome, '.gemini', 'antigravity', 'mcp_config.json'),
+    JSON.stringify({ mcpServers: { studio: { command: 'old-bin' }, legacy: { command: 'keep-me' } } }),
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(fakeHome, '.gemini', 'config', 'mcp_config.json'),
+    JSON.stringify({ mcpServers: { studio: { command: 'new-bin' } } }),
+    'utf8',
+  );
+  const agyMap = readAgyServerMap(env, fakeCwd);
+  assert.equal(agyMap.studio?.command, 'new-bin', 'config/mcp_config.json takes precedence over antigravity/mcp_config.json');
+  assert.equal(agyMap.legacy?.command, 'keep-me');
+
+  // OpenCode: opencode.json -> ACP plan forwards servers when inheritUserMcp=true and notes suppression when false
+  fs.writeFileSync(
+    path.join(fakeCwd, 'opencode.json'),
+    JSON.stringify({
+      mcp: {
+        'acme-studio': { type: 'local', command: ['node', 'studio.mjs'], enabled: true },
+        'agent-hub': { type: 'remote', url: 'http://127.0.0.1:18790/mcp', enabled: true },
+      },
+    }),
+    'utf8',
+  );
+  const ocEntries = readOpenCodeMcp(env, fakeCwd, { hubPort: 18790 });
+  assert.equal(ocEntries.find((e) => e.name === 'acme-studio')?.hub, false);
+  assert.equal(ocEntries.find((e) => e.name === 'agent-hub')?.hub, true);
+
+  const planOff = planUserMcp('acp', { inherit: false, hubTools: true, env, cwd: fakeCwd, preset: 'opencode', hubPort: 18790 });
+  assert.equal(planOff.acpServers.length, 0);
+  assert.ok(planOff.suppressedNonHub.includes('acme-studio'));
+  assert.ok(planOff.notes.some((n) => /Inherit user MCP/i.test(n)));
+
+  const planOn = planUserMcp('acp', { inherit: true, hubTools: true, env, cwd: fakeCwd, preset: 'opencode', hubPort: 18790 });
+  assert.ok(planOn.acpServers.some((s) => s.name === 'acme-studio' && s.command === 'node'));
+  assert.equal(planOn.acpServers.some((s) => s.name === 'agent-hub'), false, 'never double-attach hub MCP');
+});
+
+function rawHttpRequest(urlStr, { method = 'GET', headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const req = http.request(
+      {
+        hostname: u.hostname,
+        port: u.port,
+        path: `${u.pathname}${u.search}`,
+        method,
+        headers,
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (body !== null) req.write(body);
+    req.end();
+  });
+}
+
+test('v3.1.0 SQLite pragmas, composite indexes & race-free memory profile reads (CodeQL #62)', (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-sqlite-perf-'));
+  const dbPath = path.join(tmpDir, 'hub.sqlite');
+  const db = new HubDB(dbPath);
+  t.after(() => {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // Verify performance & safety pragmas on file-backed SQLite DB
+  assert.equal(String(db.db.prepare('PRAGMA journal_mode').get().journal_mode).toLowerCase(), 'wal');
+  assert.equal(Number(db.db.prepare('PRAGMA temp_store').get().temp_store), 2, 'temp_store must be MEMORY (2)');
+  assert.equal(Number(db.db.prepare('PRAGMA cache_size').get().cache_size), -16000, 'cache_size must be -16000 (16 MB)');
+  assert.equal(Number(db.db.prepare('PRAGMA synchronous').get().synchronous), 1, 'synchronous must be NORMAL (1)');
+  assert.equal(Number(db.db.prepare('PRAGMA foreign_keys').get().foreign_keys), 1, 'foreign_keys must be ON (1)');
+  assert.ok(Number(db.db.prepare('PRAGMA busy_timeout').get().timeout) >= 5000, 'busy_timeout must be >= 5000ms');
+
+  // Initialize RunnerStore tables and ensure additive runner_runs composite indexes
+  new RunnerStore(db);
+  assert.equal(db.ensureRunnerRunIndexes(), true);
+
+  const allIndexes = new Set(
+    db.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name IS NOT NULL")
+      .all()
+      .map((r) => r.name),
+  );
+  for (const idx of [
+    'idx_messages_channel_seq',
+    'idx_messages_reply_to_seq',
+    'idx_messages_channel_deleted_seq',
+    'idx_channel_members_ws_ch',
+    'idx_claims_workspace_status',
+    'idx_findings_workspace_status',
+    'idx_runner_usage_created',
+    'idx_runner_runs_agent',
+    'idx_runner_runs_channel_started',
+    'idx_runner_runs_status_started',
+  ]) {
+    assert.ok(allIndexes.has(idx), `Expected SQLite composite index ${idx} to exist`);
+  }
+
+  // Verify query plans use indexes with zero temp B-tree sort
+  const threadPlan = db.db
+    .prepare('EXPLAIN QUERY PLAN SELECT * FROM messages WHERE reply_to = ? AND deleted_at IS NULL ORDER BY seq ASC')
+    .all(1)
+    .map((r) => String(r.detail || ''))
+    .join(' | ');
+  assert.match(threadPlan, /USING INDEX idx_messages_reply_to/i);
+  assert.doesNotMatch(threadPlan, /TEMP B-TREE/i);
+
+  const tailPlan = db.db
+    .prepare('EXPLAIN QUERY PLAN SELECT * FROM messages WHERE channel = ? AND deleted_at IS NULL AND seq > ? ORDER BY seq ASC LIMIT 50')
+    .all('general', 0)
+    .map((r) => String(r.detail || ''))
+    .join(' | ');
+  assert.match(tailPlan, /USING INDEX idx_messages_channel/i);
+  assert.doesNotMatch(tailPlan, /TEMP B-TREE/i);
+
+  const runnerChPlan = db.db
+    .prepare('EXPLAIN QUERY PLAN SELECT * FROM runner_runs WHERE channel = ? ORDER BY started_at DESC LIMIT 20')
+    .all('general')
+    .map((r) => String(r.detail || ''))
+    .join(' | ');
+  assert.match(runnerChPlan, /USING INDEX idx_runner_runs_channel_started/i);
+  assert.doesNotMatch(runnerChPlan, /TEMP B-TREE/i);
+
+  const runnerAgentPlan = db.db
+    .prepare('EXPLAIN QUERY PLAN SELECT * FROM runner_runs WHERE agent_id = ? ORDER BY started_at DESC LIMIT 20')
+    .all('claude')
+    .map((r) => String(r.detail || ''))
+    .join(' | ');
+  assert.match(runnerAgentPlan, /USING INDEX idx_runner_runs_agent/i);
+  assert.doesNotMatch(runnerAgentPlan, /TEMP B-TREE/i);
+
+  // CodeQL #62 regression: race-free fd-based disk profile read handles file, directory, and missing path cleanly
+  const emptyProf = db.getMemoryProfile('user', { dataDir: tmpDir });
+  assert.equal(emptyProf.source, 'empty');
+  fs.writeFileSync(path.join(tmpDir, 'USER.md'), 'Prefers concise diffs and strict tests.', 'utf8');
+  const diskProf = db.getMemoryProfile('user', { dataDir: tmpDir });
+  assert.equal(diskProf.source, 'disk');
+  assert.equal(diskProf.content, 'Prefers concise diffs and strict tests.');
+
+  // Directory at diskPath must safely fall back to empty without throwing
+  const wsDir = path.join(tmpDir, 'ws');
+  fs.mkdirSync(path.join(wsDir, '.agent-hub', 'MEMORY.md'), { recursive: true });
+  const dirProf = db.getMemoryProfile('workspace', { workspaceCwd: wsDir });
+  assert.equal(dirProf.source, 'empty');
+});
+
+test('v3.1.0 Static asset gzip compression, ETag / 304 Not Modified, dev cache invalidation & strict CSP (CodeQL #66)', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-static-perf-'));
+  const hub = createHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: path.join(tmpDir, 'data'),
+    rootDir: tmpDir,
+    token: 'test-static-token-123456',
+    bridgeEnabled: false,
+    runnersEnabled: false,
+    autoWakeEnabled: false,
+    seed: false,
+  });
+  const info = await hub.listen();
+  t.after(async () => {
+    await hub.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 1. GET / returns strict CSP, ETag, Cache-Control: no-cache, Vary: Accept-Encoding, and valid gzip payload
+  const rootGz = await rawHttpRequest(`${info.url}/`, { headers: { 'Accept-Encoding': 'gzip, deflate' } });
+  assert.equal(rootGz.status, 200);
+  assert.equal(rootGz.headers['content-encoding'], 'gzip');
+  assert.equal(rootGz.headers['vary'], 'Accept-Encoding');
+  assert.equal(rootGz.headers['cache-control'], 'no-cache');
+  assert.equal(rootGz.headers['x-content-type-options'], 'nosniff');
+  assert.match(String(rootGz.headers['content-security-policy'] || ''), /default-src 'self'/);
+  assert.match(String(rootGz.headers['etag'] || ''), /^"[0-9a-f]{16}"$/);
+  const rootHtml = zlib.gunzipSync(rootGz.body).toString('utf8');
+  assert.match(rootHtml, /<!DOCTYPE html>/i);
+
+  const root304 = await rawHttpRequest(`${info.url}/`, {
+    headers: { 'Accept-Encoding': 'gzip', 'If-None-Match': rootGz.headers['etag'] },
+  });
+  assert.equal(root304.status, 304);
+  assert.equal(root304.body.length, 0);
+  assert.match(String(root304.headers['content-security-policy'] || ''), /default-src 'self'/);
+
+  // 2. Large JS asset (/assets/app.js) compresses >65% and round-trips identically to disk
+  const jsGz = await rawHttpRequest(`${info.url}/assets/app.js`, { headers: { 'Accept-Encoding': 'gzip' } });
+  assert.equal(jsGz.status, 200);
+  assert.equal(jsGz.headers['content-encoding'], 'gzip');
+  assert.equal(jsGz.headers['vary'], 'Accept-Encoding');
+  assert.equal(jsGz.headers['cache-control'], 'no-cache');
+  assert.equal(jsGz.headers['x-content-type-options'], 'nosniff');
+  const jsRaw = await rawHttpRequest(`${info.url}/assets/app.js`, { headers: { 'Accept-Encoding': 'identity' } });
+  assert.equal(jsRaw.status, 200);
+  assert.equal(jsRaw.headers['content-encoding'], undefined);
+  assert.equal(jsRaw.headers['etag'], jsGz.headers['etag']);
+  assert.ok(jsGz.body.length < jsRaw.body.length * 0.35, `Expected >65% gzip savings on app.js (${jsGz.body.length} vs ${jsRaw.body.length})`);
+  assert.deepEqual(zlib.gunzipSync(jsGz.body), jsRaw.body);
+
+  // 3. Matching If-None-Match returns 304 immediately
+  const js304 = await rawHttpRequest(`${info.url}/assets/app.js`, {
+    headers: { 'Accept-Encoding': 'gzip', 'If-None-Match': jsGz.headers['etag'] },
+  });
+  assert.equal(js304.status, 304);
+  assert.equal(js304.body.length, 0);
+  assert.equal(js304.headers['etag'], jsGz.headers['etag']);
+
+  // 4. Small asset (< 1024 bytes, favicon.svg) is NOT gzipped but still returns strong ETag & 304
+  const fav = await rawHttpRequest(`${info.url}/favicon.svg`, { headers: { 'Accept-Encoding': 'gzip' } });
+  assert.equal(fav.status, 200);
+  assert.equal(fav.headers['content-encoding'], undefined);
+  assert.match(String(fav.headers['etag'] || ''), /^"[0-9a-f]{16}"$/);
+
+  // 5. Dev-edit cache invalidation on temp publicDir
+  const devPublic = path.join(tmpDir, 'public');
+  fs.mkdirSync(path.join(devPublic, 'assets'), { recursive: true });
+  const testJs = path.join(devPublic, 'assets', 'live.js');
+  const v1 = `// version 1\n${'const a = 1;\n'.repeat(200)}`;
+  fs.writeFileSync(testJs, v1, 'utf8');
+  const devHub = createHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: path.join(tmpDir, 'dev-data'),
+    rootDir: tmpDir,
+    publicDir: devPublic,
+    token: 'test-dev-token-123456',
+    bridgeEnabled: false,
+    runnersEnabled: false,
+    autoWakeEnabled: false,
+    seed: false,
+  });
+  const devInfo = await devHub.listen();
+  try {
+    const r1 = await rawHttpRequest(`${devInfo.url}/assets/live.js`, { headers: { 'Accept-Encoding': 'gzip' } });
+    assert.equal(r1.status, 200);
+    assert.equal(zlib.gunzipSync(r1.body).toString('utf8'), v1);
+    const v2 = `// version 2 updated\n${'const b = 2;\n'.repeat(240)}`;
+    fs.writeFileSync(testJs, v2, 'utf8');
+    const r2 = await rawHttpRequest(`${devInfo.url}/assets/live.js`, {
+      headers: { 'Accept-Encoding': 'gzip', 'If-None-Match': r1.headers['etag'] },
+    });
+    assert.equal(r2.status, 200, 'Edited static asset must auto-invalidate cache and ETag');
+    assert.notEqual(r2.headers['etag'], r1.headers['etag']);
+    assert.equal(zlib.gunzipSync(r2.body).toString('utf8'), v2);
+  } finally {
+    await devHub.close();
+  }
+});
+
+test('v3.1.0 Hook endpoint browser/CSRF hardening without user-controlled auth bypass (CodeQL #72)', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-hook-sec-'));
+  const token = 'test-hook-token-123456';
+  const hub = createHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: path.join(tmpDir, 'data'),
+    rootDir: tmpDir,
+    token,
+    bridgeEnabled: false,
+    runnersEnabled: false,
+    autoWakeEnabled: true,
+    seed: false,
+  });
+  const info = await hub.listen();
+  t.after(async () => {
+    await hub.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const payload = JSON.stringify({ session_id: 'sec-1', hook_event_name: 'UserPromptSubmit' });
+
+  // Direct local CLI hook with application/json (including Node fetch's default sec-fetch-mode) succeeds
+  const okRes = await rawHttpRequest(`${info.url}/api/hooks/claude`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: payload,
+  });
+  assert.equal(okRes.status, 200);
+
+  const nodeFetchRes = await fetch(`${info.url}/api/hooks/claude`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: payload,
+  });
+  assert.equal(nodeFetchRes.status, 200);
+
+  // Browser-originated requests (Origin, Referer, Sec-Fetch-Site, Sec-Fetch-Mode) are ALWAYS blocked (403),
+  // even when same-origin or carrying a Bearer token (no user-controlled bypass of security checks)
+  const sameOriginRes = await rawHttpRequest(`${info.url}/api/hooks/claude`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: info.url,
+      Authorization: `Bearer ${token}`,
+    },
+    body: payload,
+  });
+  assert.equal(sameOriginRes.status, 403);
+
+  const refererRes = await rawHttpRequest(`${info.url}/api/hooks/antigravity`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Referer: `${info.url}/` },
+    body: payload,
+  });
+  assert.equal(refererRes.status, 403);
+
+  const secFetchRes = await rawHttpRequest(`${info.url}/api/hooks/claude`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+    body: payload,
+  });
+  assert.equal(secFetchRes.status, 403);
+
+  // Non-JSON Content-Type (simple HTML form / sendBeacon CSRF vector) is rejected (415)
+  const formRes = await rawHttpRequest(`${info.url}/api/hooks/claude`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
+    body: payload,
+  });
+  assert.equal(formRes.status, 415);
+
+  // Spoofed forwarded request is rejected (403)
+  const fwdRes = await rawHttpRequest(`${info.url}/api/hooks/claude`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.7' },
+    body: payload,
+  });
+  assert.equal(fwdRes.status, 403);
 });

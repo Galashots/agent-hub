@@ -9,14 +9,14 @@
   const SETUP_TABS = {
     homebrew: {
       code: 'brew install ichikuruma22-star/tap/agent-hub\nagent-hub start --open',
-      note: 'Installs the CLI and 29-tool MCP server on macOS and Linux with built-in SQLite WAL storage.',
+      note: 'Installs the CLI and 30-tool MCP server on macOS and Linux with built-in SQLite WAL storage.',
     },
     setup: {
       code: 'node --no-warnings cli.mjs setup --list\nnode --no-warnings cli.mjs setup --dry-run\nnode --no-warnings cli.mjs setup',
       note: 'Configures detected clients across 35 supported apps (including Hermes) over local stdio MCP with .bak backups and zero secrets in editor configs.',
     },
     docker: {
-      code: 'docker pull ghcr.io/ichikuruma22-star/agent-hub:3.0.3\ndocker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.0.3\n# Local HTTP room and Web UI (127.0.0.1 only):\ndocker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.0.3 src/server.mjs',
+      code: 'docker pull ghcr.io/ichikuruma22-star/agent-hub:3.1.0\ndocker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.1.0\n# Local HTTP room and Web UI (127.0.0.1 only):\ndocker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.1.0 src/server.mjs',
       note: 'Alpine Node 22 OCI container for stdio MCP or loopback HTTP on 127.0.0.1:18790.',
     },
     demo: {

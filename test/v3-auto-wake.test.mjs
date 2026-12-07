@@ -1109,7 +1109,7 @@ test('v3.0.1 CLI hook-check, hook-watch (asyncRewake exit 2 + lockfile), install
   // Zero-stderr --version check
   const ver = spawnSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), 'agent-hub v3.0.3');
+  assert.equal(ver.stdout.trim(), 'agent-hub v3.1.0');
   assert.equal(ver.stderr, '', '--version must produce empty stderr');
 
   // hook-check fails open (exit 0) when Hub is offline
@@ -1447,6 +1447,86 @@ test('v3.0.3 Kicked managed runner never wakes or re-enables on @claude, and fat
     );
   } finally {
     sse?.close();
+    await ctx.cleanup();
+  }
+});
+
+test('Batch 3 hardening: delivery receipts, unknown mentions, no duplicate bare-CLI reachability row, and @all managed isolation', async () => {
+  const ctx = await startWakeTestHub({
+    graceMs: 30,
+    detectedClis: ['opencode', 'codex'],
+    sessionBehavior: {
+      onTurn: (_prompt, _n, session) => ({ ok: true, text: `Handled by ${session.opts.config.id}` }),
+    },
+  });
+  try {
+    // 1. Create a numbered managed runner for opencode (opencode-2) -> reachability must NOT show a duplicate phantom bare 'opencode' row
+    const addOc = await ctx.req('POST', '/api/runner/agents', {
+      id: 'opencode-2',
+      provider: 'acp',
+      preset: 'opencode',
+      approvalMode: 'auto_safe',
+    });
+    assert.equal(addOc.status, 201);
+
+    const reachRes = await ctx.req('GET', '/api/agents/reachability?channel=general');
+    assert.equal(reachRes.status, 200);
+    const ocManaged = reachRes.json.agents.find((a) => a.id === 'opencode-2');
+    const ocPhantom = reachRes.json.agents.find((a) => a.id === 'opencode');
+    assert.ok(ocManaged, 'managed opencode-2 appears in reachability');
+    assert.equal(ocPhantom, undefined, 'bare CLI opencode is suppressed when managed opencode-2 already represents it');
+    assert.ok(Array.isArray(ocManaged.cli_aliases) && ocManaged.cli_aliases.includes('opencode'));
+
+    // 2. Posting with an unknown handle surfaces structured delivery.undelivered + warnings
+    const unknownPost = await ctx.req('POST', '/api/messages', {
+      channel: 'general',
+      body: 'Hey @does-not-exist-xyz please check this',
+    });
+    assert.equal(unknownPost.status, 201);
+    assert.ok(
+      unknownPost.json.delivery?.undelivered?.some((u) => u.agent === 'does-not-exist-xyz'),
+      'unknown mention appears in delivery.undelivered',
+    );
+    assert.ok(Array.isArray(unknownPost.json.warnings) && unknownPost.json.warnings.length > 0);
+
+    // 3. Direct human mention to managed runner returns queued delivery receipt
+    const okPost = await ctx.req('POST', '/api/messages', {
+      channel: 'general',
+      body: '@opencode-2 verify delivery receipt',
+    });
+    assert.equal(okPost.status, 201);
+    assert.ok(
+      okPost.json.delivery?.delivered?.some((d) => d.agent === 'opencode-2'),
+      'direct mention reports opencode-2 in delivery.delivered',
+    );
+    await waitFor(
+      () => ctx.hub.db.readMessages({ channel: 'general', limit: 30 }).some((m) => m.sender === 'opencode-2' && m.body.includes('Handled by opencode-2')),
+      { label: 'opencode-2 reply' },
+    );
+
+    // 4. Managed runner posting "@all" must NOT wake other managed runners via @all broadcast
+    const addCx = await ctx.req('POST', '/api/runner/agents', {
+      id: 'codex-2',
+      provider: 'codex',
+      approvalMode: 'auto_safe',
+    });
+    assert.equal(addCx.status, 201);
+    const cxTurnsBefore = ctx.createdSessions
+      .filter((s) => s.opts.config.id === 'codex-2')
+      .reduce((n, s) => n + s.turns.length, 0);
+
+    await ctx.hub.runtime.postAndBroadcast({
+      channel: 'general',
+      sender: 'opencode-2',
+      body: '@all status update from managed runner',
+      wake: true,
+    });
+    await sleep(120);
+    const cxTurnsAfter = ctx.createdSessions
+      .filter((s) => s.opts.config.id === 'codex-2')
+      .reduce((n, s) => n + s.turns.length, 0);
+    assert.equal(cxTurnsAfter, cxTurnsBefore, 'managed runner @all must not wake other managed runners');
+  } finally {
     await ctx.cleanup();
   }
 });

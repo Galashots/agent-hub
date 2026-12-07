@@ -1070,7 +1070,11 @@ test('v3.0 Engine: structured timeline + run_events, live overrides without resp
   } finally {
     sse.close();
     await cleanup();
-    fs.rmSync(workDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      /* ignore transient Windows AV/handle locks on temp dir */
+    }
   }
 });
 
@@ -1762,8 +1766,8 @@ test('v3.0.3 Fix #6: captureGitBaseline suppresses pre-existing untracked/dirty 
     execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
 
     // Create 3 pre-existing untracked files + pre-existing dirty edit on app.js
-    fs.writeFileSync(path.join(repoDir, 'watch_kurt.py'), '# local script\n', 'utf8');
-    fs.writeFileSync(path.join(repoDir, 'watch_base_prs.py'), '# local script 2\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'watch_local.py'), '# local script\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'watch_prs.py'), '# local script 2\n', 'utf8');
     fs.writeFileSync(path.join(repoDir, 'local_notes.md'), 'notes\n', 'utf8');
     fs.writeFileSync(tracked, 'export const v = 2;\n', 'utf8');
 
@@ -1791,7 +1795,7 @@ test('v3.0.3 Fix #6: captureGitBaseline suppresses pre-existing untracked/dirty 
     const paths = diffTracked.files.map((f) => f.path);
     assert.ok(paths.includes('app.js'));
     assert.ok(paths.includes('created_in_run.txt'));
-    assert.ok(!paths.includes('watch_kurt.py'), 'pre-existing untracked files must stay excluded');
+    assert.ok(!paths.includes('watch_local.py'), 'pre-existing untracked files must stay excluded');
 
     // 4. E2E RunnerManager: untouched run AND 0-tool failed run both record diff: null despite pre-existing untracked files
     const { url, owner, cleanup } = await startHub({
@@ -1909,7 +1913,7 @@ test('v3.0.3 Fix #7: unwrapWindowsShellCommand & evaluateAutoSafe allow safe in-
     assert.equal(
       evaluateAutoSafe(
         'exec_command',
-        { command: '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "Get-Content C:\\Users\\Administrator\\.claude\\MEMORY.md"' },
+        { command: '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "Get-Content C:\\Users\\dev\\.claude\\MEMORY.md"' },
         opts,
       ).allow,
       false,
@@ -1933,7 +1937,7 @@ test('v3.0.3 Fix #7: unwrapWindowsShellCommand & evaluateAutoSafe allow safe in-
       false,
     );
     assert.equal(
-      evaluateAutoSafe('exec_command', { command: 'pwsh -Command "Get-Content -Path:C:\\Users\\Administrator\\MEMORY.md"' }, opts).allow,
+      evaluateAutoSafe('exec_command', { command: 'pwsh -Command "Get-Content -Path:C:\\Users\\dev\\MEMORY.md"' }, opts).allow,
       false,
     );
 
@@ -1969,5 +1973,109 @@ test('v3.0.3 Fix #7: unwrapWindowsShellCommand & evaluateAutoSafe allow safe in-
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
     fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 4 hardening: cross-provider fallbackModels auto-retry on quota error & POST /api/runner/runs/:id/retry with model switch', async () => {
+  const attemptedModels = [];
+  class QuotaSwitchSession extends EventEmitter {
+    constructor(provider, opts) {
+      super();
+      this.provider = provider;
+      this.opts = opts;
+      this.alive = true;
+      this.persistent = true;
+    }
+    sendTurn() {
+      const model = this.opts.config.model || '';
+      attemptedModels.push({ agent: this.opts.config.id, model });
+      setTimeout(() => {
+        if (!this.alive) return;
+        if (model === 'quota-dead-model') {
+          this.emit('turn_end', {
+            ok: false,
+            error: 'HTTP 402 Insufficient quota: credit balance exhausted for quota-dead-model',
+          });
+          return;
+        }
+        const reply = `Recovered on ${model}`;
+        this.emit('text', { delta: reply });
+        this.emit('turn_end', { ok: true, resultText: reply });
+      }, 15);
+    }
+    interrupt() {}
+    close() {
+      this.alive = false;
+    }
+  }
+
+  const ctx = await startHub({
+    runnerSessionFactory: (provider, opts) => new QuotaSwitchSession(provider, opts),
+  });
+  try {
+    // Part A: Automatic fallbackModels retry on non-openai-compat runner (ACP / OpenCode)
+    const addAuto = await ctx.owner('POST', '/api/runner/agents', {
+      id: 'oc-auto',
+      provider: 'acp',
+      preset: 'opencode',
+      model: 'quota-dead-model',
+      fallbackModels: ['healthy-backup-model'],
+      approvalMode: 'auto_safe',
+    });
+    assert.equal(addAuto.status, 201);
+
+    await ctx.owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@oc-auto run with fallback' });
+    let autoMsg = null;
+    for (let i = 0; i < 120; i++) {
+      const msgs = (await ctx.call('GET', '/api/messages?channel=general&limit=20')).json.messages || [];
+      autoMsg = msgs.find((m) => m.sender === 'oc-auto' && m.body.includes('Recovered on healthy-backup-model'));
+      if (autoMsg) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(autoMsg, 'oc-auto must auto-retry on fallbackModels and post reply');
+    assert.equal(autoMsg.meta?.fallback_from, 'quota-dead-model');
+    assert.equal(autoMsg.meta?.model, 'healthy-backup-model');
+
+    // Part B: Manual 1-click Switch Model & Retry on failed run (status === 'error')
+    const addManual = await ctx.owner('POST', '/api/runner/agents', {
+      id: 'oc-manual',
+      provider: 'acp',
+      preset: 'opencode',
+      model: 'quota-dead-model',
+      approvalMode: 'auto_safe',
+    });
+    assert.equal(addManual.status, 201);
+
+    await ctx.owner('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@oc-manual hit quota' });
+    let failedRun = null;
+    for (let i = 0; i < 120; i++) {
+      const runs = (await ctx.call('GET', '/api/runner/runs?agent=oc-manual')).json.runs || [];
+      failedRun = runs.find((r) => r.status === 'error');
+      if (failedRun) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(failedRun, 'oc-manual records failed run');
+    assert.equal(failedRun.error_kind, 'quota');
+
+    const retryRes = await ctx.owner('POST', `/api/runner/runs/${encodeURIComponent(failedRun.id)}/retry`, {
+      model: 'switched-good-model',
+      persistModel: true,
+    });
+    assert.equal(retryRes.status, 200, `expected 200 on failed run retry, got ${retryRes.status}: ${retryRes.text}`);
+
+    let retryMsg = null;
+    for (let i = 0; i < 120; i++) {
+      const msgs = (await ctx.call('GET', '/api/messages?channel=general&limit=30')).json.messages || [];
+      retryMsg = msgs.find((m) => m.sender === 'oc-manual' && m.body.includes('Recovered on switched-good-model'));
+      if (retryMsg) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(retryMsg, 'retried run succeeds on newly switched model');
+
+    const agentsAfter = (await ctx.call('GET', '/api/runner/agents')).json.agents || [];
+    const manualAgent = agentsAfter.find((a) => a.config.id === 'oc-manual');
+    assert.equal(manualAgent?.config?.model, 'switched-good-model', 'persistModel updates runner config');
+  } finally {
+    await ctx.cleanup();
   }
 });

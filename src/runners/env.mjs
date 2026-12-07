@@ -90,21 +90,76 @@ export function buildChildEnv(extra = {}, baseEnv = process.env) {
   return out;
 }
 
+function readEnvPath(env = process.env) {
+  if (!env || typeof env !== 'object') return '';
+  if (env.PATH) return String(env.PATH);
+  if (env.Path) return String(env.Path);
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === 'path' && v) return String(v);
+  }
+  return '';
+}
+
+function isPeExecutable(file) {
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(2);
+      const bytes = fs.readSync(fd, buf, 0, 2, 0);
+      return bytes === 2 && buf[0] === 0x4d && buf[1] === 0x5a; // "MZ"
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function hasNodeShebang(file) {
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(128);
+      const bytes = fs.readSync(fd, buf, 0, 128, 0);
+      const firstLine = buf.toString('utf8', 0, bytes).split(/\r?\n/, 1)[0] || '';
+      return /^#!.*\bnode(?:\.exe)?\b/i.test(firstLine);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Resolve a bare command name to an executable that `child_process.spawn` can run without a shell.
  * On Windows, npm installs `.cmd` shims, which cannot be spawned without `shell: true` (unsafe with
- * user text). We prefer `.exe`, and for `.cmd` shims we resolve the underlying `node script.js`.
+ * user text). We prefer `.exe`, and for `.cmd`/`.bat` shims we resolve the underlying `node script.js`.
  * Returns { file, prefixArgs } or null when not found.
  */
 export function resolveCommand(name, { env = process.env, platform = process.platform } = {}) {
   if (!name) return null;
   if (path.isAbsolute(name) || name.includes('/') || name.includes('\\')) {
-    return fs.existsSync(name) ? resolveWindowsShim(name, platform) : null;
+    const probeExts = platform === 'win32' && !path.extname(name) ? ['', '.exe', '.com', '.cmd', '.bat'] : [''];
+    for (const ext of probeExts) {
+      const candidate = name + ext;
+      try {
+        if (fs.statSync(candidate).isFile()) {
+          const resolved = resolveWindowsShim(candidate, platform);
+          if (resolved) return resolved;
+        }
+      } catch {
+        /* keep looking */
+      }
+    }
+    return null;
   }
-  const dirs = String(env.PATH || env.Path || '').split(path.delimiter).filter(Boolean);
-  const exts = platform === 'win32' ? ['.exe', '.com', '.cmd', ''] : [''];
-  for (const ext of exts) {
-    for (const dir of dirs) {
+  const dirs = readEnvPath(env).split(path.delimiter).filter(Boolean);
+  const hasExt = Boolean(path.extname(name));
+  const exts = platform === 'win32' ? (hasExt ? [''] : ['.exe', '.com', '.cmd', '.bat']) : [''];
+  // Dir-outer, ext-inner so earlier PATH directories win just like OS PATH resolution
+  for (const dir of dirs) {
+    for (const ext of exts) {
       const candidate = path.join(dir, name + ext);
       try {
         if (fs.statSync(candidate).isFile()) {
@@ -120,9 +175,14 @@ export function resolveCommand(name, { env = process.env, platform = process.pla
 }
 
 function resolveWindowsShim(file, platform) {
-  if (platform !== 'win32' || !/\.cmd$/i.test(file)) return { file, prefixArgs: [] };
+  if (platform !== 'win32') return { file, prefixArgs: [] };
+  if (/\.(?:exe|com)$/i.test(file)) return { file, prefixArgs: [] };
+  if (!/\.(?:cmd|bat)$/i.test(file)) {
+    // Reject extensionless POSIX shell shims (e.g. npm's #!/bin/sh) on win32; only accept real PE binaries
+    return isPeExecutable(file) ? { file, prefixArgs: [] } : null;
+  }
   // Supports both npm-style "%dp0%\node_modules\..." AND standard batch "%~dp0\..." / "%~dp0..."
-  // (pnpm, yarn, custom shims) for both JS scripts and native .exe wrappers.
+  // (pnpm, yarn, custom shims) for both JS scripts, extensionless node scripts, and native .exe wrappers.
   try {
     const text = fs.readFileSync(file, 'utf8');
     const dir = path.dirname(file);
@@ -148,10 +208,30 @@ function resolveWindowsShim(file, platform) {
         if (fs.existsSync(exe)) return { file: exe, prefixArgs: [] };
       }
     }
+    // Also handle extensionless Node CLI bin targets referenced via %dp0% / %~dp0 (e.g. node "%dp0%\node_modules\pkg\bin\cli")
+    const genericPatterns = [
+      /"%(?:~dp0%?|dp0%)[\\/]?([^"]+)"/gi,
+      /(?:^|\s)%(?:~dp0%?|dp0%)[\\/]?([^\s"]+)(?:\s|$)/gi,
+    ];
+    for (const re of genericPatterns) {
+      let mAny;
+      while ((mAny = re.exec(text)) !== null) {
+        const rel = mAny[1].replace(/\\/g, path.sep).replace(/["']+$/g, '');
+        if (!rel || /\.(?:cmd|bat|exe|com|ps1)$/i.test(rel)) continue;
+        const candidate = path.resolve(dir, rel);
+        try {
+          if (fs.statSync(candidate).isFile() && hasNodeShebang(candidate)) {
+            return { file: process.execPath, prefixArgs: [candidate] };
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    }
   } catch {
     /* fall through */
   }
-  return null; // refuse to run arbitrary .cmd through a shell
+  return null; // refuse to run arbitrary .cmd/.bat through a shell
 }
 
 /** Resolve the command for an agent config: explicit `command` array/string wins over provider default. */

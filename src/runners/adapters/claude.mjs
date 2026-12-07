@@ -125,6 +125,8 @@ export class ClaudeSession extends EventEmitter {
     this.turnText = '';
     this.lastTextBlockKey = null;
     this.currentTextBlockKey = null;
+    this.stderrTail = '';
+    this.exitFallbackTimer = null;
   }
 
   get alive() {
@@ -147,6 +149,11 @@ export class ClaudeSession extends EventEmitter {
       }),
     ];
     this.exited = false;
+    this.stderrTail = '';
+    if (this.exitFallbackTimer) {
+      clearTimeout(this.exitFallbackTimer);
+      this.exitFallbackTimer = null;
+    }
     const child = spawn(this.command.file, args, {
       cwd: this.cwd,
       env: this.env,
@@ -158,7 +165,11 @@ export class ClaudeSession extends EventEmitter {
     child.stdin.on('error', () => {});
     const rl = readline.createInterface({ input: child.stdout });
     rl.on('line', (line) => this.#onLine(line));
-    child.stderr.on('data', (d) => this.emit('log', { stream: 'stderr', text: String(d).slice(0, 4000) }));
+    child.stderr.on('data', (d) => {
+      const chunk = String(d);
+      this.stderrTail = (this.stderrTail + chunk).slice(-2048);
+      this.emit('log', { stream: 'stderr', text: chunk.slice(0, 4000) });
+    });
     child.on('error', (err) => {
       this.emit('log', { stream: 'spawn', text: err.message });
       this.#onExit(null, null, err.message);
@@ -167,8 +178,8 @@ export class ClaudeSession extends EventEmitter {
     // the pipe open after the CLI exited, fall back to the exit event shortly after.
     child.on('close', (code, signal) => this.#onExit(code, signal));
     child.on('exit', (code, signal) => {
-      const t = setTimeout(() => this.#onExit(code, signal), 2000);
-      t.unref?.();
+      this.exitFallbackTimer = setTimeout(() => this.#onExit(code, signal), 2000);
+      this.exitFallbackTimer.unref?.();
     });
   }
 
@@ -186,11 +197,12 @@ export class ClaudeSession extends EventEmitter {
         });
       }
       if (overrides.model && overrides.model !== this.activeModel) {
-        this.activeModel = overrides.model;
+        const mappedModel = claudeModelArg({ ...this.config, model: overrides.model }) || overrides.model;
+        this.activeModel = mappedModel;
         this.#write({
           type: 'control_request',
           request_id: crypto.randomUUID(),
-          request: { subtype: 'set_model', model: overrides.model },
+          request: { subtype: 'set_model', model: mappedModel },
         });
       }
     }
@@ -500,6 +512,12 @@ export class ClaudeSession extends EventEmitter {
         this.turnText = '';
         this.lastTextBlockKey = null;
         this.currentTextBlockKey = null;
+        const extraErrors = Array.isArray(ev.errors) && ev.errors.length
+          ? ev.errors.map((e) => (typeof e === 'string' ? e : e?.message || JSON.stringify(e))).filter(Boolean).join('; ')
+          : '';
+        const errText = ev.is_error
+          ? [typeof ev.result === 'string' ? ev.result.trim() : '', extraErrors].filter(Boolean).join(' — ') || String(ev.subtype || 'error')
+          : null;
         this.emit('turn_end', {
           ok: !ev.is_error,
           resultText: typeof ev.result === 'string' ? ev.result : '',
@@ -509,9 +527,16 @@ export class ClaudeSession extends EventEmitter {
           contextWindow,
           model,
           sessionId: this.sessionId,
-          error: ev.is_error ? String(ev.result || ev.subtype || 'error') : null,
+          error: errText,
           denials: ev.permission_denials || [],
         });
+        return;
+      }
+      case 'control_response': {
+        const resp = ev.response || {};
+        if (resp.subtype === 'error' || resp.error) {
+          this.emit('log', { stream: 'warning', text: `Claude control error: ${String(resp.error || JSON.stringify(resp)).slice(0, 400)}` });
+        }
         return;
       }
       default:
@@ -534,16 +559,29 @@ export class ClaudeSession extends EventEmitter {
   #onExit(code, signal, errMessage = null) {
     if (this.exited) return;
     this.exited = true;
+    if (this.exitFallbackTimer) {
+      clearTimeout(this.exitFallbackTimer);
+      this.exitFallbackTimer = null;
+    }
     this.pendingPermissions.clear();
     if (this.busy) {
       this.busy = false;
+      const tail = this.stderrTail
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .slice(-3)
+        .join(' | ')
+        .slice(0, 400);
+      const baseMsg = errMessage || `claude exited (code ${code ?? 'null'}${signal ? `, ${signal}` : ''})`;
       this.emit('turn_end', {
         ok: false,
         resultText: '',
         costUsd: 0,
         usage: null,
         sessionId: this.sessionId,
-        error: errMessage || `claude exited (code ${code ?? 'null'}${signal ? `, ${signal}` : ''})`,
+        error: tail && !baseMsg.includes(tail) ? `${baseMsg}: ${tail}` : baseMsg,
         denials: [],
       });
     }

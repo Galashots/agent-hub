@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { MAX_GALLERY_BYTES, MAX_SCREENSHOTS, MAX_SCREENSHOT_BYTES } from './public/assets/chat-images.js';
 import { looksLikeSecret, redactSecrets } from './runners/schema.mjs';
 import {
   DEFAULT_ALIASES,
@@ -188,6 +189,7 @@ export class HubDB {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.dbPath = dbPath;
+    this.screenshotDir = options.screenshotDir || (dbPath && dbPath !== ':memory:' ? path.join(path.dirname(dbPath), 'screenshots') : '');
     this.aliases = options.aliases || DEFAULT_ALIASES;
     this.defaultHuman = options.defaultHuman || 'human';
     this.presenceConfig = {
@@ -195,17 +197,32 @@ export class HubDB {
       idleMinutes: Number(options.presence?.idleMinutes || 30),
     };
     this.db = new DatabaseSync(dbPath);
+    // Always set busy_timeout BEFORE WAL mode so concurrent processes wait cleanly instead of throwing SQLITE_BUSY.
+    this.db.exec('PRAGMA busy_timeout = 10000;');
     if (dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;');
+      try {
+        this.db.exec('PRAGMA mmap_size = 67108864;');
+      } catch {
+        /* mmap may be unavailable on some filesystems or sandboxed environments */
+      }
     }
+    this.db.exec('PRAGMA temp_store = MEMORY;');
+    this.db.exec('PRAGMA cache_size = -16000;');
     this.db.exec('PRAGMA synchronous = NORMAL;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.ftsAvailable = false;
     this.migrate();
   }
 
   close() {
+    if (this.dbPath && this.dbPath !== ':memory:') {
+      try {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      } catch {
+        /* ignore if another reader holds a lock during shutdown */
+      }
+    }
     this.db.close();
   }
 
@@ -293,6 +310,8 @@ export class HubDB {
         UNION ALL SELECT seq, position, mime, image FROM message_screenshot_items;
       CREATE INDEX IF NOT EXISTS idx_messages_sender_seq ON messages(sender, seq);
       CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to);
+      CREATE INDEX IF NOT EXISTS idx_messages_reply_to_seq ON messages(reply_to, seq);
+      CREATE INDEX IF NOT EXISTS idx_messages_channel_deleted_seq ON messages(channel, deleted_at, seq);
       CREATE INDEX IF NOT EXISTS idx_messages_pinned ON messages(channel, pinned, seq);
 
       CREATE TABLE IF NOT EXISTS message_mentions (
@@ -425,6 +444,7 @@ export class HubDB {
 
       CREATE INDEX IF NOT EXISTS idx_runner_usage_ws_agent ON runner_usage(workspace_id, agent_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_runner_usage_agent ON runner_usage(agent_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_runner_usage_created ON runner_usage(created_at);
     `);
 
     // Safe additive migrations for pre-existing v1 databases
@@ -468,6 +488,10 @@ export class HubDB {
     this.addColumnIfMissing('findings', 'kind', "TEXT NOT NULL DEFAULT 'note'");
     this.addColumnIfMissing('findings', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
     this.addColumnIfMissing('findings', 'workspace_id', "TEXT NOT NULL DEFAULT 'default'");
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_claims_workspace_status ON claims(workspace_id, status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_findings_workspace_status ON findings(workspace_id, status, updated_at DESC);
+    `);
     const defaultTs = nowIso();
     this.db.prepare(`
       INSERT OR IGNORE INTO workspaces (id, name, cwd, description, created_at, updated_at, archived)
@@ -580,7 +604,22 @@ export class HubDB {
     this.migrateClaimsWorkspaceScope();
     this.migrateDeliveries();
     this.migrateMentionsText();
+    this.ensureRunnerRunIndexes();
     this.pruneRunnerRuns();
+  }
+
+  /**
+   * Ensure additive composite indexes on `runner_runs` (when present) for fast per-agent,
+   * per-channel, and retention queries. Safe to call again after RunnerStore initializes the table.
+   */
+  ensureRunnerRunIndexes() {
+    if (!this.hasTable('runner_runs')) return false;
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_runner_runs_agent ON runner_runs(agent_id, started_at);
+      CREATE INDEX IF NOT EXISTS idx_runner_runs_channel_started ON runner_runs(channel, started_at);
+      CREATE INDEX IF NOT EXISTS idx_runner_runs_status_started ON runner_runs(status, started_at DESC);
+    `);
+    return true;
   }
 
   ensureV3Tables() {
@@ -980,6 +1019,13 @@ export class HubDB {
       throw statusError(403, `Agent @${agentId} was removed from this Hub by the owner. Ask the owner to restore it in Settings → Safety.`);
     }
     const ts = nowIso();
+    const rawMeta = metadata ?? existing?.metadata ?? {};
+    const nextMeta = rawMeta && typeof rawMeta === 'object' ? { ...rawMeta } : {};
+    // Clear seeded placeholder flag whenever a real external/MCP caller registers or updates the agent,
+    // unless placeholder: true was explicitly passed (e.g. seedWorkspace).
+    if (metadata?.placeholder !== true && nextMeta.placeholder) {
+      delete nextMeta.placeholder;
+    }
     const row = {
       id: agentId,
       display_name: display_name ?? existing?.display_name ?? agentId,
@@ -990,7 +1036,7 @@ export class HubDB {
       color: color || existing?.color || deterministicAgentColor(agentId),
       client: client ?? existing?.client ?? '',
       last_seen: ts,
-      metadata_json: JSON.stringify(metadata ?? existing?.metadata ?? {}),
+      metadata_json: JSON.stringify(nextMeta),
     };
     this.db.prepare(`
       INSERT INTO agents (id, display_name, role, model, status, focus, color, client, last_seen, metadata_json)
@@ -1035,13 +1081,26 @@ export class HubDB {
       });
     }
     const ts = nowIso();
-    this.db.prepare(`
-      UPDATE agents
-      SET last_seen = ?,
-          status = COALESCE(?, status),
-          client = CASE WHEN ? IS NOT NULL AND ? != '' THEN ? ELSE client END
-      WHERE id = ?
-    `).run(ts, status || null, client, client, client, agentId);
+    if (existing.metadata?.placeholder) {
+      const nextMeta = { ...existing.metadata };
+      delete nextMeta.placeholder;
+      this.db.prepare(`
+        UPDATE agents
+        SET last_seen = ?,
+            status = COALESCE(?, status),
+            client = CASE WHEN ? IS NOT NULL AND ? != '' THEN ? ELSE client END,
+            metadata_json = ?
+        WHERE id = ?
+      `).run(ts, status || null, client, client, client, JSON.stringify(nextMeta), agentId);
+    } else {
+      this.db.prepare(`
+        UPDATE agents
+        SET last_seen = ?,
+            status = COALESCE(?, status),
+            client = CASE WHEN ? IS NOT NULL AND ? != '' THEN ? ELSE client END
+        WHERE id = ?
+      `).run(ts, status || null, client, client, client, agentId);
+    }
     return this.getAgent(agentId);
   }
 
@@ -1389,7 +1448,7 @@ export class HubDB {
     return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
   }
 
-  saveMemory({ agent_id = '', owner_uid = '', scope = 'private', channel = '', project_dir = '', content, tags = [], source = '', supersedes_id = null }) {
+  saveMemory({ agent_id = '', owner_uid = '', scope = 'private', channel = '', project_dir = '', content, tags = [], source = '', supersedes_id = null, enforceSupersedeOwner = false }) {
     const text = String(content || '').trim();
     if (!text) throw statusError(400, 'memory content cannot be empty');
     if (!['private', 'room', 'project', 'shared'].includes(scope)) throw statusError(400, "scope must be 'private', 'room', 'project' or 'shared'");
@@ -1402,7 +1461,19 @@ export class HubDB {
     const supId = supersedes_id != null && supersedes_id !== '' ? Number(supersedes_id) : null;
     if (supId != null) {
       if (!Number.isInteger(supId) || supId <= 0) throw statusError(400, 'supersedes_id must be a positive note id');
-      if (!this.getMemoryNote(supId)) throw statusError(404, `superseded memory note #${supId} not found`);
+      const prevNote = this.getMemoryNote(supId);
+      if (!prevNote) throw statusError(404, `superseded memory note #${supId} not found`);
+      if (enforceSupersedeOwner) {
+        if (prevNote.scope === 'private' && prevNote.owner_uid !== owner_uid) {
+          throw statusError(403, `Cannot supersede private memory note #${supId} owned by another participant`);
+        }
+        if (prevNote.source === 'owner' && source !== 'owner') {
+          throw statusError(403, `Scoped agent cannot supersede owner memory note #${supId}`);
+        }
+        if (prevNote.scope === 'room' && prevNote.channel && agent_id) {
+          this.assertAgentAllowed(agent_id, prevNote.channel);
+        }
+      }
     }
     const ts = nowIso();
     const info = this.db
@@ -1980,6 +2051,8 @@ export class HubDB {
       if (this.hasTable('channel_members')) this.db.prepare('UPDATE channel_members SET channel = ? WHERE channel = ?').run(b, a);
       if (this.hasTable('channel_worktrees')) this.db.prepare('UPDATE channel_worktrees SET channel = ? WHERE channel = ?').run(b, a);
       if (this.hasTable('runner_runs')) this.db.prepare('UPDATE runner_runs SET channel = ? WHERE channel = ?').run(b, a);
+      if (this.hasTable('agent_memory')) this.db.prepare("UPDATE agent_memory SET channel = ? WHERE scope = 'room' AND channel = ?").run(b, a);
+      if (this.hasTable('automations')) this.db.prepare('UPDATE automations SET channel = ? WHERE channel = ?').run(b, a);
       this.db.prepare('DELETE FROM channels WHERE name = ?').run(a);
       this.db.exec('COMMIT');
     } catch (err) {
@@ -2049,6 +2122,14 @@ export class HubDB {
         exportPath = path.join(exportDir, `channel-${ch}-${nowIso().replace(/[:.]/g, '-')}-${crypto.randomUUID()}.json`);
         fs.writeFileSync(exportPath, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
       }
+      let cachePaths = [];
+      try {
+        cachePaths = this.db.prepare(`SELECT s.seq, s.position, s.mime FROM all_message_screenshots s
+          JOIN messages m ON m.seq = s.seq WHERE m.channel = ?`).all(ch)
+          .map((row) => this.screenshotPath(Number(row.seq), Number(row.position), row.mime)).filter(Boolean);
+      } catch {
+        cachePaths = [];
+      }
       for (const t of ['message_reactions', 'message_mentions', 'message_deliveries', 'message_acks']) {
         this.db.prepare(`DELETE FROM ${t} WHERE seq IN (${seqs})`).run(ch);
       }
@@ -2063,8 +2144,9 @@ export class HubDB {
       messages = this.db.prepare('DELETE FROM messages WHERE channel = ?').run(ch).changes;
       this.db.prepare('DELETE FROM channels WHERE name = ?').run(ch);
       this.db.exec('COMMIT');
+      this.removeScreenshotCache(cachePaths, { bestEffort: true });
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
     return { messages, exportPath };
@@ -2233,6 +2315,7 @@ export class HubDB {
       const mentionsList = safeJsonParse(r.mentions_json, []);
       const deliveredTo = deliveries.get(seq) || [];
       const acks = acksMap.get(seq) || [];
+      const metaObj = safeJsonParse(r.meta_json, {});
       const ackRequired = Boolean(r.ack_required);
       let awaitingAck = [];
       if (ackRequired && !r.deleted_at) {
@@ -2241,7 +2324,8 @@ export class HubDB {
         for (const d of deliveredTo) {
           if (d.agent && d.agent !== '*' && d.agent !== r.sender) targets.add(d.agent);
         }
-        if (targets.size === 0) {
+        // Only fall back to text mentions for legacy pre-delivery rows (never re-add blocked/kicked agents).
+        if (targets.size === 0 && !metaObj?.delivery_checked) {
           for (const t of [...mentionsList, ...toList]) {
             if (t && t !== '*' && t !== r.sender) targets.add(t);
           }
@@ -2310,6 +2394,15 @@ export class HubDB {
     const from = normalizeAgent(sender, this.aliases) || 'system';
     const text = String(body ?? '').trim();
     if (!text) throw new Error('Message body cannot be empty');
+    if (!Array.isArray(screenshots) || screenshots.length > MAX_SCREENSHOTS) throw statusError(413, `Choose up to ${MAX_SCREENSHOTS} screenshots`);
+    let screenshotBytes = 0;
+    for (const item of screenshots) {
+      if (!item || !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(item.mime) || !(item.image instanceof Uint8Array)) {
+        throw statusError(400, 'Invalid screenshot');
+      }
+      screenshotBytes += item.image.length;
+      if (item.image.length > MAX_SCREENSHOT_BYTES || screenshotBytes > MAX_GALLERY_BYTES) throw statusError(413, 'Screenshots exceed size limit');
+    }
     if (!allowArchived && this.getChannel(ch)?.archived) {
       throw statusError(409, `#${ch} is archived. Unarchive it to post there.`);
     }
@@ -2328,7 +2421,7 @@ export class HubDB {
       return raw === 'all' || raw === 'everyone' || raw === 'team';
     });
     // `mentions` describes the text only; the explicit To list is kept separately (and both are delivered).
-    const { mentions: rawTextMentions, mentionAll: textMentionAll, unresolved } = extractMentions(`${subject}\n${text}`, [], ctx);
+    const { mentions: rawTextMentions, mentionAll: textMentionAll, unresolved, unknown } = extractMentions(`${subject}\n${text}`, [], ctx);
     const mentionAll = Boolean(textMentionAll || toHasAll);
     const explicitTo = rawToList
       .map((t) => normalizeAgent(t, this.aliases))
@@ -2400,12 +2493,17 @@ export class HubDB {
           : null;
     const replyToNum = reply_to != null && Number.isFinite(Number(reply_to)) ? Number(reply_to) : null;
 
-    const metaObj = { ...meta };
+    const metaObj = { ...meta, delivery_checked: true };
     if (screenshots.length) metaObj.screenshot = true;
     if (screenshots.length > 1) metaObj.screenshot_count = screenshots.length;
-    if (mentionAll) metaObj.mention_all = true;
+    if (mentionAll) {
+      metaObj.mention_all = true;
+      if (directMentionSet.size > 0) metaObj.direct_mentions = [...directMentionSet];
+    }
     // Qualified @role#instance forms that matched nobody: delivered to no one, surfaced to the sender.
     if (unresolved && unresolved.length) metaObj.unresolved_mentions = unresolved;
+    // Unmatched bare @tokens (excluding common code/JSDoc/CSS annotations) surfaced as delivery warnings.
+    if (unknown && unknown.length) metaObj.unknown_mentions = unknown;
 
     this.db.exec('BEGIN IMMEDIATE');
     let seq;
@@ -2480,6 +2578,17 @@ export class HubDB {
       throw err;
     }
 
+    // Best-effort disk cache after SQLite COMMIT so write locks are never held across disk I/O.
+    if (seq && screenshots.length) {
+      screenshots.forEach((item, index) => {
+        try {
+          this.cacheScreenshot(seq, index, item.mime, item.image);
+        } catch {
+          /* BLOB is durably committed in SQLite; disk cache will populate on demand */
+        }
+      });
+    }
+
     const row = this.db.prepare('SELECT * FROM messages WHERE seq = ?').get(seq);
     return this.hydrateMessage(row);
   }
@@ -2492,6 +2601,136 @@ export class HubDB {
   getScreenshot(seq, position = 0) {
     return this.db.prepare(`SELECT s.mime, s.image FROM all_message_screenshots s
       JOIN messages m ON m.seq = s.seq WHERE s.seq = ? AND s.position = ? AND m.deleted_at IS NULL`).get(seq, position);
+  }
+
+  screenshotPath(seq, index, mime) {
+    if (!this.screenshotDir || !Number.isSafeInteger(seq) || seq <= 0 || !Number.isInteger(index) || index < 0 || index >= MAX_SCREENSHOTS) return null;
+    let ext;
+    switch (mime) {
+      case 'image/png': ext = 'png'; break;
+      case 'image/jpeg': ext = 'jpg'; break;
+      case 'image/webp': ext = 'webp'; break;
+      case 'image/gif': ext = 'gif'; break;
+      default: return null;
+    }
+    return ext ? path.join(this.screenshotDir, `${seq}_${index}.${ext}`) : null;
+  }
+
+  getScreenshotMetadataForSeqs(seqs) {
+    const validSeqs = [...new Set(seqs.map(Number).filter((seq) => Number.isSafeInteger(seq) && seq > 0))];
+    const result = new Map();
+    if (!validSeqs.length) return result;
+    const placeholders = validSeqs.map(() => '?').join(',');
+    const rows = this.db.prepare(`SELECT s.seq, s.position, s.mime, length(s.image) AS bytes
+      FROM all_message_screenshots s JOIN messages m ON m.seq = s.seq
+      WHERE s.seq IN (${placeholders}) AND m.deleted_at IS NULL ORDER BY s.seq, s.position`).all(...validSeqs);
+    for (const row of rows) {
+      const seq = Number(row.seq);
+      const index = Number(row.position);
+      const bytes = Number(row.bytes);
+      const candidate = this.screenshotPath(seq, index, row.mime);
+      let cached = false;
+      if (candidate) {
+        try {
+          const st = fs.lstatSync(candidate);
+          cached = st.isFile() && st.size === bytes;
+        } catch {
+          cached = false;
+        }
+      }
+      if (!result.has(seq)) result.set(seq, []);
+      result.get(seq).push({ index, mime: row.mime, bytes, path: cached ? candidate : null });
+    }
+    return result;
+  }
+
+  getScreenshotItem(seq, index) {
+    const num = Number(seq);
+    const position = Number(index);
+    if (!Number.isSafeInteger(num) || num <= 0 || !Number.isInteger(position) || position < 0 || position >= MAX_SCREENSHOTS) return null;
+    const row = this.db.prepare(`SELECT s.mime, s.image FROM all_message_screenshots s
+      JOIN messages m ON m.seq = s.seq WHERE s.seq = ? AND s.position = ? AND m.deleted_at IS NULL`).get(num, position);
+    if (!row) return null;
+    const image = Buffer.from(row.image);
+    let cachedPath = null;
+    try {
+      const cached = this.cacheScreenshot(num, position, row.mime, image);
+      cachedPath = cached?.path || null;
+    } catch {
+      cachedPath = null;
+    }
+    return { index: position, mime: row.mime, bytes: image.length, path: cachedPath, image };
+  }
+
+  cacheScreenshot(seq, index, mime, bytes) {
+    const image = Buffer.from(bytes);
+    const filePath = this.screenshotPath(seq, index, mime);
+    if (!filePath) return { index, mime, bytes: image.length, path: null, image };
+    fs.mkdirSync(this.screenshotDir, { recursive: true, mode: 0o700 });
+    let dirIsSymlink = false;
+    try {
+      dirIsSymlink = fs.lstatSync(this.screenshotDir).isSymbolicLink();
+    } catch {
+      dirIsSymlink = false;
+    }
+    if (dirIsSymlink) return { index, mime, bytes: image.length, path: null, image };
+    let needsWrite = true;
+    try {
+      const st = fs.lstatSync(filePath);
+      if (st.isSymbolicLink()) return { index, mime, bytes: image.length, path: null, image };
+      if (st.isFile() && st.size === image.length && fs.readFileSync(filePath).equals(image)) {
+        needsWrite = false;
+      }
+    } catch {
+      needsWrite = true;
+    }
+    if (needsWrite) {
+      const tmpPath = `${filePath}.${crypto.randomUUID()}.partial`;
+      try {
+        fs.writeFileSync(tmpPath, image, { flag: 'wx', mode: 0o600 });
+        let renamed = false;
+        let lastErr = null;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          try {
+            fs.renameSync(tmpPath, filePath);
+            renamed = true;
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (!['EPERM', 'EACCES', 'EBUSY'].includes(err?.code)) break;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (attempt + 1));
+          }
+        }
+        if (!renamed) throw lastErr;
+      } finally {
+        try { fs.unlinkSync(tmpPath); } catch { /* already renamed */ }
+      }
+    }
+    return { index, mime, bytes: image.length, path: filePath, image };
+  }
+
+  screenshotCachePaths(seq) {
+    return this.db.prepare('SELECT position, mime FROM all_message_screenshots WHERE seq = ? ORDER BY position').all(seq)
+      .map((row) => this.screenshotPath(Number(seq), Number(row.position), row.mime)).filter(Boolean);
+  }
+
+  removeScreenshotCache(paths, { bestEffort = false } = {}) {
+    for (const filePath of paths) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          fs.unlinkSync(filePath);
+          break;
+        } catch (err) {
+          if (err?.code === 'ENOENT') break;
+          if (['EPERM', 'EACCES', 'EBUSY'].includes(err?.code) && attempt < 2) {
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (attempt + 1));
+            continue;
+          }
+          if (!bestEffort) throw err;
+          break;
+        }
+      }
+    }
   }
 
   getThread(seq) {
@@ -2534,8 +2773,10 @@ export class HubDB {
     const num = Number(seq);
     const existing = this.db.prepare('SELECT * FROM messages WHERE seq = ? AND deleted_at IS NULL').get(num);
     if (!existing) return null;
+    const cachePaths = this.screenshotCachePaths(num);
     const ts = nowIso();
     this.db.prepare('UPDATE messages SET deleted_at = ?, pinned = 0 WHERE seq = ?').run(ts, num);
+    this.removeScreenshotCache(cachePaths, { bestEffort: true });
     return this.getMessage(num);
   }
 
@@ -2552,7 +2793,7 @@ export class HubDB {
     const normAgent = normalizeAgent(agentId, this.aliases);
     const cleanReaction = String(reaction || '').trim().toLowerCase().replace(/[^a-z0-9_+-]/g, '').slice(0, 24);
     if (!normAgent || !cleanReaction) throw new Error('agent and reaction are required');
-    const msg = this.db.prepare('SELECT seq FROM messages WHERE seq = ? AND deleted_at IS NULL').get(num);
+    const msg = this.db.prepare('SELECT seq, channel FROM messages WHERE seq = ? AND deleted_at IS NULL').get(num);
     if (!msg) return null;
 
     const existing = this.db
@@ -2573,7 +2814,7 @@ export class HubDB {
         this.db
           .prepare('INSERT OR REPLACE INTO message_acks (seq, agent_id, acked_at) VALUES (?, ?, ?)')
           .run(num, normAgent, ts);
-        this.setCursor(normAgent, num);
+        this.setChannelCursor(normAgent, msg.channel, num);
       }
     }
     return { added, message: this.getMessage(num) };
@@ -2584,13 +2825,13 @@ export class HubDB {
     const normAgent = normalizeAgent(agentId, this.aliases);
     if (!Number.isInteger(num) || num <= 0) throw statusError(400, 'seq must be a positive integer');
     if (!normAgent) throw statusError(400, 'agent is required');
-    const existing = this.db.prepare('SELECT seq FROM messages WHERE seq = ? AND deleted_at IS NULL').get(num);
+    const existing = this.db.prepare('SELECT seq, channel FROM messages WHERE seq = ? AND deleted_at IS NULL').get(num);
     if (!existing) return null;
     const ts = nowIso();
     this.db
       .prepare('INSERT OR REPLACE INTO message_acks (seq, agent_id, acked_at) VALUES (?, ?, ?)')
       .run(num, normAgent, ts);
-    this.setCursor(normAgent, num);
+    this.setChannelCursor(normAgent, existing.channel, num);
     return {
       ok: true,
       seq: num,
@@ -2633,8 +2874,8 @@ export class HubDB {
         'UPDATE messages SET proposal_status = ?, proposal_decided_by = ?, proposal_decision_note = ?, proposal_decided_at = ? WHERE seq = ?',
       )
       .run(cleanDecision, decider, cleanNote, ts, num);
-    // Advance decider's cursor to at least this seq so decided proposals never resurrect as unread mentions.
-    this.setCursor(decider, num);
+    // Advance decider's per-channel cursor to at least this seq without clobbering unread mentions in other channels.
+    this.setChannelCursor(decider, existing.channel, num);
     return {
       ok: true,
       seq: num,
@@ -2668,13 +2909,11 @@ export class HubDB {
     const proposals = this.hydrateMessages(proposalRows);
     const proposalSeqs = new Set(proposals.map((p) => p.seq));
 
-    const cursor = this.getCursor(human);
-    const unread_mentions = this.readMessages({
-      since_seq: cursor,
-      delivered_for: human,
-      workspace_id: workspaceId,
+    const cursor = this.getEffectiveCursor(human);
+    const unread_mentions = this.readUnreadMentions(human, {
       limit: 50,
-    }).filter((m) => m.sender !== human && !proposalSeqs.has(m.seq));
+      workspace_id: workspaceId,
+    }).filter((m) => !proposalSeqs.has(m.seq));
 
     const ackRows = workspaceId
       ? this.db
@@ -2713,13 +2952,11 @@ export class HubDB {
     }
     const excluded = me ? this.getAgentExcludedChannels(me) : new Set();
     const latestSeq = this.getLatestSeq();
-    const cursor = me ? this.getCursor(me) : 0;
+    const cursor = me ? this.getEffectiveCursor(me) : 0;
     const recentLimit = Math.max(1, Math.min(Number(options.recent_limit) || 12, 50));
 
     const unread_mentions = me
-      ? this.readMessages({ since_seq: cursor, delivered_for: me, limit: 25 }).filter(
-          (m) => m.sender !== me && !excluded.has(m.channel),
-        )
+      ? this.readUnreadMentions(me, { limit: 25, excludedChannels: excluded })
       : [];
     const recent_messages = this.readMessages({
       channel: options.channel || null,
@@ -2741,6 +2978,10 @@ export class HubDB {
     const active_claims = this.listClaims({ status: 'active' });
     const ready_claims = this.listReadyClaims();
     const attention = this.getAttentionSummary(me || this.defaultHuman);
+    if (excluded.size) {
+      attention.proposals = attention.proposals.filter((p) => !excluded.has(p.channel));
+      attention.pending_acks = attention.pending_acks.filter((m) => !excluded.has(m.channel));
+    }
     const pending_acks = me
       ? attention.pending_acks.filter((m) => m.awaiting_ack.includes(me))
       : attention.pending_acks;
@@ -2876,7 +3117,7 @@ export class HubDB {
       }
     }
 
-    const cappedLimit = Math.max(1, Math.min(Number(limit) || 50, 200));
+    const cappedLimit = Math.max(1, Math.min(Number(limit) || 50, 201));
     const baseJoinSql = baseJoins.join(' ');
     const joinSql = [...baseJoins, ...joins].join(' ');
     const whereSql = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
@@ -2938,6 +3179,88 @@ export class HubDB {
     const norm = normalizeAgent(agentId, this.aliases);
     const r = this.db.prepare('SELECT last_read_seq FROM agent_cursors WHERE agent_id = ?').get(norm);
     return Number(r?.last_read_seq || 0);
+  }
+
+  getChannelCursor(agentId, channel) {
+    const norm = normalizeAgent(agentId, this.aliases);
+    const ch = normalizeChannel(channel);
+    const globalSeq = this.getCursor(norm);
+    if (!norm || !ch) return globalSeq;
+    const r = this.db.prepare('SELECT last_read_seq FROM channel_cursors WHERE agent_id = ? AND channel = ?').get(norm, ch);
+    return Math.max(globalSeq, Number(r?.last_read_seq || 0));
+  }
+
+  getChannelCursors(agentId) {
+    const norm = normalizeAgent(agentId, this.aliases);
+    const map = new Map();
+    if (!norm) return map;
+    const rows = this.db.prepare('SELECT channel, last_read_seq FROM channel_cursors WHERE agent_id = ?').all(norm);
+    for (const r of rows) {
+      map.set(r.channel, Number(r.last_read_seq || 0));
+    }
+    return map;
+  }
+
+  getEffectiveCursor(agentId) {
+    const norm = normalizeAgent(agentId, this.aliases);
+    if (!norm) return 0;
+    const globalSeq = this.getCursor(norm);
+    const r = this.db.prepare('SELECT MAX(last_read_seq) AS m FROM channel_cursors WHERE agent_id = ?').get(norm);
+    return Math.max(globalSeq, Number(r?.m || 0));
+  }
+
+  setChannelCursor(agentId, channel, seq) {
+    const norm = normalizeAgent(agentId, this.aliases);
+    const ch = normalizeChannel(channel);
+    if (!norm || !ch) return 0;
+    const val = Math.max(0, Number(seq) || 0);
+    this.db.prepare(`
+      INSERT INTO channel_cursors (agent_id, channel, last_read_seq, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(agent_id, channel) DO UPDATE SET
+        last_read_seq = MAX(channel_cursors.last_read_seq, excluded.last_read_seq),
+        updated_at = excluded.updated_at
+    `).run(norm, ch, val, nowIso());
+    return this.getChannelCursor(norm, ch);
+  }
+
+  readUnreadMentions(agentId, { limit = 50, workspace_id = null, excludedChannels = null, excludeChannel = null } = {}) {
+    const norm = normalizeAgent(agentId, this.aliases);
+    if (!norm) return [];
+    const globalCursor = this.getCursor(norm);
+    const channelCursors = this.getChannelCursors(norm);
+    const excluded = excludedChannels instanceof Set ? excludedChannels : this.getAgentExcludedChannels(norm);
+    const skipCh = excludeChannel ? normalizeChannel(excludeChannel) : null;
+    const cap = Math.max(1, Math.min(Number(limit) || 50, 200));
+    const candidates = this.readMessages({
+      since_seq: globalCursor,
+      delivered_for: norm,
+      workspace_id,
+      limit: Math.min(200, cap * 4),
+    });
+    const out = [];
+    for (const m of candidates) {
+      if (m.sender === norm) continue;
+      if (excluded.has(m.channel)) continue;
+      if (skipCh && m.channel === skipCh) continue;
+      const chCur = Math.max(globalCursor, channelCursors.get(m.channel) || 0);
+      if (m.seq <= chCur) continue;
+      out.push(m);
+      if (out.length >= cap) break;
+    }
+    return out;
+  }
+
+  summarizeUnreadByChannel(agentId, { excludeChannel = null, excludedChannels = null, workspace_id = null } = {}) {
+    const unread = this.readUnreadMentions(agentId, { limit: 100, excludeChannel, excludedChannels, workspace_id });
+    const byCh = new Map();
+    for (const m of unread) {
+      const prev = byCh.get(m.channel) || { channel: m.channel, count: 0, latest_seq: 0 };
+      prev.count += 1;
+      if (m.seq > prev.latest_seq) prev.latest_seq = m.seq;
+      byCh.set(m.channel, prev);
+    }
+    return [...byCh.values()].sort((a, b) => b.latest_seq - a.latest_seq);
   }
 
   setCursor(agentId, seq) {
@@ -3931,9 +4254,15 @@ export class HubDB {
   }
 
   listBackups(backupsRootDir, limit = 20) {
-    if (!backupsRootDir || !fs.existsSync(backupsRootDir)) return [];
+    if (!backupsRootDir) return [];
+    let dirents;
+    try {
+      dirents = fs.readdirSync(backupsRootDir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
     const entries = [];
-    for (const dirent of fs.readdirSync(backupsRootDir, { withFileTypes: true })) {
+    for (const dirent of dirents) {
       if (dirent.name.startsWith('.')) continue;
       if (dirent.isFile() && /^[a-zA-Z0-9._-]+\.sqlite$/.test(dirent.name)) {
         const dbFile = path.join(backupsRootDir, dirent.name);
@@ -3952,9 +4281,9 @@ export class HubDB {
       }
       if (dirent.isDirectory()) {
         const dbFile = path.join(backupsRootDir, dirent.name, 'hub.sqlite');
-        if (!fs.existsSync(dbFile)) continue;
         try {
           const st = fs.statSync(dbFile);
+          if (!st.isFile()) continue;
           entries.push({
             name: dirent.name,
             size_bytes: st.size,
@@ -4850,9 +5179,12 @@ export class HubDB {
       if (cwd) diskPath = path.join(cwd, '.agent-hub', 'MEMORY.md');
     }
     if (diskPath) {
+      let fd;
       try {
-        if (fs.existsSync(diskPath) && fs.statSync(diskPath).isFile()) {
-          const raw = fs.readFileSync(diskPath, 'utf8').slice(0, limit);
+        fd = fs.openSync(diskPath, 'r');
+        const st = fs.fstatSync(fd);
+        if (st.isFile()) {
+          const raw = fs.readFileSync(fd, 'utf8').slice(0, limit);
           return {
             scope: dbScope,
             kind,
@@ -4866,7 +5198,15 @@ export class HubDB {
           };
         }
       } catch {
-        /* ignore unreadable disk profile */
+        /* ignore missing or unreadable disk profile */
+      } finally {
+        if (fd !== undefined) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            /* ignore */
+          }
+        }
       }
     }
     return {
@@ -5416,6 +5756,7 @@ export class HubDB {
     let copied = 0;
     for (const r of rows) {
       const oldMeta = safeJsonParse(r.meta_json, {});
+      const { screenshot: _dropScreenshot, screenshots: _dropScreenshots, ...forkSafeMeta } = oldMeta || {};
       const remappedReply = r.reply_to != null ? seqMap.get(Number(r.reply_to)) ?? null : null;
       const posted = this.postMessage({
         channel: created.name,
@@ -5426,7 +5767,7 @@ export class HubDB {
         subject: r.subject,
         body: r.body,
         files: safeJsonParse(r.files_json, []),
-        meta: { ...oldMeta, forked_from_channel: src.name, forked_from_seq: Number(r.seq) },
+        meta: { ...forkSafeMeta, forked_from_channel: src.name, forked_from_seq: Number(r.seq) },
         created_at: r.created_at,
         ack_required: Boolean(r.ack_required),
         delivery_mode: r.delivery_mode || 'steer',
@@ -5457,9 +5798,14 @@ export class HubDB {
     const firstUserMsg = rows.find((r) => r.sender === this.defaultHuman) || rows[0] || null;
     const ts = nowIso();
     if (rows.length > 0) {
+      const cachePaths = [];
+      for (const r of rows) {
+        cachePaths.push(...this.screenshotCachePaths(Number(r.seq)));
+      }
       this.db
         .prepare('UPDATE messages SET deleted_at = ?, pinned = 0 WHERE channel = ? AND deleted_at IS NULL AND seq > ?')
         .run(ts, ch, numSeq);
+      this.removeScreenshotCache(cachePaths, { bestEffort: true });
     }
     return {
       ok: true,

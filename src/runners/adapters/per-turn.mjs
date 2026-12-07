@@ -18,6 +18,21 @@ const CODEX_SANDBOX = { 'read-only': 'read-only', 'auto-edits': 'workspace-write
 const AGY_MODE = { plan: 'plan', 'auto-edits': 'accept-edits', auto: 'auto' };
 const MAX_ARG_PROMPT = 24000; // stay well under the Windows 32k command-line limit
 
+function clipArgPrompt(prompt, maxChars = MAX_ARG_PROMPT) {
+  const str = String(prompt || '');
+  if (str.length <= maxChars) return str;
+  const closeIdx = str.indexOf('</instructions>');
+  if (str.startsWith('<instructions>') && closeIdx > 0) {
+    const prefixEnd = closeIdx + '</instructions>'.length;
+    const prefix = str.slice(0, prefixEnd);
+    const budget = maxChars - prefix.length - 4;
+    if (budget > 200) {
+      return `${prefix}\n\n${str.slice(-budget)}`;
+    }
+  }
+  return str.slice(-maxChars);
+}
+
 export const CHINESE_CLI_PROVIDERS = Object.freeze(['qwen', 'kimi', 'codebuddy', 'qoder']);
 
 /** TOML literal string ('...') when possible, so Windows paths need no escaping. */
@@ -43,7 +58,7 @@ export function codexUnisolatableServers(names = []) {
   return names.filter((n) => !/^[A-Za-z0-9_-]+$/.test(n));
 }
 
-export function buildCodexArgs(config, { resumeId = null, disableMcp = [], hubMcp = null } = {}) {
+export function buildCodexArgs(config, { resumeId = null, disableMcp = [], hubMcp = null, imagePaths = [] } = {}) {
   const args = ['exec'];
   if (resumeId) args.push('resume');
   args.push('--json', '--skip-git-repo-check');
@@ -59,6 +74,9 @@ export function buildCodexArgs(config, { resumeId = null, disableMcp = [], hubMc
     args.push('-c', `mcp_servers.agent_hub_runner.command=${tomlString(hubMcp.command)}`);
     args.push('-c', `mcp_servers.agent_hub_runner.args=[${hubMcp.args.map(tomlString).join(', ')}]`);
   }
+  for (const imgPath of Array.isArray(imagePaths) ? imagePaths : []) {
+    if (imgPath) args.push('-i', String(imgPath));
+  }
   // No yolo for Codex: `exec` cannot ask, so the hub could not stop a push or a transaction.
   args.push('-c', `sandbox_mode="${CODEX_SANDBOX[config.approvalMode] || 'read-only'}"`);
   // Network stays off inside the sandbox, so pushes, publishes and transactions cannot leave the machine.
@@ -68,13 +86,23 @@ export function buildCodexArgs(config, { resumeId = null, disableMcp = [], hubMc
   return args;
 }
 
-export function buildAgyArgs(config, prompt, { resumeId = null, allowHubMcp = false } = {}) {
-  const args = ['-p', prompt.slice(-MAX_ARG_PROMPT), '--output-format', 'stream-json'];
+export function buildAgyArgs(config, prompt, { resumeId = null, allowHubMcp = false, allowMcpServers = [] } = {}) {
+  const args = ['-p', clipArgPrompt(prompt), '--output-format', 'stream-json'];
   if (resumeId) args.push('--conversation', resumeId);
-  // Headless agy denies every MCP call it would have to ask about. Pre-approve this hub's own server only
-  // (written by Agent Hub into the agent's home as `agent-hub`), like Claude's --allowedTools mcp__agent-hub.
+  // Headless agy denies every MCP call it would have to ask about. Pre-approve this hub's own server
+  // (written by Agent Hub into the agent's home as `agent-hub`) plus any explicitly inherited user MCP servers.
   // Rule format and --settings key checked with agy 1.5.18: mcp(<server>/*) under permissions.allow.
-  if (allowHubMcp) args.push('--settings', JSON.stringify({ permissions: { allow: ['mcp(agent-hub/*)'] } }));
+  const allowRules = [];
+  if (allowHubMcp) allowRules.push('mcp(agent-hub/*)');
+  for (const srv of Array.isArray(allowMcpServers) ? allowMcpServers : []) {
+    const clean = String(srv || '').trim();
+    if (clean && clean !== 'agent-hub' && /^[A-Za-z0-9_.:-]+$/.test(clean)) {
+      allowRules.push(`mcp(${clean}/*)`);
+    }
+  }
+  if (allowRules.length) {
+    args.push('--settings', JSON.stringify({ permissions: { allow: [...new Set(allowRules)] } }));
+  }
   // No yolo/auto for agy: headless mode cannot ask, so protected actions could not be stopped.
   args.push('--mode', AGY_MODE[config.approvalMode] || 'plan');
   if (config.model) args.push('--model', config.model);
@@ -84,7 +112,7 @@ export function buildAgyArgs(config, prompt, { resumeId = null, allowHubMcp = fa
 }
 
 export function buildQwenArgs(config, prompt, { resumeId = null } = {}) {
-  const args = ['-p', prompt.slice(-MAX_ARG_PROMPT), '-o', 'stream-json'];
+  const args = ['-p', clipArgPrompt(prompt), '-o', 'stream-json'];
   if (resumeId) args.push('--resume', resumeId);
   const mode = config.approvalMode === 'auto-edits' ? 'auto-edit' : 'plan';
   args.push('--approval-mode', mode);
@@ -93,13 +121,13 @@ export function buildQwenArgs(config, prompt, { resumeId = null } = {}) {
 }
 
 export function buildKimiArgs(config, prompt) {
-  const args = ['-p', prompt.slice(-MAX_ARG_PROMPT), '--output-format', 'stream-json'];
+  const args = ['-p', clipArgPrompt(prompt), '--output-format', 'stream-json'];
   if (config.model) args.push('-m', config.model);
   return args;
 }
 
 export function buildCodebuddyArgs(config, prompt, { mcpConfigFile = null } = {}) {
-  const args = ['-p', prompt.slice(-MAX_ARG_PROMPT), '--output-format', 'stream-json'];
+  const args = ['-p', clipArgPrompt(prompt), '--output-format', 'stream-json'];
   if (config.model) args.push('--model', config.model);
   if (mcpConfigFile) {
     args.push('--mcp-config', mcpConfigFile);
@@ -109,7 +137,7 @@ export function buildCodebuddyArgs(config, prompt, { mcpConfigFile = null } = {}
 }
 
 export function buildQoderArgs(config, prompt) {
-  const args = ['-p', prompt.slice(-MAX_ARG_PROMPT), '--output-format', 'json'];
+  const args = ['-p', clipArgPrompt(prompt), '--output-format', 'json'];
   if (config.model) args.push('--model', config.model);
   return args;
 }
@@ -129,7 +157,7 @@ export function buildPerTurnArgs(kind, config, prompt, opts = {}) {
     case 'qoder':
       return buildQoderArgs(config, prompt, opts);
     default:
-      return ['-p', prompt.slice(-MAX_ARG_PROMPT)];
+      return ['-p', clipArgPrompt(prompt)];
   }
 }
 
@@ -382,10 +410,11 @@ function parseStreamJsonCli(ev, emit, state) {
 }
 
 export class PerTurnSession extends EventEmitter {
-  constructor({ kind, config, command, cwd, env, resumeSessionId = null, codexMcp = {}, agyAllowHubMcp = false, mcpConfigFile = null, systemPrompt = '' }) {
+  constructor({ kind, config, command, cwd, env, resumeSessionId = null, codexMcp = {}, agyAllowHubMcp = false, agyAllowMcpServers = [], mcpConfigFile = null, systemPrompt = '' }) {
     super();
     this.persistent = false;
     this.agyAllowHubMcp = agyAllowHubMcp; // pre-approve this hub's own MCP server (see buildAgyArgs)
+    this.agyAllowMcpServers = Array.isArray(agyAllowMcpServers) ? agyAllowMcpServers : [];
     this.mcpConfigFile = mcpConfigFile; // e.g. CodeBuddy --mcp-config
     this.systemPrompt = systemPrompt;
     this.kind = kind; // 'codex' | 'antigravity' | 'qwen' | 'kimi' | 'codebuddy' | 'qoder'
@@ -442,10 +471,13 @@ export class PerTurnSession extends EventEmitter {
       parsedJson: false,
       rawStdout: '',
     };
+    const imagePaths = Array.isArray(turnOpts?.images) ? turnOpts.images.map((i) => i?.path).filter(Boolean) : [];
     const args = buildPerTurnArgs(this.kind, effectiveConfig, text, {
       resumeId: this.sessionId,
       allowHubMcp: this.agyAllowHubMcp,
+      allowMcpServers: this.agyAllowMcpServers,
       mcpConfigFile: this.mcpConfigFile,
+      imagePaths,
       ...this.codexMcp,
     });
     const child = spawn(this.command.file, [...this.command.prefixArgs, ...args], {
@@ -509,10 +541,19 @@ export class PerTurnSession extends EventEmitter {
       if (state.turnThinking && this.kind === 'antigravity') {
         emit('thinking', { text: state.turnThinking.trim() });
       }
-      const failed = this.interrupted || errMsg || (!state.ok && (state.error || code !== 0));
+      const emptyWithoutSuccess = !state.ok && !state.wroteText && !state.resultText.trim();
+      const failed = this.interrupted || errMsg || (!state.ok && (state.error || code !== 0 || emptyWithoutSuccess));
       const model = effectiveConfig.model || '';
       const costUsd = estimateTurnCost(model, state.usage, { provider: this.kind });
       const contextWindow = getContextWindow(model, { provider: this.kind });
+      const stderrSnippet = stderrTail
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .slice(-3)
+        .join(' | ')
+        .slice(0, 400);
       this.emit('turn_end', {
         ok: !failed,
         resultText: state.resultText,
@@ -525,7 +566,11 @@ export class PerTurnSession extends EventEmitter {
         error: failed
           ? this.interrupted
             ? 'Interrupted by the human.'
-            : errMsg || state.error || `${this.kind} exited with code ${code}: ${stderrTail.trim().split(/\r?\n/).slice(-1)[0] || ''}`
+            : errMsg ||
+              state.error ||
+              (code !== 0
+                ? `${this.kind} exited with code ${code}${stderrSnippet ? `: ${stderrSnippet}` : ''}`
+                : `${this.kind} exited without a reply${stderrSnippet ? `: ${stderrSnippet}` : ''}`)
           : null,
         denials: [],
       });

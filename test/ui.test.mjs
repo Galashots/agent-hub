@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { renderNotifyBar, resolveRecipients } from '../src/public/assets/recipients.js';
+import { renderMarkdown } from '../src/public/assets/markdown.js';
 import {
   CONNECT_APPS,
   EVERYDAY_STARTERS,
@@ -1636,4 +1637,122 @@ test('v3.0.3 Room Roster UX: separates Active vs collapsed Offline drawer, shows
   assert.match(css, /\.roster-origin-tag\.is-managed\b/);
   assert.match(css, /\.roster-auth-paused-pill\b/);
   assert.match(css, /\.participant-offline-badge\b/);
+});
+
+test('Batch 5 hardening: markdown URL protection & streaming fences, recipients busy/paused/case-insensitive @role#qual, board removed_at filter, delivery receipts, MCP health & attachment downloads', () => {
+  // 1. Markdown preserves @mentions, *italics*, #seq, and balanced parens inside link URLs
+  const mdLink = renderMarkdown('See [docs](https://example.com/@alice/foo_bar*baz*#42) and [wiki](https://en.wikipedia.org/wiki/Foo_(bar))', ['alice']);
+  assert.match(mdLink, /href="https:\/\/example\.com\/@alice\/foo_bar\*baz\*#42"/);
+  assert.match(mdLink, /href="https:\/\/en\.wikipedia\.org\/wiki\/Foo_\(bar\)"/);
+  assert.doesNotMatch(mdLink, /href="[^"]*<span/);
+
+  // 2. Unclosed trailing code fence during streaming renders as a proper code block
+  const streamingMd = renderMarkdown('Working:\n```js\nconst total = 42;', []);
+  assert.match(streamingMd, /<div class="code-block-head"><span>js<\/span>/);
+  assert.match(streamingMd, /<pre><code>const total = 42;<\/code><\/pre>/);
+
+  // 3. Recipients: case-insensitive @role#qual, runnersPaused, and live busy steer/queue honesty
+  const ctx = {
+    agents: [agent('human'), managedAgent('Astra', 'reviewer')],
+    managed: {
+      Astra: { config: { id: 'Astra', role: 'reviewer', enabled: true, channels: [] }, state: { status: 'online' } },
+    },
+    defaultHuman: 'human',
+    sender: 'human',
+    channel: 'general',
+  };
+  const ciQual = resolveRecipients('ping @REVIEWER#astra', ctx);
+  assert.deepEqual(ciQual.recipients.map((r) => r.id), ['Astra']);
+
+  const pausedRes = resolveRecipients('ping @Astra', { ...ctx, runnersPaused: true });
+  assert.equal(pausedRes.recipients[0].run, false);
+  assert.match(pausedRes.recipients[0].note, /paused/i);
+
+  const busyQueue = resolveRecipients('ping @Astra', {
+    ...ctx,
+    deliveryMode: 'queue',
+    liveRuns: [{ agent: 'Astra', status: 'running' }],
+  });
+  assert.match(busyQueue.recipients[0].note, /queue/i);
+
+  // 4. Command Board excludes removed external agents
+  const board = buildBoardModel({
+    agents: [
+      agent('human'),
+      agent('live-ext', { status: 'online' }),
+      agent('deleted-ext', { status: 'offline', metadata: { removed_at: '2026-12-01T00:00:00Z' } }),
+    ],
+    defaultHuman: 'human',
+  });
+  assert.deepEqual(board.team.map((t) => t.agent.id), ['live-ext']);
+
+  // 5. Message cards use authenticated attachment buttons (no raw /api/attachments href),
+  //    render delivery receipts cleanly, and preserve parity in Thread Drawer (inThread: true)
+  const msg = {
+    seq: 77,
+    channel: 'general',
+    sender: 'human',
+    kind: 'chat',
+    body: '@codex @ghost check attached log',
+    files: [],
+    to: [],
+    mentions: ['codex'],
+    reactions: {},
+    created_at: '2026-12-07T08:00:00Z',
+    meta: {
+      attachments: [{ id: 'att_123', filename: 'trace.log', size: 2048 }],
+      managed: true,
+      run_id: 'run_t1',
+      provider: 'codex',
+      model: 'gpt-5',
+    },
+  };
+  const msgState = {
+    channel: 'general',
+    agents: [agent('human'), agent('codex')],
+    publicConfig: { defaultHuman: 'human' },
+    messages: [msg],
+    deliveryBySeq: new Map([
+      [77, { delivered: [{ agent: 'codex', status: 'queued' }], undelivered: [{ agent: 'ghost', reason: 'not registered' }], warnings: [] }],
+    ]),
+  };
+  const feedCard = renderMessageHtml(msg, msgState);
+  assert.match(feedCard, /data-download-attachment="att_123"/);
+  assert.doesNotMatch(feedCard, /href="\/api\/attachments\/att_123"/, 'attachments use authenticated button download');
+  assert.match(feedCard, /@ghost<\/strong> not woken · not registered/);
+  assert.match(feedCard, /Queued <strong>@codex<\/strong>/);
+  assert.doesNotMatch(feedCard, /\sstyle=/i);
+
+  const threadCard = renderMessageHtml(msg, msgState, { inThread: true });
+  assert.match(threadCard, /data-download-attachment="att_123"/, 'thread drawer renders attachments');
+  assert.match(threadCard, /@ghost<\/strong> not woken/, 'thread drawer renders delivery/wake strip');
+  assert.match(threadCard, /gpt-5/, 'thread drawer renders run meta');
+  assert.doesNotMatch(threadCard, /\sstyle=/i);
+
+  // 6. Kitchen Bar (Simple mode model switcher + Pro mode MCP pill) & Inspector (MCP health + Retry button on failed runs)
+  const chef = {
+    config: { id: 'opencode-2', provider: 'acp', preset: 'opencode', model: 'm-a', inheritUserMcp: false, approvalMode: 'auto_safe', enabled: true },
+    state: {
+      status: 'idle',
+      available_models: ['m-a', 'm-b'],
+      mcp: { loads: ['agent-hub (this hub)'], off: ['acme-studio'], suppressed_count: 1, notes: ['Enable Inherit user MCP'] },
+    },
+  };
+  const simpleBar = renderKitchenBar({ chef, managedAgents: [chef], runnersEnabled: true, uiMode: 'simple' });
+  assert.match(simpleBar, /data-kitchen-field="model"/, 'Simple mode exposes 1-click model picker');
+  assert.match(simpleBar, /m-b/);
+
+  const proBar = renderKitchenBar({ chef, managedAgents: [chef], runnersEnabled: true, uiMode: 'full' });
+  assert.match(proBar, /kitchen-mcp-pill is-warn[^>]*><span>MCP: 1<\/span>/);
+
+  const insp = renderKitchenInspector({
+    agent: managedAgent('opencode-2', 'opencode'),
+    managed: chef,
+    runs: [{ id: 'run_err_1', status: 'error', channel: 'general', error: 'quota exhausted', created_at: '2026-12-07T08:01:00Z' }],
+  });
+  assert.match(insp, /MCP Servers/);
+  assert.match(insp, /acme-studio/);
+  assert.match(insp, /data-enable-user-mcp="opencode-2"/);
+  assert.match(insp, /data-inspector-retry-run="run_err_1"/);
+  assert.doesNotMatch(insp, /\sstyle=/i);
 });

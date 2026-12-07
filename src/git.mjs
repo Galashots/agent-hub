@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { resolveCommand } from './runners/env.mjs';
 
 function statusError(status, message) {
   const err = new Error(message);
@@ -327,10 +328,13 @@ function execGitStdin(args, input, cwd, { env = process.env, timeout = GIT_TIMEO
 }
 
 function execGh(args, cwd, { env = process.env, timeout = GH_TIMEOUT_MS, maxBuffer = 4 * 1024 * 1024, ghBin = 'gh' } = {}) {
+  const resolved = IS_WIN && ghBin === 'gh' ? resolveCommand('gh', env) : null;
+  const bin = resolved?.file || ghBin;
+  const fullArgs = resolved?.prefixArgs?.length ? [...resolved.prefixArgs, ...args] : args;
   return new Promise((resolve) => {
     execFile(
-      ghBin,
-      args,
+      bin,
+      fullArgs,
       {
         cwd,
         env,
@@ -589,17 +593,36 @@ function countTextLines(text) {
   return Math.max(0, count);
 }
 
+async function readUntrackedFileSafe(abs, maxBytes) {
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  let fh;
+  try {
+    fh = await fs.open(abs, openFlags);
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      return { isFile: false, tooLarge: false, size: st.size, buf: null };
+    }
+    if (st.size > maxBytes) {
+      return { isFile: true, tooLarge: true, size: st.size, buf: null };
+    }
+    const buf = await fh.readFile();
+    return { isFile: true, tooLarge: false, size: buf.length, buf };
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
 async function inspectUntrackedFile(repoRoot, relPosix) {
   try {
     const { abs } = await resolveSafeRepoPath(repoRoot, relPosix);
-    const st = await fs.lstat(abs);
-    if (!st.isFile()) {
-      return { binary: false, additions: 0, text: null, size: st.size };
+    const res = await readUntrackedFileSafe(abs, MAX_UNTRACKED_DIFF_FILE_BYTES);
+    if (!res.isFile) {
+      return { binary: false, additions: 0, text: null, size: res.size };
     }
-    if (st.size > MAX_UNTRACKED_DIFF_FILE_BYTES) {
-      return { binary: true, additions: 0, text: null, size: st.size };
+    if (res.tooLarge) {
+      return { binary: true, additions: 0, text: null, size: res.size };
     }
-    const buf = await fs.readFile(abs);
+    const { buf } = res;
     if (isBinaryBuffer(buf)) {
       return { binary: true, additions: 0, text: null, size: buf.length };
     }
@@ -616,11 +639,11 @@ async function inspectUntrackedFile(repoRoot, relPosix) {
 export async function synthesizeUntrackedDiff(repoRoot, relPosix, { maxBytes = MAX_UNTRACKED_DIFF_FILE_BYTES } = {}) {
   try {
     const { abs } = await resolveSafeRepoPath(repoRoot, relPosix);
-    const st = await fs.lstat(abs);
-    if (!st.isFile()) return { rawDiff: '', binary: false, additions: 0 };
-
     const safeLimit = Math.min(maxBytes, MAX_UNTRACKED_DIFF_FILE_BYTES);
-    if (st.size > safeLimit) {
+    const res = await readUntrackedFileSafe(abs, safeLimit);
+    if (!res.isFile) return { rawDiff: '', binary: false, additions: 0 };
+
+    if (res.tooLarge) {
       return {
         rawDiff: [
           `diff --git a/${relPosix} b/${relPosix}`,
@@ -632,7 +655,7 @@ export async function synthesizeUntrackedDiff(repoRoot, relPosix, { maxBytes = M
       };
     }
 
-    const buf = await fs.readFile(abs);
+    const { buf } = res;
     if (isBinaryBuffer(buf)) {
       return {
         rawDiff: [
@@ -1229,7 +1252,12 @@ export async function discardFiles(cwd, files = [], { includeUntracked = false, 
   }
 
   const untrackedSet = new Set(await listUntrackedFiles(ctx.root, '', env));
+  const stagedAddedRes = await execGit(['diff', '--cached', '--name-only', '--diff-filter=A', '-z'], ctx.root, { env });
+  const stagedAddedSet = new Set(
+    stagedAddedRes.ok && stagedAddedRes.stdout ? stagedAddedRes.stdout.split('\0').filter(Boolean) : [],
+  );
   const trackedPaths = [];
+  const stagedAddedPaths = [];
   for (const item of validated) {
     if (untrackedSet.has(item.relPosix)) {
       if (includeUntracked) {
@@ -1238,8 +1266,24 @@ export async function discardFiles(cwd, files = [], { includeUntracked = false, 
       } else {
         skippedUntracked.push(item.relPosix);
       }
+    } else if (stagedAddedSet.has(item.relPosix)) {
+      stagedAddedPaths.push(item);
     } else {
       trackedPaths.push(item);
+    }
+  }
+
+  if (stagedAddedPaths.length > 0) {
+    const addedRels = stagedAddedPaths.map((t) => t.relPosix);
+    const rmArgs = includeUntracked ? ['rm', '-f', '--', ...addedRels] : ['rm', '--cached', '-f', '--', ...addedRels];
+    const rmRes = await execGit(rmArgs, ctx.root, { env });
+    if (!rmRes.ok) {
+      throw statusError(500, `git discard failed: ${(rmRes.stderr || 'unknown error').trim()}`);
+    }
+    if (includeUntracked) {
+      removedUntracked.push(...addedRels);
+    } else {
+      discarded.push(...addedRels);
     }
   }
 

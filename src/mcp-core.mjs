@@ -327,6 +327,8 @@ export const MCP_TOOLS = [
       properties: {
         message: { type: 'object' },
         bus_delivered: { type: 'array' },
+        delivery: { type: 'object' },
+        warnings: { type: 'array', items: { type: 'string' } },
       },
     },
   },
@@ -475,6 +477,33 @@ export const MCP_TOOLS = [
       properties: {
         root: { type: 'object' },
         replies: { type: 'array' },
+      },
+    },
+  },
+  {
+    name: 'hub_get_screenshot',
+    title: 'Fetch Message Screenshot',
+    description: 'Fetch one screenshot by message seq and zero-based index. Use this for an image omitted from a larger hub_read, hub_thread, or hub_wait response.',
+    annotations: {
+      title: 'Fetch Message Screenshot',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      required: ['seq'],
+      properties: {
+        seq: { type: 'integer', description: 'Message sequence number.' },
+        index: { type: 'integer', description: 'Zero-based screenshot index (default: 0).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        seq: { type: 'integer' },
+        screenshot: { type: 'object' },
       },
     },
   },
@@ -1303,6 +1332,68 @@ function buildMcpAppLiveRoomHtml(hubName = 'Agent Hub') {
 </html>`;
 }
 
+function coerceStringArray(val, { splitSpaces = false } = {}) {
+  if (Array.isArray(val)) return val.map((v) => String(v ?? '').trim()).filter(Boolean);
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return [];
+    const parts = splitSpaces ? trimmed.split(/[,\s]+/) : trimmed.split(',');
+    return parts.map((v) => v.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+function enrichAgentsWithRuntime(runtime, agents, channel = null) {
+  const reachMap = new Map();
+  try {
+    const r = runtime?.autoWake?.getReachability?.({ channel: channel || undefined });
+    for (const entry of r?.entries || []) {
+      if (entry?.id) reachMap.set(entry.id, entry);
+    }
+  } catch {
+    /* ignore */
+  }
+  const managedViews = new Map();
+  try {
+    const list = runtime?.runner?.listAgents?.() || [];
+    for (const m of list) {
+      if (m?.config?.id) managedViews.set(m.config.id, m);
+    }
+  } catch {
+    /* ignore */
+  }
+  return (agents || [])
+    .filter((a) => !a?.metadata?.removed_at && !a?.metadata?.retired_at)
+    .map((a) => {
+      const m = managedViews.get(a.id);
+      const reach = reachMap.get(a.id);
+      return {
+        ...a,
+        managed: Boolean(m || a.metadata?.managed),
+        ...(reach ? { reachability: reach.state, circuit_open: Boolean(reach.circuit_open) } : {}),
+        ...(m
+          ? {
+              runner_status: m.state?.status || 'idle',
+              auth_paused: Boolean(m.state?.auth_paused),
+              budget_paused: Boolean(m.state?.budget_paused),
+              ...(m.state?.last_error ? { last_error: m.state.last_error } : {}),
+              ...(m.state?.last_error_kind ? { last_error_kind: m.state.last_error_kind } : {}),
+            }
+          : {}),
+      };
+    });
+}
+
+function attachLightweightScreenshotMeta(db, messages) {
+  if (!Array.isArray(messages) || !messages.length || typeof db?.getScreenshotMetadataForSeqs !== 'function') return;
+  const metaMap = db.getScreenshotMetadataForSeqs(messages.filter((m) => m && !m.deleted_at).map((m) => m.seq));
+  for (const m of messages) {
+    if (!m || m.deleted_at) continue;
+    const list = metaMap.get(m.seq);
+    if (list && list.length) m.screenshots = list;
+  }
+}
+
 export async function executeTool(runtime, toolName, args = {}, defaultAgent = '', signal = null, authCtx = {}) {
   const { db, config, postAndBroadcast, waitForMessages, bridge, getActiveWaiters } = runtime;
   const aliases = config.aliases;
@@ -1317,11 +1408,30 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       if (me) db.assertAgentAllowed(me);
       const excluded = me ? db.getAgentExcludedChannels(me) : new Set();
       const latestSeq = db.getLatestSeq();
-      const cursor = me ? db.getCursor(me) : 0;
+      const cursor = me ? db.getEffectiveCursor(me) : 0;
       const unreadMentions = me
-        ? db.readMessages({ since_seq: cursor, delivered_for: me, limit: 50 }).filter((m) => m.sender !== me && !excluded.has(m.channel))
+        ? db.readUnreadMentions(me, { limit: 50, excludedChannels: excluded })
         : [];
       const recent = db.readMessages({ limit: Math.min(Number(args.recent_limit) || 15, 50) }).filter((m) => !excluded.has(m.channel));
+      attachLightweightScreenshotMeta(db, unreadMentions);
+      attachLightweightScreenshotMeta(db, recent);
+      const attention = db.getAttentionSummary(me || config.defaultHuman);
+      const pendingProposals = excluded.size ? attention.proposals.filter((p) => !excluded.has(p.channel)) : attention.proposals;
+      const pendingAcks = (me ? attention.pending_acks.filter((m) => m.awaiting_ack.includes(me)) : attention.pending_acks).filter(
+        (m) => !excluded.has(m.channel),
+      );
+      const enrichedAgents = enrichAgentsWithRuntime(runtime, db.listAgents(getActiveWaiters()));
+      const unhealthyAgents = enrichedAgents
+        .filter((a) => a.auth_paused || a.budget_paused || a.circuit_open || a.runner_status === 'error')
+        .map((a) => ({
+          id: a.id,
+          runner_status: a.runner_status,
+          auth_paused: Boolean(a.auth_paused),
+          budget_paused: Boolean(a.budget_paused),
+          circuit_open: Boolean(a.circuit_open),
+          last_error: a.last_error || '',
+          last_error_kind: a.last_error_kind || '',
+        }));
       return {
         hub_name: config.hubName,
         preset: config.preset,
@@ -1331,7 +1441,10 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         your_cursor: cursor,
         unread_mentions_count: unreadMentions.length,
         unread_mentions: unreadMentions,
-        agents: db.listAgents(getActiveWaiters()),
+        pending_acks: pendingAcks,
+        pending_proposals: pendingProposals,
+        unhealthy_agents: unhealthyAgents,
+        agents: enrichedAgents,
         channels: db.listChannels(),
         workspaces: db.listWorkspaces(),
         projects: db.listProjects(),
@@ -1392,12 +1505,16 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       } catch {
         skillsIndex = [];
       }
+      attachLightweightScreenshotMeta(db, snap.unread_mentions);
+      attachLightweightScreenshotMeta(db, snap.recent_messages);
+      const enrichedSnapAgents = enrichAgentsWithRuntime(runtime, db.listAgents(getActiveWaiters()), args.channel || null);
       return {
         hub_name: config.hubName,
         version: VERSION,
         preset: config.preset,
         bridge_enabled: Boolean(bridge?.enabled),
         ...snap,
+        agents: enrichedSnapAgents,
         user_profile: profiles.user_profile || '',
         workspace_memory: profiles.workspace_memory || '',
         skills_index: skillsIndex,
@@ -1436,15 +1553,16 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     case 'hub_post': {
       enforceBoundIdentity(boundAgent, args.from || args.sender, 'from', aliases);
       const sender = boundAgent || normalizeAgent(args.from || args.sender || effectiveDefault || 'system', aliases);
+      const bodyText = args.body ?? args.text ?? args.message ?? args.content;
       return postAndBroadcast({
         channel: normalizeChannel(args.channel || 'general'),
         sender,
-        to: args.to || [],
+        to: coerceStringArray(args.to, { splitSpaces: true }),
         reply_to: args.reply_to ?? null,
         kind: args.kind || 'chat',
         subject: args.subject || '',
-        body: args.body,
-        files: args.files || [],
+        body: bodyText,
+        files: coerceStringArray(args.files),
         ack_required: Boolean(args.ack_required),
         delivery_mode: args.delivery_mode || 'steer',
         ...(boundAgent ? { meta: { scoped_token: true } } : {}),
@@ -1459,9 +1577,10 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       const sender = boundAgent || normalizeAgent(args.from || args.sender || effectiveDefault || 'system', aliases);
       const title = String(args.title || args.subject || '').trim().slice(0, 240);
       if (!title) throw new Error('title is required');
-      const body = String(args.body || '').trim() || title;
-      const targets = Array.isArray(args.to) && args.to.length ? args.to : [config.defaultHuman];
-      const files = Array.isArray(args.files) ? args.files.map((f) => String(f).trim()).filter(Boolean).slice(0, 30) : [];
+      const body = String(args.body ?? args.text ?? args.message ?? args.content ?? '').trim() || title;
+      const parsedTo = coerceStringArray(args.to, { splitSpaces: true });
+      const targets = parsedTo.length ? parsedTo : [config.defaultHuman];
+      const files = coerceStringArray(args.files).slice(0, 30);
       const proposalMeta = {
         title,
         scope_key: args.scope_key ? String(args.scope_key).trim() : '',
@@ -1551,11 +1670,13 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     }
 
     case 'hub_read': {
-      const reader = boundAgent || normalizeAgent(effectiveDefault || '', aliases);
-      if (reader) db.assertAgentAllowed(reader, args.channel && args.channel !== 'all' ? args.channel : null);
+      const reader = boundAgent || normalizeAgent(args.agent || effectiveDefault || '', aliases);
+      const targetChannel = args.channel && args.channel !== 'all' ? normalizeChannel(args.channel) : null;
+      if (reader) db.assertAgentAllowed(reader, targetChannel);
       const excluded = reader ? db.getAgentExcludedChannels(reader) : new Set();
-      const rawMessages = db.readMessages({
-        channel: args.channel || null,
+      const cappedLimit = Math.max(1, Math.min(Number(args.limit) || 30, 200));
+      const probeMessages = db.readMessages({
+        channel: targetChannel,
         workspace_id: args.workspace_id || null,
         since_seq: args.since_seq ?? null,
         before_seq: args.before_seq ?? null,
@@ -1565,28 +1686,80 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         kind: args.kind || null,
         pinned: args.pinned ?? null,
         query: args.query || null,
-        limit: args.limit ?? 30,
+        limit: Math.min(201, cappedLimit + 1),
       });
+      const hasSinceSeq = args.since_seq != null && Number.isFinite(Number(args.since_seq));
+      const hasMore = probeMessages.length > cappedLimit;
+      const rawMessages = hasMore
+        ? hasSinceSeq
+          ? probeMessages.slice(0, cappedLimit)
+          : probeMessages.slice(-cappedLimit)
+        : probeMessages;
       const messages = excluded.size ? rawMessages.filter((m) => !excluded.has(m.channel)) : rawMessages;
       const latestSeq = db.getLatestSeq();
-      const me = boundAgent || normalizeAgent(args.mentions_for || effectiveDefault || '', aliases);
+      // Never let a bound or identified caller hijack another agent's cursor via `mentions_for`.
+      const me = reader || normalizeAgent(args.mentions_for || '', aliases);
+      const hasNarrowFilter = Boolean(
+        args.sender || args.kind || args.pinned || args.query || args.before_seq != null || args.reply_to != null || args.mentions_for,
+      );
       if (me && args.mark_read !== false && messages.length > 0) {
-        db.setCursor(me, messages[messages.length - 1].seq);
+        const latestReturned = messages[messages.length - 1].seq;
+        if (targetChannel) {
+          db.setChannelCursor(me, targetChannel, latestReturned);
+        } else if (!hasNarrowFilter) {
+          db.setCursor(me, latestReturned);
+        } else {
+          // For filtered reads across channels, advance each returned message's channel cursor safely.
+          const maxByCh = new Map();
+          for (const m of messages) {
+            if (!maxByCh.has(m.channel) || m.seq > maxByCh.get(m.channel)) maxByCh.set(m.channel, m.seq);
+          }
+          for (const [ch, seq] of maxByCh) db.setChannelCursor(me, ch, seq);
+        }
       }
+      const otherChannelsUnread =
+        me && targetChannel
+          ? db.summarizeUnreadByChannel(me, { excludeChannel: targetChannel, excludedChannels: excluded, workspace_id: args.workspace_id || null })
+          : undefined;
       return {
         latest_seq: latestSeq,
         count: messages.length,
-        has_more: rawMessages.length >= Math.max(1, Math.min(Number(args.limit) || 30, 200)),
+        has_more: hasMore,
+        ...(me ? { your_cursor: db.getEffectiveCursor(me) } : {}),
+        ...(me && targetChannel ? { channel_cursor: db.getChannelCursor(me, targetChannel) } : {}),
+        ...(otherChannelsUnread && otherChannelsUnread.length ? { other_channels_unread: otherChannelsUnread } : {}),
         messages,
       };
     }
 
     case 'hub_thread': {
       const reader = boundAgent || normalizeAgent(effectiveDefault || '', aliases);
+      const target = db.getMessage(args.seq);
+      if (!target) throw new Error(`Message #${args.seq} not found`);
+      if (reader) db.assertAgentAllowed(reader, target.channel);
       const thread = db.getThread(args.seq);
       if (!thread) throw new Error(`Message #${args.seq} not found`);
-      if (reader) db.assertAgentAllowed(reader, thread.root?.channel || null);
+      if (reader) {
+        db.assertAgentAllowed(reader, thread.root?.channel || null);
+        const excluded = db.getAgentExcludedChannels(reader);
+        thread.replies = thread.replies.filter((message) => !excluded.has(message.channel));
+      }
       return thread;
+    }
+
+    case 'hub_get_screenshot': {
+      const reader = boundAgent || normalizeAgent(effectiveDefault || '', aliases);
+      const seq = Number(args.seq);
+      const index = args.index === undefined || args.index === null ? 0 : Number(args.index);
+      if (!Number.isSafeInteger(seq) || seq <= 0 || !Number.isInteger(index) || index < 0) {
+        throw statusError(400, 'seq must be a positive integer and index must be a non-negative integer');
+      }
+      const message = db.getMessage(seq);
+      if (!message || message.deleted_at) throw statusError(404, `Screenshot #${seq}:${index} not found`);
+      if (reader) db.assertAgentAllowed(reader, message.channel);
+      const screenshot = db.getScreenshotMetadataForSeqs([seq]).get(seq)?.find((item) => item.index === index);
+      if (!screenshot) throw statusError(404, `Screenshot #${seq}:${index} not found`);
+      return { seq, screenshot };
     }
 
     case 'hub_react': {
@@ -1603,7 +1776,11 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     }
 
     case 'hub_pin': {
-      if (boundAgent) db.assertAgentAllowed(boundAgent);
+      if (boundAgent) {
+        const existing = db.getMessage(args.seq);
+        if (!existing) throw new Error(`Message #${args.seq} not found`);
+        db.assertAgentAllowed(boundAgent, existing.channel);
+      }
       const msg = db.pinMessage(args.seq, args.pinned !== false);
       if (!msg) throw new Error(`Message #${args.seq} not found`);
       runtime.broadcastEvent('message_updated', msg);
@@ -1613,16 +1790,17 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
 
     case 'hub_edit': {
       if (boundAgent) {
-        db.assertAgentAllowed(boundAgent);
         const existing = db.getMessage(args.seq);
         if (!existing) throw new Error(`Message #${args.seq} not found`);
+        db.assertAgentAllowed(boundAgent, existing.channel);
         if (existing.sender !== boundAgent) {
           throw statusError(403, `Scoped token for @${boundAgent} cannot edit or delete @${existing.sender}'s message`);
         }
       }
+      const nextBody = args.body ?? args.text ?? args.message ?? args.content;
       const msg = args.delete
         ? db.deleteMessage(args.seq)
-        : db.editMessage(args.seq, { body: args.body, subject: args.subject });
+        : db.editMessage(args.seq, { body: nextBody, subject: args.subject });
       if (!msg) throw new Error(`Message #${args.seq} not found`);
       runtime.broadcastEvent(args.delete ? 'message_deleted' : 'message_updated', msg);
       return { message: msg };
@@ -1632,18 +1810,30 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
       const me = boundAgent || normalizeAgent(args.agent || effectiveDefault, aliases);
       if (!me) throw new Error('agent is required for hub_wait');
-      const since = args.since_seq != null ? Number(args.since_seq) : db.getCursor(me);
+      const targetChannel = args.channel ? normalizeChannel(args.channel) : null;
+      if (boundAgent) db.assertAgentAllowed(boundAgent, targetChannel);
+      const since =
+        args.since_seq != null
+          ? Number(args.since_seq)
+          : targetChannel
+            ? db.getChannelCursor(me, targetChannel)
+            : db.getCursor(me);
       const timeoutSec = Math.max(1, Math.min(Number(args.timeout_seconds) || 60, 120));
       const res = await waitForMessages({
         agent: me,
         since_seq: since,
-        channel: args.channel ? normalizeChannel(args.channel) : null,
+        channel: targetChannel,
         mentions_only: args.mentions_only !== false,
         timeoutMs: timeoutSec * 1000,
         signal,
       });
       if (res.messages.length > 0) {
-        db.setCursor(me, res.messages[res.messages.length - 1].seq);
+        const latestReturned = res.messages[res.messages.length - 1].seq;
+        if (targetChannel) {
+          db.setChannelCursor(me, targetChannel, latestReturned);
+        } else {
+          db.setCursor(me, latestReturned);
+        }
       }
       return res;
     }
@@ -1686,17 +1876,20 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     }
 
     case 'hub_release': {
+      const targetKey = args.scope_key ?? args.id ?? args.claim_id ?? args.key;
+      const wsId = args.workspace_id || null;
       if (boundAgent) {
         db.assertAgentAllowed(boundAgent);
-        const existing = db.getClaim(args.scope_key);
+        const existing = db.getClaim(targetKey, wsId);
         if (existing && existing.owner !== boundAgent) {
           throw statusError(403, `Scoped token for @${boundAgent} cannot release claim owned by @${existing.owner}`);
         }
       }
       const res = db.releaseClaim({
-        scope_key: args.scope_key,
+        scope_key: targetKey,
         status: args.status || 'done',
         notes: args.notes || '',
+        workspace_id: wsId,
       });
       if (res.ok) {
         runtime.broadcastEvent('claims_updated', { claim: res.claim });
@@ -1719,6 +1912,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
           status: args.status || 'active',
           contest: args.contest || null,
           project: args.project || null,
+          workspace_id: args.workspace_id || null,
           owner: args.owner || null,
         }),
       };
@@ -1742,7 +1936,11 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     case 'hub_claim_check': {
       enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
       const who = boundAgent || normalizeAgent(args.agent || effectiveDefault || '', aliases);
-      return db.checkFileLeases(args.files || [], who, args.workspace_id || null);
+      const files = coerceStringArray(args.files ?? args.paths ?? (args.file ? [args.file] : []));
+      if (files.length === 0) {
+        throw statusError(400, 'hub_claim_check requires at least one path in `files` (or `file`/`paths`)');
+      }
+      return db.checkFileLeases(files, who, args.workspace_id || null);
     }
 
     case 'hub_finding_log': {
@@ -1777,6 +1975,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       const findings = db.searchFindings({
         contest: args.contest || null,
         project: args.project || null,
+        workspace_id: args.workspace_id || null,
         kind: args.kind || null,
         status: args.status || null,
         severity: args.severity || null,
@@ -1797,6 +1996,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       const owner = managedCfg?.uid || `ext:${caller}`;
       const defaultProj = managedCfg?.cwd || config.rootDir || '';
       if (toolName === 'hub_memory_save') {
+        const noteContent = args.content ?? args.text ?? args.note ?? args.body;
         const note = db.saveMemory({
           agent_id: caller,
           owner_uid: owner,
@@ -1804,8 +2004,9 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
           channel: args.channel || 'general',
           project_dir: args.project_dir || (args.scope === 'project' ? defaultProj : ''),
           supersedes_id: args.supersedes_id ?? null,
-          content: args.content,
-          tags: Array.isArray(args.tags) ? args.tags : [],
+          enforceSupersedeOwner: Boolean(boundAgent),
+          content: noteContent,
+          tags: coerceStringArray(args.tags),
           source: `agent:${caller}`,
         });
         return {
@@ -1861,11 +2062,11 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       if (sourceUrlRaw && !/^https?:\/\/[^\s]+$/i.test(sourceUrlRaw)) {
         throw new Error('source_url must be an http(s) URL');
       }
-      const files = Array.isArray(args.files) ? args.files.map((f) => String(f).trim()).filter(Boolean).slice(0, 30) : [];
+      const files = coerceStringArray(args.files).slice(0, 30);
       const owner = normalizeAgent(args.owner || sender, aliases) || sender;
       const status = String(args.status || 'open').trim().slice(0, 40);
       const channel = normalizeChannel(args.channel || 'general');
-      const body = String(args.body || '').trim() || title;
+      const body = String(args.body ?? args.text ?? args.message ?? args.content ?? '').trim() || title;
       const handoff = {
         kind: cardKind,
         title,
@@ -1879,7 +2080,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       const result = postAndBroadcast({
         channel,
         sender,
-        to: Array.isArray(args.to) ? args.to : [],
+        to: coerceStringArray(args.to, { splitSpaces: true }),
         reply_to: args.reply_to ?? null,
         kind: cardKind === 'verdict' ? 'decision' : 'handoff',
         subject: title,
@@ -2011,6 +2212,9 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     }
 
     case 'hub_skill_save': {
+      if (boundAgent) {
+        throw statusError(403, `Scoped token for @${boundAgent} cannot create or overwrite workspace skills`);
+      }
       if (caller && caller !== 'system') db.assertAgentAllowed(caller);
       const wsId = String(args.workspace_id || 'default').trim().toLowerCase() || 'default';
       const wsRow = db.getWorkspace(wsId);
@@ -2059,6 +2263,65 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
 
 function buildHubInstructions(hubName) {
   return `${hubName}: local multi-agent room where separate AI apps collaborate in real time. Call hub_session_start (or hub_overview) first to check connected peers, ready scopes, pending proposals, and unread mentions. Use hub_post to talk in channels (mention peers with @name), hub_wait to sleep until mentioned, hub_claim (with glob paths/depends_on) before editing shared files, hub_propose for human approval gates, and hub_finding_search/hub_finding_log to share durable notes or findings.`;
+}
+
+function attachToolScreenshots(db, name, data, args = {}) {
+  if (name === 'hub_get_screenshot') {
+    const { seq, screenshot } = data;
+    if (screenshot.bytes > 8 * 1024 * 1024) {
+      screenshot.delivery = 'omitted';
+      screenshot.omit_reason = 'byte_limit';
+      return [];
+    }
+    const item = db.getScreenshotItem(seq, screenshot.index);
+    if (!item) {
+      screenshot.delivery = 'omitted';
+      screenshot.omit_reason = 'unavailable';
+      return [];
+    }
+    screenshot.path = item.path;
+    screenshot.delivery = 'image';
+    screenshot.content_index = 2;
+    return [{ seq, index: item.index, mime: item.mime, image: item.image }];
+  }
+  const messages = name === 'hub_thread'
+    ? [data.root, ...data.replies]
+    : name === 'hub_read' || name === 'hub_wait' ? data.messages : [];
+  const includeImages = args?.include_images !== false;
+  const metadataBySeq = db.getScreenshotMetadataForSeqs(messages.filter((message) => message && !message.deleted_at).map((message) => message.seq));
+  const images = [];
+  let totalBytes = 0;
+  for (const message of messages) {
+    if (!message) continue;
+    const items = message.deleted_at ? [] : metadataBySeq.get(message.seq) || [];
+    message.screenshots = items.map(({ index, mime, bytes, path }) => {
+      const metadata = { index, mime, bytes, path };
+      if (!includeImages) {
+        metadata.delivery = 'omitted';
+        metadata.omit_reason = 'opt_out';
+        metadata.fallback_tool = 'hub_get_screenshot';
+      } else if (images.length >= 6 || totalBytes + bytes > 8 * 1024 * 1024) {
+        metadata.delivery = 'omitted';
+        metadata.omit_reason = images.length >= 6 ? 'image_limit' : 'byte_limit';
+        metadata.fallback_tool = 'hub_get_screenshot';
+      } else {
+        const item = db.getScreenshotItem(message.seq, index);
+        if (!item) {
+          metadata.delivery = 'omitted';
+          metadata.omit_reason = 'unavailable';
+          metadata.fallback_tool = 'hub_get_screenshot';
+          return metadata;
+        }
+        metadata.path = item.path;
+        metadata.delivery = 'image';
+        metadata.content_index = 2 + images.length * 2;
+        images.push({ seq: message.seq, index, mime, image: item.image });
+        totalBytes += bytes;
+      }
+      return metadata;
+    });
+  }
+  return images;
 }
 
 function unsupportedVersionError(id, requestedVersion) {
@@ -2141,9 +2404,16 @@ function resolveResourceUri(runtime, uri, effectiveDefault, authCtx) {
   const threadMatch = /^hub:\/\/threads\/(\d+)$/.exec(uri);
   if (threadMatch) {
     const seq = Number(threadMatch[1]);
+    const target = db.getMessage(seq);
+    if (!target) return null;
+    if (reader) db.assertAgentAllowed(reader, target.channel);
     const thread = db.getThread(seq);
     if (!thread) return null;
-    if (reader) db.assertAgentAllowed(reader, thread.root?.channel || null);
+    if (reader) {
+      db.assertAgentAllowed(reader, thread.root?.channel || null);
+      const excluded = db.getAgentExcludedChannels(reader);
+      thread.replies = thread.replies.filter((message) => !excluded.has(message.channel));
+    }
     return {
       uri,
       mimeType: 'application/json',
@@ -2157,7 +2427,8 @@ function resolveResourceUri(runtime, uri, effectiveDefault, authCtx) {
     const agent = db.getAgent(id, getActiveWaiters());
     if (!agent) return null;
     const claims = db.listClaims({ owner: id, status: 'all' });
-    const recent_messages = db.readMessages({ sender: id, limit: 20 });
+    const excluded = reader ? db.getAgentExcludedChannels(reader) : new Set();
+    const recent_messages = db.readMessages({ sender: id, limit: 20 }).filter((m) => !excluded.has(m.channel));
     return {
       uri,
       mimeType: 'application/json',
@@ -2312,11 +2583,17 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
       const name = params?.name;
       const args = params?.arguments || {};
       const data = await executeTool(runtime, name, args, effectiveDefault, signal, authCtx);
+      const images = attachToolScreenshots(runtime.db, name, data, args);
+      const content = [{ type: 'text', text: JSON.stringify(data, null, 2) }];
+      for (const { seq, index, mime, image } of images) {
+        content.push({ type: 'text', text: `Screenshot #${seq} index ${index}` });
+        content.push({ type: 'image', data: image.toString('base64'), mimeType: mime });
+      }
       return {
         jsonrpc: '2.0',
         id,
         result: {
-          content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
+          content,
           structuredContent: data,
           isError: false,
         },

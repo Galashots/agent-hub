@@ -540,7 +540,12 @@ test('terminal: CSP-safe parseAnsi strips unsafe escapes & maps SGR to pure CSS 
   const segs = parseAnsi(raw);
   const fullText = segs.map((s) => s.text).join('');
   assert.equal(fullText.includes('Window Title Injection'), false, 'OSC window title must be stripped');
-  assert.equal(fullText.includes('https://evil.example'), false, 'OSC hyperlink URI must be stripped');
+  assert.equal(
+    fullText,
+    'ERROR: <script>ok</script> dim-cyanlink truecolor',
+    'OSC window title and OSC-8 hyperlink URI must be completely stripped',
+  );
+  assert.equal(/https?:\/\//i.test(fullText), false, 'OSC hyperlink URI must be stripped');
   assert.equal(fullText.includes('\x1b'), false, 'no raw ESC characters may remain');
 
   assert.equal(segs[0].text, 'ERROR');

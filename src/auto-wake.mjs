@@ -142,12 +142,16 @@ function clampInt(val, min, max, fallback) {
   return Math.max(min, Math.min(max, Math.round(n)));
 }
 
+const FORBIDDEN_AGENT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function cleanHandle(raw) {
-  return String(raw || '')
+  const cleaned = String(raw || '')
     .trim()
     .toLowerCase()
     .replace(/^@/, '')
     .replace(/[^a-z0-9_-]/g, '');
+  if (!cleaned || FORBIDDEN_AGENT_KEYS.has(cleaned)) return '';
+  return cleaned;
 }
 
 function extractRawMentionTokens(text) {
@@ -178,7 +182,7 @@ function writeJsonAtomic(filePath, data) {
     fs.renameSync(tmp, filePath);
   } catch (err) {
     try {
-      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      fs.unlinkSync(tmp);
     } catch {
       /* ignore cleanup */
     }
@@ -246,12 +250,13 @@ export class AutoWakeEngine {
 
   #normalizeSettings(raw = {}) {
     const perAgentIn = raw.per_agent && typeof raw.per_agent === 'object' && !Array.isArray(raw.per_agent) ? raw.per_agent : {};
-    const per_agent = {};
+    const perAgentMap = new Map();
     for (const [k, v] of Object.entries(perAgentIn)) {
       const id = cleanHandle(k);
-      if (!id || v === null || v === undefined) continue;
-      per_agent[id] = Boolean(v);
+      if (!id || FORBIDDEN_AGENT_KEYS.has(id) || v === null || v === undefined) continue;
+      perAgentMap.set(id, Boolean(v));
     }
+    const per_agent = Object.assign(Object.create(null), Object.fromEntries(perAgentMap));
     return {
       enabled: raw.enabled !== undefined ? Boolean(raw.enabled) : DEFAULT_AUTO_WAKE_CONFIG.enabled,
       grace_ms: clampInt(raw.grace_ms, 0, 30_000, DEFAULT_AUTO_WAKE_CONFIG.grace_ms),
@@ -263,11 +268,9 @@ export class AutoWakeEngine {
   #loadSettings(overrides = {}) {
     let fromDisk = {};
     try {
-      if (fs.existsSync(this.configPath)) {
-        const parsed = JSON.parse(fs.readFileSync(this.configPath, 'utf8'));
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          fromDisk = parsed;
-        }
+      const parsed = JSON.parse(fs.readFileSync(this.configPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        fromDisk = parsed;
       }
     } catch {
       fromDisk = {};
@@ -301,24 +304,25 @@ export class AutoWakeEngine {
       throw new Error('Auto-wake config patch must be an object');
     }
     const prevEnabled = this.settings.enabled;
-    const nextPerAgent = { ...this.settings.per_agent };
+    const nextPerAgentMap = new Map(Object.entries(this.settings.per_agent));
     if (patch.per_agent !== undefined) {
       if (!patch.per_agent || typeof patch.per_agent !== 'object' || Array.isArray(patch.per_agent)) {
         throw new Error('per_agent must be an object mapping agent handles to booleans');
       }
       for (const [rawKey, val] of Object.entries(patch.per_agent)) {
         const id = cleanHandle(rawKey);
-        if (!id) continue;
+        if (!id || FORBIDDEN_AGENT_KEYS.has(id)) continue;
         if (val === null) {
-          delete nextPerAgent[id];
+          nextPerAgentMap.delete(id);
         } else {
           const boolVal = Boolean(val);
-          nextPerAgent[id] = boolVal;
+          nextPerAgentMap.set(id, boolVal);
           // Toggling an agent on resets its circuit breaker
           if (boolVal) this.resetCircuitBreaker(id);
         }
       }
     }
+    const nextPerAgent = Object.assign(Object.create(null), Object.fromEntries(nextPerAgentMap));
 
     const next = this.#normalizeSettings({
       enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : this.settings.enabled,
@@ -460,7 +464,10 @@ export class AutoWakeEngine {
       if (cleanRole && cRole === cleanRole) return true;
       if (cliDefaultRole && cRole === cliDefaultRole) return true;
       if (cliId && (cId === cliId || cRole === cliId)) return true;
-      if (cliId && cId.startsWith(`${cliId}-`) && (!cRole || cRole === cId || cRole === cliDefaultRole || cRole === cliId)) {
+      if (cliId && cId.startsWith(`${cliId}-`) && (!cRole || cRole === cId || cRole === cliDefaultRole || cRole === cliId || cRole === cleanHandle(c.provider))) {
+        return true;
+      }
+      if (cliSpec?.preset && c.preset === cliSpec.preset && (!cRole || cRole === 'acp' || cRole === cliDefaultRole || cRole === cliId)) {
         return true;
       }
       return false;
@@ -534,7 +541,7 @@ export class AutoWakeEngine {
   #isExplicitPerAgentOptIn(targetId) {
     const clean = cleanHandle(targetId);
     if (!clean) return false;
-    return this.settings.per_agent[clean] === true;
+    return Object.hasOwn(this.settings.per_agent, clean) && this.settings.per_agent[clean] === true;
   }
 
   #isShadowCloneBlocked(targetId, resolved, { manual = false } = {}) {
@@ -714,12 +721,17 @@ export class AutoWakeEngine {
     if (!clean) return false;
     const numSeq = Number(seq) || 0;
     const keys = new Set([clean]);
-    const norm = normalizeAgent(clean, this.config?.aliases);
-    if (norm) keys.add(norm);
     const spec = resolveCliSpec(clean);
-    if (spec) keys.add(spec.id);
-    if (clean === 'gemini') keys.add('agy');
-    if (clean === 'agy') keys.add('gemini');
+    if (spec) {
+      keys.add(spec.id);
+      if (spec.id !== 'agy' && spec.id !== 'gemini') {
+        const norm = normalizeAgent(clean, this.config?.aliases);
+        if (norm) keys.add(norm);
+      }
+    } else {
+      const norm = normalizeAgent(clean, this.config?.aliases);
+      if (norm) keys.add(norm);
+    }
 
     let cancelledAny = false;
     for (const k of keys) {
@@ -736,6 +748,28 @@ export class AutoWakeEngine {
       }
     }
     return cancelledAny;
+  }
+
+  onRunnerDeleted(managedId) {
+    const clean = cleanHandle(managedId);
+    if (!clean) return;
+    this.autoCreatedRunners.delete(clean);
+    this.activeWakeTargets.delete(clean);
+    const mappedTarget = this.targetByManagedId.get(clean);
+    this.targetByManagedId.delete(clean);
+    if (mappedTarget && this.managedIdByTarget.get(mappedTarget) === clean) {
+      this.managedIdByTarget.delete(mappedTarget);
+    }
+    for (const [t, m] of [...this.managedIdByTarget.entries()]) {
+      if (m === clean) this.managedIdByTarget.delete(t);
+    }
+    this.circuitOpen.delete(clean);
+    this.consecutiveFailures.delete(clean);
+    if (mappedTarget) {
+      this.circuitOpen.delete(mappedTarget);
+      this.consecutiveFailures.delete(mappedTarget);
+    }
+    this.cancelPendingForAgent(clean, { reason: 'runner_deleted' });
   }
 
   cancelPendingForAgent(agentId, { channel = null, reason = 'kicked' } = {}) {
@@ -1053,21 +1087,27 @@ export class AutoWakeEngine {
       }
     }
 
-    const mentionedExact = (msg.mentions || []).includes(c.id) || (msg.to || []).includes(c.id);
+    const isMentionAll = msg.meta?.mention_all === true;
+    const directMentions = isMentionAll
+      ? Array.isArray(msg.meta?.direct_mentions)
+        ? msg.meta.direct_mentions
+        : []
+      : msg.mentions || [];
+    const mentionedExact = directMentions.includes(c.id) || (msg.to || []).includes(c.id);
     if (mentionedExact) return true;
-    if (msg.meta?.mention_all === true && !fromManaged) return true;
+    if (isMentionAll && !fromManaged) return true;
     if (targetId && c.role && c.role === targetId) {
       const owner = this.db?.getAgent?.(c.role);
-      if (!owner || owner.metadata?.placeholder) return true;
+      if (!owner || owner.metadata?.placeholder || owner.metadata?.retired_at || owner.metadata?.removed_at) return true;
     }
     return false;
   }
 
   #isPerAgentEnabled(targetId, cliId = null) {
-    if (Object.prototype.hasOwnProperty.call(this.settings.per_agent, targetId)) {
+    if (Object.hasOwn(this.settings.per_agent, targetId)) {
       return this.settings.per_agent[targetId] !== false;
     }
-    if (cliId && Object.prototype.hasOwnProperty.call(this.settings.per_agent, cliId)) {
+    if (cliId && Object.hasOwn(this.settings.per_agent, cliId)) {
       return this.settings.per_agent[cliId] !== false;
     }
     return true;
@@ -1086,12 +1126,13 @@ export class AutoWakeEngine {
     return this.onMessage(msg, opts);
   }
 
-  onMessage(msg, { wokenByWaiter = new Set() } = {}) {
-    if (this.closed || !msg || msg.deleted_at) return;
-    if (msg.sender === 'system' || msg.meta?.managed_notice) return;
+  onMessage(msg, { wokenByWaiter = new Set(), onlyTarget = null } = {}) {
+    const outcomes = [];
+    if (this.closed || !msg || msg.deleted_at) return outcomes;
+    if (msg.sender === 'system' || msg.meta?.managed_notice) return outcomes;
 
     // Sender is clearly active — cancel any pending fallback wake for the sender
-    if (msg.sender) {
+    if (msg.sender && !onlyTarget) {
       this.markClaimed(msg.sender, msg.seq, { channel: msg.channel, reason: 'sender_active' });
     }
 
@@ -1100,16 +1141,16 @@ export class AutoWakeEngine {
       msg.meta?.actor === 'human' ||
       (msg.sender === defaultHuman && !msg.meta?.managed && msg.sender !== 'system');
 
-    if (isHuman) {
+    if (isHuman && !onlyTarget) {
       // Any human message resets autonomous agent-to-agent hop counter in this channel
       this.channelHops.set(msg.channel, 0);
     }
 
     // Never auto-wake on status/alert/system messages
-    if (msg.kind === 'status' || msg.kind === 'alert' || msg.kind === 'system') return;
+    if (msg.kind === 'status' || msg.kind === 'alert' || msg.kind === 'system') return outcomes;
 
     // Skip archived channels
-    if (this.db?.getChannel?.(msg.channel)?.archived) return;
+    if (this.db?.getChannel?.(msg.channel)?.archived) return outcomes;
 
     const fromManaged = Boolean(msg.meta?.managed) || Boolean(this.runnerManager?.agents?.has?.(msg.sender));
     const workspaceId = this.#workspaceForChannel(msg.channel);
@@ -1123,7 +1164,21 @@ export class AutoWakeEngine {
       };
 
     const candidates = this.#extractTargetCandidates(msg, roster);
-    if (!candidates.length) return;
+    if (!candidates.length) return outcomes;
+
+    const cleanOnlyTarget = onlyTarget ? cleanHandle(onlyTarget) : null;
+    const recordBlocked = (targetId, reason, viaBroadcastAll) => {
+      outcomes.push({ agent: targetId, status: 'blocked', reason, via: 'auto_wake' });
+      if (!viaBroadcastAll && isHuman) {
+        this.#emitWakeStatus({
+          agent: targetId,
+          channel: msg.channel,
+          seq: msg.seq,
+          phase: 'blocked',
+          reason,
+        });
+      }
+    };
 
     for (const candidate of candidates) {
       const rawTarget = candidate.handle;
@@ -1133,6 +1188,7 @@ export class AutoWakeEngine {
       const resolved = this.resolveTarget(rawTarget);
       if (!resolved) continue;
       const targetId = resolved.id;
+      if (cleanOnlyTarget && targetId !== cleanOnlyTarget) continue;
       const managedId = resolved.managed?.config?.id || null;
 
       // Per-channel AI Roster enforcement (kicked ALWAYS blocked, restricted requires explicit member, @all ONLY wakes explicit members)
@@ -1144,48 +1200,71 @@ export class AutoWakeEngine {
           isAutoWakePool: !resolved.managed,
         })
       ) {
+        recordBlocked(targetId, 'channel_roster_blocked', viaBroadcastAll);
         continue;
       }
 
       // Kicked Managed Runner Guard: never wake or re-enable a kicked managed runner (e.g. claude-2 kicked in #general on @claude)
       if (this.#isManagedRunnerKickedInRoster(roster, targetId, resolved.managed)) {
+        recordBlocked(targetId, 'channel_roster_blocked', viaBroadcastAll);
         continue;
       }
 
       // Shadow-Clone Protection: never auto-spawn a `-2` CLI clone or dispatch a shadow managed runner
       // when a real external MCP app already owns this handle, unless explicitly opted in via per_agent[targetId] === true
       if (this.#isShadowCloneBlocked(targetId, resolved, { manual: false })) {
+        recordBlocked(targetId, 'external_app_protected', viaBroadcastAll);
         continue;
       }
 
       // Skip removed or channel-excluded agents
-      if (this.db?.isAgentRemoved?.(targetId)) continue;
-      if (this.db?.getAgentExcludedChannels?.(targetId)?.has(msg.channel)) continue;
+      if (this.db?.isAgentRemoved?.(targetId)) {
+        recordBlocked(targetId, 'agent_removed', viaBroadcastAll);
+        continue;
+      }
+      if (this.db?.getAgentExcludedChannels?.(targetId)?.has(msg.channel)) {
+        recordBlocked(targetId, 'channel_excluded', viaBroadcastAll);
+        continue;
+      }
 
       // P1: Active hub_wait waiter (or just woken by hub_wait) -> NO duplicate wake
       if (this.hasActiveWaiter(targetId) || wokenByWaiter.has(targetId) || wokenByWaiter.has(normalizeAgent(targetId, this.config?.aliases))) {
+        outcomes.push({ agent: targetId, status: 'already_handled', reason: 'waiter', via: 'auto_wake' });
         continue;
       }
 
       // P1: Already-configured enabled managed runner already handled this message via RunnerManager.onMessage -> NO duplicate wake
       if (resolved.managed && this.#isManagedRunnerHandlingMessage(resolved.managed, msg, fromManaged, targetId)) {
+        outcomes.push({ agent: targetId, status: 'already_handled', reason: 'managed', via: 'auto_wake' });
         continue;
       }
 
       // Check global & per-agent auto-wake switches
-      if (!this.settings.enabled) continue;
-      if (!this.#isPerAgentEnabled(targetId, resolved.cli?.id)) continue;
+      if (!this.settings.enabled || !this.#isPerAgentEnabled(targetId, resolved.cli?.id)) {
+        recordBlocked(targetId, 'auto_wake_disabled', viaBroadcastAll);
+        continue;
+      }
 
       // Must be wakeable via detected local CLI or existing managed runner
       if (!resolved.cliFound && !resolved.managed) continue;
 
-      // Skip managed runner paused after fatal auth error until manual Wake retry
+      // Skip when runners are globally paused or managed runner is paused after fatal auth/budget error
+      if (this.runnerManager?.paused) {
+        recordBlocked(targetId, 'runners_paused', viaBroadcastAll);
+        continue;
+      }
       if (resolved.managed && resolved.managed.state?.auth_paused) {
+        recordBlocked(targetId, 'auth_paused', viaBroadcastAll);
+        continue;
+      }
+      if (resolved.managed && resolved.managed.state?.budget_paused) {
+        recordBlocked(targetId, 'budget_paused', viaBroadcastAll);
         continue;
       }
 
       // If an existing managed runner was explicitly disabled by the user (and not an auto-created runner whose breaker was reset), don't auto-wake
       if (resolved.managed && resolved.managed.config?.enabled === false && !this.autoCreatedRunners.has(resolved.managed.config?.id)) {
+        recordBlocked(targetId, 'runner_disabled', viaBroadcastAll);
         continue;
       }
 
@@ -1198,6 +1277,7 @@ export class AutoWakeEngine {
 
       // Circuit breaker guard
       if (this.circuitOpen.get(targetId)) {
+        outcomes.push({ agent: targetId, status: 'blocked', reason: 'circuit_open', via: 'auto_wake' });
         this.#emitWakeStatus({
           agent: targetId,
           channel: msg.channel,
@@ -1212,6 +1292,7 @@ export class AutoWakeEngine {
       if (!isHuman) {
         const curHops = Math.max(this.channelHops.get(msg.channel) || 0, Number(msg.meta?.hop || 0));
         if (curHops >= this.settings.max_hops) {
+          outcomes.push({ agent: targetId, status: 'blocked', reason: 'max_hops_reached', via: 'auto_wake' });
           this.#emitWakeStatus({
             agent: targetId,
             channel: msg.channel,
@@ -1226,6 +1307,7 @@ export class AutoWakeEngine {
       // Single-flight mutex: if currently executing a wake for this agent, coalesce into latest follow-up
       if (this.inFlight.has(targetId)) {
         this.queuedAfterInFlight.set(targetId, { msg, isHuman, viaBroadcastAll });
+        outcomes.push({ agent: targetId, status: 'queued', via: 'auto_wake' });
         continue;
       }
 
@@ -1265,6 +1347,7 @@ export class AutoWakeEngine {
         grace_ms: delayMs,
         ...(pushActive ? { push_active: true } : {}),
       });
+      outcomes.push({ agent: targetId, status: 'grace', via: 'auto_wake' });
 
       entry.timer = setTimeout(() => {
         this.pendingTimers.delete(targetId);
@@ -1273,6 +1356,7 @@ export class AutoWakeEngine {
       entry.timer.unref?.();
       this.pendingTimers.set(targetId, entry);
     }
+    return outcomes;
   }
 
   async #onGraceElapsed(targetId, entry) {
@@ -1302,8 +1386,16 @@ export class AutoWakeEngine {
       this.#emitWakeStatus({ agent: targetId, channel: msg.channel, seq: msg.seq, phase: 'cancelled', reason: 'external_app_protected' });
       return;
     }
+    if (this.runnerManager?.paused) {
+      this.#emitWakeStatus({ agent: targetId, channel: msg.channel, seq: msg.seq, phase: 'cancelled', reason: 'runners_paused' });
+      return;
+    }
     if (resolvedNow?.managed?.state?.auth_paused) {
       this.#emitWakeStatus({ agent: targetId, channel: msg.channel, seq: msg.seq, phase: 'cancelled', reason: 'auth_paused' });
+      return;
+    }
+    if (resolvedNow?.managed?.state?.budget_paused) {
+      this.#emitWakeStatus({ agent: targetId, channel: msg.channel, seq: msg.seq, phase: 'cancelled', reason: 'budget_paused' });
       return;
     }
 
@@ -1524,12 +1616,14 @@ export class AutoWakeEngine {
     const wmKey = this.#watermarkKey(workspaceId, channel, targetId);
 
     this.inFlight.add(targetId);
+    const prevWm = this.lastWokenSeq.get(wmKey) || 0;
+    const prevAgentWm = this.agentLastWokenSeq.get(targetId) || 0;
     try {
       // Advance monotonic watermark BEFORE dispatching to guarantee no duplicate wakes
-      if (seq != null && seq > (this.lastWokenSeq.get(wmKey) || 0)) {
+      if (seq != null && seq > prevWm) {
         this.lastWokenSeq.set(wmKey, seq);
       }
-      if (seq != null && seq > (this.agentLastWokenSeq.get(targetId) || 0)) {
+      if (seq != null && seq > prevAgentWm) {
         this.agentLastWokenSeq.set(targetId, seq);
       }
       this.lastWakeAt.set(targetId, Date.now());
@@ -1569,7 +1663,29 @@ export class AutoWakeEngine {
       };
 
       if (typeof this.runnerManager.wakeAgent === 'function') {
-        await this.runnerManager.wakeAgent(managedId, dispatchMsg);
+        const wakeRes = await this.runnerManager.wakeAgent(managedId, dispatchMsg);
+        if (wakeRes && wakeRes.ok === false) {
+          this.activeWakeTargets.delete(managedId);
+          if (seq != null && this.lastWokenSeq.get(wmKey) === seq) {
+            if (prevWm > 0) this.lastWokenSeq.set(wmKey, prevWm);
+            else this.lastWokenSeq.delete(wmKey);
+          }
+          if (seq != null && this.agentLastWokenSeq.get(targetId) === seq) {
+            if (prevAgentWm > 0) this.agentLastWokenSeq.set(targetId, prevAgentWm);
+            else this.agentLastWokenSeq.delete(targetId);
+          }
+          const blockReason = wakeRes.reason || 'wake_rejected';
+          this.#emitWakeStatus({
+            agent: targetId,
+            channel,
+            seq,
+            phase: 'blocked',
+            reason: blockReason,
+            managed_id: managedId,
+          });
+          this.broadcastReachability(channel);
+          return { ok: false, agent: targetId, managed_id: managedId, channel, seq, reason: blockReason };
+        }
       } else {
         this.runnerManager.onMessage(dispatchMsg);
       }
@@ -1599,8 +1715,8 @@ export class AutoWakeEngine {
       const queued = this.queuedAfterInFlight.get(targetId);
       if (queued && !this.closed) {
         this.queuedAfterInFlight.delete(targetId);
-        // Re-evaluate the coalesced burst message through onMessage
-        this.onMessage(queued.msg);
+        // Re-evaluate the coalesced burst message for this target only
+        this.onMessage(queued.msg, { onlyTarget: targetId });
       }
     }
   }
@@ -1739,14 +1855,30 @@ export class AutoWakeEngine {
       });
     }
 
-    // 4. Add every detected local CLI so users can @mention them immediately without manual setup
+    // 4. Add every detected local CLI so users can @mention them immediately without manual setup.
+    //    If a managed runner already owns this CLI (e.g. `opencode-2`) and there is no separate external app,
+    //    attach `cli_aliases` onto that managed runner instead of creating a phantom duplicate row.
     for (const cli of detectedClis) {
       if (!cli.found) continue;
       const mappedManaged = this.#findManagedRunnerFor(cli.id, cli);
+      const mappedId = mappedManaged?.config?.id || null;
+      if (
+        mappedId &&
+        mappedId !== cli.id &&
+        !entries.has(cli.id) &&
+        entries.has(mappedId) &&
+        !this.#hasExternalAgentFor(cli.id, dbAgentById.get(cli.id))
+      ) {
+        const existing = entries.get(mappedId);
+        const aliasesSet = new Set(existing.cli_aliases || []);
+        aliasesSet.add(cli.id);
+        existing.cli_aliases = [...aliasesSet];
+        continue;
+      }
       ensureEntry(cli.id, {
         label: cli.label,
         cli_id: cli.id,
-        managed_id: mappedManaged?.config?.id || null,
+        managed_id: mappedId,
         managed: mappedManaged,
         cli,
       });
@@ -1788,7 +1920,9 @@ export class AutoWakeEngine {
         effectiveManaged?.state?.auth_paused ||
           (rec.dbAgent?.metadata?.managed && rec.dbAgent?.metadata?.auth_paused),
       );
-      const isExternalUnopted = externalApp && this.settings.per_agent[id] !== true && !exactManaged;
+      const budgetPaused = Boolean(effectiveManaged?.state?.budget_paused);
+      const isExternalUnopted =
+        externalApp && !(Object.hasOwn(this.settings.per_agent, id) && this.settings.per_agent[id] === true) && !exactManaged;
 
       let membership = 'default';
       if (kickedSet.has(id)) {
@@ -1823,7 +1957,8 @@ export class AutoWakeEngine {
 
       if (isExternalUnopted) {
         const seenMs = rec.dbAgent?.last_seen ? Date.parse(rec.dbAgent.last_seen) : NaN;
-        const seenRecently = Number.isNaN(seenMs) ? true : Date.now() - seenMs <= 15 * 60 * 1000;
+        const onlineWindowMs = (Number(this.config?.presence?.onlineMinutes) || 5) * 60 * 1000;
+        const seenRecently = Number.isNaN(seenMs) ? false : Date.now() - seenMs <= onlineWindowMs;
         const dbStatus = rec.dbAgent?.status || '';
         const extOnline = (dbStatus === 'online' || dbStatus === 'working' || dbStatus === 'busy') && seenRecently;
 
@@ -1848,6 +1983,9 @@ export class AutoWakeEngine {
       } else if (authPaused) {
         state = 'manual';
         detail = 'Paused after login/auth error — run /login, then click Wake to retry';
+      } else if (budgetPaused) {
+        state = 'manual';
+        detail = 'Paused after hitting budget cap — raise or clear budget to resume';
       } else if (managedListeningInChannel) {
         state = 'listening';
         detail = effectiveManaged.state?.status === 'running' ? 'Running a turn right now' : 'Managed runner listening on @mention';
@@ -1883,6 +2021,8 @@ export class AutoWakeEngine {
         external_app: externalApp,
         status,
         auth_paused: authPaused,
+        budget_paused: budgetPaused,
+        ...(rec.cli_aliases?.length ? { cli_aliases: rec.cli_aliases } : {}),
       });
     }
 
@@ -2001,6 +2141,15 @@ export class AutoWakeEngine {
 
     const maxSeq = unread[unread.length - 1].seq;
 
+    // Atomically advance watermark before returning (cap session maps at 500 entries)
+    const setCapped = (map, k, v) => {
+      if (map.has(k)) map.delete(k);
+      map.set(k, v);
+      while (map.size > 500) {
+        const oldest = map.keys().next().value;
+        map.delete(oldest);
+      }
+    };
     if (eventName === 'Stop') {
       const continuations = this.hookStopContinuations.get(sessionKey) || 0;
       const stopActive = p.stop_hook_active === true;
@@ -2012,12 +2161,10 @@ export class AutoWakeEngine {
       if (stopActive && maxSeq <= lastPushed) {
         return {};
       }
-      // Atomically advance watermark & continuation counter BEFORE returning
-      this.hookSessionSeq.set(sessionKey, maxSeq);
-      this.hookStopContinuations.set(sessionKey, continuations + 1);
+      setCapped(this.hookSessionSeq, sessionKey, maxSeq);
+      setCapped(this.hookStopContinuations, sessionKey, continuations + 1);
     } else {
-      // Atomically advance watermark BEFORE returning
-      this.hookSessionSeq.set(sessionKey, maxSeq);
+      setCapped(this.hookSessionSeq, sessionKey, maxSeq);
     }
 
     this.db.setCursor(agentId, maxSeq);
@@ -2071,6 +2218,14 @@ export class AutoWakeEngine {
 
     const maxSeq = unread[unread.length - 1].seq;
 
+    const setCapped = (map, k, v) => {
+      if (map.has(k)) map.delete(k);
+      map.set(k, v);
+      while (map.size > 500) {
+        const oldest = map.keys().next().value;
+        map.delete(oldest);
+      }
+    };
     if (eventName === 'Stop') {
       const continuations = this.hookStopContinuations.get(sessionKey) || 0;
       const continuationActive = Boolean(p.continuationActive ?? p.continuation_active);
@@ -2080,10 +2235,10 @@ export class AutoWakeEngine {
       if (continuationActive && maxSeq <= lastPushed) {
         return {};
       }
-      this.hookSessionSeq.set(sessionKey, maxSeq);
-      this.hookStopContinuations.set(sessionKey, continuations + 1);
+      setCapped(this.hookSessionSeq, sessionKey, maxSeq);
+      setCapped(this.hookStopContinuations, sessionKey, continuations + 1);
     } else {
-      this.hookSessionSeq.set(sessionKey, maxSeq);
+      setCapped(this.hookSessionSeq, sessionKey, maxSeq);
     }
 
     this.db.setCursor(agentId, maxSeq);

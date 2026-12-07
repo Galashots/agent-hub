@@ -332,6 +332,16 @@ export async function handleA2aRpc(runtime, rpc, defaultAgent = '', authCtx = {}
         if (!run) {
           return { jsonrpc: '2.0', id, error: { code: -32001, message: `Task '${rawId}' not found` } };
         }
+        if (boundAgent) {
+          runtime.db.assertAgentAllowed(boundAgent, run.channel || null);
+          if (run.agent_id !== boundAgent) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              error: { code: -32003, message: `Scoped token for @${boundAgent} cannot cancel runs for @${run.agent_id}` },
+            };
+          }
+        }
         if (typeof runtime.runner.interruptAgent === 'function') {
           await runtime.runner.interruptAgent(run.agent_id).catch(() => {});
         }
@@ -362,6 +372,9 @@ export async function handleA2aRpc(runtime, rpc, defaultAgent = '', authCtx = {}
         if (!msg) {
           return { jsonrpc: '2.0', id, error: { code: -32001, message: `Task #${seq} not found` } };
         }
+        if (boundAgent) {
+          runtime.db.assertAgentAllowed(boundAgent, msg.channel);
+        }
         let cancelledProposal = false;
         let interruptedRun = null;
         if (msg.kind === 'proposal' && (!msg.proposal_status || msg.proposal_status === 'pending')) {
@@ -387,8 +400,10 @@ export async function handleA2aRpc(runtime, rpc, defaultAgent = '', authCtx = {}
               ['queued', 'running', 'awaiting_approval'].includes(r.status),
           );
           if (active) {
-            await runtime.runner.interruptAgent(active.agent_id).catch(() => {});
-            interruptedRun = active.id;
+            if (!boundAgent || active.agent_id === boundAgent) {
+              await runtime.runner.interruptAgent(active.agent_id).catch(() => {});
+              interruptedRun = active.id;
+            }
           }
         }
         const refreshed = runtime.db.getMessage(seq) || msg;

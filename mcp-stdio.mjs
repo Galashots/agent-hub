@@ -13,10 +13,75 @@ import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import { URL, fileURLToPath } from 'node:url';
-import { ensureDataDir, loadConfig, normalizeAgent, readExistingToken } from './src/config.mjs';
+import { acquireStartupLock, ensureDataDir, loadConfig, normalizeAgent, readExistingToken, rotateLogIfLarge } from './src/config.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_SCRIPT = path.join(__dirname, 'src', 'server.mjs');
+
+const LOOPBACK_HOST_LITERALS = new Map([
+  ['127.0.0.1', '127.0.0.1'],
+  ['localhost', 'localhost'],
+  ['::1', '[::1]'],
+  ['[::1]', '[::1]'],
+  ['0.0.0.0', '127.0.0.1'],
+]);
+const TOKEN_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=-';
+
+function stripTrailingSlashes(raw) {
+  const s = String(raw || '');
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end -= 1;
+  return end === s.length ? s : s.slice(0, end);
+}
+
+function sanitizeAuthToken(raw) {
+  const s = String(raw || '').trim();
+  if (s.length < 1 || s.length > 512) return '';
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const idx = TOKEN_ALPHABET.indexOf(s[i]);
+    if (idx === -1) return '';
+    out += TOKEN_ALPHABET[idx];
+  }
+  return out;
+}
+
+function buildValidatedLocalHubUrl(rawHost, rawPort) {
+  const portNum = Number(rawPort);
+  const safePort = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? portNum : 18790;
+  const hostKey = String(rawHost || '').trim().toLowerCase();
+  const literalLoopback = LOOPBACK_HOST_LITERALS.get(hostKey);
+  if (literalLoopback) return `http://${literalLoopback}:${safePort}`;
+  const parts = hostKey.split('.');
+  if (parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p))) {
+    const octets = parts.map((p) => Number.parseInt(p, 10));
+    if (octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      return `http://${octets[0]}.${octets[1]}.${octets[2]}.${octets[3]}:${safePort}`;
+    }
+  }
+  return `http://127.0.0.1:${safePort}`;
+}
+
+function parseValidatedHubUrl(rawUrl, fallbackUrl = 'http://127.0.0.1:18790') {
+  const candidate = stripTrailingSlashes(String(rawUrl || '').trim());
+  if (!candidate) return fallbackUrl;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(`Invalid Agent Hub URL: ${candidate}`);
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+    throw new Error(`Unsupported Agent Hub URL: ${candidate}`);
+  }
+  const proto = parsed.protocol === 'https:' ? 'https:' : 'http:';
+  const hostKey = parsed.hostname.toLowerCase();
+  const literalLoopback = LOOPBACK_HOST_LITERALS.get(hostKey);
+  const portPart = parsed.port ? `:${Number.parseInt(parsed.port, 10)}` : '';
+  const pathPart = parsed.pathname && parsed.pathname !== '/' ? stripTrailingSlashes(parsed.pathname) : '';
+  if (literalLoopback) return `${proto}//${literalLoopback}${portPart}${pathPart}`;
+  return stripTrailingSlashes(`${parsed.origin}${pathPart}`);
+}
 
 function parseArgs(argv) {
   let agent = process.env.AGENT_HUB_AGENT || '';
@@ -50,10 +115,14 @@ function parseArgs(argv) {
 
   const resolvedAgent = normalizeAgent(agent || (claudeChannel ? 'claude' : ''), config.aliases);
 
+  const resolvedBaseUrl = baseUrl
+    ? parseValidatedHubUrl(baseUrl)
+    : buildValidatedLocalHubUrl(config.host, config.port);
+
   return {
     config,
     agent: resolvedAgent,
-    baseUrl: (baseUrl || config.baseUrl).replace(/\/+$/, ''),
+    baseUrl: resolvedBaseUrl,
     dataDir,
     configPath,
     preset,
@@ -67,6 +136,11 @@ const CLAUDE_CHANNEL_INSTRUCTIONS =
 
 const opts = parseArgs(process.argv.slice(2));
 const { config, agent, baseUrl, claudeChannel } = opts;
+const ignoreBrokenPipe = (err) => {
+  if (err?.code !== 'EPIPE') throw err;
+};
+process.stdout?.on('error', ignoreBrokenPipe);
+process.stderr?.on('error', ignoreBrokenPipe);
 let mcpSessionId = null;
 let mcpProtocolVersion = null;
 let framingMode = 'ndjson';
@@ -76,6 +150,7 @@ let channelReconnectTimer = null;
 let channelStarted = false;
 let lastChannelSeq = 0;
 let channelReadySeen = false;
+const activeHttpReqs = new Set();
 
 function httpRequest(urlStr, { method = 'GET', headers = {}, body = null, timeoutMs = 130000 } = {}) {
   return new Promise((resolve, reject) => {
@@ -85,6 +160,7 @@ function httpRequest(urlStr, { method = 'GET', headers = {}, body = null, timeou
     const bodyBuf = body != null ? Buffer.from(body, 'utf8') : null;
     if (bodyBuf) reqHeaders['Content-Length'] = String(bodyBuf.length);
 
+    let gotHeaders = false;
     const req = lib.request(
       {
         hostname: u.hostname,
@@ -95,9 +171,11 @@ function httpRequest(urlStr, { method = 'GET', headers = {}, body = null, timeou
         agent: false,
       },
       (res) => {
+        gotHeaders = true;
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => {
+          activeHttpReqs.delete(req);
           resolve({
             status: res.statusCode || 0,
             headers: res.headers,
@@ -106,18 +184,26 @@ function httpRequest(urlStr, { method = 'GET', headers = {}, body = null, timeou
         });
       },
     );
+    activeHttpReqs.add(req);
     req.setTimeout(timeoutMs, () => {
       req.destroy(new Error('Request timed out'));
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      activeHttpReqs.delete(req);
+      err.beforeHeaders = !gotHeaders;
+      reject(err);
+    });
+    req.on('close', () => {
+      activeHttpReqs.delete(req);
+    });
     if (bodyBuf) req.write(bodyBuf);
     req.end();
   });
 }
 
-async function isHealthy() {
+async function isHealthy(timeoutMs = 2500) {
   try {
-    const res = await httpRequest(`${baseUrl}/health`, { method: 'GET', timeoutMs: 1200 });
+    const res = await httpRequest(`${baseUrl}/health`, { method: 'GET', timeoutMs });
     return res.status >= 200 && res.status < 300;
   } catch {
     return false;
@@ -125,43 +211,56 @@ async function isHealthy() {
 }
 
 async function ensureServerRunning() {
-  if (await isHealthy()) return true;
+  if (await isHealthy(2500)) return true;
   if (startServerPromise) return startServerPromise;
 
   startServerPromise = (async () => {
     try {
+      // One quick retry before spawning so transient stalls (backups/AV/GC) never trigger duplicate spawns.
+      await new Promise((r) => setTimeout(r, 250));
+      if (await isHealthy(2500)) return true;
+
       ensureDataDir(config.dataDir);
-      const u = new URL(baseUrl);
-      const childEnv = {
-        ...process.env,
-        AGENT_HUB_HOST: u.hostname,
-        AGENT_HUB_PORT: u.port || '18790',
-        AGENT_HUB_DATA_DIR: config.dataDir,
-      };
-      if (opts.configPath) childEnv.AGENT_HUB_CONFIG = opts.configPath;
-      if (opts.preset) childEnv.AGENT_HUB_PRESET = opts.preset;
-
-      const logFd = fs.openSync(config.logPath, 'a');
-      const child = spawn(process.execPath, ['--no-warnings', SERVER_SCRIPT], {
-        cwd: config.rootDir,
-        env: childEnv,
-        detached: true,
-        stdio: ['ignore', logFd, logFd],
-        windowsHide: true,
-      });
-      child.unref();
+      const lock = acquireStartupLock(config.dataDir);
       try {
-        fs.closeSync(logFd);
-      } catch {
-        /* ignore */
-      }
+        if (lock.acquired) {
+          if (await isHealthy(1500)) return true;
+          const u = new URL(baseUrl);
+          const childEnv = {
+            ...process.env,
+            AGENT_HUB_HOST: u.hostname,
+            AGENT_HUB_PORT: u.port || '18790',
+            AGENT_HUB_DATA_DIR: config.dataDir,
+          };
+          if (opts.configPath) childEnv.AGENT_HUB_CONFIG = opts.configPath;
+          if (opts.preset) childEnv.AGENT_HUB_PRESET = opts.preset;
 
-      const deadline = Date.now() + 8000;
-      while (Date.now() < deadline) {
-        if (await isHealthy()) return true;
-        await new Promise((r) => setTimeout(r, 150));
+          rotateLogIfLarge(config.logPath);
+          const logFd = fs.openSync(config.logPath, 'a');
+          const child = spawn(process.execPath, ['--no-warnings', SERVER_SCRIPT], {
+            cwd: config.rootDir,
+            env: childEnv,
+            detached: true,
+            stdio: ['ignore', logFd, logFd],
+            windowsHide: true,
+          });
+          child.unref();
+          try {
+            fs.closeSync(logFd);
+          } catch {
+            /* ignore */
+          }
+        }
+
+        const deadline = Date.now() + 10000;
+        while (Date.now() < deadline) {
+          if (await isHealthy(2000)) return true;
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        return false;
+      } finally {
+        lock.release();
       }
-      return false;
     } finally {
       startServerPromise = null;
     }
@@ -200,6 +299,16 @@ function emitClaudeChannelMessage(msg) {
 
   const mentions = Array.isArray(msg.mentions) ? msg.mentions : [];
   const to = Array.isArray(msg.to) ? msg.to : [];
+  const deliveredTo = Array.isArray(msg.delivered_to) ? msg.delivered_to : null;
+  if (deliveredTo && deliveredTo.length > 0) {
+    const deliveredMatch = deliveredTo.some((d) => {
+      const a = typeof d === 'string' ? d : d?.agent;
+      return a === targetAgent || a === '*';
+    });
+    if (!deliveredMatch) return;
+  } else if (deliveredTo && deliveredTo.length === 0 && msg.meta?.delivery_checked) {
+    return;
+  }
   const addressed = mentions.includes(targetAgent) || to.includes(targetAgent) || msg.meta?.mention_all === true;
   if (!addressed) return;
 
@@ -257,14 +366,15 @@ function connectClaudeChannelSse(backoffMs = 1000) {
   if (channelReadySeen && lastChannelSeq > 0) {
     qs.set('since_seq', String(lastChannelSeq));
   }
-  const u = new URL(`${baseUrl}/events?${qs.toString()}`);
+  const safeOrigin = parseValidatedHubUrl(baseUrl);
+  const u = new URL(`${safeOrigin}/events?${qs.toString()}`);
   const lib = u.protocol === 'https:' ? https : http;
-  const token = readExistingToken(config);
+  const token = sanitizeAuthToken(readExistingToken(config));
   const headers = {
     Accept: 'text/event-stream',
     'Cache-Control': 'no-cache',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
   };
-  if (token) headers.Authorization = `Bearer ${token}`;
 
   let sseBuf = '';
   const processEventBlock = (block) => {
@@ -360,14 +470,14 @@ async function forwardRpc(rpc) {
     return;
   }
 
-  const token = readExistingToken(config);
+  const token = sanitizeAuthToken(readExistingToken(config));
   const targetUrl = agent ? `${baseUrl}/mcp?agent=${encodeURIComponent(agent)}` : `${baseUrl}/mcp`;
   const headers = {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',
     'X-Hub-Transport': 'stdio',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
   };
-  if (token) headers.Authorization = `Bearer ${token}`;
   if (mcpSessionId) headers['Mcp-Session-Id'] = mcpSessionId;
   if (mcpProtocolVersion && rpc?.method !== 'initialize' && rpc?.method !== 'server/discover') {
     headers['MCP-Protocol-Version'] = mcpProtocolVersion;
@@ -384,13 +494,39 @@ async function forwardRpc(rpc) {
         }
       : rpc;
 
+  const calledTool = rpc?.method === 'tools/call' ? String(rpc?.params?.name || '') : '';
+  const argTimeoutSec = Number(rpc?.params?.arguments?.timeout_seconds || 0);
+  const rpcTimeoutMs =
+    calledTool === 'hub_propose'
+      ? Math.max(330000, (Math.min(argTimeoutSec || 60, 300) + 30) * 1000)
+      : Math.max(130000, (Math.min(argTimeoutSec || 60, 300) + 30) * 1000);
+
   try {
-    const res = await httpRequest(targetUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(outboundRpc),
-      timeoutMs: 130000,
-    });
+    let res;
+    try {
+      res = await httpRequest(targetUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(outboundRpc),
+        timeoutMs: rpcTimeoutMs,
+      });
+    } catch (firstErr) {
+      if (firstErr?.beforeHeaders && (firstErr?.code === 'ECONNREFUSED' || firstErr?.code === 'ECONNRESET') && !stdinEnded) {
+        const restarted = await ensureServerRunning();
+        if (restarted) {
+          res = await httpRequest(targetUrl, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(outboundRpc),
+            timeoutMs: rpcTimeoutMs,
+          });
+        } else {
+          throw firstErr;
+        }
+      } else {
+        throw firstErr;
+      }
+    }
     const newSid = res.headers['mcp-session-id'];
     if (newSid) mcpSessionId = Array.isArray(newSid) ? newSid[0] : newSid;
     const newVer = res.headers['mcp-protocol-version'];
@@ -537,5 +673,13 @@ process.stdin.on('data', (chunk) => {
 process.stdin.on('end', () => {
   stdinEnded = true;
   stopClaudeChannelStream();
+  for (const req of [...activeHttpReqs]) {
+    try {
+      req.destroy(new Error('stdin closed'));
+    } catch {
+      /* ignore */
+    }
+  }
+  activeHttpReqs.clear();
   maybeExit();
 });

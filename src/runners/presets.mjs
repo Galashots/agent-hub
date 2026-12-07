@@ -578,6 +578,7 @@ export const ACP_PRESETS = [
     fullCommand: ['opencode', 'acp'],
     commandLine: 'opencode acp',
     envKey: '',
+    modelsArgs: ['models'],
     install: 'npm i -g opencode-ai',
     note: 'OpenCode multi-model coding agent over ACP v1 stdio.',
   },

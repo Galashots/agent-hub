@@ -845,6 +845,17 @@ where
                             cookie: Some(cookie),
                         });
                     }
+                    // Our built-in room has a token, yet another authenticated Hub is already
+                    // occupying this port with a different room token. Fail cleanly with settings
+                    // guidance instead of silently dropping into an unauthenticated 401 trap.
+                    return Err(ConnectError::fatal_with_action(
+                        "Another Agent Hub is already running on this port.",
+                        Some("open_settings"),
+                        Some(format!(
+                            "Port {} is serving a different Agent Hub room. Switch ports in Room Settings, or point Room Settings to that Hub's data folder to sign in automatically.",
+                            settings.port
+                        )),
+                    ));
                 }
             }
             // An external Agent Hub server is already listening on this port.
@@ -956,6 +967,14 @@ fn launch_and_wait_for_health(
     })?;
 
     let log_path = spec.data_dir.join("hub.log");
+    const MAX_HUB_LOG_BYTES: u64 = 5 * 1024 * 1024;
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() > MAX_HUB_LOG_BYTES {
+            let rotated = spec.data_dir.join("hub.log.1");
+            let _ = fs::remove_file(&rotated);
+            let _ = fs::rename(&log_path, &rotated);
+        }
+    }
     let (stdout_cfg, stderr_cfg) = match OpenOptions::new()
         .create(true)
         .append(true)

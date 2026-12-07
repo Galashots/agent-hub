@@ -293,7 +293,7 @@ where
     let copy_url_item = MenuItem::with_id(
         app,
         "copy_url",
-        "Copy Sign-In URL",
+        "Copy Local Room URL",
         has_port,
         None::<&str>,
     )?;
@@ -494,7 +494,19 @@ fn detected_clients() -> Vec<&'static str> {
         ("Claude Code CLI", "claude"),
         ("Codex CLI", "codex"),
         ("Gemini CLI", "gemini"),
+        ("Antigravity CLI", "agy"),
+        ("OpenCode CLI", "opencode"),
         ("Oh My Pi CLI", "omp"),
+        ("Qwen Code CLI", "qwen"),
+        ("Kimi CLI", "kimi"),
+        ("Grok CLI", "grok"),
+        ("Hermes CLI", "hermes"),
+        ("Goose CLI", "goose"),
+        ("Cline CLI", "cline"),
+        ("Kiro CLI", "kiro-cli"),
+        ("Zed", "zed"),
+        ("Windsurf", "windsurf"),
+        ("VS Code", "code"),
     ] {
         if on_path(&dirs, command) {
             names.push(name);

@@ -18,7 +18,9 @@ import { redactSecrets } from '../schema.mjs';
 import { summarizeToolInput } from './summaries.mjs';
 
 const MAX_HISTORY_TURNS = 20;
-const FALLBACK_RETRY_STATUSES = new Set([429, 502, 503, 504, 529]);
+const FALLBACK_RETRY_STATUSES = new Set([402, 429, 502, 503, 504, 529]);
+const FALLBACK_ERROR_TEXT_RE =
+  /\b(rate[- ]?limit|too many requests|quota|insufficient[_ ]?quota|credit|billing|overloaded|temporarily unavailable|model[- ]?not[- ]?found|unknown model|invalid model|model .* not available|does not exist|capacity)\b/i;
 const MAX_TOOL_RESULT_CHARS = 24_000;
 
 export const DEFAULT_MAX_TOOL_ROUNDS = 8;
@@ -57,6 +59,17 @@ export const HUB_TOOL_ALIASES = Object.freeze({
 
 export function isFallbackRetryableStatus(status) {
   return FALLBACK_RETRY_STATUSES.has(Number(status));
+}
+
+export function isFallbackRetryableError(err) {
+  if (!err) return false;
+  const status = Number(err.httpStatus);
+  if (FALLBACK_RETRY_STATUSES.has(status)) return true;
+  const msg = String(err.message || '');
+  if (status === 404 && /\b(model|not found|does not exist|unavailable)\b/i.test(msg)) return true;
+  // Pre-delta HTTP 200 JSON / SSE stream provider error indicating quota, rate-limit, overload, or unavailable model
+  if (!status && FALLBACK_ERROR_TEXT_RE.test(msg)) return true;
+  return false;
 }
 
 function sleepAbortable(ms, signal) {
@@ -664,9 +677,11 @@ export class OpenAICompatSession extends EventEmitter {
                   !ac.signal.aborted &&
                   !emittedDelta &&
                   i + 1 < chain.length &&
-                  isFallbackRetryableStatus(retryErr?.httpStatus);
+                  isFallbackRetryableError(retryErr);
                 if (!retryFallback) throw explicit ? retryErr : err;
-                lastReason = `${chain[i]} returned HTTP ${retryErr.httpStatus}`;
+                lastReason = retryErr.httpStatus
+                  ? `${chain[i]} returned HTTP ${retryErr.httpStatus}`
+                  : `${chain[i]} failed: ${String(retryErr.message || '').slice(0, 120)}`;
                 this.emit('log', { stream: 'fallback', text: `${lastReason}; switching to ${chain[i + 1]}` });
                 const baseDelay = retryErr.retryAfterMs ?? this.fallbackDelayMs;
                 const jitter = baseDelay > 0 ? Math.floor(Math.random() * Math.min(80, Math.ceil(baseDelay / 2))) : 0;
@@ -678,9 +693,11 @@ export class OpenAICompatSession extends EventEmitter {
               !ac.signal.aborted &&
               !emittedDelta &&
               i + 1 < chain.length &&
-              isFallbackRetryableStatus(err?.httpStatus);
+              isFallbackRetryableError(err);
             if (!canFallback) throw err;
-            lastReason = `${chain[i]} returned HTTP ${err.httpStatus}`;
+            lastReason = err.httpStatus
+              ? `${chain[i]} returned HTTP ${err.httpStatus}`
+              : `${chain[i]} failed: ${String(err.message || '').slice(0, 120)}`;
             this.emit('log', { stream: 'fallback', text: `${lastReason}; switching to ${chain[i + 1]}` });
             const baseDelay = err.retryAfterMs ?? this.fallbackDelayMs;
             const jitter = baseDelay > 0 ? Math.floor(Math.random() * Math.min(80, Math.ceil(baseDelay / 2))) : 0;
@@ -764,15 +781,38 @@ export class OpenAICompatSession extends EventEmitter {
 
         round++;
         const nextTools = round < this.maxToolRounds ? activeTools : null;
-        r = await this.request(messages, {
-          signal: ac.signal,
-          modelOverride: lastModel,
-          effortOverride,
-          tools: nextTools,
-          onDelta: (delta) => emitTextDelta(delta),
-          onThinking: (delta) => emitThinkingDelta(delta),
-          onToolStart: (t) => emitToolStartEarly(t),
-        });
+        let roundDelta = false;
+        try {
+          r = await this.request(messages, {
+            signal: ac.signal,
+            modelOverride: lastModel,
+            effortOverride,
+            tools: nextTools,
+            onDelta: (delta) => {
+              roundDelta = true;
+              emitTextDelta(delta);
+            },
+            onThinking: (delta) => emitThinkingDelta(delta),
+            onToolStart: (t) => emitToolStartEarly(t),
+          });
+        } catch (roundErr) {
+          if (!ac.signal.aborted && !roundDelta && isFallbackRetryableStatus(roundErr?.httpStatus)) {
+            const delayMs = roundErr.retryAfterMs ?? Math.max(this.fallbackDelayMs, 250);
+            this.emit('log', { stream: 'retry', text: `Transient HTTP ${roundErr.httpStatus} on tool round ${round}; retrying once` });
+            await sleepAbortable(delayMs, ac.signal);
+            r = await this.request(messages, {
+              signal: ac.signal,
+              modelOverride: lastModel,
+              effortOverride,
+              tools: nextTools,
+              onDelta: (delta) => emitTextDelta(delta),
+              onThinking: (delta) => emitThinkingDelta(delta),
+              onToolStart: (t) => emitToolStartEarly(t),
+            });
+          } else {
+            throw roundErr;
+          }
+        }
         totalUsage = mergeUsage(totalUsage, r.usage);
         lastRoundUsage = r.usage || lastRoundUsage;
         lastModel = r.model;

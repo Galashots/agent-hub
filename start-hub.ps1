@@ -8,7 +8,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $server = Join-Path $root 'src\server.mjs'
-$nodeExe = (Get-Command node).Source
+$nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+if (-not $nodeCmd) { throw 'Node.js 22.13 or newer is required (node not found on PATH).' }
+$nodeExe = $nodeCmd.Source
+$nodeVer = (& $nodeExe -p "process.versions.node").Trim().Split('.') | ForEach-Object { [int]$_ }
+if ($nodeVer[0] -lt 22 -or ($nodeVer[0] -eq 22 -and $nodeVer[1] -lt 13)) {
+  throw "Node.js 22.13 or newer is required (found $($nodeVer -join '.'))."
+}
 $baseUrl = "http://${HostAddr}:${Port}"
 
 if (-not $DataDir) { $DataDir = Join-Path $root 'data' }
@@ -29,21 +35,8 @@ function Test-HubHealth {
 }
 
 if (-not (Test-HubHealth)) {
-  $cmd = "`"$nodeExe`" --no-warnings `"$server`""
-  $startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
-  $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-    CommandLine = $cmd
-    CurrentDirectory = $root
-    ProcessStartupInformation = $startup
-  }
-  if ($res.ReturnValue -ne 0) {
-    throw "Win32_Process.Create failed with code $($res.ReturnValue)"
-  }
-  $deadline = (Get-Date).AddSeconds(8)
-  while ((Get-Date) -lt $deadline) {
-    if (Test-HubHealth) { break }
-    Start-Sleep -Milliseconds 150
-  }
+  # Use cli.mjs start so startup shares the cross-process lockfile and redirects stdout/stderr to hub.log.
+  & $nodeExe --no-warnings (Join-Path $root 'cli.mjs') start --port $Port --host $HostAddr --data-dir $DataDir
 }
 
 if (-not (Test-HubHealth)) {

@@ -2,10 +2,10 @@
 // Runs local commands without a shell (shell: false), enforces protected-action guards,
 // redacts secrets from stdout/stderr ring buffers, supports restart policies + interval schedules,
 // and tears down entire process trees cleanly on stop and hub shutdown.
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { nowIso } from '../config.mjs';
-import { resolveCommand } from './env.mjs';
+import { buildChildEnv, killTree, resolveCommand } from './env.mjs';
 import { protectedReason } from './protected.mjs';
 import { looksLikeSecret, redactSecrets } from './schema.mjs';
 
@@ -69,29 +69,7 @@ export function normalizeJobConfig(input = {}, { defaultCwd = '' } = {}) {
 
 function killProcessTree(child) {
   if (!child || !child.pid) return;
-  const pid = child.pid;
-  try {
-    if (process.platform === 'win32') {
-      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore',
-        timeout: 3000,
-      });
-    } else {
-      try {
-        process.kill(-pid, 'SIGTERM');
-      } catch {
-        child.kill('SIGTERM');
-      }
-    }
-  } catch {
-    /* ignore */
-  }
-  try {
-    child.kill('SIGKILL');
-  } catch {
-    /* ignore */
-  }
+  killTree(child, { graceMs: 1500 });
 }
 
 export class JobSupervisor {
@@ -261,7 +239,7 @@ export class JobSupervisor {
       const spawnArgs = resolved ? [...resolved.prefixArgs, ...(job.args || [])] : job.args || [];
       child = spawn(file, spawnArgs, {
         cwd: job.cwd || this.defaultCwd || process.cwd(),
-        env: { ...this.baseEnv },
+        env: buildChildEnv({}, this.baseEnv),
         shell: false,
         windowsHide: true,
         detached: process.platform !== 'win32',
@@ -288,13 +266,10 @@ export class JobSupervisor {
     });
     this.broadcast('job_updated', { job: running });
 
-    child.stdout?.on('data', (chunk) => this.#appendLog(job.id, rt, 'stdout', chunk.toString('utf8')));
-    child.stderr?.on('data', (chunk) => this.#appendLog(job.id, rt, 'stderr', chunk.toString('utf8')));
-    child.on('error', (err) => {
-      this.#appendLog(job.id, rt, 'system', `Process error: ${err.message}`);
-    });
-
-    child.once('close', (code) => {
+    let settled = false;
+    const onFinish = (code) => {
+      if (settled) return;
+      settled = true;
       if (rt.child === child) rt.child = null;
       const exitCode = Number.isInteger(code) ? code : 1;
       this.#flushLogs(job.id, rt);
@@ -379,6 +354,14 @@ export class JobSupervisor {
         if (fresh) this.#spawn(fresh, rt);
       }, delayMs);
       if (rt.timer.unref) rt.timer.unref();
+    };
+
+    child.stdout?.on('data', (chunk) => this.#appendLog(job.id, rt, 'stdout', chunk.toString('utf8')));
+    child.stderr?.on('data', (chunk) => this.#appendLog(job.id, rt, 'stderr', chunk.toString('utf8')));
+    child.on('error', (err) => {
+      this.#appendLog(job.id, rt, 'system', `Process error: ${err.message}`);
+      onFinish(1);
     });
+    child.once('close', onFinish);
   }
 }

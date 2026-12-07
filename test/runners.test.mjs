@@ -554,12 +554,26 @@ test('Identity: one handle namespace across external and managed agents, roles, 
     await settle();
     assert.equal(runsFor('cx-a') + runsFor('cx-b'), 1, '@role reaches exactly one instance');
     const before = runsFor('cx-a') + runsFor('cx-b');
+    const aFinBefore = sse.events.filter((e) => e.event === 'run_finished' && e.data.agent === 'cx-a').length;
+    const bFinBefore = sse.events.filter((e) => e.event === 'run_finished' && e.data.agent === 'cx-b').length;
     await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@cx* hello all' });
-    await settle(1500);
+    await sse.waitFor(
+      () =>
+        sse.events.filter((e) => e.event === 'run_finished' && e.data.agent === 'cx-a').length > aFinBefore &&
+        sse.events.filter((e) => e.event === 'run_finished' && e.data.agent === 'cx-b').length > bFinBefore,
+      15000,
+      'role* runs',
+    );
     assert.equal(runsFor('cx-a') + runsFor('cx-b') - before, 2, '@role* reaches every instance');
     const [aBefore, bBefore] = [runsFor('cx-a'), runsFor('cx-b')];
+    const bFinExactBefore = sse.events.filter((e) => e.event === 'run_finished' && e.data.agent === 'cx-b').length;
     await call('POST', '/api/messages', { channel: 'general', sender: 'human', body: '@cx-b exact please' });
-    await settle();
+    await sse.waitFor(
+      () => sse.events.filter((e) => e.event === 'run_finished' && e.data.agent === 'cx-b').length > bFinExactBefore,
+      15000,
+      'exact cx-b run',
+    );
+    await settle(300);
     assert.equal(runsFor('cx-b') - bBefore, 1);
     assert.equal(runsFor('cx-a') - aBefore, 0);
     const rows = (await call('GET', '/api/agents')).json.agents;
@@ -1149,7 +1163,7 @@ test('isHubEntry spots Agent Hub entries by name, mcp-stdio.mjs or hub port, not
   assert.equal(isHubEntry('x', { command: 'node', args: ['other.cjs', '--url', 'http://localhost:18790'] }), true);
   // A work folder that happens to contain "agent-hub" is not a hub.
   assert.equal(isHubEntry('other', { command: 'node', args: ['E:\\tmp\\agent-hub-scratch\\other.cjs'] }), false);
-  assert.equal(isHubEntry('immunefi-studio', { type: 'http', url: 'https://studio.immunefi.com/api/mcp' }), false);
+  assert.equal(isHubEntry('acme-studio', { type: 'http', url: 'https://studio.example.com/api/mcp' }), false);
   const home = fs.mkdtempSync(path.join(process.env.AGENT_HUB_TEST_TMP || os.tmpdir(), 'ahub-toml-'));
   try {
     fs.writeFileSync(path.join(home, 'config.toml'), "[mcp_servers.a]\ncommand = 'node'\nargs = ['x\\mcp-stdio.mjs', '--agent', 'codex']\n[mcp_servers.a.tools.t]\nx = 1\n[mcp_servers.\"b.c\"]\nurl = \"https://example.com/mcp\"\nenabled = false\n");

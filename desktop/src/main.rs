@@ -216,6 +216,9 @@ fn start_connect_worker(app: AppHandle, window: WebviewWindow, restart_hub: bool
         return;
     };
     if state.starting.swap(true, Ordering::AcqRel) {
+        if restart_hub {
+            state.pending_restart.store(true, Ordering::Release);
+        }
         return;
     }
 
@@ -225,6 +228,7 @@ fn start_connect_worker(app: AppHandle, window: WebviewWindow, restart_hub: bool
     let current_port = state.current_port.clone();
     let close_to_tray = state.close_to_tray.clone();
     let starting = state.starting.clone();
+    let pending_restart = state.pending_restart.clone();
 
     tray::set_connection_state(&app, tray::ConnectionState::Connecting, None);
 
@@ -281,6 +285,9 @@ fn start_connect_worker(app: AppHandle, window: WebviewWindow, restart_hub: bool
         }
 
         starting.store(false, Ordering::Release);
+        if pending_restart.swap(false, Ordering::AcqRel) {
+            start_connect_worker(app, window, true);
+        }
     });
 }
 
@@ -569,7 +576,8 @@ fn main() {
                     })
                     .on_new_window(move |url, _| {
                         let port = new_win_port.load(Ordering::Acquire);
-                        if is_external_http_url(&url, port) || is_room_url(&url, port) {
+                        let is_api_room_url = is_room_url(&url, port) && url.path().starts_with("/api/");
+                        if !is_api_room_url && (is_external_http_url(&url, port) || is_room_url(&url, port)) {
                             let target = url.as_str().to_owned();
                             std::thread::spawn(move || {
                                 if let Err(err) = tray::open_url_in_browser(&target) {

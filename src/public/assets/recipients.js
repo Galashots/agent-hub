@@ -4,7 +4,21 @@
 import { escHtml } from './markdown.js';
 import { getAgentChannelMembership, normalizeChannelRoster } from './ux.js';
 
-const PROVIDER_LABEL = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', 'openai-compat': 'BYO' };
+const PROVIDER_LABEL = {
+  claude: 'Claude',
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+  omp: 'Oh My Pi',
+  acp: 'ACP',
+  opencode: 'OpenCode',
+  'gemini-cli': 'Gemini CLI',
+  grok: 'Grok',
+  qwen: 'Qwen',
+  kimi: 'Kimi',
+  codebuddy: 'CodeBuddy',
+  qoder: 'Qoder',
+  'openai-compat': 'BYO',
+};
 
 function lev(a, b) {
   if (a === b) return 0;
@@ -34,7 +48,9 @@ function closest(name, candidates) {
 export function describeParticipant(agent) {
   if (!agent) return { kind: 'unknown', label: '' };
   if (agent.metadata?.managed) {
-    return { kind: 'managed', label: `${PROVIDER_LABEL[agent.metadata.provider] || 'Agent'} · Managed` };
+    const provKey = agent.metadata.preset || agent.metadata.provider || '';
+    const provLabel = PROVIDER_LABEL[provKey] || PROVIDER_LABEL[agent.metadata.provider] || provKey || 'Agent';
+    return { kind: 'managed', label: `${provLabel} · Managed` };
   }
   return { kind: 'external', label: agent.client ? `External · ${agent.client}` : 'External' };
 }
@@ -59,10 +75,18 @@ export function resolveRecipients(
     channelLabel = '',
     reachability = null,
     channelRoster = null,
+    runnersPaused = false,
+    deliveryMode = 'steer',
+    liveRuns = [],
   } = {},
 ) {
   const byId = new Map(agents.map((a) => [a.id, a]));
   const byIdLower = new Map(agents.map((a) => [String(a.id).toLowerCase(), a]));
+  const liveByAgent = new Map(
+    (Array.isArray(liveRuns) ? liveRuns : [])
+      .filter((r) => r && r.agent)
+      .map((r) => [String(r.agent).toLowerCase(), r]),
+  );
   const uidToId = new Map();
   for (const a of agents) if (a.metadata?.instance_uid) uidToId.set(String(a.metadata.instance_uid).toLowerCase(), a.id);
   const reachAgents = Array.isArray(reachability?.agents) ? reachability.agents : [];
@@ -127,8 +151,23 @@ export function resolveRecipients(
         : { kind: 'unknown', label: '' };
     const m = managed[canonicalId] || managed[low] || null;
     const blockedInChannel = blockedReasonFor(canonicalId);
-    const run = m ? (blockedInChannel ? false : runHint !== undefined ? runHint : eligible(m)) : null;
-    const note = m && run === false ? whyNoRun(m) : '';
+    const authPaused = Boolean(m?.state?.auth_paused || a?.metadata?.auth_paused || reach?.auth_paused);
+    const budgetPaused = Boolean(m?.state?.budget_paused || reach?.budget_paused);
+    const isRunnersPaused = Boolean(runnersPaused && m);
+    const isBusy = Boolean(liveByAgent.has(low) || m?.state?.status === 'running' || m?.state?.status === 'awaiting_approval');
+    const modeVal = deliveryMode === 'queue' ? 'queue' : 'steer';
+    const rawRun = m ? (blockedInChannel ? false : runHint !== undefined ? runHint : eligible(m)) : null;
+    const run = m && (isRunnersPaused || budgetPaused || authPaused) ? false : rawRun;
+    let note = '';
+    if (m && run === false) {
+      if (blockedInChannel) note = whyNoRun(m);
+      else if (isRunnersPaused) note = 'runners paused — will queue until resumed';
+      else if (budgetPaused) note = 'budget paused — raise cap in Agents to resume';
+      else if (authPaused) note = 'auth paused — run /login, then click Wake';
+      else note = whyNoRun(m);
+    } else if (m && run === true && isBusy) {
+      note = modeVal === 'queue' ? 'busy · will queue after current turn' : 'busy · will steer active turn';
+    }
     let reachState = null;
     if (run !== false && !blockedInChannel) {
       if (reach && ['listening', 'push', 'auto_wake', 'manual'].includes(reach.state)) {
@@ -148,7 +187,6 @@ export function resolveRecipients(
       : !a && reach?.label && reach.label.toLowerCase() !== canonicalId.toLowerCase()
         ? reach.label
         : '';
-    const authPaused = Boolean(m?.state?.auth_paused || a?.metadata?.auth_paused || reach?.auth_paused);
     const externalApp = Boolean(reach?.external_app || (a && !m && !a.metadata?.managed && a.id !== defaultHuman && a.id !== 'system'));
     return {
       id: canonicalId,
@@ -165,6 +203,10 @@ export function resolveRecipients(
       autoWake: reach ? reach.auto_wake !== false : null,
       circuitOpen: Boolean(reach?.circuit_open),
       authPaused,
+      budgetPaused,
+      runnersPaused: isRunnersPaused,
+      isBusy,
+      deliveryMode: modeVal,
       externalApp,
       blockedInChannel,
       blockedChannel: blockedInChannel ? channel : '',
@@ -204,8 +246,9 @@ export function resolveRecipients(
     }
     if (qual && /[a-z]/.test(qual)) {
       // Qualified @role#handle / @role#ins_uid: delivered only when that instance has that role.
-      const target = byId.has(qual) ? qual : uidToId.get(qual) || '';
-      const role = target ? byId.get(target)?.metadata?.role : '';
+      const qualAgent = byIdLower.get(qual) || null;
+      const target = qualAgent ? qualAgent.id : uidToId.get(qual) || '';
+      const role = target ? (byId.get(target) || byIdLower.get(target.toLowerCase()))?.metadata?.role : '';
       const token = `@${name}#${m[2]}`;
       if (target && (role === name || target === name)) {
         add(target, token);
@@ -353,6 +396,28 @@ function reachabilityPresentation(r) {
       tip: 'Paused after login/auth error — run /login, then click Wake',
     };
   }
+  if (r.budgetPaused) {
+    return {
+      dot: 'failed',
+      text: 'budget paused',
+      tip: 'Paused after hitting budget cap — raise or clear budget in Agents',
+    };
+  }
+  if (r.runnersPaused) {
+    return {
+      dot: 'manual',
+      text: 'runners paused',
+      tip: 'Managed runners are paused — message will queue until Resume',
+    };
+  }
+  if (r.isBusy && r.run === true) {
+    const modeLabel = r.deliveryMode === 'queue' ? 'will queue' : 'will steer';
+    return {
+      dot: 'listening',
+      text: `busy · ${modeLabel}`,
+      tip: `Currently running a turn — this message ${modeLabel} next`,
+    };
+  }
   const st = r.reachState;
   if (st === 'listening') {
     return {
@@ -378,8 +443,8 @@ function reachabilityPresentation(r) {
   if (st === 'manual') {
     if (r.circuitOpen) {
       return {
-        dot: 'manual',
-        text: 'wake paused',
+        dot: 'failed',
+        text: 'circuit open',
         tip: r.reachDetail || 'Auto-Wake paused after repeated errors — click Wake now to retry',
       };
     }
@@ -392,7 +457,7 @@ function reachabilityPresentation(r) {
     }
     return {
       dot: 'manual',
-      text: 'manual IDE',
+      text: 'offline · won\'t wake',
       tip: r.reachDetail || 'Manual IDE — check Agent Hub inside its own app window to reply',
     };
   }
@@ -427,7 +492,7 @@ export function renderNotifyBar(result, { uiMode = 'full' } = {}) {
         <button type="button" class="btn-secondary btn-xs notify-inline-add-btn" data-add-agent="${escHtml(r.id)}" data-add-channel="${escHtml(targetCh)}">+ Add</button>
       </span>`;
     }
-    if (r.run !== false) {
+    if (r.run !== false || r.authPaused || r.budgetPaused || r.runnersPaused) {
       const rp = reachabilityPresentation(r);
       if (rp) {
         const tip = [rp.tip, r.via, !isSimple ? r.label : ''].filter(Boolean).join(' · ');

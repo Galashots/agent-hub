@@ -304,6 +304,18 @@ function normalizeSkillId(raw) {
     .slice(0, 80);
 }
 
+async function readTextFileWithinLimit(filePath, maxBytes) {
+  let fh;
+  try {
+    fh = await fsp.open(filePath, 'r');
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > maxBytes) return null;
+    return await fh.readFile({ encoding: 'utf8' });
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
 async function scanMarkdownCommandsDir(dirPath, source, prefix = '', depth = 0) {
   if (depth > 2) return [];
   let entries;
@@ -322,9 +334,8 @@ async function scanMarkdownCommandsDir(dirPath, source, prefix = '', depth = 0) 
       results.push(...nested);
     } else if (entry.isFile() && /\.md$/i.test(entry.name)) {
       try {
-        const st = await fsp.stat(full);
-        if (st.size > 128 * 1024) continue;
-        const content = await fsp.readFile(full, 'utf8');
+        const content = await readTextFileWithinLimit(full, 128 * 1024);
+        if (content === null) continue;
         const { meta, body } = parseFrontmatter(content);
         const stem = entry.name.replace(/\.md$/i, '');
         const fallbackName = prefix ? `${prefix}:${stem}` : stem;
@@ -360,9 +371,8 @@ async function scanSkillsSubdirs(skillsRoot, source) {
     if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
     const skillFile = path.join(skillsRoot, entry.name, 'SKILL.md');
     try {
-      const st = await fsp.stat(skillFile);
-      if (!st.isFile() || st.size > 256 * 1024) continue;
-      const content = await fsp.readFile(skillFile, 'utf8');
+      const content = await readTextFileWithinLimit(skillFile, 256 * 1024);
+      if (content === null) continue;
       const { meta, body } = parseFrontmatter(content);
       const name = String(meta.name || entry.name).trim();
       const id = normalizeSkillId(meta.id || name || entry.name);
@@ -861,6 +871,59 @@ function normalizeAutomation(raw) {
   };
 }
 
+const ALLOWED_HOOK_POSIX_SHELLS = Object.freeze(['/bin/sh', '/bin/bash', '/bin/zsh']);
+
+function spawnDirectHookProcess(file, args, { cwd, env }) {
+  return spawn(file, args, {
+    cwd,
+    env,
+    shell: false,
+    windowsHide: true,
+    detached: !IS_WIN,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+function resolveAllowedHookPosixShell() {
+  for (const shellPath of ALLOWED_HOOK_POSIX_SHELLS) {
+    try {
+      fs.accessSync(shellPath, fs.constants.X_OK);
+      return shellPath;
+    } catch {
+      /* try next static shell */
+    }
+  }
+  return ALLOWED_HOOK_POSIX_SHELLS[0];
+}
+
+function spawnShellHookProcess(cmdStr, { cwd, env }) {
+  if (IS_WIN) {
+    const child = spawn('cmd.exe', ['/d', '/q', '/k', '@echo off'], {
+      cwd,
+      env,
+      shell: false,
+      windowsHide: true,
+      detached: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(`${cmdStr}\r\nexit %ERRORLEVEL%\r\n`);
+    return child;
+  }
+  const posixShell = resolveAllowedHookPosixShell();
+  const child = spawn(posixShell, ['-s'], {
+    cwd,
+    env,
+    shell: false,
+    windowsHide: true,
+    detached: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  child.stdin?.on('error', () => {});
+  child.stdin?.end(`${cmdStr}\n`);
+  return child;
+}
+
 function defaultRunHookCommand(command, { cwd = process.cwd(), timeoutMs = 60_000, env = process.env } = {}) {
   return new Promise((resolve) => {
     const cmdStr = String(command || '').trim();
@@ -874,27 +937,14 @@ function defaultRunHookCommand(command, { cwd = process.cwd(), timeoutMs = 60_00
     }
 
     const childEnv = buildChildEnv({}, env);
-    let spawnFile = '';
-    let spawnArgs = [];
+    let directExec = null;
     if (!/[|&;<>`$()\n\r*?{}~]/.test(cmdStr)) {
       const tokens = splitSkillArgs(cmdStr);
       if (tokens.length > 0) {
         const res = resolveCommand(tokens[0], { env: childEnv });
         if (res?.file) {
-          spawnFile = res.file;
-          spawnArgs = [...(res.prefixArgs || []), ...tokens.slice(1)];
+          directExec = { file: res.file, args: [...(res.prefixArgs || []), ...tokens.slice(1)] };
         }
-      }
-    }
-    let useWindowsVerbatim = false;
-    if (!spawnFile) {
-      if (IS_WIN) {
-        spawnFile = childEnv.ComSpec || 'cmd.exe';
-        spawnArgs = ['/d', '/s', '/c', `"${cmdStr}"`];
-        useWindowsVerbatim = true;
-      } else {
-        spawnFile = '/bin/sh';
-        spawnArgs = ['-c', cmdStr];
       }
     }
 
@@ -907,17 +957,12 @@ function defaultRunHookCommand(command, { cwd = process.cwd(), timeoutMs = 60_00
       resolve({ ok, exitCode, output: redactSecrets(out).slice(0, 16_384), error });
     };
 
+    const effectiveCwd = cwd || process.cwd();
     let child;
     try {
-      child = spawn(spawnFile, spawnArgs, {
-        cwd: cwd || process.cwd(),
-        env: childEnv,
-        shell: false,
-        windowsHide: true,
-        windowsVerbatimArguments: useWindowsVerbatim,
-        detached: !IS_WIN,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      child = directExec
+        ? spawnDirectHookProcess(directExec.file, directExec.args, { cwd: effectiveCwd, env: childEnv })
+        : spawnShellHookProcess(cmdStr, { cwd: effectiveCwd, env: childEnv });
     } catch (err) {
       return finish(false, 1, err?.message || String(err));
     }
@@ -1275,7 +1320,7 @@ export function createAutomationEngine({
     if (!auto) {
       return { ok: false, notFound: true, error: `Automation '${cleanId}' not found` };
     }
-    return runGuarded(auto, { trigger: 'manual', payload });
+    return runGuarded(auto, { trigger: payload?.trigger || 'manual', payload });
   }
 
   function start() {

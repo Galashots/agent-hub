@@ -27,6 +27,7 @@ const rs = {
   modelLoadSeq: 0,
   agents: [], // [{config, state}]
   live: new Map(), // run_id -> run view
+  failedRuns: new Map(), // run_id -> failed run recovery card
   approvals: new Map(), // id -> approval (pending only)
   queues: new Map(), // agent_id -> queued turn items
   editingId: null,
@@ -39,6 +40,7 @@ const rs = {
   openThinking: new Set(),
   openOutput: new Set(),
   eventVersion: 0,
+  structuralVersion: 0,
   loadedStream: null,
   tick: 0,
 };
@@ -73,16 +75,41 @@ export function managedAgentStates() {
 export function runnerSnapshot() {
   const queues = Object.create(null);
   for (const [aid, items] of rs.queues) queues[aid] = items;
+  const live = [...rs.live.values()];
   return {
     enabled: rs.enabled,
     paused: rs.paused,
     info: rs.info,
     agents: rs.agents,
-    live: [...rs.live.values()],
+    live,
+    liveRuns: live,
+    failedRuns: [...rs.failedRuns.values()],
     approvals: [...rs.approvals.values()],
     queues,
     recovery: rs.recovery,
   };
+}
+
+export async function retryFailedRun(runId, { model = '', effort = '', persistModel = true, confirm = false } = {}) {
+  const res = await api(`/api/runner/runs/${encodeURIComponent(runId)}/retry`, {
+    method: 'POST',
+    body: JSON.stringify({
+      confirm: Boolean(confirm),
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+      ...(persistModel ? { persistModel: true } : {}),
+    }),
+  });
+  rs.failedRuns.delete(runId);
+  renderLiveRuns();
+  notifyRunnerChange();
+  return res;
+}
+
+export function dismissFailedRun(runId) {
+  rs.failedRuns.delete(runId);
+  renderLiveRuns();
+  notifyRunnerChange();
 }
 
 export async function fetchAgentQueue(agentId) {
@@ -301,16 +328,16 @@ async function loadRunners(source) {
   rs.enabled = Boolean(rs.ctx.state.publicConfig.runnersEnabled);
   $('agentsBtn').classList.toggle('hidden', !rs.enabled);
   if (!rs.enabled) return;
-  const version = rs.eventVersion;
+  const version = rs.structuralVersion;
   const [agents, live, approvals] = await Promise.all([
     api('/api/runner/agents'),
     api('/api/runner/live'),
     api('/api/runner/approvals?status=pending'),
   ]);
   if (source !== rs.ctx.state.es) return;
-  // A stream event can overtake these requests. Keep it and get a consistent snapshot once the stream settles.
-  if (version !== rs.eventVersion) {
-    setTimeout(() => refreshRunnerSnapshot(source), 1000);
+  // A structural stream event (start/finish/approval/agents) can overtake these requests; ignore streaming text deltas so loadRunners never livelocks.
+  if (version !== rs.structuralVersion) {
+    setTimeout(() => refreshRunnerSnapshot(source), 600);
     return;
   }
   rs.agents = agents.agents || [];
@@ -409,16 +436,29 @@ function refreshRunnerSnapshot(es) {
 
 export function attachRunnerSSE(es) {
   es.addEventListener('ready', () => refreshRunnerSnapshot(es));
+  const STRUCTURAL_EVENTS = new Set([
+    'run_started',
+    'run_finished',
+    'runners_updated',
+    'approval_requested',
+    'approval_resolved',
+    'runner_budget_exceeded',
+  ]);
   const on = (name, fn) =>
     es.addEventListener(name, (ev) => {
       try {
         rs.eventVersion++;
+        if (STRUCTURAL_EVENTS.has(name)) rs.structuralVersion++;
         fn(JSON.parse(ev.data));
       } catch {
         /* ignore malformed */
       }
     });
   on('run_started', ({ run }) => {
+    // Clear any stale failed recovery banner for the same agent in this channel when a new turn starts
+    for (const [fid, f] of [...rs.failedRuns.entries()]) {
+      if (f.agent === run.agent && f.channel === run.channel) rs.failedRuns.delete(fid);
+    }
     rs.live.set(run.run_id, { ...run, approvals: run.approvals || [], activity: run.activity || [] });
     renderLiveRuns({ scroll: true });
     notifyRunnerChange();
@@ -583,9 +623,37 @@ export function attachRunnerSSE(es) {
     updateApprovalsPill();
     notifyRunnerChange();
   });
-  on('run_finished', ({ run_id }) => {
+  on('run_finished', (payload) => {
+    const { run_id } = payload || {};
+    const prevRun = rs.live.get(run_id) || null;
     rs.live.delete(run_id);
+    rs.openSteps.delete(run_id);
+    rs.openThinking.delete(run_id);
+    rs.openOutput.delete(run_id);
     for (const [id, a] of rs.approvals) if (a.run_id === run_id) rs.approvals.delete(id);
+    if (payload?.status === 'error' && !payload?.fallback_retrying) {
+      // Keep only the latest failed recovery card per agent+channel so users can Switch Model & Retry in 1 click.
+      const agentId = payload.agent || prevRun?.agent || '';
+      const ch = payload.channel || prevRun?.channel || '';
+      for (const [fid, f] of [...rs.failedRuns.entries()]) {
+        if (f.agent === agentId && f.channel === ch) rs.failedRuns.delete(fid);
+      }
+      rs.failedRuns.set(run_id, {
+        run_id,
+        agent: agentId,
+        channel: ch,
+        trigger_seq: payload.trigger_seq ?? prevRun?.trigger_seq ?? null,
+        model: payload.model || prevRun?.model || '',
+        error: payload.error || 'Run failed',
+        error_kind: payload.error_kind || payload.recovery?.error_kind || 'unknown',
+        recovery: payload.recovery || null,
+        finished_at: new Date().toISOString(),
+      });
+      if (rs.failedRuns.size > 8) {
+        const oldest = rs.failedRuns.keys().next().value;
+        rs.failedRuns.delete(oldest);
+      }
+    }
     renderLiveRuns();
     updateApprovalsPill();
     notifyRunnerChange();
@@ -652,13 +720,85 @@ export function renderRoomIndicators() {
   updateIndicator($('roomActivity'), chips, 'data-view-run');
 }
 
+function visibleFailedRuns() {
+  const { state } = rs.ctx;
+  if (state.view !== 'chat') return [];
+  return [...rs.failedRuns.values()].filter((r) => state.channel === 'all' || !r.channel || r.channel === state.channel);
+}
+
+const ERROR_KIND_LABEL = {
+  quota: 'Quota exhausted',
+  rate_limit: 'Rate limited',
+  auth: 'Login / auth error',
+  model_unavailable: 'Model unavailable',
+  timeout: 'Timed out',
+  process_crash: 'Process exited',
+  unknown: 'Run failed',
+};
+
+function failedCardHtml(f) {
+  const hue = agentHueClass(f.agent);
+  const agentObj = rs.agents.find((a) => a.config.id === f.agent) || null;
+  const provId = agentObj?.config?.provider || '';
+  const presetKey = provId === 'acp' && agentObj?.config?.preset ? agentObj.config.preset : provId;
+  const models = [];
+  const seen = new Set();
+  const pushModel = (id, label = '') => {
+    const clean = String(id || '').trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    models.push({ id: clean, label: label || clean });
+  };
+  for (const m of f.recovery?.available_models || []) pushModel(typeof m === 'string' ? m : m?.id, typeof m === 'object' ? m.label : '');
+  for (const m of agentObj?.state?.available_models || []) pushModel(typeof m === 'string' ? m : m?.id, typeof m === 'object' ? m.label : '');
+  for (const m of getModelCatalogForProvider(presetKey)) pushModel(m.id, m.label);
+  for (const m of getModelCatalogForProvider(provId)) pushModel(m.id, m.label);
+  for (const m of agentObj?.config?.fallbackModels || []) pushModel(m, m);
+  if (f.model) pushModel(f.model, f.model);
+
+  const kindLabel = ERROR_KIND_LABEL[f.error_kind] || 'Run failed';
+  const summary = f.recovery?.summary || '';
+  const altModel = models.find((m) => m.id !== f.model)?.id || f.model || '';
+  const modelSelect =
+    models.length > 0
+      ? `<select class="kitchen-select failed-model-select" data-failed-model-select="${escHtml(f.run_id)}" aria-label="Switch model for @${escHtml(f.agent)}">
+           ${models.map((m) => `<option value="${escHtml(m.id)}"${m.id === altModel ? ' selected' : ''}>${escHtml(m.label)}${m.id === f.model ? ' (failed)' : ''}</option>`).join('')}
+         </select>`
+      : '';
+  const canRetry = f.recovery?.can_retry !== false && Boolean(f.trigger_seq);
+  const retryBtnLabel = models.length > 0 && altModel && altModel !== f.model ? 'Switch & Retry' : 'Retry';
+  const retryBtn = canRetry
+    ? `<button type="button" class="btn-primary btn-xs" data-failed-retry="${escHtml(f.run_id)}">${iconSvg('zap')}<span>${retryBtnLabel}</span></button>`
+    : '';
+  return `<article class="run-card run-card-failed ${hue}" data-failed-run-id="${escHtml(f.run_id)}" role="alert">
+    <div class="run-main">
+      <div class="msg-head">
+        <span class="msg-sender">@${escHtml(f.agent)}</span>
+        <span class="tag-pill sev-high">${escHtml(kindLabel)}</span>
+        ${f.model ? `<span class="mono-meta">${escHtml(f.model)}</span>` : ''}
+        ${f.trigger_seq ? `<button type="button" class="tag-pill clickable" data-jump-seq="${Number(f.trigger_seq)}">↳ #${Number(f.trigger_seq)}</button>` : ''}
+        <span class="flex-1"></span>
+        <button type="button" class="ghost-icon-btn" data-failed-dismiss="${escHtml(f.run_id)}" title="Dismiss" aria-label="Dismiss failure card">${iconSvg('close')}</button>
+      </div>
+      <div class="failed-run-error">${escHtml(String(f.error || '').slice(0, 420))}</div>
+      ${summary ? `<div class="mono-meta failed-run-hint">${escHtml(summary)}</div>` : ''}
+      <div class="failed-run-actions">
+        ${modelSelect}
+        ${retryBtn}
+        <button type="button" class="btn-secondary btn-xs" data-config-agent="${escHtml(f.agent)}">Edit Agent</button>
+      </div>
+    </div>
+  </article>`;
+}
+
 export function renderLiveRuns({ scroll = false } = {}) {
   const el = $('liveRuns');
   if (!el) return;
   const runs = visibleRuns();
+  const failed = visibleFailedRuns();
   const pane = $('viewChat');
   const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 160;
-  el.innerHTML = runs.map(cardHtml).join('');
+  el.innerHTML = runs.map(cardHtml).join('') + failed.map(failedCardHtml).join('');
   renderRoomIndicators();
   if (scroll && nearBottom) pane.scrollTop = pane.scrollHeight;
 }
@@ -840,23 +980,53 @@ function patchCard(runId) {
   const el = document.querySelector(`.run-card[data-run-id="${CSS.escape(runId)}"]`);
   if (!run || !el) return renderLiveRuns();
   renderRoomIndicators();
-  // Preserve half-typed deny notes and Q&A answers across re-renders.
+  // Preserve half-typed deny notes, Q&A answers, cursor selection, and open details across re-renders.
   const notes = {};
   el.querySelectorAll('[data-deny-note]').forEach((n) => (notes[n.dataset.denyNote] = n.value));
   const qaVals = {};
   el.querySelectorAll('[data-qa-input]').forEach((n) => {
     qaVals[`${n.dataset.qaInput}:${n.dataset.qaQidx}`] = n.value;
   });
-  const focused = document.activeElement?.dataset?.denyNote || null;
+  const active = document.activeElement;
+  const focusInfo =
+    active && el.contains(active)
+      ? {
+          denyNote: active.dataset?.denyNote || null,
+          qaKey: active.dataset?.qaInput ? `${active.dataset.qaInput}:${active.dataset.qaQidx}` : null,
+          selStart: typeof active.selectionStart === 'number' ? active.selectionStart : null,
+          selEnd: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
+        }
+      : null;
+  const openDetailIndices = [];
+  el.querySelectorAll('details').forEach((d, idx) => {
+    if (d.open) openDetailIndices.push(idx);
+  });
   el.outerHTML = cardHtml(run);
   const fresh = document.querySelector(`.run-card[data-run-id="${CSS.escape(runId)}"]`);
+  if (fresh && openDetailIndices.length) {
+    const freshDetails = fresh.querySelectorAll('details');
+    for (const idx of openDetailIndices) {
+      if (freshDetails[idx]) freshDetails[idx].open = true;
+    }
+  }
   fresh?.querySelectorAll('[data-deny-note]').forEach((n) => {
     if (notes[n.dataset.denyNote]) n.value = notes[n.dataset.denyNote];
-    if (focused === n.dataset.denyNote) n.focus();
+    if (focusInfo?.denyNote === n.dataset.denyNote) {
+      n.focus();
+      if (focusInfo.selStart != null) {
+        try { n.setSelectionRange(focusInfo.selStart, focusInfo.selEnd ?? focusInfo.selStart); } catch { /* ignore */ }
+      }
+    }
   });
   fresh?.querySelectorAll('[data-qa-input]').forEach((n) => {
     const k = `${n.dataset.qaInput}:${n.dataset.qaQidx}`;
     if (qaVals[k]) n.value = qaVals[k];
+    if (focusInfo?.qaKey === k) {
+      n.focus();
+      if (focusInfo.selStart != null) {
+        try { n.setSelectionRange(focusInfo.selStart, focusInfo.selEnd ?? focusInfo.selStart); } catch { /* ignore */ }
+      }
+    }
   });
 }
 
@@ -945,6 +1115,32 @@ async function decide(id, decision, message = '', { saveRule = false, updatedInp
 }
 
 async function onLiveClick(e) {
+  const dismissFailed = e.target.closest('[data-failed-dismiss]');
+  if (dismissFailed) {
+    dismissFailedRun(dismissFailed.dataset.failedDismiss);
+    return;
+  }
+  const retryFailed = e.target.closest('[data-failed-retry]');
+  if (retryFailed) {
+    const runId = retryFailed.dataset.failedRetry;
+    const card = retryFailed.closest('[data-failed-run-id]');
+    const modelSel = card?.querySelector('[data-failed-model-select]');
+    const chosenModel = modelSel ? String(modelSel.value || '').trim() : '';
+    retryFailed.disabled = true;
+    try {
+      const res = await retryFailedRun(runId, { model: chosenModel, persistModel: Boolean(chosenModel) });
+      showToast(chosenModel ? `Switched to ${chosenModel} & retried` : `Retried @${res.agent || 'agent'}`, 'success', 2400);
+    } catch (err) {
+      showToast(err.message, 'error');
+      if (retryFailed.isConnected) retryFailed.disabled = false;
+    }
+    return;
+  }
+  const cfgBtn = e.target.closest('[data-config-agent]');
+  if (cfgBtn) {
+    openAgentsDialog(cfgBtn.dataset.configAgent);
+    return;
+  }
   const diffFileBtn = e.target.closest('[data-open-diff-file]');
   if (diffFileBtn) {
     rs.ctx?.openDiffDrawer?.({ file: diffFileBtn.dataset.openDiffFile });
@@ -1471,6 +1667,8 @@ async function openAgentsDialog(agentId = null, quickProvider = null) {
     $('agentConfigForm').inert = false;
   } catch (err) {
     $('providerStrip').innerHTML = `<span class="form-error">${escHtml(err.message)}</span>`;
+    $('newAgentBtn').disabled = false;
+    $('agentConfigForm').inert = false;
   }
 }
 
@@ -1578,7 +1776,7 @@ function getModelCatalogForProvider(pid) {
   return (p?.models || []).filter(Boolean).map((id) => ({ id, label: id }));
 }
 
-function syncModelOptionsUI(pid, currentModel, cfg = {}) {
+function syncModelOptionsUI(pid, currentModel, cfg = {}, { preserveCustom = false } = {}) {
   const p = provider(pid);
   if (!p) return;
   const sel = $('acModelSelect');
@@ -1607,7 +1805,10 @@ function syncModelOptionsUI(pid, currentModel, cfg = {}) {
     sel.replaceChildren(...opts);
     sel.classList.remove('hidden');
     const cur = String(currentModel ?? inp.value ?? '').trim();
-    if (!cur) {
+    if (preserveCustom) {
+      sel.value = '__custom';
+      inp.classList.remove('hidden');
+    } else if (!cur) {
       sel.value = '';
       inp.classList.add('hidden');
     } else if (catalog.some((m) => m.id === cur)) {
@@ -1710,7 +1911,7 @@ function applyProviderToForm(pid, cfg = {}) {
   } else if (hubToolsWrap && advCheckGrid) {
     advCheckGrid.prepend(hubToolsWrap);
   }
-  $('acUserMcpWrap').classList.toggle('hidden', !(isClaude || pid === 'codex' || pid === 'antigravity'));
+  $('acUserMcpWrap').classList.toggle('hidden', !(isClaude || pid === 'codex' || pid === 'antigravity' || isAcp || isOmp));
   $('acWorktreeWrap').classList.toggle('hidden', isByo);
   $('acReadOnlyDirsWrap').classList.toggle('hidden', isByo);
   $('acCommandWrap').classList.toggle('hidden', !isAcp);
@@ -1948,16 +2149,19 @@ function bindDialog() {
     const pid = $('acProvider').value;
     if (val === '__custom') {
       $('acModel').classList.remove('hidden');
+      syncModelOptionsUI(pid, $('acModel').value, {}, { preserveCustom: true });
       $('acModel').focus();
     } else {
       $('acModel').value = val;
       $('acModel').classList.add('hidden');
+      syncModelOptionsUI(pid, $('acModel').value, {});
     }
-    syncModelOptionsUI(pid, $('acModel').value, {});
   });
   $('acModel')?.addEventListener('input', () => {
     const pid = $('acProvider').value;
-    if (pid !== 'openai-compat') syncModelOptionsUI(pid, $('acModel').value, {});
+    if (pid !== 'openai-compat') {
+      syncModelOptionsUI(pid, $('acModel').value, {}, { preserveCustom: $('acModelSelect')?.value === '__custom' });
+    }
   });
   $('acRefreshCliModels')?.addEventListener('click', () => {
     fetchLiveCliModels($('acProvider').value, { refresh: true, cfg: {} });

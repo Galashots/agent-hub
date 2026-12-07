@@ -105,6 +105,9 @@ export class CodexAppServerSession extends EventEmitter {
     this.turnText = '';
     this.initInfo = null;
     this.startPromise = null;
+    this.stderrTail = '';
+    this.lastError = '';
+    this.exitFallbackTimer = null;
   }
 
   get alive() {
@@ -124,6 +127,11 @@ export class CodexAppServerSession extends EventEmitter {
     this.exited = false;
     this.initialized = false;
     this.threadReady = false;
+    this.stderrTail = '';
+    if (this.exitFallbackTimer) {
+      clearTimeout(this.exitFallbackTimer);
+      this.exitFallbackTimer = null;
+    }
     const child = spawn(this.command.file, args, {
       cwd: this.cwd,
       env: this.env,
@@ -135,15 +143,19 @@ export class CodexAppServerSession extends EventEmitter {
     child.stdin.on('error', () => {});
     const rl = readline.createInterface({ input: child.stdout });
     rl.on('line', (line) => this.#onLine(line));
-    child.stderr.on('data', (d) => this.emit('log', { stream: 'stderr', text: String(d).slice(0, 4000) }));
+    child.stderr.on('data', (d) => {
+      const chunk = String(d);
+      this.stderrTail = (this.stderrTail + chunk).slice(-2048);
+      this.emit('log', { stream: 'stderr', text: chunk.slice(0, 4000) });
+    });
     child.on('error', (err) => {
       this.emit('log', { stream: 'spawn', text: err.message });
       this.#onExit(null, null, err.message);
     });
     child.on('close', (code, signal) => this.#onExit(code, signal));
     child.on('exit', (code, signal) => {
-      const t = setTimeout(() => this.#onExit(code, signal), 2000);
-      t.unref?.();
+      this.exitFallbackTimer = setTimeout(() => this.#onExit(code, signal), 2000);
+      this.exitFallbackTimer.unref?.();
     });
   }
 
@@ -162,6 +174,7 @@ export class CodexAppServerSession extends EventEmitter {
     this.lastEmittedTool = false;
     this.lastTextItemId = null;
     this.turnText = '';
+    this.lastError = '';
 
     const overrides = turnOpts?.overrides && typeof turnOpts.overrides === 'object' ? turnOpts.overrides : {};
     const effectiveMode = overrides.planMode === true ? 'plan' : overrides.approvalMode || this.config.approvalMode;
@@ -418,7 +431,15 @@ export class CodexAppServerSession extends EventEmitter {
       clearTimeout(pending.timer);
       this.pendingRpc.delete(msg.id);
       if (msg.error) {
-        const errText = msg.error.message || JSON.stringify(msg.error);
+        const base = msg.error.message || JSON.stringify(msg.error);
+        const data = msg.error.data;
+        const extra =
+          data === undefined || data === null
+            ? ''
+            : typeof data === 'string'
+              ? data
+              : data?.message || data?.detail || JSON.stringify(data);
+        const errText = extra && !base.includes(extra) ? `${base}: ${String(extra).slice(0, 400)}` : base;
         pending.reject(new Error(errText));
       } else {
         pending.resolve(msg.result);
@@ -715,9 +736,12 @@ export class CodexAppServerSession extends EventEmitter {
         return;
       case 'warning':
       case 'configWarning':
-      case 'error':
-        this.emit('log', { stream: method === 'error' ? 'stderr' : 'warning', text: String(params.message || params.error?.message || JSON.stringify(params)).slice(0, 1000) });
+      case 'error': {
+        const text = String(params.message || params.error?.message || JSON.stringify(params)).slice(0, 1000);
+        if (method === 'error' && text) this.lastError = text;
+        this.emit('log', { stream: method === 'error' ? 'stderr' : 'warning', text });
         return;
+      }
       default:
         return;
     }
@@ -730,8 +754,19 @@ export class CodexAppServerSession extends EventEmitter {
     if (turn?.model) this.activeModel = turn.model;
     const status = turn.status || 'completed';
     const ok = status === 'completed';
+    const detailParts = [];
+    if (turn.error?.message) detailParts.push(String(turn.error.message));
+    if (turn.error?.codexErrorInfo) {
+      const info = typeof turn.error.codexErrorInfo === 'string' ? turn.error.codexErrorInfo : JSON.stringify(turn.error.codexErrorInfo);
+      if (info && !detailParts.some((d) => d.includes(info))) detailParts.push(info.slice(0, 240));
+    }
+    if (turn.error?.additionalDetails) {
+      const add = String(turn.error.additionalDetails).slice(0, 240);
+      if (add && !detailParts.some((d) => d.includes(add))) detailParts.push(add);
+    }
+    if (!detailParts.length && this.lastError) detailParts.push(this.lastError);
     const errText = !ok
-      ? turn.error?.message || (status === 'interrupted' ? 'Interrupted by the human.' : `turn ${status}`)
+      ? detailParts.join(' — ') || (status === 'interrupted' ? 'Interrupted by the human.' : `turn ${status}`)
       : null;
     const model = this.activeModel || this.config.model || '';
     const costUsd = estimateTurnCost(model, this.lastUsage, { provider: 'codex' });
@@ -754,10 +789,23 @@ export class CodexAppServerSession extends EventEmitter {
   #onExit(code, signal, errMessage = null) {
     if (this.exited) return;
     this.exited = true;
+    if (this.exitFallbackTimer) {
+      clearTimeout(this.exitFallbackTimer);
+      this.exitFallbackTimer = null;
+    }
     this.initialized = false;
     this.threadReady = false;
     this.pendingPermissions.clear();
-    const exitErr = new Error(errMessage || `codex app-server exited (code ${code ?? 'null'}${signal ? `, ${signal}` : ''})`);
+    const tail = this.stderrTail
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(-3)
+      .join(' | ')
+      .slice(0, 400);
+    const baseMsg = errMessage || `codex app-server exited (code ${code ?? 'null'}${signal ? `, ${signal}` : ''})`;
+    const exitErr = new Error(tail && !baseMsg.includes(tail) ? `${baseMsg}: ${tail}` : baseMsg);
     for (const [id, p] of this.pendingRpc.entries()) {
       clearTimeout(p.timer);
       this.pendingRpc.delete(id);

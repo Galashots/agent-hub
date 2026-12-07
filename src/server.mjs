@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { URL, fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { buildAgentCard, buildAgentsDirectory, handleA2aRpc, handleA2aStream } from './a2a.mjs';
 import {
   createAutomationEngine,
@@ -237,6 +238,37 @@ const MIME_TYPES = {
   '.ico': 'image/x-icon',
 };
 
+const COMPRESSIBLE_STATIC_EXTS = new Set(['.html', '.css', '.js', '.mjs', '.svg', '.json', '.webmanifest']);
+const STATIC_GZIP_MIN_BYTES = 1024;
+const STATIC_CACHE_MAX_ENTRIES = 128;
+
+function matchesIfNoneMatch(headerVal, etag) {
+  const inm = String(headerVal || '').trim();
+  if (!inm) return false;
+  if (inm === '*') return true;
+  const target = etag.replace(/^W\//, '');
+  return inm
+    .split(',')
+    .map((part) => part.trim().replace(/^W\//, ''))
+    .some((tag) => tag === target);
+}
+
+function acceptsGzip(req) {
+  const ae = String(req.headers['accept-encoding'] || '').toLowerCase();
+  if (!ae) return false;
+  for (const part of ae.split(',')) {
+    const [coding, ...params] = part.trim().split(';');
+    if (coding.trim() !== 'gzip') continue;
+    const qParam = params.find((p) => p.trim().startsWith('q='));
+    if (qParam) {
+      const q = Number.parseFloat(qParam.trim().slice(2));
+      if (!Number.isNaN(q) && q <= 0) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 const BASE_SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
@@ -274,7 +306,6 @@ function createResilientKeychain(dataDir, token) {
 
   const readVault = () => {
     try {
-      if (!fs.existsSync(vaultPath)) return {};
       const parsed = JSON.parse(fs.readFileSync(vaultPath, 'utf8'));
       return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
     } catch {
@@ -580,6 +611,7 @@ function sendText(res, status, text, contentType = 'text/plain; charset=utf-8', 
 export function createHubServer(options = {}) {
   const config = loadConfig(options);
   if (options.rootDir) config.rootDir = path.resolve(options.rootDir);
+  if (options.publicDir) config.publicDir = path.resolve(options.publicDir);
   ensureDataDir(config.dataDir);
   const isBundledRuntime =
     !options.rootDir &&
@@ -591,6 +623,7 @@ export function createHubServer(options = {}) {
     aliases: config.aliases,
     defaultHuman: config.defaultHuman,
     presence: config.presence,
+    screenshotDir: path.join(config.dataDir, 'screenshots'),
   });
   const token = options.token || loadOrCreateToken(config);
   const uiBuildHash = (() => {
@@ -741,8 +774,15 @@ export function createHubServer(options = {}) {
     }
     const chunk = `id: ${resolvedId}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     const droppable = BACKPRESSURE_DROP_EVENTS.has(event);
-    for (const [res, actor] of sseClients) {
-      if (ownerOnly && actor !== 'human') continue;
+    const eventChannel = data && typeof data === 'object' ? data.channel || data.message?.channel || null : null;
+    for (const [res, clientInfo] of sseClients) {
+      const clientActor = typeof clientInfo === 'string' ? clientInfo : clientInfo?.actor;
+      const clientBound = typeof clientInfo === 'object' ? clientInfo?.boundAgent || null : null;
+      if (ownerOnly && clientActor !== 'human') continue;
+      if (clientBound && eventChannel) {
+        const excluded = db.getAgentExcludedChannels(clientBound);
+        if (excluded.has(eventChannel)) continue;
+      }
       if (res.writableEnded || res.destroyed) {
         sseClients.delete(res);
         continue;
@@ -1114,11 +1154,13 @@ export function createHubServer(options = {}) {
   }
 
   function routeToRunners(message) {
-    if (!runner) return;
+    if (!runner) return [];
     try {
-      runner.onMessage(message);
+      const res = runner.onMessage(message);
+      return Array.isArray(res) ? res : [];
     } catch (err) {
       console.error('[agent-hub] runner routing failed:', err?.message || err);
+      return [];
     }
   }
 
@@ -1225,15 +1267,148 @@ export function createHubServer(options = {}) {
       void telegramBridge.notifyMessage(message).catch(() => {});
     }
     const wokenByWaiter = notifyWaiters(message);
-    routeToRunners(message);
+    const runnerDeliveries = wake ? routeToRunners(message) : [];
+    let autoWakeDeliveries = [];
     if (autoWake) {
       if (!skipAutoWake && wake) {
-        autoWake.onMessage(message, { wokenByWaiter });
+        const awRes = autoWake.onMessage(message, { wokenByWaiter });
+        if (Array.isArray(awRes)) autoWakeDeliveries = awRes;
       } else if (message.sender && message.sender !== 'system') {
         autoWake.markClaimed(message.sender, message.seq, { channel: message.channel, reason: 'posted' });
       }
     }
-    return { message, bus_delivered };
+
+    // Build honest, structured delivery receipts & warnings for mentions/targets
+    const deliveredMap = new Map();
+    const undeliveredMap = new Map();
+    const markDelivered = (agent, via) => {
+      if (!agent || agent === message.sender || agent === '*') return;
+      if (!deliveredMap.has(agent)) deliveredMap.set(agent, via);
+      undeliveredMap.delete(agent);
+    };
+    const markUndelivered = (agent, reason) => {
+      if (!agent || agent === message.sender || agent === '*' || deliveredMap.has(agent)) return;
+      if (!undeliveredMap.has(agent)) undeliveredMap.set(agent, reason);
+    };
+
+    for (const w of wokenByWaiter || []) markDelivered(w, 'waiter');
+    for (const b of bus_delivered || []) {
+      const a = typeof b === 'string' ? b : b?.agent;
+      if (a) markDelivered(a, 'bus');
+    }
+    const pausedQueued = [];
+    for (const d of runnerDeliveries) {
+      if (d.status === 'queued') {
+        markDelivered(d.agent, d.paused ? 'managed_paused' : 'managed');
+        if (d.paused) pausedQueued.push(d.agent);
+      } else if (d.status === 'blocked') {
+        markUndelivered(d.agent, d.reason || 'blocked');
+      }
+    }
+    for (const d of autoWakeDeliveries) {
+      if (d.status === 'grace' || d.status === 'queued') markDelivered(d.agent, 'auto_wake');
+      else if (d.status === 'blocked') markUndelivered(d.agent, d.reason || 'blocked');
+    }
+
+    const isMentionAll = Boolean(message.meta?.mention_all);
+    const directTargets = new Set(
+      (isMentionAll
+        ? [...(message.meta?.direct_mentions || []), ...(message.to || [])]
+        : [...(message.mentions || []), ...(message.to || [])]
+      ).filter((t) => t && t !== message.sender && t !== '*'),
+    );
+    const activeWaitersNow = getActiveWaiters();
+    for (const target of directTargets) {
+      if (deliveredMap.has(target) || undeliveredMap.has(target)) continue;
+      if (target === config.defaultHuman) {
+        markDelivered(target, 'human_inbox');
+      } else if (!wake) {
+        markUndelivered(target, 'wake_disabled');
+      } else if (message.kind === 'status' || message.kind === 'alert' || message.kind === 'system') {
+        markUndelivered(target, 'non_waking_kind');
+      } else if (autoWake?.hasActivePushSubscriber?.(target)) {
+        markDelivered(target, 'push');
+      } else {
+        const row = db.getAgent(target);
+        if (row && !row.metadata?.managed && db.computeEffectiveStatus(row, activeWaitersNow) !== 'offline') {
+          markDelivered(target, 'external_online');
+        } else {
+          markUndelivered(target, 'offline_no_auto_wake');
+        }
+      }
+    }
+
+    const reasonText = (reason) => {
+      switch (reason) {
+        case 'channel_roster_blocked':
+          return 'not allowed in this channel roster';
+        case 'auth_paused':
+          return 'paused after login/auth error';
+        case 'budget_paused':
+          return 'paused after hitting budget cap';
+        case 'runners_paused':
+          return 'managed runners are paused';
+        case 'runner_disabled':
+          return 'managed runner is disabled';
+        case 'auto_wake_disabled':
+          return 'Auto-Wake is disabled';
+        case 'external_app_protected':
+          return 'registered as an external MCP app (click Wake to run CLI instead)';
+        case 'circuit_open':
+          return 'Auto-Wake circuit breaker is open after repeated failures';
+        case 'max_hops_reached':
+          return 'agent-to-agent hop limit reached';
+        case 'channel_not_configured':
+          return 'runner is not listening to this channel';
+        case 'non_waking_kind':
+          return `kind='${message.kind}' messages do not auto-wake agents`;
+        case 'wake_disabled':
+          return 'posted with wake=false';
+        case 'rate_limited':
+          return 'rate-limited (too many runs per minute)';
+        case 'queue_full':
+          return 'queue is full';
+        case 'agent_removed':
+          return 'agent was removed';
+        case 'channel_excluded':
+          return 'channel is excluded for this agent';
+        case 'unknown_agent':
+          return 'no matching agent found';
+        default:
+          return 'offline and not configured for Auto-Wake';
+      }
+    };
+
+    const unknownList = Array.isArray(message.meta?.unknown_mentions) ? message.meta.unknown_mentions : [];
+    for (const u of unknownList) {
+      if (u && !deliveredMap.has(u) && !undeliveredMap.has(u)) {
+        undeliveredMap.set(u, 'unknown_agent');
+      }
+    }
+
+    const delivered = [...deliveredMap.entries()].map(([agent, via]) => ({ agent, via }));
+    const undelivered = [...undeliveredMap.entries()].map(([agent, reason]) => ({ agent, reason }));
+    const warnings = [];
+    const unresolvedList = Array.isArray(message.meta?.unresolved_mentions) ? message.meta.unresolved_mentions : [];
+    if (unresolvedList.length) {
+      warnings.push(`Unresolved qualified mention(s): ${unresolvedList.map((u) => `@${u}`).join(', ')}`);
+    }
+    for (const a of pausedQueued) {
+      warnings.push(`@${a} queued while managed runners are paused — click Resume to run`);
+    }
+    for (const u of undelivered) {
+      warnings.push(`@${u.agent} was not woken: ${reasonText(u.reason)}`);
+    }
+
+    const delivery = { delivered, undelivered, warnings };
+    if (
+      message.meta?.actor === 'human' &&
+      (delivered.length > 0 || undelivered.length > 0 || warnings.length > 0)
+    ) {
+      broadcastEvent('mention_delivery', { seq: message.seq, channel: message.channel, delivery }, null, true);
+    }
+
+    return { message, bus_delivered, delivery, ...(warnings.length ? { warnings } : {}) };
   }
 
   bridge = new AgentBusBridge(
@@ -1378,7 +1553,7 @@ export function createHubServer(options = {}) {
         output: `Dispatched to #${channel} (#${posted?.message?.seq})`,
       };
     },
-    autoStart: options.automationsAutoStart !== false,
+    autoStart: false,
   });
 
   const runtime = {
@@ -1450,7 +1625,7 @@ export function createHubServer(options = {}) {
           return null;
         }
       },
-      onAfterTurn: async ({ agentId, runId, channel, cwd, status, ok, costUsd, checkpointBefore, fatalAuth = false, error = '' }) => {
+      onAfterTurn: async ({ agentId, runId, channel, cwd, status, ok, empty = false, costUsd, checkpointBefore, fatalAuth = false, error = '' }) => {
         if (cwd) invalidateFileCache(cwd);
         let checkpointAfter = '';
         if (cwd) {
@@ -1492,6 +1667,7 @@ export function createHubServer(options = {}) {
           agentId,
           status,
           ok: Boolean(ok),
+          empty: Boolean(empty),
           channel,
           fatalAuth: Boolean(fatalAuth),
           error: String(error || ''),
@@ -1500,6 +1676,7 @@ export function createHubServer(options = {}) {
       },
     });
     runtime.runner = runner;
+    db.ensureRunnerRunIndexes();
   }
 
   autoWake = new AutoWakeEngine({
@@ -1517,6 +1694,9 @@ export function createHubServer(options = {}) {
     cooldownMs: options.autoWakeCooldownMs,
   });
   runtime.autoWake = autoWake;
+  if (runner) {
+    runner.onAgentDeleted = (id) => autoWake?.onRunnerDeleted?.(id);
+  }
 
   const allowedOriginSet = new Set();
   const allowedHostPorts = new Set();
@@ -1657,6 +1837,49 @@ export function createHubServer(options = {}) {
     return null;
   }
 
+  const staticAssetCache = new Map(); // fullPath -> { mtimeMs, size, etag, contentType, raw, gzip }
+
+  async function readStaticAssetCached(fullPath) {
+    let fh;
+    try {
+      fh = await fsp.open(fullPath, 'r');
+      const st = await fh.stat();
+      if (!st.isFile()) return null;
+      const cached = staticAssetCache.get(fullPath);
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        return cached;
+      }
+      const raw = await fh.readFile();
+      const sha = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
+      const etag = `"${sha}"`;
+      const ext = path.extname(fullPath).toLowerCase();
+      const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+      let gzip = null;
+      if (COMPRESSIBLE_STATIC_EXTS.has(ext) && raw.length >= STATIC_GZIP_MIN_BYTES) {
+        const gz = zlib.gzipSync(raw, { level: 6 });
+        if (gz.length < raw.length) gzip = gz;
+      }
+      const entry = { mtimeMs: st.mtimeMs, size: st.size, etag, contentType, raw, gzip };
+      if (staticAssetCache.size >= STATIC_CACHE_MAX_ENTRIES) {
+        const oldestKey = staticAssetCache.keys().next().value;
+        staticAssetCache.delete(oldestKey);
+      }
+      staticAssetCache.set(fullPath, entry);
+      return entry;
+    } catch {
+      staticAssetCache.delete(fullPath);
+      return null;
+    } finally {
+      if (fh) {
+        try {
+          await fh.close();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
   async function serveStaticAsset(req, res, relPath, extraHeaders = {}) {
     let decoded;
     try {
@@ -1673,40 +1896,33 @@ export function createHubServer(options = {}) {
     if (!fullPath.startsWith(`${publicRoot}${path.sep}`)) {
       return sendJson(res, 403, { error: 'Forbidden path' });
     }
-    let st;
-    try {
-      st = await fsp.stat(fullPath);
-      if (!st.isFile()) return sendJson(res, 404, { error: 'Asset not found' });
-    } catch {
+    const entry = await readStaticAssetCached(fullPath);
+    if (!entry) {
       return sendJson(res, 404, { error: 'Asset not found' });
     }
-    const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
-    const inm = String(req.headers['if-none-match'] || '').trim();
-    if (inm && (inm === etag || inm === `W/${etag}` || inm.split(',').map((s) => s.trim()).includes(etag))) {
+    if (matchesIfNoneMatch(req.headers['if-none-match'], entry.etag)) {
       res.writeHead(304, {
         ...BASE_SECURITY_HEADERS,
-        ETag: etag,
+        ETag: entry.etag,
         'Cache-Control': 'no-cache',
+        ...(entry.gzip ? { Vary: 'Accept-Encoding' } : {}),
         ...extraHeaders,
       });
       return res.end();
     }
-    let content;
-    try {
-      content = await fsp.readFile(fullPath);
-    } catch {
-      return sendJson(res, 404, { error: 'Asset not found' });
-    }
-    const ext = path.extname(fullPath).toLowerCase();
-    const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+    const useGzip = Boolean(entry.gzip && acceptsGzip(req));
+    const payload = useGzip ? entry.gzip : entry.raw;
     res.writeHead(200, {
       ...BASE_SECURITY_HEADERS,
-      'Content-Type': contentType,
-      ETag: etag,
+      'Content-Type': entry.contentType,
+      'Content-Length': String(payload.length),
+      ETag: entry.etag,
       'Cache-Control': 'no-cache',
+      ...(entry.gzip ? { Vary: 'Accept-Encoding' } : {}),
+      ...(useGzip ? { 'Content-Encoding': 'gzip' } : {}),
       ...extraHeaders,
     });
-    res.end(content);
+    res.end(payload);
   }
 
   // Per-IP rate limiter for POST /api/auth/login (strict 10/min non-loopback; generous 120/min loopback)
@@ -1814,15 +2030,9 @@ export function createHubServer(options = {}) {
           });
           return res.end();
         }
-        const indexPath = path.join(config.publicDir, 'index.html');
-        const html = await fsp.readFile(indexPath, 'utf8');
-        res.writeHead(200, {
-          ...BASE_SECURITY_HEADERS,
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store',
+        return serveStaticAsset(req, res, 'index.html', {
           'Content-Security-Policy': STRICT_HTML_CSP,
         });
-        return res.end(html);
       }
 
       if (req.method === 'GET' && (pathname === '/favicon.svg' || pathname === '/favicon.ico')) {
@@ -1882,8 +2092,21 @@ export function createHubServer(options = {}) {
         if (!isDirectLoopbackRequest(req)) {
           return sendJson(res, 403, { error: 'Hook endpoints are strictly loopback-only' });
         }
-        if (req.headers.origin && !authenticateRequest(req, urlObj)) {
-          return sendJson(res, 403, { error: 'Cross-origin hook requests require authentication' });
+        // Reject browser-originated requests unconditionally (hooks are strictly for local CLI processes,
+        // never web pages) and require application/json so simple HTML form / sendBeacon CSRF cannot fire.
+        // Note: Node's built-in fetch (undici) attaches `sec-fetch-mode: cors` by default, so we key on
+        // browser-exclusive headers (Origin, Referer, Sec-Fetch-Site, Sec-Fetch-Dest).
+        if (
+          req.headers.origin !== undefined ||
+          req.headers.referer !== undefined ||
+          req.headers['sec-fetch-site'] !== undefined ||
+          req.headers['sec-fetch-dest'] !== undefined
+        ) {
+          return sendJson(res, 403, { error: 'Browser-originated hook requests are forbidden' });
+        }
+        const hookContentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+        if (hookContentType !== 'application/json') {
+          return sendJson(res, 415, { error: 'Hook endpoints require Content-Type: application/json' });
         }
         const payload = await readJsonBody(req, 256 * 1024);
         const hookCtx = {
@@ -2138,7 +2361,8 @@ export function createHubServer(options = {}) {
             const t0 = performance.now();
             const reqBytes = Buffer.byteLength(JSON.stringify(item || {}));
             const r = await handleMcpRpc(runtime, item, agentParam, ac.signal, authCtx, rpcOpts);
-            const resBytes = r ? Buffer.byteLength(JSON.stringify(r)) : 0;
+            const serialized = r ? JSON.stringify(r) : '';
+            const resBytes = serialized ? Buffer.byteLength(serialized, 'utf8') : 0;
             const itemVer =
               headerProtocolVersion ||
               item?.params?._meta?.['io.modelcontextprotocol/protocolVersion'] ||
@@ -2180,7 +2404,7 @@ export function createHubServer(options = {}) {
               response_bytes: isSecretRead ? 0 : resBytes,
             });
             broadcastEvent('mcp_trace', trace);
-            return r;
+            return { r, serialized };
           };
 
           const extraHeaders = {};
@@ -2189,7 +2413,7 @@ export function createHubServer(options = {}) {
           if (Array.isArray(payload)) {
             const responses = [];
             for (const item of payload) {
-              const r = await dispatchAndTrace(item);
+              const { r } = await dispatchAndTrace(item);
               if (r !== null) responses.push(r);
             }
             if (responses.length === 0) {
@@ -2199,7 +2423,7 @@ export function createHubServer(options = {}) {
             return sendJson(res, 200, responses, extraHeaders);
           }
 
-          const response = await dispatchAndTrace(payload);
+          const { r: response, serialized } = await dispatchAndTrace(payload);
           const respVersion =
             response?.result?.protocolVersion ||
             headerProtocolVersion ||
@@ -2210,7 +2434,14 @@ export function createHubServer(options = {}) {
             res.writeHead(202, { ...BASE_SECURITY_HEADERS, ...extraHeaders });
             return res.end();
           }
-          return sendJson(res, 200, response, extraHeaders);
+          const bodyBuf = Buffer.from(serialized || JSON.stringify(response), 'utf8');
+          res.writeHead(200, {
+            ...BASE_SECURITY_HEADERS,
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': bodyBuf.length,
+            ...extraHeaders,
+          });
+          return res.end(bodyBuf);
         }
 
         return sendJson(res, 405, { error: 'Method not allowed on /mcp' });
@@ -2233,7 +2464,7 @@ export function createHubServer(options = {}) {
           Connection: 'keep-alive',
           'X-Accel-Buffering': 'no',
         });
-        sseClients.set(res, actor);
+        sseClients.set(res, { actor, boundAgent });
         const unregisterPush = pushAgent
           ? autoWake?.registerPushSubscriber(pushAgent, { kind: pushKind, sessionId: pushSessionId })
           : null;
@@ -2243,6 +2474,7 @@ export function createHubServer(options = {}) {
         const sinceMatch = /^(\d+)(?::\d+)?$/.exec(String(sinceRaw ?? '').trim());
         const sinceSeq = sinceMatch ? Number(sinceMatch[1]) : null;
         const latestSeq = db.getLatestSeq();
+        const sseExcluded = boundAgent ? db.getAgentExcludedChannels(boundAgent) : new Set();
         let missed = [];
         let truncated = false;
         if (sinceSeq != null && sinceSeq < latestSeq) {
@@ -2255,6 +2487,9 @@ export function createHubServer(options = {}) {
             if (missed.length === 200 && missed[missed.length - 1].seq < latestSeq) {
               truncated = true;
             }
+          }
+          if (sseExcluded.size) {
+            missed = missed.filter((m) => !sseExcluded.has(m.channel));
           }
         }
 
@@ -3626,10 +3861,19 @@ export function createHubServer(options = {}) {
 
       const autoWebhookMatch = /^\/api\/automations\/webhook\/([^/]+)$/.exec(pathname);
       if (autoWebhookMatch && req.method === 'POST') {
+        if (boundAgent) {
+          throw new HttpError(403, `Scoped token for @${boundAgent} cannot trigger automation webhooks`);
+        }
         const autoId = decodeURIComponent(autoWebhookMatch[1]);
         const body = await readJsonBody(req).catch(() => ({}));
         const existing = db.getAutomation(autoId);
         if (!existing) throw new HttpError(404, `Automation '${autoId}' not found`);
+        if (existing.trigger_type !== 'webhook') {
+          throw new HttpError(400, `Automation '${autoId}' is not a webhook automation`);
+        }
+        if (!existing.enabled) {
+          throw new HttpError(409, `Automation '${autoId}' is disabled`);
+        }
         const resRun = await automationEngine.triggerManual(autoId, { trigger: 'webhook', webhook: true, payload: body });
         return sendJson(res, 200, { ok: Boolean(resRun?.ok), skipped: Boolean(resRun?.skipped), run: resRun?.run || null });
       }
@@ -5199,7 +5443,7 @@ export function createHubServer(options = {}) {
           null,
           authCtx,
         );
-        const claimTarget = normalizeAgent(readerAgent || mentionsForParam || '', config.aliases);
+        const claimTarget = normalizeAgent(readerAgent || '', config.aliases);
         if (autoWake && claimTarget && claimTarget !== config.defaultHuman && Array.isArray(data?.messages) && data.messages.length > 0) {
           autoWake.markClaimed(claimTarget, data.messages[data.messages.length - 1].seq, { reason: 'http_read' });
         }
@@ -5209,9 +5453,11 @@ export function createHubServer(options = {}) {
       const screenshotMatch = /^\/api\/messages\/(\d+)\/screenshot$/.exec(pathname);
       if (req.method === 'GET' && screenshotMatch) {
         const seq = Number(screenshotMatch[1]);
+        const msg = db.getMessage(seq);
+        if (!msg || msg.deleted_at) throw new HttpError(404, 'Screenshot unavailable');
+        if (boundAgent) db.assertAgentAllowed(boundAgent, msg.channel);
         const wsFilter = urlObj.searchParams.get('workspace_id');
         if (wsFilter && wsFilter !== 'all') {
-          const msg = db.getMessage(seq);
           const ch = msg ? db.getChannel(msg.channel) : null;
           if (!ch || (ch.workspace_id || 'default') !== wsFilter.trim().toLowerCase()) {
             throw new HttpError(404, 'Screenshot unavailable');
@@ -5264,35 +5510,31 @@ export function createHubServer(options = {}) {
         }
 
         // Optional v3.0 stored attachments referenced by id (alongside screenshots)
+        const targetChannelForAtt = normalizeChannel(body.channel || 'general');
+        const targetChannelRow = db.getChannel(targetChannelForAtt);
         const resolvedAttachments = [];
         if (Array.isArray(body.attachments) && body.attachments.length > 0) {
           if (body.attachments.length > 10) throw new HttpError(400, 'Maximum 10 attachments per message');
-          const attRoot = path.resolve(config.dataDir, 'attachments');
           for (const rawAtt of body.attachments) {
             const attId = typeof rawAtt === 'string' ? rawAtt.trim() : String(rawAtt?.id || '').trim();
             if (!attId) continue;
             const rec = db.getAttachment(attId);
             if (!rec) throw new HttpError(404, `Attachment '${attId}' not found`);
+            if (authCtx.boundAgent && targetChannelRow?.workspace_id && rec.workspace_id && rec.workspace_id !== targetChannelRow.workspace_id) {
+              throw new HttpError(403, `Attachment '${attId}' belongs to a different workspace`);
+            }
             const item = {
               id: rec.id,
               filename: rec.filename,
               name: rec.filename,
               mime: rec.mime,
               size: rec.size,
+              url: `/api/attachments/${encodeURIComponent(rec.id)}`,
               text_preview: rec.text_preview || '',
             };
-            const fullPath = path.resolve(rec.storage_path || '');
-            if (fullPath.startsWith(`${attRoot}${path.sep}`)) {
-              try {
-                if (rec.mime.startsWith('image/') && rec.size <= 4 * 1024 * 1024) {
-                  const buf = await fsp.readFile(fullPath);
-                  item.base64 = buf.toString('base64');
-                } else if (rec.text_preview) {
-                  item.content = rec.text_preview;
-                }
-              } catch {
-                /* keep metadata if file unavailable */
-              }
+            // Never inline multi-MB image base64 blobs into SQLite meta_json/SSE; RunnerManager loads image bytes on demand.
+            if (!rec.mime.startsWith('image/') && rec.text_preview) {
+              item.content = rec.text_preview;
             }
             resolvedAttachments.push(item);
           }
@@ -5411,16 +5653,31 @@ export function createHubServer(options = {}) {
 
       const msgThreadMatch = /^\/api\/messages\/(\d+)\/thread$/.exec(pathname);
       if (msgThreadMatch && req.method === 'GET') {
-        const thread = db.getThread(Number(msgThreadMatch[1]));
-        if (!thread) throw new HttpError(404, `Message #${msgThreadMatch[1]} not found`);
+        const seq = Number(msgThreadMatch[1]);
+        const target = db.getMessage(seq);
+        if (!target) throw new HttpError(404, `Message #${seq} not found`);
+        if (boundAgent) db.assertAgentAllowed(boundAgent, target.channel);
+        const thread = db.getThread(seq);
+        if (!thread) throw new HttpError(404, `Message #${seq} not found`);
+        if (boundAgent) {
+          db.assertAgentAllowed(boundAgent, thread.root?.channel || null);
+          const excluded = db.getAgentExcludedChannels(boundAgent);
+          if (excluded.size) thread.replies = thread.replies.filter((m) => !excluded.has(m.channel));
+        }
         return sendJson(res, 200, thread);
       }
 
       const msgPinMatch = /^\/api\/messages\/(\d+)\/pin$/.exec(pathname);
       if (msgPinMatch && req.method === 'POST') {
+        const seq = Number(msgPinMatch[1]);
+        if (boundAgent) {
+          const existing = db.getMessage(seq);
+          if (!existing) throw new HttpError(404, `Message #${seq} not found`);
+          db.assertAgentAllowed(boundAgent, existing.channel);
+        }
         const body = await readJsonBody(req);
-        const msg = db.pinMessage(Number(msgPinMatch[1]), body.pinned !== false);
-        if (!msg) throw new HttpError(404, `Message #${msgPinMatch[1]} not found`);
+        const msg = db.pinMessage(seq, body.pinned !== false);
+        if (!msg) throw new HttpError(404, `Message #${seq} not found`);
         broadcastEvent('message_updated', msg);
         broadcastEvent('channels_updated', { channels: db.listChannels({ includeArchived: true }) });
         return sendJson(res, 200, { message: msg });
@@ -5428,16 +5685,22 @@ export function createHubServer(options = {}) {
 
       const msgReactMatch = /^\/api\/messages\/(\d+)\/reactions$/.exec(pathname);
       if (msgReactMatch && req.method === 'POST') {
+        const seq = Number(msgReactMatch[1]);
         const body = await readJsonBody(req);
         const reactor = boundAgent
           ? requireBoundMatch(body.agent || body.sender, 'agent')
           : body.agent || body.sender || config.defaultHuman;
+        if (boundAgent) {
+          const existing = db.getMessage(seq);
+          if (!existing) throw new HttpError(404, `Message #${seq} not found`);
+          db.assertAgentAllowed(boundAgent, existing.channel);
+        }
         const resReact = db.toggleReaction(
-          Number(msgReactMatch[1]),
+          seq,
           reactor,
           body.reaction,
         );
-        if (!resReact) throw new HttpError(404, `Message #${msgReactMatch[1]} not found`);
+        if (!resReact) throw new HttpError(404, `Message #${seq} not found`);
         broadcastEvent('message_updated', resReact.message);
         if (String(body.reaction || '').trim().toLowerCase() === 'ack') {
           broadcastAttention();
@@ -5451,6 +5714,7 @@ export function createHubServer(options = {}) {
         if (req.method === 'GET') {
           const msg = db.getMessage(seq);
           if (!msg) throw new HttpError(404, `Message #${seq} not found`);
+          if (boundAgent) db.assertAgentAllowed(boundAgent, msg.channel);
           return sendJson(res, 200, { message: msg });
         }
         if (req.method === 'PATCH') {
@@ -5684,6 +5948,14 @@ export function createHubServer(options = {}) {
         const channel = urlObj.searchParams.get('channel') || null;
         const workspaceId = urlObj.searchParams.get('workspace_id') || null;
         const limit = Number(urlObj.searchParams.get('limit') || 200);
+        if (boundAgent) {
+          db.assertAgentAllowed(boundAgent, channel && channel !== 'all' ? channel : null);
+          const excluded = db.getAgentExcludedChannels(boundAgent);
+          if (excluded.size && (!channel || channel === 'all') && format !== 'json') {
+            throw new HttpError(403, `Scoped token for @${boundAgent} cannot export all channels while excluded from one or more channels`);
+          }
+        }
+        const exportExcluded = boundAgent ? db.getAgentExcludedChannels(boundAgent) : new Set();
         if (format === 'replay' || format === 'html') {
           const html = db.exportReplayHtml({
             channel,
@@ -5698,6 +5970,8 @@ export function createHubServer(options = {}) {
           });
         }
         if (format === 'json') {
+          const allChannels = db.listChannels({ workspace_id: workspaceId }).filter((c) => !exportExcluded.has(c.name));
+          const allMessages = db.readMessages({ channel, workspace_id: workspaceId, limit }).filter((m) => !exportExcluded.has(m.channel));
           return sendJson(
             res,
             200,
@@ -5707,10 +5981,10 @@ export function createHubServer(options = {}) {
               workspace_id: workspaceId || 'all',
               channel: channel || 'all',
               agents: db.listAgents(getActiveWaiters()),
-              channels: db.listChannels({ workspace_id: workspaceId }),
+              channels: allChannels,
               claims: db.listClaims({ status: 'all', workspace_id: workspaceId }),
               findings: db.searchFindings({ workspace_id: workspaceId, limit: 300 }),
-              messages: db.readMessages({ channel, workspace_id: workspaceId, limit }),
+              messages: allMessages,
             },
             { 'Content-Disposition': `attachment; filename="agent-hub-export.json"` },
           );
@@ -5750,8 +6024,13 @@ export function createHubServer(options = {}) {
     autoWake,
     listen() {
       return new Promise((resolve, reject) => {
-        server.once('error', reject);
+        const onListenError = (err) => reject(err);
+        server.once('error', onListenError);
         server.listen(port, host, () => {
+          server.off('error', onListenError);
+          server.on('error', (err) => {
+            if (!hubClosed) console.error(`[agent-hub] ${nowIso()} server error:`, err?.message || err);
+          });
           serverPort = server.address().port;
           if (options.writePidFile !== false && config.pidPath) {
             try {
@@ -5762,7 +6041,9 @@ export function createHubServer(options = {}) {
             }
           }
           bridge.start();
-          void automationEngine?.reload().catch(() => {});
+          if (options.automationsAutoStart !== false) {
+            void automationEngine?.reload().catch(() => {});
+          }
           telegramBridge?.start();
           resolve({ host, port: serverPort, url: `http://${host}:${serverPort}` });
         });
@@ -5851,16 +6132,17 @@ if (isMainModule()) {
     .listen()
     .then(({ url }) => {
       console.log(
-        `[agent-hub] listening on ${url} (pid=${process.pid}, preset=${hub.config.preset}, bridge=${hub.bridge.enabled ? 'on' : 'off'})`,
+        `[agent-hub] ${nowIso()} listening on ${url} (pid=${process.pid}, preset=${hub.config.preset}, bridge=${hub.bridge.enabled ? 'on' : 'off'})`,
       );
       console.log('[agent-hub] Open the desktop shortcut to sign in, or choose secret.token on the sign-in screen.');
     })
-    .catch((err) => {
+    .catch(async (err) => {
+      await hub.close().catch(() => {});
       if (err.code === 'EADDRINUSE') {
-        console.error(`[agent-hub] port ${config.port} on ${config.host} is already in use (${config.baseUrl}).`);
+        console.error(`[agent-hub] ${nowIso()} port ${config.port} on ${config.host} is already in use (${config.baseUrl}).`);
         process.exit(1);
       }
-      console.error('[agent-hub] failed to start:', err);
+      console.error(`[agent-hub] ${nowIso()} failed to start:`, err);
       process.exit(1);
     });
 

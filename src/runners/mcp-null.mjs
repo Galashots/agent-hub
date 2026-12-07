@@ -2,7 +2,14 @@
 // A do-nothing MCP server (stdio, newline-delimited JSON-RPC). Agent Hub registers it under the name of a
 // user MCP entry that must not load for a managed Claude agent (another Agent Hub): a --mcp-config entry
 // replaces a same-named entry from the user's own config, so the real one never starts. No tools.
-const name = process.argv[process.argv.indexOf('--shadow') + 1] || 'shadowed';
+const shadowIdx = process.argv.indexOf('--shadow');
+const name = (shadowIdx >= 0 ? process.argv[shadowIdx + 1] : '') || 'shadowed';
+process.stdout.on('error', (err) => {
+  if (err?.code === 'EPIPE') process.exit(0);
+});
+process.stderr.on('error', (err) => {
+  if (err?.code === 'EPIPE') process.exit(0);
+});
 let buf = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {

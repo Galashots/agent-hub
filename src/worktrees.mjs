@@ -198,11 +198,12 @@ async function detectRunnerWorktree(wtAbs, entry, normRunnersRoot) {
   }
   if (entry.detached) {
     const dataCandidate = path.dirname(runnersDir);
-    const [hasDb, hasTok] = await Promise.all([
+    const [hasDb, hasLegacyDb, hasTok] = await Promise.all([
+      pathExists(path.join(dataCandidate, 'hub.sqlite')),
       pathExists(path.join(dataCandidate, 'hub.db')),
       pathExists(path.join(dataCandidate, 'secret.token')),
     ]);
-    if (hasDb || hasTok) {
+    if (hasDb || hasLegacyDb || hasTok) {
       return { agentId: rawAgentId };
     }
   }
@@ -246,13 +247,7 @@ export async function listWorktrees(repoHint, { env = process.env, dataDir = '' 
     dataDir ? normPathForCompare(path.join(path.resolve(String(dataDir)), 'runners')) : Promise.resolve(''),
   ]);
 
-  let mainEntry = parsed[0] || null;
-  for (let i = 0; i < parsed.length; i++) {
-    if (i === 0 || (await normPathForCompare(parsed[i].path)) === normRepoRoot) {
-      mainEntry = parsed[i];
-      break;
-    }
-  }
+  const mainEntry = parsed[0] || null;
   let baseBranch = mainEntry?.branch || '';
   if (!baseBranch) {
     const sym = await execGit(['symbolic-ref', '--short', 'HEAD'], ctx.repo_root, { env });
@@ -267,7 +262,7 @@ export async function listWorktrees(repoHint, { env = process.env, dataDir = '' 
         normPathForCompare(wtAbs),
         normPathForCompare(path.dirname(wtAbs)),
       ]);
-      const isMain = idx === 0 || normWt === normRepoRoot;
+      const isMain = idx === 0;
       const isHubManaged = !isMain && normParent === normManagedRoot;
       const runnerMatch = !isMain && !isHubManaged ? await detectRunnerWorktree(wtAbs, entry, normRunnersRoot) : null;
       const isRunnerManaged = Boolean(runnerMatch);

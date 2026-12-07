@@ -52,9 +52,14 @@
 
     const isError = phase === 'error';
     const needsNode = isError && action === 'install_node';
+    const wantsSettings = isError && action === 'open_settings';
 
     if (actionsEl) {
       actionsEl.hidden = !isError;
+    }
+    if (wantsSettings && roomForm) {
+      roomForm.hidden = false;
+      loadRoomConfig().catch(() => {});
     }
     if (installNodeBtn) {
       installNodeBtn.hidden = !needsNode;

@@ -4,6 +4,40 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-07
+
+### Added
+- **MCP Screenshot Delivery (`src/mcp-core.mjs`, `src/db.mjs`, `src/runners/manager.mjs`, `README.md`)**:
+  - Expanded MCP to **30 tools** by adding `hub_get_screenshot` to fetch individual authorized screenshots by message `seq` and index, while `hub_read`, `hub_thread`, and `hub_wait` return screenshot metadata plus up to 6 image content blocks (8 MB budget) per call.
+  - Added safe `:memory:` database screenshot handling and automatic cached screenshot cleanup on `rewindChannelTo`.
+- **Quota & Error Recovery, 1-Click Switch Model & Retry (`src/runners/manager.mjs`, `src/runners/store.mjs`, `src/runners/schema.mjs`, `src/server.mjs`, `src/public/*`)**:
+  - Added `classifyTurnError()` (`quota`, `rate_limit`, `auth`, `model_unavailable`, `timeout`, `process_crash`, `unknown`) and additive `model` / `error_kind` columns on `runner_runs`.
+  - Enabled cross-provider `fallbackModels` for all providers in `schema.mjs`, upgraded `POST /api/runner/runs/:id/retry` to retry failed runs with `{ model, effort, persistModel }`, and attached structured `recovery` metadata to error alerts and `run_finished` SSE events.
+  - Shipped inline **Failed Run Recovery Cards** (1-click Model `<select>`, Switch & Retry, Dismiss), a **1-click Model Switcher** in Simple mode, and failed-run `Retry` actions in the Kitchen Inspector.
+- **User MCP Inheritance & Health Inspector (`src/runners/user-mcp.mjs`, `src/runners/manager.mjs`, `src/runners/adapters/*`, `src/public/*`)**:
+  - Added `readOpenCodeMcp` (`opencode.json`), `readGeminiCliMcp`, `hubPort` hub-entry detection, Codex TOML inline `#` comment stripping + project `<cwd>/.codex/config.toml` discovery, and Antigravity config precedence (`config` > `antigravity` + `<cwd>/.agents/mcp_config.json`).
+  - Added ACP/OMP user MCP forwarding (`extraMcpServers`, `acpServers[]`, `suppressedNonHub[]`), preserved real `USERPROFILE`/`HOME` for inherited `agy` servers, and surfaced an **MCP: N** pill in the Kitchen Bar plus an **MCP Servers Health Panel** with 1-click **Enable Inherit User MCP**.
+- **Delivery Receipts, Per-Channel Read Cursors & Ghost Cleanup (`src/db.mjs`, `src/config.mjs`, `src/mcp-core.mjs`, `src/server.mjs`, `cli.mjs`, `src/public/*`)**:
+  - Added structured post-send delivery receipts (`delivery: { delivered, undelivered, warnings }` including `unknown_agent` and `IGNORED_MENTION_ANNOTATIONS`), `mention_delivery` SSE events, delivery chips in the UI, and delivery warnings in `cli.mjs post`.
+  - Added per-channel read cursors (`getChannelCursor` / `setChannelCursor` + `other_channels_unread`) so reading one channel never clears unread indicators in other rooms, plus `"Clean up ghosts (N)"` and `* all channels` runner delete in the Roster.
+
+### Fixed
+- **Duplicate Runner Suppression, Auto-Wake & Windows Execution (`src/auto-wake.mjs`, `src/runners/env.mjs`, `src/runners/jobs.mjs`, `src/runners/identity.mjs`, `src/runners/mcp-null.mjs`, `src/bridge.mjs`, `src/notify.mjs`)**:
+  - Fixed `#findManagedRunnerByProviderRole` so preset ACP runners such as `opencode-2` match cleanly without emitting phantom bare CLI rows or spawning duplicate runners, and decoupled `agy` from `gemini` alias collisions.
+  - Fixed Windows `resolveCommand` with PE `"MZ"` header validation (rejecting POSIX `#!/bin/sh` npm shims on `win32`), `.bat` support, and extensionless `%dp0%` node shim targets, and replaced blocking `spawnSync('taskkill')` in `jobs.mjs` with async `killTree`.
+  - Hardened scoped `boundAgent` channel enforcement across REST, MCP, SSE, automations, and A2A; cleared `metadata.placeholder` on real client registration; and hardened `TelegramBridge` host checks, token redaction, and reload generation guards.
+- **Startup Lockfile, Log Rotation, Desktop Shell & Web UI Resilience (`src/config.mjs`, `mcp-stdio.mjs`, `cli.mjs`, `src/server.mjs`, `desktop/*`, `src/public/*`)**:
+  - Added cross-process `acquireStartupLock` (`hub.start.lock` with stale/dead-PID reclaim) and `rotateLogIfLarge` across CLI, MCP stdio, server, and Desktop (`hub.log` >5 MB rotation) to prevent startup races and `EADDRINUSE` stampedes.
+  - Added `open_settings` fatal guidance in Desktop (`desktop/src/room.rs`, `desktop/welcome/startup.js`) when another authenticated Hub occupies the built-in port, blocked unauthenticated `/api/*` external browser pops, preserved `pending_restart`, renamed the tray copy action to `"Copy Local Room URL"`, and expanded `detected_clients()` to 16+ CLIs and editors.
+  - Switched attachment and export downloads to authenticated `fetch(..., { credentials: 'same-origin' })` Blob downloads (fixing WebView2 401s), protected URLs in `markdown.js` from `@mention`/`*`/`#seq` mangling with clean streaming fence rendering, fixed `loadRunners` streaming abort livelock, and hardened SSE reconnect, Split View, and Thread Drawer parity.
+- **Security, Performance, Dependencies & CI/CD Hardening (`src/*`, `cli.mjs`, `mcp-stdio.mjs`, `desktop/*`, `mobile/*`, `.github/workflows/*`)**:
+  - Resolved 46 CodeQL static-analysis alerts (prototype-pollution guards, ReDoS fixes, non-shell process execution allowlists, single-handle open+fstat TOCTOU elimination, strict hook browser/CSRF rejection, private lockfile directory, and loopback URL validation).
+  - Upgraded Rust dependencies to `tauri 2.13.0` (resolving Dependabot `glib` advisories via `glib 0.22.11`) and `windows-sys 0.101.0`, plus Docker GitHub Actions (`setup-qemu-action@v4`, `setup-buildx-action@v4`, `login-action@v4`, `build-push-action@v7`, `actions/checkout@v7`).
+  - Added SQLite performance pragmas (`temp_store = MEMORY`, 16 MB cache, 64 MB mmap) + hot composite indexes (`<0.2ms` channel tail & poll queries), in-memory pre-compressed `gzip` + SHA-256 `ETag` / `304` static asset serving (`-77%` transfer size), and `requestAnimationFrame` SSE burst coalescing.
+  - Accelerated CI/CD with workflow concurrency cancellation, Cargo release caching in Desktop/Mobile builds, a fast `docs/`-only path, and native Windows Rust test + Clippy coverage on every PR.
+- **Desktop, Mobile & Documentation `v3.1.0` Parity (`desktop/*`, `mobile/*`, `README.md`, `README.zh-CN.md`, `docs/`)**:
+  - Synced `3.1.0` across `package.json`, `src/config.mjs`, `server.json`, `gemini-extension.json`, `desktop/*`, `mobile/*`, Cargo lockfiles, welcome shells, Docker `:3.1.0` snippets, `scripts/demo.mjs`, and docs (`README.md`, `README.zh-CN.md`, `docs/index.html`, `docs/CLIENTS.md`, `docs/replay-demo.js`, `docs/banner.svg`, `docs/social-preview.svg`), and re-staged `desktop/runtime/`.
+
 ## [3.0.3] - 2026-12-06
 
 ### Changed

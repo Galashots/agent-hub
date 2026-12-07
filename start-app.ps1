@@ -58,7 +58,9 @@ function Test-Health {
 function Get-TestHubProcess {
   $pidFile = Join-Path $DataDir 'hub.pid'
   if (-not (Test-Path $pidFile)) { return $null }
-  $hubPid = [int]((Get-Content $pidFile -Raw).Trim())
+  $rawPid = (Get-Content $pidFile -Raw -ErrorAction SilentlyContinue)
+  $hubPid = 0
+  if (-not $rawPid -or -not [int]::TryParse($rawPid.Trim(), [ref]$hubPid) -or $hubPid -le 0) { return $null }
   $p = Get-CimInstance Win32_Process -Filter "ProcessId = $hubPid" -ErrorAction SilentlyContinue
   if ($p -and $p.CommandLine -and $p.CommandLine.ToLower().Contains($server.ToLower())) { return $p }
   return $null
@@ -79,8 +81,9 @@ if ($Stop) { Stop-TestHub; Remove-Item (Join-Path $DataDir 'app.port') -ErrorAct
 # (Agent Hub.exe) may have moved it off 18791 when another program held that port.
 $portFile = Join-Path $DataDir 'app.port'
 if ((Get-TestHubProcess) -and (Test-Path $portFile)) {
-  $runningPort = [int]((Get-Content $portFile -Raw).Trim())
-  if ($runningPort -and $runningPort -ne $Port) {
+  $rawPort = (Get-Content $portFile -Raw -ErrorAction SilentlyContinue)
+  $runningPort = 0
+  if ($rawPort -and [int]::TryParse($rawPort.Trim(), [ref]$runningPort) -and $runningPort -gt 0 -and $runningPort -ne $Port) {
     if ($PSBoundParameters.ContainsKey('Port')) { throw "This test copy already runs on port $runningPort. Stop it first (-Stop) to use port $Port." }
     $Port = $runningPort
     $baseUrl = "http://127.0.0.1:$Port"
