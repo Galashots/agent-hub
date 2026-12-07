@@ -59,7 +59,7 @@ import {
   formatRelativeTime,
   renderChannelList,
   renderClaimsList,
-  renderCompareGrid,
+  renderCompareDeck,
   renderConnectAppGrid,
   renderConnectCategories,
   renderConnectDetails,
@@ -103,13 +103,16 @@ import {
 import { describeParticipant, renderNotifyBar, resolveRecipients } from './recipients.js';
 import {
   WORKSPACE_MODE_STORAGE_KEY,
+  buildBlindCrosscheckPrompt,
   computeTextareaRows,
   extractWakeableMentions,
   findFirstUnreadSeq,
   findLastEditableSeq,
   formatWindowTitle,
   getAgentChannelMembership,
+  getBlindRound,
   getChannelDraft,
+  getCompareTargets,
   getLastRead,
   isChannelMuted,
   isDesktopShell,
@@ -120,6 +123,7 @@ import {
   loadRightPanelWidth,
   loadSplitMode,
   loadWorkspaceMode,
+  mergeBlindRoundIntoMessages,
   messageMentionsActor,
   normalizeChannelRoster,
   parseSeqJumpQuery,
@@ -308,7 +312,10 @@ const state = {
   editingQueueKey: null,
   lastBlockedId: null,
   offlineGraceTimer: null,
+  blindCompose: false,
 };
+
+const recentlyRevealedBlindIds = new Set();
 
 // ---------------- Theme Management ----------------
 
@@ -1439,6 +1446,7 @@ function selectChannel(nextChannel, { resetPinned = true } = {}) {
     persistCurrentDraft(prevChannel);
   }
   state.channel = nextChannel;
+  state.blindCompose = false;
   state.rosterAddSectionOpen = false;
   state.rosterOfflineSectionOpen = false;
   if (resetPinned) {
@@ -1529,6 +1537,9 @@ function copyMessageBySeq(seq) {
   const fromBoard = state.boardMessages.find((m) => m.seq === num);
   const msg = fromFeed || fromThread || fromBoard;
   if (!msg) return showToast(`Message #${num} not loaded`, 'error');
+  if (msg.meta?.blind_sealed === true) {
+    return showToast('Answer is still sealed — reveal the blind round first', 'info', 2600);
+  }
   return copyToClipboard(msg.body || '', `Copied #${num}`);
 }
 
@@ -3160,8 +3171,8 @@ function renderFindings() {
 
 function isCompareThreadWide() {
   if (!state.threadData) return false;
-  const agents = state.threadData.root?.meta?.compare?.agents;
-  return Array.isArray(agents) && agents.length >= 2 && state.threadCompareMode !== 'linear';
+  const agents = getCompareTargets(state.threadData.root);
+  return agents.length >= 2 && state.threadCompareMode !== 'linear';
 }
 
 function applyRightPanelWidth({ expand = false, customWidth = null } = {}) {
@@ -4867,14 +4878,21 @@ function renderThreadDrawer() {
   $('threadTitle').textContent = `Thread #${root.seq}`;
   $('threadSub').textContent = `#${root.channel} · ${replies.length} ${replies.length === 1 ? 'reply' : 'replies'}`;
   $('threadReplyAs').textContent = `Replying as @${state.currentSender}`;
-  const isCompare = Array.isArray(root.meta?.compare?.agents) && root.meta.compare.agents.length >= 2;
+  const compareTargets = getCompareTargets(root);
+  const blindRound = getBlindRound(root);
+  const isCompare = compareTargets.length >= 2;
   if (isCompare && state.threadCompareMode !== 'linear') {
+    const toolbarLabel = blindRound
+      ? blindRound.status === 'revealed'
+        ? `Blind compare · ${compareTargets.length} independent answers`
+        : `Blind compare · ${compareTargets.length} models (sealed)`
+      : `Comparing ${compareTargets.length} agents side by side`;
     const toolbar = `<div class="compare-toolbar">
-      <span class="mono-meta">Comparing ${root.meta.compare.agents.length} agents side by side</span>
+      <span class="mono-meta">${escHtml(toolbarLabel)}</span>
       <button type="button" class="btn-secondary btn-xs" data-compare-mode="linear">Linear thread</button>
     </div>`;
     $('threadMessages').innerHTML =
-      renderMessageHtml(root, rs, { inThread: true }) + toolbar + renderCompareGrid(root, replies, rs);
+      renderMessageHtml(root, rs, { inThread: true }) + toolbar + renderCompareDeck(root, replies, rs);
   } else {
     const toolbar = isCompare
       ? `<div class="compare-toolbar">
@@ -4889,6 +4907,143 @@ function renderThreadDrawer() {
       items.slice(1).map((m) => renderMessageHtml(m, rs, { inThread: true })).join('');
   }
   $('threadMessages').scrollTop = $('threadMessages').scrollHeight;
+}
+
+function applyBlindRoundUpdate(payload, { revealed = false } = {}) {
+  if (!payload || typeof payload !== 'object') return;
+  const prompt = payload.prompt && Number(payload.prompt.seq) > 0 ? payload.prompt : null;
+  const replyList = Array.isArray(payload.replies)
+    ? payload.replies.filter((r) => r && Number(r.seq) > 0)
+    : payload.reply && Number(payload.reply.seq) > 0
+      ? [payload.reply]
+      : [];
+  const rawRound = payload.round || prompt?.meta?.blind_round || null;
+  const roundId = String(rawRound?.id || payload.round_id || payload.id || '').trim();
+  const isRevealed = Boolean(
+    revealed ||
+      payload.revealed ||
+      String(rawRound?.status || '').toLowerCase() === 'revealed' ||
+      String(prompt?.meta?.blind_round?.status || '').toLowerCase() === 'revealed',
+  );
+
+  const feedMerged = mergeBlindRoundIntoMessages(state.messages, payload, { revealed: isRevealed });
+  let nextMessages = feedMerged.messages;
+  let feedChanged = feedMerged.changed;
+  const existingFeedSeqs = new Set(nextMessages.map((m) => Number(m.seq)));
+  const candidates = [...(prompt ? [prompt] : []), ...replyList];
+  for (const item of candidates) {
+    const seqNum = Number(item.seq);
+    if (!existingFeedSeqs.has(seqNum) && matchesCurrentFeedFilter(item)) {
+      nextMessages = [...nextMessages, item];
+      existingFeedSeqs.add(seqNum);
+      feedChanged = true;
+    }
+  }
+  if (feedChanged) {
+    nextMessages.sort((a, b) => Number(a.seq) - Number(b.seq));
+    state.messages = nextMessages;
+    renderMessages({ stickToBottom: false });
+  }
+
+  const boardMerged = mergeBlindRoundIntoMessages(state.boardMessages, payload, { revealed: isRevealed });
+  if (boardMerged.changed) {
+    state.boardMessages = boardMerged.messages;
+    if (state.view === 'board') renderBoard();
+    if (state.view === 'radar') renderRadar();
+  }
+
+  const openRoot = state.threadData?.root || null;
+  const matchesOpenThread = Boolean(
+    openRoot &&
+      ((prompt && Number(openRoot.seq) === Number(prompt.seq)) ||
+        (roundId && openRoot.meta?.blind_round?.id === roundId)),
+  );
+  if (matchesOpenThread) {
+    const mergedRoot = prompt
+      ? prompt
+      : rawRound
+        ? {
+            ...openRoot,
+            meta: {
+              ...openRoot.meta,
+              blind_round: {
+                ...openRoot.meta?.blind_round,
+                ...rawRound,
+                ...(isRevealed ? { status: 'revealed' } : {}),
+              },
+            },
+          }
+        : openRoot;
+    const prevReplies = Array.isArray(state.threadData.replies) ? state.threadData.replies : [];
+    const replyMap = new Map(prevReplies.map((r) => [Number(r.seq), r]));
+    for (const r of replyList) replyMap.set(Number(r.seq), r);
+    const nextReplies = [...replyMap.values()]
+      .map((r) =>
+        roundId && isRevealed && r?.meta?.blind_round_id === roundId && r?.meta?.blind_sealed === true
+          ? { ...r, meta: { ...r.meta, blind_sealed: false } }
+          : r,
+      )
+      .sort((a, b) => Number(a.seq) - Number(b.seq));
+    state.threadData = { ...state.threadData, root: mergedRoot, replies: nextReplies };
+    renderThreadDrawer();
+    applyRightPanelWidth({ expand: isCompareThreadWide() });
+    if (!prompt || !Array.isArray(payload.replies)) {
+      openThread(state.threadSeq, { refresh: true });
+    }
+  }
+}
+
+async function revealBlindRound(roundId, triggerBtn = null) {
+  const id = String(roundId || '').trim();
+  if (!id) return;
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    recentlyRevealedBlindIds.add(id);
+    setTimeout(() => recentlyRevealedBlindIds.delete(id), 10000);
+    const res = await api(`/api/blind/${encodeURIComponent(id)}/reveal`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    applyBlindRoundUpdate(res, { revealed: true });
+    playCue('done');
+    showToast('Blind round revealed — all answers are now visible', 'success', 3200);
+  } catch (err) {
+    recentlyRevealedBlindIds.delete(id);
+    showToast(err.message || 'Could not reveal blind round', 'error');
+    if (triggerBtn && triggerBtn.isConnected) triggerBtn.disabled = false;
+  }
+}
+
+function prefillBlindCrosscheck(roundId, fallbackTargets = '') {
+  const id = String(roundId || '').trim();
+  let targets = [];
+  const openRound = getBlindRound(state.threadData?.root);
+  if (openRound && (!id || openRound.id === id)) {
+    targets = openRound.targets;
+  }
+  if (!targets.length && id) {
+    const promptMsg = state.messages.find((m) => m?.meta?.blind_round?.id === id);
+    const found = getBlindRound(promptMsg);
+    if (found) targets = found.targets;
+  }
+  if (!targets.length && fallbackTargets) {
+    targets = String(fallbackTargets)
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  const text = buildBlindCrosscheckPrompt(targets);
+  if (state.view !== 'chat') switchView('chat');
+  if (window.innerWidth <= 1120) closeMobileDrawers();
+  const box = $('msgInput');
+  if (!box) return;
+  box.value = text;
+  syncComposerRows(box, 2, 8);
+  persistCurrentDraft(composerChannel());
+  updateNotifyBar();
+  renderKitchenBarUI();
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
 }
 
 // ---------------- Data Loading ----------------
@@ -5451,6 +5606,23 @@ function connectSSE() {
         openThread(state.threadSeq, { refresh: true });
       }
     }
+    if (msg.meta?.blind_round_id) {
+      const blindId = String(msg.meta.blind_round_id);
+      const senderLow = String(msg.sender || '').trim().toLowerCase();
+      const blindParent = state.messages.find((m) => m?.meta?.blind_round?.id === blindId);
+      if (blindParent && senderLow) {
+        const prevSub = Array.isArray(blindParent.meta.blind_round.submitted) ? blindParent.meta.blind_round.submitted : [];
+        if (!prevSub.includes(senderLow)) {
+          blindParent.meta = {
+            ...blindParent.meta,
+            blind_round: { ...blindParent.meta.blind_round, submitted: [...prevSub, senderLow] },
+          };
+        }
+      }
+      if (state.threadSeq && state.threadData?.root?.meta?.blind_round?.id === blindId) {
+        openThread(state.threadSeq, { refresh: true });
+      }
+    }
 
     if (matchesCurrentFeedFilter(msg) && !state.messages.some((m) => m.seq === msg.seq)) {
       const pane = $('viewChat');
@@ -5550,6 +5722,35 @@ function connectSSE() {
     if (state.view === 'radar') renderRadar();
     if (state.threadSeq === deleted.seq) closeThread();
     else if (state.threadSeq && replyTo === state.threadSeq) openThread(state.threadSeq, { refresh: true });
+  });
+
+  es.addEventListener('blind_round_updated', (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      applyBlindRoundUpdate(data, { revealed: false });
+    } catch {
+      /* ignore malformed blind_round_updated SSE */
+    }
+  });
+
+  es.addEventListener('blind_round_revealed', (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      const roundId = String(data?.round?.id || data?.prompt?.meta?.blind_round?.id || data?.round_id || '').trim();
+      const wasManual = Boolean(roundId && recentlyRevealedBlindIds.has(roundId));
+      applyBlindRoundUpdate(data, { revealed: true });
+      if (!wasManual) {
+        playCue('done');
+        const targetCount = Array.isArray(data?.round?.targets) ? data.round.targets.length : 0;
+        showToast(
+          targetCount ? `Blind round revealed — all ${targetCount} models submitted` : 'Blind round revealed',
+          'success',
+          3500,
+        );
+      }
+    } catch {
+      /* ignore malformed blind_round_revealed SSE */
+    }
   });
 
   es.addEventListener('agents_updated', (ev) => {
@@ -6049,7 +6250,7 @@ async function executeSlashCommand(parsed) {
     return false;
   }
   if (parsed.command === 'help') {
-    showToast('Commands: /add, /kick, /members, /model, /effort, /speed, /context, /mode, /compare, /diff, /terminal, /compact, /rewind, /fork, /automations, /skills, /new, /stop, /inspect, /board, /secrets, /worktrees, /usage, /claim, /memory, /keys, /about', 'info', 6500);
+    showToast('Commands: /add, /kick, /members, /model, /effort, /speed, /context, /mode, /compare, /blind, /diff, /terminal, /compact, /rewind, /fork, /automations, /skills, /new, /stop, /inspect, /board, /secrets, /worktrees, /usage, /claim, /memory, /keys, /about', 'info', 6500);
     return true;
   }
   if (parsed.command === 'add' || parsed.command === 'invite') {
@@ -6140,6 +6341,42 @@ async function executeSlashCommand(parsed) {
   }
   if (parsed.command === 'about' || parsed.command === 'version') {
     openAboutDialog();
+    return true;
+  }
+  if (parsed.command === 'blind' || (parsed.command === 'compare' && (parsed.blind || state.blindCompose))) {
+    const ch = composerChannel();
+    const mentionLine = parsed.agents.map((a) => `@${a}`).join(' ');
+    const posted = await api('/api/messages', {
+      method: 'POST',
+      body: JSON.stringify({
+        channel: ch,
+        sender: $('senderSelect').value,
+        to: parsed.agents,
+        kind: 'chat',
+        subject: `Blind Compare: ${parsed.agents.map((a) => `@${a}`).join(' vs ')}`,
+        body: `${mentionLine}\n\n${parsed.value}`,
+        meta: {
+          compare: true,
+          blind_compare: true,
+        },
+        wake: true,
+      }),
+    });
+    state.blindCompose = false;
+    const seq = Number(posted?.message?.seq || 0);
+    if (posted?.delivery && seq) {
+      state.deliveryBySeq.set(seq, posted.delivery);
+      setTimeout(() => syncMessageWakeBar(seq), 80);
+    }
+    showToast(
+      `Blind round started for ${parsed.agents.map((a) => `@${a}`).join(', ')}${seq ? ` (#${seq})` : ''} — sealed until everyone submits`,
+      'success',
+      3800,
+    );
+    if (seq) {
+      state.threadCompareMode = 'grid';
+      openThread(seq);
+    }
     return true;
   }
   if (parsed.command === 'compare') {
@@ -6290,6 +6527,33 @@ async function sendCurrentMessage() {
     ? { ...(isPlanOn ? { planMode: true, approvalMode: 'plan' } : {}), ...(chWt?.worktree_path ? { worktreeCwd: chWt.worktree_path } : {}) }
     : undefined;
 
+  let blindTargets = [];
+  if (state.blindCompose) {
+    const snapForBlind = runnerSnapshot();
+    const resolvedBlind = resolveRecipients(body, {
+      agents: state.agents,
+      managed: managedAgentStates(),
+      aliases: state.publicConfig.aliases || {},
+      defaultHuman: state.publicConfig.defaultHuman || 'human',
+      sender: $('senderSelect').value,
+      channel,
+      channelLabel: channelLabel(channel),
+      reachability: state.reachability,
+      channelRoster: activeChannelRoster(channel),
+      runnersPaused: Boolean(snapForBlind?.paused),
+      deliveryMode,
+      liveRuns: Array.isArray(snapForBlind?.liveRuns)
+        ? snapForBlind.liveRuns
+        : Array.isArray(snapForBlind?.live)
+          ? snapForBlind.live
+          : [],
+    });
+    blindTargets = resolvedBlind.recipients
+      .filter((r) => !r.blockedInChannel && r.id && r.id !== state.publicConfig.defaultHuman)
+      .map((r) => r.id);
+  }
+  const sendAsBlind = Boolean(state.blindCompose && blindTargets.length >= 2);
+
   sendingMessage = true;
   $('sendBtn').disabled = true;
   try {
@@ -6306,12 +6570,18 @@ async function sendCurrentMessage() {
         body,
         ack_required: ackRequired,
         delivery_mode: deliveryMode,
+        ...(sendAsBlind ? { to: blindTargets, meta: { compare: true, blind_compare: true } } : {}),
         ...(attachedFiles.length ? { attachments: attachedFiles.map((a) => ({ id: a.id, filename: a.filename, mime: a.mime, size: a.size })) } : {}),
         ...(overrides ? { overrides } : {}),
         ...screenshotPayload(draft),
         wake: true,
       }),
     });
+    state.blindCompose = false;
+    if (sendAsBlind && posted?.message?.seq) {
+      state.threadCompareMode = 'grid';
+      openThread(posted.message.seq);
+    }
     if (posted?.delivery && posted?.message?.seq) {
       const seq = Number(posted.message.seq);
       state.deliveryBySeq.set(seq, posted.delivery);
@@ -6382,7 +6652,23 @@ function updateNotifyBar() {
     deliveryMode: $('deliveryModeSelect')?.value === 'queue' ? 'queue' : 'steer',
     liveRuns: Array.isArray(snap?.liveRuns) ? snap.liveRuns : Array.isArray(snap?.live) ? snap.live : [],
   });
-  const html = renderNotifyBar(result, { uiMode: state.uiMode });
+  const rawDraft = $('msgInput').value;
+  const draftTrim = rawDraft.trim();
+  const isSlashBlind =
+    /^\/(?:blind\b|compare\s+(?:--blind|-b)\b)/i.test(draftTrim) ||
+    /^\/compare\s+(?:@[a-z0-9_-]+\s+)+(?:--blind|-b)\b/i.test(draftTrim);
+  const eligibleBlindTargets = result.recipients.filter(
+    (r) => !r.blockedInChannel && r.id && r.id !== state.publicConfig.defaultHuman,
+  );
+  if (!isSlashBlind && eligibleBlindTargets.length < 2 && state.blindCompose) {
+    state.blindCompose = false;
+  }
+  const blindControlHtml = isSlashBlind
+    ? `<span class="notify-blind-pill is-active" title="Answers stay sealed until every mentioned AI submits">${iconSvg('eyeOff')}<span>Blind · sealed until all submit</span></span>`
+    : eligibleBlindTargets.length >= 2
+      ? `<button type="button" class="notify-blind-toggle${state.blindCompose ? ' is-active' : ''}" data-toggle-blind-compose="1" aria-pressed="${state.blindCompose ? 'true' : 'false'}" title="Seal answers until every mentioned AI submits (prevents anchoring)">${iconSvg('eyeOff')}<span>${state.blindCompose ? 'Blind ON' : 'Blind mode'}</span></button>`
+      : '';
+  const html = renderNotifyBar(result, { uiMode: state.uiMode }) + blindControlHtml;
   bar.innerHTML = html;
   bar.classList.toggle('hidden', !html);
   const hasBlocked = result.recipients.some((r) => r.blockedInChannel);
@@ -8361,6 +8647,18 @@ function bindEvents() {
       return;
     }
 
+    const revealBlindBtn = e.target.closest('[data-reveal-blind]');
+    if (revealBlindBtn) {
+      await revealBlindRound(revealBlindBtn.dataset.revealBlind, revealBlindBtn);
+      return;
+    }
+
+    const crosscheckBlindBtn = e.target.closest('[data-crosscheck-blind]');
+    if (crosscheckBlindBtn) {
+      prefillBlindCrosscheck(crosscheckBlindBtn.dataset.crosscheckBlind, crosscheckBlindBtn.dataset.crosscheckTargets || '');
+      return;
+    }
+
     const openFileBtn = e.target.closest('[data-open-file]');
     if (openFileBtn) {
       if (e.shiftKey) {
@@ -8573,6 +8871,16 @@ function bindEvents() {
       state.threadCompareMode = modeBtn.dataset.compareMode;
       renderThreadDrawer();
       applyRightPanelWidth({ expand: isCompareThreadWide() });
+      return;
+    }
+    const revealBlindBtn = e.target.closest('[data-reveal-blind]');
+    if (revealBlindBtn) {
+      await revealBlindRound(revealBlindBtn.dataset.revealBlind, revealBlindBtn);
+      return;
+    }
+    const crosscheckBlindBtn = e.target.closest('[data-crosscheck-blind]');
+    if (crosscheckBlindBtn) {
+      prefillBlindCrosscheck(crosscheckBlindBtn.dataset.crosscheckBlind, crosscheckBlindBtn.dataset.crosscheckTargets || '');
       return;
     }
     const copyCodeBtn = e.target.closest('[data-copy-code]');
@@ -9372,6 +9680,13 @@ function bindEvents() {
     }
   });
   $('notifyBar').addEventListener('click', async (e) => {
+    const blindToggleBtn = e.target.closest('[data-toggle-blind-compose]');
+    if (blindToggleBtn) {
+      state.blindCompose = !state.blindCompose;
+      updateNotifyBar();
+      $('msgInput')?.focus();
+      return;
+    }
     const addBtn = e.target.closest('[data-add-agent]');
     if (addBtn) {
       await setChannelMember(addBtn.dataset.addAgent, 'add', addBtn.dataset.addChannel || composerChannel(), { triggerBtn: addBtn });

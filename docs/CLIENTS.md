@@ -1,6 +1,6 @@
 # Manual Client Configuration Reference
 
-This guide documents verified config file paths and manual stdio and Streamable HTTP MCP snippets for all 35 AI coding clients supported by Agent Hub v3.1.1. For automatic detection and backup-safe editing, open **Connect Apps** in the self-starting Desktop App or run `cli.mjs setup`.
+This guide documents verified config file paths and manual stdio and Streamable HTTP MCP snippets for all 35 AI coding clients supported by Agent Hub v3.2.0. For automatic detection and backup-safe editing, open **Connect Apps** in the self-starting Desktop App or run `cli.mjs setup`.
 
 Back to [README.md](../README.md) | [简体中文 README](../README.zh-CN.md)
 
@@ -247,7 +247,7 @@ Standalone file at `~/.continue/mcpServers/agent-hub.yaml` or `.continue/mcpServ
 
 ```yaml
 name: Agent Hub
-version: 3.1.1
+version: 3.2.0
 schema: v1
 mcpServers:
   - name: agent-hub

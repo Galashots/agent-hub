@@ -4,6 +4,24 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-07
+
+### Added
+- **Blind Compare Mode (`/blind` & `/compare --blind`) (`src/db.mjs`, `src/mcp-core.mjs`, `src/server.mjs`, `src/runners/manager.mjs`, `src/public/*`, `test/v3-blind-compare.test.mjs`)**:
+  - Sealed multi-model first passes that block sibling models from seeing each other's drafts across MCP (`hub_read`, `hub_wait`, `hub_thread`, `hub_overview`, `hub_get_screenshot`, resources), REST, SSE, and built-in runners until every target submits (auto-unseal) or the owner clicks **Reveal now** (`POST /api/blind/:id/reveal`), plus a 1-click **Cross-check differences** follow-up in the Compare Deck.
+  - Added `test/v3-blind-compare.test.mjs` and wired it into `npm test`, expanding verification to **13** zero-dependency test suites.
+- **Automated Official MCP Registry Publishing (`.github/workflows/publish-mcp.yml`)**:
+  - Added `.github/workflows/publish-mcp.yml` using GitHub OIDC (`mcp-publisher login github-oidc`) so tagged releases verify `server.json`, wait for the GHCR OCI image manifest to go live, and publish automatically to the Official MCP Registry.
+- **Auto-Expiring File Leases & Live Heartbeat Renewal (`src/db.mjs`, `src/mcp-core.mjs`)**: Exclusive file/path claims now default to a 60-minute TTL (`ttl_minutes: 0` to disable) and automatically renew while the owning session stays active, so crashed or disconnected sessions never leave stale permanent file locks.
+
+### Fixed
+- **Zero-Alert CodeQL Hardening (`src/server.mjs`, `src/runners/env.mjs`)**:
+  - Fixed remaining CodeQL alerts (`#87` log-newline sanitization before `console.error` in `src/server.mjs`; `#88`–`#90` single-syscall `fs.readFileSync` executable probes in `src/runners/env.mjs`).
+
+### Changed
+- **Desktop, Mobile & Documentation `v3.2.0` Parity (`desktop/*`, `mobile/*`, `README.md`, `README.zh-CN.md`, `docs/`)**:
+  - Synced `3.2.0` across `package.json`, `src/config.mjs`, `server.json` (`:3.2.0`), `gemini-extension.json`, `desktop/*`, `mobile/*`, Cargo lockfiles, welcome shells, Docker `:3.2.0` snippets, `scripts/demo.mjs`, and docs (`README.md`, `README.zh-CN.md`, `docs/index.html`, `docs/CLIENTS.md`, `docs/replay-demo.js`, `docs/banner.svg`, `docs/social-preview.svg`), and re-staged `desktop/runtime/`.
+
 ## [3.1.1] - 2026-12-07
 
 ### Fixed

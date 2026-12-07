@@ -7,7 +7,7 @@ import test from 'node:test';
 import zlib from 'node:zlib';
 import { parseBusMarkdown } from '../src/bridge.mjs';
 import { acquireStartupLock, extractMentions, loadConfig, rotateLogIfLarge } from '../src/config.mjs';
-import { HubDB, buildSafeFtsQuery } from '../src/db.mjs';
+import { DEFAULT_FILE_LEASE_TTL_MINUTES, HubDB, LEASE_RENEW_FLOOR_MINUTES, buildSafeFtsQuery } from '../src/db.mjs';
 import { renderMarkdown } from '../src/public/assets/markdown.js';
 import { parseAgyModelsOutput, parseCodexModelListResult } from '../src/runners/cli-tools.mjs';
 import { resolveCommand } from '../src/runners/env.mjs';
@@ -918,4 +918,87 @@ test('v3.1.0 Hook endpoint browser/CSRF hardening without user-controlled auth b
     body: payload,
   });
   assert.equal(fwdRes.status, 403);
+});
+
+test('v3.2.0 Auto-expiring 60m file leases with live-session heartbeat renewal and crash expiry takeover', (t) => {
+  const db = new HubDB(':memory:');
+  t.after(() => db.close());
+
+  assert.equal(DEFAULT_FILE_LEASE_TTL_MINUTES, 60);
+  assert.equal(LEASE_RENEW_FLOOR_MINUTES, 30);
+
+  // 1. File-path claim without ttl_minutes automatically receives ~60m expires_at; non-file scope stays null
+  const beforeClaim = Date.now();
+  const autoLease = db.claimTarget({
+    scope_key: 'auth:core',
+    project: 'web',
+    target: 'Auth core',
+    owner: 'claude',
+    paths: ['src/auth/**'],
+  });
+  assert.equal(autoLease.ok, true);
+  assert.ok(autoLease.claim.expires_at, 'file-path lease must auto-receive expires_at');
+  const autoExpMs = Date.parse(autoLease.claim.expires_at);
+  const autoDeltaMin = (autoExpMs - beforeClaim) / 60000;
+  assert.ok(autoDeltaMin >= 59 && autoDeltaMin <= 61, `Expected ~60m default TTL, got ${autoDeltaMin.toFixed(2)}m`);
+
+  const plainScope = db.claimTarget({
+    scope_key: 'plan:architecture',
+    project: 'web',
+    target: 'Architecture notes',
+    owner: 'claude',
+  });
+  assert.equal(plainScope.ok, true);
+  assert.equal(plainScope.claim.expires_at, null, 'non-file scope claim keeps expires_at: null');
+
+  // 2. Passing ttl_minutes: 0 explicitly opts out of expiry (expires_at: null)
+  const noExpiry = db.claimTarget({
+    scope_key: 'docs:manual',
+    project: 'web',
+    target: 'Manual lock',
+    owner: 'claude',
+    paths: ['docs/**'],
+    ttl_minutes: 0,
+  });
+  assert.equal(noExpiry.ok, true);
+  assert.equal(noExpiry.claim.expires_at, null, 'ttl_minutes: 0 must opt out of default expiry');
+
+  // 3. Live session touchAgent('claude', 'online') renews file lease when < 30m remain
+  const shortIso = new Date(Date.now() + 10 * 60000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  db.db.prepare('UPDATE claims SET expires_at = ? WHERE scope_key = ?').run(shortIso, 'auth:core');
+
+  // Non-live status ('idle') must NOT renew the lease
+  db.touchAgent('claude', 'idle');
+  assert.equal(db.getClaim('auth:core').expires_at, shortIso, 'idle status must not renew file leases');
+
+  // Live status ('online') triggers renewAgentLeases and extends back to ~60m
+  const beforeRenew = Date.now();
+  db.touchAgent('claude', 'online');
+  const renewedClaim = db.getClaim('auth:core');
+  const renewedDeltaMin = (Date.parse(renewedClaim.expires_at) - beforeRenew) / 60000;
+  assert.ok(renewedDeltaMin >= 59 && renewedDeltaMin <= 61, `Expected renewal back to ~60m, got ${renewedDeltaMin.toFixed(2)}m`);
+
+  // In-memory 60s throttle makes immediate follow-up renewAgentLeases a zero-DB no-op unless forceCheck: true
+  db.db.prepare('UPDATE claims SET expires_at = ? WHERE scope_key = ?').run(shortIso, 'auth:core');
+  assert.equal(db.renewAgentLeases('claude'), 0, 'throttled within 60s without forceCheck');
+  assert.equal(db.getClaim('auth:core').expires_at, shortIso);
+  assert.equal(db.renewAgentLeases('claude', { forceCheck: true }), 1, 'forceCheck bypasses throttle');
+  assert.ok(Date.parse(db.getClaim('auth:core').expires_at) > Date.now() + 55 * 60000);
+
+  // 4. Crashed session stops touching -> once expires_at passes, another agent claims same paths cleanly without force
+  const expiredIso = new Date(Date.now() - 5 * 60000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  db.db.prepare('UPDATE claims SET expires_at = ? WHERE scope_key = ?').run(expiredIso, 'auth:core');
+  assert.equal(db.renewAgentLeases('claude', { forceCheck: true }), 0, 'already-expired lease is never resurrected');
+
+  const takeover = db.claimTarget({
+    scope_key: 'auth:takeover',
+    project: 'web',
+    target: 'Auth core takeover',
+    owner: 'codex',
+    paths: ['src/auth/**'],
+  });
+  assert.equal(takeover.ok, true, 'expired file lease allows clean claim without force');
+  assert.equal(takeover.conflict, false);
+  assert.equal(takeover.claim.owner, 'codex');
+  assert.ok(takeover.claim.expires_at, 'new owner file lease also defaults to 60m TTL');
 });

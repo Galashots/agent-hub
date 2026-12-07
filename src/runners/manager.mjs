@@ -1148,7 +1148,10 @@ export class RunnerManager {
     let compactSummary = redactSecrets(String(summary || '').trim()).slice(0, 3000);
     if (!compactSummary) {
       const recent = ch
-        ? this.db.readMessages({ channel: ch, limit: Math.max(1, Math.min(Number(maxMessages) || 16, 40)) })
+        ? this.db.filterMessagesForViewer(
+            this.db.readMessages({ channel: ch, limit: Math.max(1, Math.min(Number(maxMessages) || 16, 40)) }),
+            agentId,
+          )
         : [];
       const lines = recent
         .filter((m) => !m.meta?.managed_notice)
@@ -1652,6 +1655,9 @@ export class RunnerManager {
     if (this.db.getChannel(msg.channel)?.archived) {
       return { ok: false, queued: false, reason: 'channel_archived' };
     }
+    if (msg.meta?.blind_sealed === true && msg.sender !== st.config.id) {
+      return { ok: false, queued: false, reason: 'blind_sealed' };
+    }
     if (msg.sender === st.config.id && !isManualWake) {
       return { ok: false, queued: false, reason: 'self_mention' };
     }
@@ -1680,6 +1686,8 @@ export class RunnerManager {
     if (this.closed || !msg || msg.deleted_at) return deliveries;
     // System messages (including our own notices) never start agents: that would loop.
     if (msg.sender === 'system' || msg.meta?.managed_notice) return deliveries;
+    // Sealed blind compare replies must never trigger sibling models before reveal.
+    if (msg.meta?.blind_sealed === true) return deliveries;
     if (this.db.getChannel(msg.channel)?.archived) return deliveries; // e.g. the final reply of a run that outlived its channel
     const unresolved = Array.isArray(msg.meta?.unresolved_mentions) ? msg.meta.unresolved_mentions : [];
     if (unresolved.length) {
@@ -2429,6 +2437,13 @@ export class RunnerManager {
         '[Mode: PLAN (read-only) — Inspect, analyze, and propose a plan only. Do not modify files or execute mutating commands.]',
       );
     }
+    const liveTrigger = msg.seq && typeof this.db.getMessage === 'function' ? this.db.getMessage(msg.seq) : null;
+    const blindRound = liveTrigger?.meta?.blind_round || msg.meta?.blind_round || null;
+    if (blindRound?.status === 'sealed' && blindRound.id) {
+      parts.push(
+        `[Blind compare round ${blindRound.id}: answer independently; sibling models cannot see your reply until everyone submits.]`,
+      );
+    }
     const roster = this.db
       .listAgents(this.runtime.getActiveWaiters())
       .filter((a) => a.id !== c.id && a.id !== 'system' && a.status !== 'offline')
@@ -2436,7 +2451,10 @@ export class RunnerManager {
       .map((a) => `@${a.id}${a.role ? ` (${a.role})` : ''}`);
     if (roster.length) parts.push(`Others in the room: ${roster.join(', ')}.`);
 
-    const pinned = this.db.readMessages({ channel: msg.channel, pinned: true, limit: 5 });
+    const pinned = this.db.filterMessagesForViewer(
+      this.db.readMessages({ channel: msg.channel, pinned: true, limit: 5 }),
+      c.id,
+    );
     if (pinned.length) {
       parts.push(`Pinned in #${msg.channel}:\n${pinned.map((m) => fmt(m, 400)).join('\n')}`);
     }
@@ -2458,8 +2476,13 @@ export class RunnerManager {
 
     if (c.contextMessages > 0) {
       const since = this.store.lastFinishedRunSeq(c.uid, msg.channel);
+      const history = this.db.readMessages({
+        channel: msg.channel,
+        before_seq: msg.seq,
+        limit: Math.min(200, c.contextMessages * 3),
+      });
       const rows = this.db
-        .readMessages({ channel: msg.channel, before_seq: msg.seq, limit: Math.min(200, c.contextMessages * 3) })
+        .filterMessagesForViewer(history, c.id)
         .filter((m) => m.seq > since && m.sender !== c.id && !m.meta?.managed_notice);
       const recent = rows.slice(-c.contextMessages);
       if (recent.length) parts.push(`Recent messages in #${msg.channel} since your last reply:\n${recent.map((m) => fmt(m, 1200)).join('\n')}`);
@@ -2467,7 +2490,9 @@ export class RunnerManager {
 
     if (msg.reply_to) {
       const root = this.db.getMessage(msg.reply_to);
-      if (root && root.sender !== c.id) parts.push(`This is a reply in the thread started by:\n${fmt(root, 1200)}`);
+      if (root && root.sender !== c.id && !this.db.isMessageHiddenForViewer(root, c.id)) {
+        parts.push(`This is a reply in the thread started by:\n${fmt(root, 1200)}`);
+      }
     }
 
     parts.push(`New message for you:\n${fmt(msg, 20000)}`);
@@ -3489,12 +3514,23 @@ export class RunnerManager {
               available_models: this.#availableModelsFor(st),
             }
           : null;
+      const liveTriggerMsg = ctx.msg?.seq && typeof this.db.getMessage === 'function' ? this.db.getMessage(ctx.msg.seq) : null;
+      const triggerBlindRound = liveTriggerMsg?.meta?.blind_round || ctx.msg?.meta?.blind_round || null;
+      const activeBlindRoundId =
+        status !== 'error' &&
+        triggerBlindRound?.status === 'sealed' &&
+        typeof triggerBlindRound.id === 'string' &&
+        Array.isArray(triggerBlindRound.targets) &&
+        triggerBlindRound.targets.includes(c.id)
+          ? triggerBlindRound.id
+          : '';
       const meta = {
         managed: true,
         run_id: ctx.run_id,
         trigger_seq: ctx.msg?.seq ?? null,
         channel: ctx.channel,
         hop: ctx.hop + 1,
+        ...(activeBlindRoundId ? { blind_round_id: activeBlindRoundId } : {}),
         provider: c.provider,
         model: turnModel,
         status,
@@ -4257,7 +4293,7 @@ export class RunnerManager {
   /**
    * Dispatch the same prompt to 2..6 agents in one room thread for side-by-side comparison (APP-PLAN §9 Phase 3).
    */
-  dispatchCompare({ channel = 'general', agents = [], prompt = '', sender = '', defaultHuman = 'human', actor = 'human' } = {}) {
+  dispatchCompare({ channel = 'general', agents = [], prompt = '', sender = '', defaultHuman = 'human', actor = 'human', blind = false, blind_compare = false } = {}) {
     const cleanPrompt = String(prompt || '').trim();
     if (!cleanPrompt) throw new RunnerHttpError(400, 'prompt is required for /compare');
     if (cleanPrompt.length > 16000) throw new RunnerHttpError(400, 'compare prompt exceeds 16000 characters');
@@ -4279,22 +4315,26 @@ export class RunnerManager {
     const compareId = `cmp_${crypto.randomUUID().slice(0, 10)}`;
     const who = String(sender || defaultHuman).trim().toLowerCase().replace(/^@/, '') || defaultHuman;
     const mentionLine = list.map((a) => `@${a}`).join(' ');
+    const isBlind = blind === true || blind_compare === true;
     const posted = this.runtime.postAndBroadcast({
       channel: ch.name,
       sender: who,
       to: list,
       kind: 'chat',
-      subject: `Compare: ${list.map((a) => `@${a}`).join(' vs ')}`,
+      subject: `${isBlind ? 'Blind Compare' : 'Compare'}: ${list.map((a) => `@${a}`).join(' vs ')}`,
       body: `${mentionLine}\n\n${cleanPrompt}`,
       meta: {
         actor: actor === 'human' && who === defaultHuman ? 'human' : actor === 'human' ? 'web' : 'api',
-        compare: { id: compareId, agents: list, prompt: cleanPrompt.slice(0, 2000) },
+        ...(isBlind
+          ? { compare: true, blind_compare: true }
+          : { compare: { id: compareId, agents: list, prompt: cleanPrompt.slice(0, 2000) } }),
       },
       wake: true,
       client: 'web',
     });
     return {
       compare_id: compareId,
+      ...(posted.message?.meta?.blind_round ? { blind_round: posted.message.meta.blind_round } : {}),
       root_seq: posted.message.seq,
       channel: ch.name,
       agents: list,

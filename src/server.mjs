@@ -783,6 +783,9 @@ export function createHubServer(options = {}) {
         const excluded = db.getAgentExcludedChannels(clientBound);
         if (excluded.has(eventChannel)) continue;
       }
+      if (clientBound && (event === 'message' || event === 'message_updated') && db.isMessageHiddenForViewer(data, clientBound)) {
+        continue;
+      }
       if (res.writableEnded || res.destroyed) {
         sseClients.delete(res);
         continue;
@@ -790,8 +793,13 @@ export function createHubServer(options = {}) {
       if (droppable && res.writableNeedDrain) {
         continue;
       }
+      let outChunk = chunk;
+      if (clientBound && event === 'blind_round_updated' && data && typeof data === 'object' && Array.isArray(data.replies)) {
+        const filteredData = { ...data, replies: db.filterMessagesForViewer(data.replies, clientBound) };
+        outChunk = `id: ${resolvedId}\nevent: ${event}\ndata: ${JSON.stringify(filteredData)}\n\n`;
+      }
       try {
-        res.write(chunk);
+        res.write(outChunk);
       } catch {
         sseClients.delete(res);
       }
@@ -817,6 +825,7 @@ export function createHubServer(options = {}) {
   function matchesWaiter(msg, w) {
     if (msg.seq <= w.since_seq) return false;
     if (msg.sender === w.agent) return false;
+    if (db.isMessageHiddenForViewer(msg, w.agent)) return false;
     if (w.channel && msg.channel !== w.channel) return false;
     if (db.isAgentRemoved(w.agent)) return false;
     if (db.getAgentExcludedChannels(w.agent).has(msg.channel)) return false;
@@ -871,24 +880,27 @@ export function createHubServer(options = {}) {
         wokenAgents.add(w.agent);
         autoWake?.markClaimed(w.agent, msg.seq, { channel: msg.channel, reason: 'hub_wait' });
         const excluded = db.getAgentExcludedChannels(w.agent);
-        const pending = db
-          .readMessages({
-            since_seq: w.since_seq,
-            channel: w.channel,
-            delivered_for: w.mentions_only ? w.agent : null,
-            limit: 50,
-          })
-          .filter((m) => {
-            if (m.sender === w.agent || excluded.has(m.channel)) return false;
-            const chRow = db.getChannel(m.channel);
-            const wsId = chRow?.workspace_id || 'default';
-            const directHit = (m.mentions || []).includes(w.agent) || (m.to || []).includes(w.agent);
-            const isAll = m.meta?.mention_all === true;
-            return db.isAgentAllowedInChannel(m.channel, w.agent, {
-              workspaceId: wsId,
-              isBroadcastAll: isAll && !directHit,
-            });
-          });
+        const pending = db.filterMessagesForViewer(
+          db
+            .readMessages({
+              since_seq: w.since_seq,
+              channel: w.channel,
+              delivered_for: w.mentions_only ? w.agent : null,
+              limit: 50,
+            })
+            .filter((m) => {
+              if (m.sender === w.agent || excluded.has(m.channel)) return false;
+              const chRow = db.getChannel(m.channel);
+              const wsId = chRow?.workspace_id || 'default';
+              const directHit = (m.mentions || []).includes(w.agent) || (m.to || []).includes(w.agent);
+              const isAll = m.meta?.mention_all === true;
+              return db.isAgentAllowedInChannel(m.channel, w.agent, {
+                workspaceId: wsId,
+                isBroadcastAll: isAll && !directHit,
+              });
+            }),
+          w.agent,
+        );
         w.resolve({
           woke: true,
           latest_seq: db.getLatestSeq(),
@@ -911,24 +923,27 @@ export function createHubServer(options = {}) {
     broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
 
     const excluded = db.getAgentExcludedChannels(normAgent);
-    const existing = db
-      .readMessages({
-        since_seq,
-        channel,
-        delivered_for: mentions_only ? normAgent : null,
-        limit: 50,
-      })
-      .filter((m) => {
-        if (m.sender === normAgent || excluded.has(m.channel)) return false;
-        const chRow = db.getChannel(m.channel);
-        const wsId = chRow?.workspace_id || 'default';
-        const directHit = (m.mentions || []).includes(normAgent) || (m.to || []).includes(normAgent);
-        const isAll = m.meta?.mention_all === true;
-        return db.isAgentAllowedInChannel(m.channel, normAgent, {
-          workspaceId: wsId,
-          isBroadcastAll: isAll && !directHit,
-        });
-      });
+    const existing = db.filterMessagesForViewer(
+      db
+        .readMessages({
+          since_seq,
+          channel,
+          delivered_for: mentions_only ? normAgent : null,
+          limit: 50,
+        })
+        .filter((m) => {
+          if (m.sender === normAgent || excluded.has(m.channel)) return false;
+          const chRow = db.getChannel(m.channel);
+          const wsId = chRow?.workspace_id || 'default';
+          const directHit = (m.mentions || []).includes(normAgent) || (m.to || []).includes(normAgent);
+          const isAll = m.meta?.mention_all === true;
+          return db.isAgentAllowedInChannel(m.channel, normAgent, {
+            workspaceId: wsId,
+            isBroadcastAll: isAll && !directHit,
+          });
+        }),
+      normAgent,
+    );
 
     if (existing.length > 0) {
       db.touchAgent(normAgent, 'online');
@@ -1207,8 +1222,9 @@ export function createHubServer(options = {}) {
 
   function postAndBroadcast({ wake = true, forceWake = false, skipAutoWake = false, ...msgParams }) {
     const message = db.postMessage({ ...msgParams, activeWaiters: getActiveWaiters() });
+    const isSealedBlindReply = message.meta?.blind_sealed === true;
     let bus_delivered = [];
-    if (wake && bridge) {
+    if (wake && bridge && !isSealedBlindReply) {
       if (bridge.enabled) {
         bus_delivered = bridge.emitWakeFiles(message, { forceWake });
       }
@@ -1219,7 +1235,39 @@ export function createHubServer(options = {}) {
         bridge.dispatchWebhook(message.kind, message);
       }
     }
-    broadcastNewMessage(message, wake);
+    broadcastNewMessage(message, wake && !isSealedBlindReply);
+    if (message.meta?.blind_round?.status === 'sealed') {
+      broadcastEvent('blind_round_updated', {
+        round: message.meta.blind_round,
+        prompt: message,
+        replies: [],
+        channel: message.channel,
+      });
+    } else if (typeof message.meta?.blind_round_id === 'string' && message.meta.blind_round_id) {
+      const blindState = db.getBlindRoundById(message.meta.blind_round_id);
+      if (blindState) {
+        broadcastEvent('blind_round_updated', {
+          round: blindState.round,
+          prompt: blindState.prompt,
+          replies: blindState.replies,
+          channel: blindState.prompt.channel,
+        });
+        broadcastEvent('message_updated', blindState.prompt);
+        if (message.meta.blind_sealed === false && blindState.round?.status === 'revealed') {
+          broadcastEvent('blind_round_revealed', {
+            round: blindState.round,
+            prompt: blindState.prompt,
+            replies: blindState.replies,
+            channel: blindState.prompt.channel,
+          });
+          for (const rep of blindState.replies) {
+            if (rep.seq !== message.seq) {
+              broadcastEvent('message_updated', rep);
+            }
+          }
+        }
+      }
+    }
     broadcastEvent('agents_updated', { agents: db.listAgents(getActiveWaiters()) });
     const mentionsHuman =
       wake &&
@@ -1266,11 +1314,11 @@ export function createHubServer(options = {}) {
     if (telegramBridge) {
       void telegramBridge.notifyMessage(message).catch(() => {});
     }
-    const wokenByWaiter = notifyWaiters(message);
-    const runnerDeliveries = wake ? routeToRunners(message) : [];
+    const wokenByWaiter = isSealedBlindReply ? new Set() : notifyWaiters(message);
+    const runnerDeliveries = wake && !isSealedBlindReply ? routeToRunners(message) : [];
     let autoWakeDeliveries = [];
     if (autoWake) {
-      if (!skipAutoWake && wake) {
+      if (!skipAutoWake && wake && !isSealedBlindReply) {
         const awRes = autoWake.onMessage(message, { wokenByWaiter });
         if (Array.isArray(awRes)) autoWakeDeliveries = awRes;
       } else if (message.sender && message.sender !== 'system') {
@@ -2490,6 +2538,9 @@ export function createHubServer(options = {}) {
           }
           if (sseExcluded.size) {
             missed = missed.filter((m) => !sseExcluded.has(m.channel));
+          }
+          if (boundAgent) {
+            missed = db.filterMessagesForViewer(missed, boundAgent);
           }
         }
 
@@ -5458,6 +5509,10 @@ export function createHubServer(options = {}) {
         const msg = db.getMessage(seq);
         if (!msg || msg.deleted_at) throw new HttpError(404, 'Screenshot unavailable');
         if (boundAgent) db.assertAgentAllowed(boundAgent, msg.channel);
+        const screenshotViewer = boundAgent || urlObj.searchParams.get('agent') || '';
+        if (screenshotViewer && db.isMessageHiddenForViewer(msg, screenshotViewer)) {
+          throw new HttpError(403, 'Screenshot is sealed in an active blind compare round');
+        }
         const wsFilter = urlObj.searchParams.get('workspace_id');
         if (wsFilter && wsFilter !== 'all') {
           const ch = msg ? db.getChannel(msg.channel) : null;
@@ -5552,6 +5607,20 @@ export function createHubServer(options = {}) {
                 ? `Attachment: ${resolvedAttachments[0].filename}`
                 : '';
 
+        const reqBlind =
+          body.blind_compare === true ||
+          body.blind === true ||
+          body.meta?.blind_compare === true ||
+          body.meta?.blind === true;
+        const reqCompare = body.compare === true || body.meta?.compare === true;
+        const rawBlindRoundId =
+          typeof body.blind_round_id === 'string'
+            ? body.blind_round_id.trim()
+            : typeof body.meta?.blind_round_id === 'string'
+              ? body.meta.blind_round_id.trim()
+              : '';
+        const cleanBlindRoundId = /^bld_[a-zA-Z0-9_-]{4,40}$/.test(rawBlindRoundId) ? rawBlindRoundId : '';
+
         const result = postAndBroadcast({
           channel: normalizeChannel(body.channel || 'general'),
           sender,
@@ -5561,6 +5630,9 @@ export function createHubServer(options = {}) {
             ...(boundAgent ? { scoped_token: true } : {}),
             ...(cleanOverrides ? { overrides: cleanOverrides } : {}),
             ...(resolvedAttachments.length ? { attachments: resolvedAttachments } : {}),
+            ...(reqCompare ? { compare: true } : {}),
+            ...(reqBlind ? { blind_compare: true } : {}),
+            ...(cleanBlindRoundId ? { blind_round_id: cleanBlindRoundId } : {}),
           },
           to: body.to || [],
           reply_to: body.reply_to ?? null,
@@ -5653,18 +5725,70 @@ export function createHubServer(options = {}) {
         });
       }
 
+      // ---------------- Blind Compare Mode Endpoints (/api/blind/:id*) ----------------
+      const blindRevealMatch = /^\/api\/blind\/([^/]+)\/reveal$/.exec(pathname);
+      if (blindRevealMatch && req.method === 'POST') {
+        requireOwner('Revealing a blind compare round is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const roundId = decodeURIComponent(blindRevealMatch[1]);
+        await readJsonBody(req).catch(() => ({}));
+        const resReveal = db.revealBlindRound(roundId, { revealedBy: config.defaultHuman || 'human' });
+        if (!resReveal) throw new HttpError(404, `Blind round '${roundId}' not found`);
+        broadcastEvent('blind_round_revealed', {
+          round: resReveal.round,
+          prompt: resReveal.prompt,
+          replies: resReveal.replies,
+          channel: resReveal.prompt.channel,
+        });
+        broadcastEvent('message_updated', resReveal.prompt);
+        for (const rep of resReveal.replies) {
+          broadcastEvent('message_updated', rep);
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          round: resReveal.round,
+          prompt: resReveal.prompt,
+          replies: resReveal.replies,
+        });
+      }
+
+      const blindGetMatch = /^\/api\/blind\/([^/]+)$/.exec(pathname);
+      if (blindGetMatch && req.method === 'GET') {
+        const roundId = decodeURIComponent(blindGetMatch[1]);
+        const data = db.getBlindRoundById(roundId);
+        if (!data) throw new HttpError(404, `Blind round '${roundId}' not found`);
+        if (boundAgent) db.assertAgentAllowed(boundAgent, data.prompt.channel);
+        const viewer = boundAgent || urlObj.searchParams.get('agent') || '';
+        const replies = db.filterMessagesForViewer(data.replies, viewer);
+        return sendJson(res, 200, {
+          ok: true,
+          round: data.round,
+          prompt: data.prompt,
+          replies,
+        });
+      }
+
       const msgThreadMatch = /^\/api\/messages\/(\d+)\/thread$/.exec(pathname);
       if (msgThreadMatch && req.method === 'GET') {
         const seq = Number(msgThreadMatch[1]);
         const target = db.getMessage(seq);
         if (!target) throw new HttpError(404, `Message #${seq} not found`);
         if (boundAgent) db.assertAgentAllowed(boundAgent, target.channel);
+        const threadViewer = boundAgent || urlObj.searchParams.get('agent') || '';
+        if (threadViewer && db.isMessageHiddenForViewer(target, threadViewer)) {
+          throw new HttpError(403, `Message #${seq} is sealed in an active blind compare round`);
+        }
         const thread = db.getThread(seq);
         if (!thread) throw new HttpError(404, `Message #${seq} not found`);
         if (boundAgent) {
           db.assertAgentAllowed(boundAgent, thread.root?.channel || null);
           const excluded = db.getAgentExcludedChannels(boundAgent);
           if (excluded.size) thread.replies = thread.replies.filter((m) => !excluded.has(m.channel));
+        }
+        if (threadViewer) {
+          if (db.isMessageHiddenForViewer(thread.root, threadViewer)) {
+            throw new HttpError(403, `Message #${seq} is sealed in an active blind compare round`);
+          }
+          thread.replies = db.filterMessagesForViewer(thread.replies, threadViewer);
         }
         return sendJson(res, 200, thread);
       }
@@ -5717,6 +5841,10 @@ export function createHubServer(options = {}) {
           const msg = db.getMessage(seq);
           if (!msg) throw new HttpError(404, `Message #${seq} not found`);
           if (boundAgent) db.assertAgentAllowed(boundAgent, msg.channel);
+          const msgViewer = boundAgent || urlObj.searchParams.get('agent') || '';
+          if (msgViewer && db.isMessageHiddenForViewer(msg, msgViewer)) {
+            throw new HttpError(403, `Message #${seq} is sealed in an active blind compare round`);
+          }
           return sendJson(res, 200, { message: msg });
         }
         if (req.method === 'PATCH') {
@@ -5959,6 +6087,9 @@ export function createHubServer(options = {}) {
         }
         const exportExcluded = boundAgent ? db.getAgentExcludedChannels(boundAgent) : new Set();
         if (format === 'replay' || format === 'html') {
+          if (boundAgent && db.getActiveBlindRounds(channel).length > 0) {
+            throw new HttpError(403, `Scoped token for @${boundAgent} cannot export HTML replay while a blind compare round is sealed`);
+          }
           const html = db.exportReplayHtml({
             channel,
             workspace_id: workspaceId,
@@ -5973,7 +6104,10 @@ export function createHubServer(options = {}) {
         }
         if (format === 'json') {
           const allChannels = db.listChannels({ workspace_id: workspaceId }).filter((c) => !exportExcluded.has(c.name));
-          const allMessages = db.readMessages({ channel, workspace_id: workspaceId, limit }).filter((m) => !exportExcluded.has(m.channel));
+          const allMessages = db.filterMessagesForViewer(
+            db.readMessages({ channel, workspace_id: workspaceId, limit }).filter((m) => !exportExcluded.has(m.channel)),
+            boundAgent,
+          );
           return sendJson(
             res,
             200,
@@ -5990,6 +6124,9 @@ export function createHubServer(options = {}) {
             },
             { 'Content-Disposition': `attachment; filename="agent-hub-export.json"` },
           );
+        }
+        if (boundAgent && db.getActiveBlindRounds(channel).length > 0) {
+          throw new HttpError(403, `Scoped token for @${boundAgent} cannot export markdown while a blind compare round is sealed`);
         }
         const md = db.exportMarkdown({ channel, workspace_id: workspaceId, limit });
         return sendText(res, 200, md, 'text/markdown; charset=utf-8', {
@@ -6012,7 +6149,10 @@ export function createHubServer(options = {}) {
       if (/required|empty|invalid|cannot/i.test(rawMsg)) {
         return sendJson(res, 400, { error: rawMsg });
       }
-      if (rawMsg) console.error(`[agent-hub] ${nowIso()} request error:`, rawMsg);
+      if (rawMsg) {
+        const safeErrMsg = rawMsg.replace(/[\r\n\t]+/g, ' ').slice(0, 300);
+        console.error(`[agent-hub] ${nowIso()} request error:`, safeErrMsg);
+      }
       return sendJson(res, 500, { error: 'Internal server error' });
     }
   });

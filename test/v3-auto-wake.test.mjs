@@ -1109,7 +1109,7 @@ test('v3.0.1 CLI hook-check, hook-watch (asyncRewake exit 2 + lockfile), install
   // Zero-stderr --version check
   const ver = spawnSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), 'agent-hub v3.1.1');
+  assert.equal(ver.stdout.trim(), 'agent-hub v3.2.0');
   assert.equal(ver.stderr, '', '--version must produce empty stderr');
 
   // hook-check fails open (exit 0) when Hub is offline

@@ -12,7 +12,8 @@ export const SLASH_COMMANDS = [
   { name: 'speed', usage: '/speed [@agent] <standard|fast>', desc: 'Toggle standard vs fast speed', devOnly: true },
   { name: 'context', usage: '/context [@agent] <default|1m>', desc: 'Toggle default vs 1M context window', devOnly: true },
   { name: 'mode', usage: '/mode [@agent] <ask|auto-safe|auto-edits|auto|plan|read-only>', desc: 'Change approval mode', devOnly: true },
-  { name: 'compare', usage: '/compare @a @b [@c] <prompt>', desc: 'Run the same prompt on 2+ agents side by side' },
+  { name: 'compare', usage: '/compare [--blind] @a @b [@c] <prompt>', desc: 'Run the same prompt on 2+ agents side by side' },
+  { name: 'blind', usage: '/blind @a @b [@c] <prompt>', desc: 'Ask 2+ AIs independently — answers stay sealed until everyone submits' },
   { name: 'diff', usage: '/diff', desc: 'Open the Git Diff, inline review & PR drawer', zeroArg: true, devOnly: true },
   { name: 'terminal', usage: '/terminal', desc: 'Toggle the integrated Worktree Terminal drawer', zeroArg: true, devOnly: true },
   { name: 'compact', usage: '/compact [@agent]', desc: 'Compact active session context to save tokens', devOnly: true },
@@ -90,6 +91,20 @@ export function matchSlashCommands(rawInput, { skills = [], simpleMode = false }
   }
   const parts = rest.split(/\s+/);
   const cmd = parts[0].toLowerCase();
+  if (cmd === 'compare' && parts.length === 2 && parts[1].startsWith('-')) {
+    const prefix = parts[1].toLowerCase();
+    if ('--blind'.startsWith(prefix)) {
+      return [
+        {
+          insert: '/compare --blind ',
+          title: '/compare --blind',
+          hint: 'Ask 2+ AIs independently — answers stay sealed until everyone submits',
+          usage: '/compare --blind @a @b [@c] <prompt>',
+        },
+      ];
+    }
+    return [];
+  }
   const options = VALUE_SUGGESTIONS[cmd];
   if (!options) return [];
   // Allow `/effort @claude-1 hi` or `/effort hi`
@@ -160,22 +175,39 @@ export function parseSlashCommand(rawInput, { defaultAgentId = null, managedIds 
     if (!rawArgs) return { command, error: `Usage: /${command} <text>` };
     return { command, agentId: null, value: rawArgs, args: rawArgs };
   }
-  if (command === 'compare') {
+  if (command === 'compare' || command === 'blind') {
+    let blind = command === 'blind';
     const agents = [];
     let i = 0;
-    while (i < tokens.length && tokens[i].startsWith('@')) {
-      const h = tokens[i].slice(1).toLowerCase().replace(/[^a-z0-9_-]/g, '');
-      if (h && !agents.includes(h)) agents.push(h);
-      i++;
+    while (i < tokens.length) {
+      const tok = tokens[i];
+      if (tok.toLowerCase() === '--blind' || tok.toLowerCase() === '-b') {
+        blind = true;
+        i++;
+        continue;
+      }
+      if (tok.startsWith('@')) {
+        const h = tok.slice(1).toLowerCase().replace(/[^a-z0-9_-]/g, '');
+        if (h && !agents.includes(h)) agents.push(h);
+        i++;
+        continue;
+      }
+      break;
     }
     const prompt = tokens.slice(i).join(' ').trim();
     if (agents.length < 2 || !prompt) {
-      return { command, error: 'Usage: /compare @agent1 @agent2 [@agent3] <prompt>' };
+      return {
+        command,
+        error:
+          command === 'blind'
+            ? 'Usage: /blind @agent1 @agent2 [@agent3] <prompt>'
+            : 'Usage: /compare [--blind] @agent1 @agent2 [@agent3] <prompt>',
+      };
     }
     if (agents.length > 6) {
-      return { command, error: 'Compare supports up to 6 agents at once.' };
+      return { command, error: `${blind ? 'Blind compare' : 'Compare'} supports up to 6 agents at once.` };
     }
-    return { command, agentId: null, agents, value: prompt, args: rawArgs };
+    return { command, compare: true, blind, agentId: null, agents, value: prompt, args: rawArgs };
   }
 
   // Remaining commands optionally accept `@agent` as first token.

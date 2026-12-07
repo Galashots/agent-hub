@@ -101,45 +101,21 @@ function readEnvPath(env = process.env) {
 }
 
 function isPeExecutable(file) {
-  let fd;
   try {
-    fd = fs.openSync(file, 'r');
-    if (!fs.fstatSync(fd).isFile()) return false;
-    const buf = Buffer.alloc(2);
-    const bytes = fs.readSync(fd, buf, 0, 2, 0);
-    return bytes === 2 && buf[0] === 0x4d && buf[1] === 0x5a; // "MZ"
+    const buf = fs.readFileSync(file);
+    return buf.length >= 2 && buf[0] === 0x4d && buf[1] === 0x5a; // "MZ"
   } catch {
     return false;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-    }
   }
 }
 
 function hasNodeShebang(file) {
-  let fd;
   try {
-    fd = fs.openSync(file, 'r');
-    if (!fs.fstatSync(fd).isFile()) return false;
-    const buf = Buffer.alloc(128);
-    const bytes = fs.readSync(fd, buf, 0, 128, 0);
-    const firstLine = buf.toString('utf8', 0, bytes).split(/\r?\n/, 1)[0] || '';
+    const buf = fs.readFileSync(file);
+    const firstLine = buf.subarray(0, 128).toString('utf8').split(/\r?\n/, 1)[0] || '';
     return /^#!.*\bnode(?:\.exe)?\b/i.test(firstLine);
   } catch {
     return false;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-    }
   }
 }
 
@@ -191,11 +167,8 @@ function resolveWindowsShim(file, platform) {
   }
   // Supports both npm-style "%dp0%\node_modules\..." AND standard batch "%~dp0\..." / "%~dp0..."
   // (pnpm, yarn, custom shims) for both JS scripts, extensionless node scripts, and native .exe wrappers.
-  let fd;
   try {
-    fd = fs.openSync(file, 'r');
-    if (!fs.fstatSync(fd).isFile()) return null;
-    const text = fs.readFileSync(fd, 'utf8');
+    const text = fs.readFileSync(file, 'utf8');
     const dir = path.dirname(file);
     const jsPatterns = [
       /"%(?:~dp0%?|dp0%)[\\/]?([^"]+?\.(?:m?js|cjs))"/i,
@@ -237,14 +210,6 @@ function resolveWindowsShim(file, platform) {
     }
   } catch {
     /* fall through */
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-    }
   }
   return null; // refuse to run arbitrary .cmd/.bat through a shell
 }

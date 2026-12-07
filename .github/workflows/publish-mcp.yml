@@ -1,0 +1,113 @@
+name: Publish to MCP Registry
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish MCP server.json
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify server.json version
+        id: meta
+        shell: bash
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ ! -f server.json ]; then
+            echo "server.json not found in repository root." >&2
+            exit 1
+          fi
+          SERVER_VERSION="$(jq -er '.version | strings' server.json)"
+          if ! printf '%s' "$SERVER_VERSION" | grep -Eq '^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$'; then
+            echo "Invalid server.json version: ${SERVER_VERSION}" >&2
+            exit 1
+          fi
+          if [[ "$REF" == refs/tags/v* ]]; then
+            TAG_VERSION="${REF#refs/tags/v}"
+            if [ "$SERVER_VERSION" != "$TAG_VERSION" ]; then
+              echo "Version mismatch: server.json has '${SERVER_VERSION}' but tag is '${REF}' (expected '${TAG_VERSION}')." >&2
+              exit 1
+            fi
+            echo "Verified server.json version '${SERVER_VERSION}' matches tag '${REF}'."
+          else
+            echo "Non-tag ref '${REF}'; using server.json version '${SERVER_VERSION}'."
+          fi
+          echo "version=${SERVER_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for OCI image in GHCR
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          IMAGE_REPO="ichikuruma22-star/agent-hub"
+          IMAGE_REF="ghcr.io/${IMAGE_REPO}:${VERSION}"
+          MAX_ATTEMPTS=19
+          SLEEP_SECONDS=10
+
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            TOKEN="$(curl -fsSL --connect-timeout 10 --max-time 20 \
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:${IMAGE_REPO}:pull" 2>/dev/null \
+              | jq -r '.token // empty' || true)"
+            STATUS="000"
+            if [ -n "$TOKEN" ]; then
+              STATUS="$(curl -s --connect-timeout 10 --max-time 20 -o /dev/null -w '%{http_code}' -I \
+                -H "Authorization: Bearer ${TOKEN}" \
+                -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+                "https://ghcr.io/v2/${IMAGE_REPO}/manifests/${VERSION}" || true)"
+            fi
+
+            if [ "$STATUS" = "200" ]; then
+              echo "Verified OCI image manifest is live: ${IMAGE_REF}"
+              exit 0
+            fi
+
+            if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+              echo "Attempt ${attempt}/${MAX_ATTEMPTS}: ${IMAGE_REF} not available yet (HTTP ${STATUS}); retrying in ${SLEEP_SECONDS}s..."
+              sleep "$SLEEP_SECONDS"
+            fi
+          done
+
+          echo "Timed out after 3 minutes waiting for OCI image ${IMAGE_REF} (last HTTP status: ${STATUS})." >&2
+          exit 1
+
+      - name: Install mcp-publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="${RUNNER_TEMP}/mcp-publisher"
+          mkdir -p "$BIN_DIR"
+          curl -fsSL --connect-timeout 15 --max-time 60 \
+            "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" \
+            -o "${BIN_DIR}/mcp-publisher.tar.gz"
+          tar -xzf "${BIN_DIR}/mcp-publisher.tar.gz" -C "$BIN_DIR" mcp-publisher
+          rm -f "${BIN_DIR}/mcp-publisher.tar.gz"
+          chmod 0755 "${BIN_DIR}/mcp-publisher"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          "${BIN_DIR}/mcp-publisher" --version
+
+      - name: Validate server.json
+        run: mcp-publisher validate server.json
+
+      - name: Authenticate via GitHub OIDC
+        run: mcp-publisher login github-oidc
+
+      - name: Publish to Official MCP Registry
+        run: mcp-publisher publish

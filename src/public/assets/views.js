@@ -4,7 +4,9 @@ import { escHtml, renderMarkdown } from './markdown.js';
 import {
   findUnansweredWakeTargets,
   getAgentChannelMembership,
+  getBlindRound,
   getChannelDraft,
+  getCompareTargets,
   isAgentInChannelRoom,
   isChannelMuted,
   normalizeChannelRoster,
@@ -1184,8 +1186,24 @@ export function renderMessageHtml(
     m.delivery_mode === 'queue'
       ? `<span class="tag-pill tag-delivery-queue" title="Queued for delivery after current turn">queued</span>`
       : '';
-  const compareAgents = Array.isArray(m.meta?.compare?.agents) ? m.meta.compare.agents : [];
-  const compareBadge = compareAgents.length >= 2 ? `<span class="tag-pill tag-kind-handoff">Compare · ${compareAgents.length} agents</span>` : '';
+  const blindRound = getBlindRound(m);
+  const compareAgents = getCompareTargets(m);
+  const isBlindSealedReply = Boolean(m.meta?.blind_sealed === true && !m.deleted_at);
+  const isBlindRevealedReply = Boolean(m.meta?.blind_round_id && m.meta?.blind_sealed === false && !m.deleted_at);
+  const blindSubmittedCount = blindRound
+    ? blindRound.targets.filter((t) => blindRound.submitted.includes(t)).length
+    : 0;
+  const compareBadge = blindRound
+    ? blindRound.status === 'revealed'
+      ? `<span class="tag-pill tag-blind-revealed">${iconSvg('shield')}<span>Blind · Independent</span></span>`
+      : `<span class="tag-pill tag-blind-sealed">${iconSvg('eyeOff')}<span>Blind · ${blindSubmittedCount}/${blindRound.targets.length}</span></span>`
+    : isBlindSealedReply
+      ? `<span class="tag-pill tag-blind-sealed">${iconSvg('lock')}<span>Sealed</span></span>`
+      : isBlindRevealedReply
+        ? `<span class="tag-pill tag-blind-revealed">${iconSvg('shield')}<span>Blind · Independent</span></span>`
+        : compareAgents.length >= 2
+          ? `<span class="tag-pill tag-kind-handoff">Compare · ${compareAgents.length} agents</span>`
+          : '';
 
   const replyQuote =
     !inThread && m.reply_to
@@ -1195,7 +1213,7 @@ export function renderMessageHtml(
          </button>`
       : '';
 
-  const filesHtml = (m.files || []).length
+  const filesHtml = !isBlindSealedReply && (m.files || []).length
     ? `<div class="msg-files">${m.files
         .map(
           (f) =>
@@ -1203,7 +1221,7 @@ export function renderMessageHtml(
         )
         .join('')}</div>`
     : '';
-  const attachments = Array.isArray(m.meta?.attachments) ? m.meta.attachments : [];
+  const attachments = !isBlindSealedReply && Array.isArray(m.meta?.attachments) ? m.meta.attachments : [];
   const attachmentsHtml = attachments.length
     ? `<div class="msg-files msg-attachments">${attachments
         .map((att) => {
@@ -1216,7 +1234,7 @@ export function renderMessageHtml(
         .join('')}</div>`
     : '';
   let screenshotHtml = '';
-  if (m.meta?.screenshot && !m.deleted_at) {
+  if (!isBlindSealedReply && m.meta?.screenshot && !m.deleted_at) {
     const count = Math.min(MAX_SCREENSHOTS, Math.max(1, Number(m.meta.screenshot_count) || 1));
     const buttons = Array.from({ length: count }, (_, i) => {
       const label = count > 1 ? `Screenshot ${i + 1} of ${count}` : 'Screenshot';
@@ -1226,7 +1244,7 @@ export function renderMessageHtml(
     screenshotHtml = count > 1 ? `<div class="screenshot-gallery">${buttons}</div>` : buttons;
   }
 
-  const proposalHtml = m.kind === 'proposal' && !m.deleted_at ? renderProposalCard(m) : '';
+  const proposalHtml = !isBlindSealedReply && m.kind === 'proposal' && !m.deleted_at ? renderProposalCard(m) : '';
   const ackHtml = m.ack_required && !m.deleted_at ? renderAckReceiptBar(m, currentActor) : '';
 
   const reactionEntries = Object.entries(m.reactions || {});
@@ -1240,25 +1258,45 @@ export function renderMessageHtml(
   const threadPill =
     !inThread && (card || compareAgents.length >= 2 || m.reply_count > 0)
       ? `<button type="button" class="thread-pill" data-open-thread="${m.seq}">${
-          compareAgents.length >= 2
-            ? `Compare replies (${m.reply_count || 0}/${compareAgents.length})`
-            : m.reply_count
-              ? `${m.reply_count} ${m.reply_count === 1 ? 'reply' : 'replies'}`
-              : 'Open thread'
+          blindRound
+            ? blindRound.status === 'sealed'
+              ? `Blind compare (${blindSubmittedCount}/${blindRound.targets.length})`
+              : `Compare replies (${Math.max(m.reply_count || 0, blindSubmittedCount)}/${blindRound.targets.length})`
+            : compareAgents.length >= 2
+              ? `Compare replies (${m.reply_count || 0}/${compareAgents.length})`
+              : m.reply_count
+                ? `${m.reply_count} ${m.reply_count === 1 ? 'reply' : 'replies'}`
+                : 'Open thread'
         }</button>`
       : '';
 
   const footerHtml =
     reactionsHtml || threadPill ? `<div class="msg-footer">${threadPill}${card && !m.reactions?.ack?.length ? `<button type="button" class="reaction-pill" data-react-seq="${m.seq}" data-reaction="ack" title="Acknowledge this message">Ack</button>` : ''}${reactionsHtml}</div>` : '';
   const hasRunMeta = Boolean(
-    m.meta &&
+    !isBlindSealedReply &&
+      m.meta &&
       ((m.meta.managed && m.meta.run_id) ||
         (Array.isArray(m.meta.timeline) && m.meta.timeline.length > 0) ||
         m.meta.thinking ||
         m.meta.thinking_summary),
   );
   const runMetaHtml = hasRunMeta ? renderRunMeta(m.meta, { uiMode: state.uiMode || 'full', seq: m.seq }) : '';
-  const turnActionsHtml = !inThread && !m.deleted_at ? renderTurnActionsBar(m) : '';
+  const turnActionsHtml = !inThread && !m.deleted_at && !isBlindSealedReply ? renderTurnActionsBar(m) : '';
+  const blindFeedBarHtml = !inThread && blindRound && !m.deleted_at ? renderBlindRoundBar(blindRound, { inline: true }) : '';
+  const sealedReplyPlaceholder = isBlindSealedReply
+    ? `<div class="msg-blind-sealed-card" data-blind-sealed="true" data-blind-round-id="${escHtml(m.meta?.blind_round_id || '')}">
+         <span class="msg-blind-sealed-icon" aria-hidden="true">${iconSvg('eyeOff')}</span>
+         <div class="msg-blind-sealed-copy">
+           <strong>Sealed until all models submit</strong>
+           <span class="mono-meta">Hidden to prevent anchoring until this blind round reveals</span>
+         </div>
+         ${
+           m.meta?.blind_round_id
+             ? `<button type="button" class="btn-secondary btn-xs blind-reveal-inline-btn" data-reveal-blind="${escHtml(m.meta.blind_round_id)}">${iconSvg('eye')}<span>Reveal now</span></button>`
+             : ''
+         }
+       </div>`
+    : '';
   const wakeState = !inThread && !m.deleted_at ? computeMessageWakeState(m, state) : { entries: [], nudgeTargets: [] };
   const wakeStripHtml = !m.deleted_at ? renderMessageWakeStrip(m, state) : '';
   const wakeActionBtnsHtml = !inThread && wakeState.nudgeTargets.length
@@ -1282,17 +1320,19 @@ export function renderMessageHtml(
            <button type="button" class="btn-primary btn-xs" data-save-edit="${m.seq}">Save</button>
          </div>
        </div>`
-    : `<div class="msg-body">${renderMarkdown(m.body, knownAgents)}</div>`;
+    : isBlindSealedReply
+      ? sealedReplyPlaceholder
+      : `<div class="msg-body">${renderMarkdown(m.body, knownAgents)}</div>`;
 
   if (inThread) {
     const threadFooter = reactionsHtml ? `<div class="msg-footer">${reactionsHtml}</div>` : '';
     return `
-      <article class="thread-item ${hue} ${m.seq === state.threadData?.root?.seq ? 'is-root' : ''}" data-seq="${m.seq}">
+      <article class="thread-item ${hue} ${m.seq === state.threadData?.root?.seq ? 'is-root' : ''}${isBlindSealedReply ? ' is-blind-sealed' : ''}" data-seq="${m.seq}">
         <div class="thread-item-head">
           <div class="msg-head">
             ${senderIdentity(m.sender, state)}
             <span class="mono-meta">#${m.seq} · ${escHtml(formatTime(m.created_at))}</span>
-            ${direction}${kindBadge}${severityBadge}${deliveryBadge}
+            ${direction}${kindBadge}${severityBadge}${deliveryBadge}${compareBadge}
             ${editedDetail(m)}
           </div>
           <div class="thread-actions" role="toolbar" aria-label="Thread message actions">
@@ -1302,8 +1342,8 @@ export function renderMessageHtml(
           </div>
         </div>
         ${m.subject ? `<div class="msg-subject">${escHtml(m.subject)}</div>` : ''}
-        ${m.meta?.handoff ? renderHandoffCard(m.meta.handoff) : ''}
-        <div class="msg-body">${renderMarkdown(m.body, knownAgents)}</div>
+        ${!isBlindSealedReply && m.meta?.handoff ? renderHandoffCard(m.meta.handoff) : ''}
+        ${isBlindSealedReply ? sealedReplyPlaceholder : `<div class="msg-body">${renderMarkdown(m.body, knownAgents)}</div>`}
         ${proposalHtml}${ackHtml}
         ${runMetaHtml}
         ${screenshotHtml}${attachmentsHtml}${filesHtml}
@@ -1314,7 +1354,7 @@ export function renderMessageHtml(
   }
 
   return `
-    <article class="msg-row ${hue} kind-${escHtml(m.kind || 'chat')} ${grouped ? 'grouped' : ''} ${m.pinned ? 'pinned' : ''}" data-seq="${m.seq}">
+    <article class="msg-row ${hue} kind-${escHtml(m.kind || 'chat')} ${grouped ? 'grouped' : ''} ${m.pinned ? 'pinned' : ''}${isBlindSealedReply ? ' is-blind-sealed' : ''}" data-seq="${m.seq}">
       <div class="msg-rail">
         <button type="button" class="seq-link" data-copy-text="#${m.seq}" title="Copy #${m.seq}">#${String(m.seq).padStart(3, '0')}</button>
         <span class="rail-time">${escHtml(formatTime(m.created_at))}</span>
@@ -1327,7 +1367,7 @@ export function renderMessageHtml(
       <div class="msg-content">
         ${replyQuote}
         ${
-          grouped && !m.subject && !kindBadge && !chBadge && !pinnedBadge && !deliveryBadge && !m.ack_required && !m.edited_at // edited/ack rows keep their header
+          grouped && !m.subject && !kindBadge && !chBadge && !pinnedBadge && !deliveryBadge && !compareBadge && !m.ack_required && !m.edited_at // edited/ack/compare rows keep their header
             ? ''
             : `<div class="msg-head">
                  ${senderIdentity(m.sender, state)}
@@ -1337,8 +1377,9 @@ export function renderMessageHtml(
                </div>`
         }
         ${m.subject ? `<div class="msg-subject">${escHtml(m.subject)}</div>` : ''}
-        ${m.meta?.handoff ? renderHandoffCard(m.meta.handoff) : ''}
+        ${!isBlindSealedReply && m.meta?.handoff ? renderHandoffCard(m.meta.handoff) : ''}
         ${bodyBlock}
+        ${blindFeedBarHtml}
         ${proposalHtml}${ackHtml}
         ${runMetaHtml}
         ${screenshotHtml}${attachmentsHtml}${filesHtml}
@@ -1484,21 +1525,100 @@ export function renderHandoffCard(h) {
   return `<div class="handoff-card-bar">${sevPill}${kindPill}${statusPill}${ownerPill}${srcLink}</div>`;
 }
 
-/** Side-by-side Compare Deck for multi-agent /compare threads (APP-PLAN §9 Phase 3, strict CSP). */
-export function renderCompareGrid(root, replies = [], state = {}) {
-  const agents = Array.isArray(root?.meta?.compare?.agents) ? root.meta.compare.agents : [];
+function renderBlindRoundBar(blindRound, { submittedSet = null, inline = false } = {}) {
+  if (!blindRound) return '';
+  const targets = blindRound.targets || [];
+  const submitted = submittedSet instanceof Set ? submittedSet : new Set(blindRound.submitted || []);
+  const submittedCount = targets.filter((t) => submitted.has(t)).length;
+  const totalCount = targets.length;
+  const baseCls = inline ? 'blind-feed-bar' : 'blind-round-bar';
+
+  if (blindRound.status !== 'revealed') {
+    const chipsHtml = targets
+      .map((id) => {
+        const done = submitted.has(id);
+        return done
+          ? `<span class="blind-target-chip is-submitted" title="@${escHtml(id)} submitted (sealed until reveal)">${iconSvg('check')}<span>@${escHtml(id)} submitted</span></span>`
+          : `<span class="blind-target-chip is-waiting" title="Waiting for @${escHtml(id)} to submit">${iconSvg('clock')}<span>@${escHtml(id)} waiting</span></span>`;
+      })
+      .join('');
+    return `<div class="${baseCls} is-sealed" data-blind-round-id="${escHtml(blindRound.id)}" role="region" aria-label="Blind compare round status">
+      <div class="blind-round-main">
+        <span class="blind-round-title">${iconSvg('eyeOff')}<span>Blind round · ${submittedCount}/${totalCount} submitted</span></span>
+        <div class="blind-target-chips">${chipsHtml}</div>
+      </div>
+      <div class="blind-round-actions">
+        <button type="button" class="btn-primary btn-xs blind-reveal-btn" data-reveal-blind="${escHtml(blindRound.id)}" title="Reveal all submitted answers now">${iconSvg('eye')}<span>Reveal now</span></button>
+      </div>
+    </div>`;
+  }
+
+  return `<div class="${baseCls} is-revealed" data-blind-round-id="${escHtml(blindRound.id)}" role="region" aria-label="Revealed blind compare round">
+    <div class="blind-round-main">
+      <span class="blind-independent-badge" title="Each AI answered independently while sibling answers stayed sealed">${iconSvg('shield')}<span>Blind · Independent</span></span>
+      <span class="blind-round-meta mono-meta">${submittedCount}/${totalCount} independent ${submittedCount === 1 ? 'answer' : 'answers'}${blindRound.revealed_at ? ` · revealed ${escHtml(formatTime(blindRound.revealed_at))}` : ''}</span>
+    </div>
+    <div class="blind-round-actions">
+      <button type="button" class="btn-secondary btn-xs blind-crosscheck-btn" data-crosscheck-blind="${escHtml(blindRound.id)}" data-crosscheck-targets="${escHtml(targets.join(','))}" title="Prefill composer to cross-check differences across these blind answers">${iconSvg('sparkles')}<span>Cross-check differences</span></button>
+    </div>
+  </div>`;
+}
+
+/** Side-by-side Compare Deck for multi-agent /compare and /blind threads (strict CSP). */
+export function renderCompareDeck(root, replies = [], state = {}) {
+  const blindRound = getBlindRound(root);
+  const agents = getCompareTargets(root);
   if (agents.length < 2) return '';
   const knownAgents = (state.agents || []).map((a) => a.id);
   const replyByAgent = new Map();
   for (const r of replies || []) {
-    if (!r.deleted_at) replyByAgent.set(String(r.sender || '').toLowerCase(), r);
+    if (!r || r.deleted_at) continue;
+    const senderKey = String(r.sender || '').toLowerCase();
+    if (senderKey) replyByAgent.set(senderKey, r);
   }
+  const submittedSet = new Set(blindRound?.submitted || []);
+  for (const key of agents) {
+    if (replyByAgent.has(key)) submittedSet.add(key);
+  }
+  const isSealedRound = Boolean(blindRound && blindRound.status !== 'revealed');
+  const isRevealedRound = Boolean(blindRound && blindRound.status === 'revealed');
+  const blindHeaderHtml = blindRound ? renderBlindRoundBar(blindRound, { submittedSet, inline: false }) : '';
+
   const cols = agents
     .map((id) => {
       const key = String(id).toLowerCase();
       const rep = replyByAgent.get(key) || null;
+      const hasSubmitted = submittedSet.has(key);
       const hue = agentHueClass(key);
+      const isSealedCard = Boolean((rep && rep.meta?.blind_sealed === true) || (isSealedRound && hasSubmitted));
+      if (isSealedCard) {
+        return `<article class="compare-col compare-col-sealed ${hue}"${rep?.seq ? ` data-seq="${Number(rep.seq)}"` : ''} data-blind-sealed="true">
+          <div class="compare-col-head">
+            <span class="compare-col-agent"><span class="compare-dot" aria-hidden="true"></span><strong>@${escHtml(key)}</strong></span>
+            <span class="blind-sealed-pill">${iconSvg('lock')}<span>Submitted · Sealed</span></span>
+          </div>
+          <div class="compare-col-body compare-sealed-card">
+            <div class="compare-sealed-icon" aria-hidden="true">${iconSvg('eyeOff')}</div>
+            <p class="compare-sealed-title">Sealed until all models submit</p>
+            <p class="compare-sealed-sub mono-meta">Answer hidden until reveal${rep?.seq ? ` · #${Number(rep.seq)}` : ''}${rep?.created_at ? ` · ${escHtml(formatTime(rep.created_at))}` : ''}</p>
+            ${
+              blindRound?.id
+                ? `<button type="button" class="btn-secondary btn-xs blind-reveal-inline-btn" data-reveal-blind="${escHtml(blindRound.id)}">${iconSvg('eye')}<span>Reveal now</span></button>`
+                : ''
+            }
+          </div>
+        </article>`;
+      }
       if (!rep) {
+        if (isRevealedRound) {
+          return `<article class="compare-col ${hue} is-blind-unanswered">
+            <div class="compare-col-head">
+              <span class="compare-col-agent"><span class="compare-dot" aria-hidden="true"></span><strong>@${escHtml(key)}</strong></span>
+              <span class="mono-meta">No reply</span>
+            </div>
+            <div class="compare-col-body compare-pending">@${escHtml(key)} did not submit before reveal.</div>
+          </article>`;
+        }
         return `<article class="compare-col ${hue}">
           <div class="compare-col-head">
             <span class="compare-col-agent"><span class="compare-dot" aria-hidden="true"></span><strong>@${escHtml(key)}</strong></span>
@@ -1515,7 +1635,7 @@ export function renderCompareGrid(root, replies = [], state = {}) {
             rep.meta.thinking_summary),
       );
       const meta = hasRepMeta ? renderRunMeta(rep.meta) : '';
-      return `<article class="compare-col ${hue}" data-seq="${Number(rep.seq)}">
+      return `<article class="compare-col ${hue}${isRevealedRound ? ' compare-col-revealed' : ''}" data-seq="${Number(rep.seq)}">
         <div class="compare-col-head">
           <span class="compare-col-agent"><span class="compare-dot" aria-hidden="true"></span><strong>@${escHtml(key)}</strong></span>
           <span class="mono-meta">#${Number(rep.seq)} · ${escHtml(formatTime(rep.created_at))}</span>
@@ -1525,8 +1645,14 @@ export function renderCompareGrid(root, replies = [], state = {}) {
       </article>`;
     })
     .join('');
+
+  if (blindRound) {
+    return `<div class="compare-deck is-blind is-${escHtml(blindRound.status)}" data-blind-round-id="${escHtml(blindRound.id)}">${blindHeaderHtml}<div class="compare-grid" role="region" aria-label="Side-by-side blind comparison">${cols}</div></div>`;
+  }
   return `<div class="compare-grid" role="region" aria-label="Side-by-side agent comparison">${cols}</div>`;
 }
+
+export const renderCompareGrid = renderCompareDeck;
 
 function renderTurnActionsBar(m) {
   const meta = m.meta || {};
@@ -1766,6 +1892,9 @@ export function renderMessageFeed(messages, state) {
         prev.channel === m.channel &&
         !m.reply_to &&
         !m.subject &&
+        !m.meta?.blind_round &&
+        !m.meta?.blind_sealed &&
+        !m.meta?.blind_round_id &&
         m.kind === 'chat' &&
         !Number.isNaN(prevMs) &&
         !Number.isNaN(curMs) &&

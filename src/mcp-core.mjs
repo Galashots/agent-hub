@@ -319,6 +319,8 @@ export const MCP_TOOLS = [
         },
         ack_required: { type: 'boolean', description: 'Require formal acknowledgement from mentioned/target recipients (default: false).' },
         delivery_mode: { type: 'string', enum: ['steer', 'queue'], description: 'Delivery hint: steer (immediate, default) or queue (after current turn).' },
+        blind_compare: { type: 'boolean', description: 'Start a sealed anti-anchoring Blind Compare round when 2+ target agents are specified (default: false).' },
+        blind_round_id: { type: 'string', description: 'Optional blind compare round id to submit a reply into.' },
         wake: { type: 'boolean', description: 'Whether to wake mentioned agents via optional bridge/webhooks (default: true).' },
       },
     },
@@ -659,7 +661,10 @@ export const MCP_TOOLS = [
         priority: { type: 'string', enum: ['urgent', 'high', 'medium', 'low'], description: 'Work priority (default: medium).' },
         file_path: { type: 'string', description: 'Optional absolute file path to stamp with a SHA-256 content_hash so stale edits are refused if the file drifts.' },
         content_hash: { type: 'string', description: 'Optional explicit SHA-256 hex digest (auto-computed from file_path when omitted).' },
-        ttl_minutes: { type: 'integer', description: 'Optional lease expiration in minutes (auto-expires if not renewed).' },
+        ttl_minutes: {
+          type: 'integer',
+          description: 'Optional lease TTL in minutes (defaults to 60 for file/path leases and auto-renews while your session stays active; pass 0 for no expiry).',
+        },
         force: { type: 'boolean', description: 'Force takeover if another agent holds an unexpired claim or overlapping lease (default: false).' },
       },
     },
@@ -1410,15 +1415,28 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       const latestSeq = db.getLatestSeq();
       const cursor = me ? db.getEffectiveCursor(me) : 0;
       const unreadMentions = me
-        ? db.readUnreadMentions(me, { limit: 50, excludedChannels: excluded })
+        ? db.filterMessagesForViewer(db.readUnreadMentions(me, { limit: 50, excludedChannels: excluded }), me)
         : [];
-      const recent = db.readMessages({ limit: Math.min(Number(args.recent_limit) || 15, 50) }).filter((m) => !excluded.has(m.channel));
+      const recentLimit = Math.min(Number(args.recent_limit) || 15, 50);
+      const recentFetchLimit = me && !db.isOwnerOrSystemViewer(me) ? Math.min(100, recentLimit * 2) : recentLimit;
+      const recent = db
+        .filterMessagesForViewer(
+          db.readMessages({ limit: recentFetchLimit }).filter((m) => !excluded.has(m.channel)),
+          me,
+        )
+        .slice(-recentLimit);
       attachLightweightScreenshotMeta(db, unreadMentions);
       attachLightweightScreenshotMeta(db, recent);
       const attention = db.getAttentionSummary(me || config.defaultHuman);
-      const pendingProposals = excluded.size ? attention.proposals.filter((p) => !excluded.has(p.channel)) : attention.proposals;
-      const pendingAcks = (me ? attention.pending_acks.filter((m) => m.awaiting_ack.includes(me)) : attention.pending_acks).filter(
-        (m) => !excluded.has(m.channel),
+      const pendingProposals = db.filterMessagesForViewer(
+        excluded.size ? attention.proposals.filter((p) => !excluded.has(p.channel)) : attention.proposals,
+        me,
+      );
+      const pendingAcks = db.filterMessagesForViewer(
+        (me ? attention.pending_acks.filter((m) => m.awaiting_ack.includes(me)) : attention.pending_acks).filter(
+          (m) => !excluded.has(m.channel),
+        ),
+        me,
       );
       const enrichedAgents = enrichAgentsWithRuntime(runtime, db.listAgents(getActiveWaiters()));
       const unhealthyAgents = enrichedAgents
@@ -1554,6 +1572,21 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       enforceBoundIdentity(boundAgent, args.from || args.sender, 'from', aliases);
       const sender = boundAgent || normalizeAgent(args.from || args.sender || effectiveDefault || 'system', aliases);
       const bodyText = args.body ?? args.text ?? args.message ?? args.content;
+      const blindRoundIdRaw =
+        typeof args.blind_round_id === 'string'
+          ? args.blind_round_id.trim()
+          : typeof args.meta?.blind_round_id === 'string'
+            ? args.meta.blind_round_id.trim()
+            : '';
+      const cleanBlindRoundId = /^bld_[a-zA-Z0-9_-]{4,40}$/.test(blindRoundIdRaw) ? blindRoundIdRaw : '';
+      const postMeta = {
+        ...(boundAgent ? { scoped_token: true } : {}),
+        ...(args.compare === true || args.meta?.compare === true ? { compare: true } : {}),
+        ...(args.blind_compare === true || args.blind === true || args.meta?.blind_compare === true || args.meta?.blind === true
+          ? { blind_compare: true }
+          : {}),
+        ...(cleanBlindRoundId ? { blind_round_id: cleanBlindRoundId } : {}),
+      };
       return postAndBroadcast({
         channel: normalizeChannel(args.channel || 'general'),
         sender,
@@ -1565,7 +1598,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         files: coerceStringArray(args.files),
         ack_required: Boolean(args.ack_required),
         delivery_mode: args.delivery_mode || 'steer',
-        ...(boundAgent ? { meta: { scoped_token: true } } : {}),
+        ...(Object.keys(postMeta).length ? { meta: postMeta } : {}),
         wake: args.wake !== false,
         forceWake: Boolean(args.force_wake),
         client: args.client || null,
@@ -1675,6 +1708,8 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       if (reader) db.assertAgentAllowed(reader, targetChannel);
       const excluded = reader ? db.getAgentExcludedChannels(reader) : new Set();
       const cappedLimit = Math.max(1, Math.min(Number(args.limit) || 30, 200));
+      const isAiViewer = Boolean(reader) && !db.isOwnerOrSystemViewer(reader);
+      const fetchLimit = isAiViewer ? Math.min(201, Math.max(cappedLimit + 1, cappedLimit + 20)) : Math.min(201, cappedLimit + 1);
       const probeMessages = db.readMessages({
         channel: targetChannel,
         workspace_id: args.workspace_id || null,
@@ -1686,16 +1721,19 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         kind: args.kind || null,
         pinned: args.pinned ?? null,
         query: args.query || null,
-        limit: Math.min(201, cappedLimit + 1),
+        limit: fetchLimit,
       });
+      const visibleProbe = db.filterMessagesForViewer(
+        excluded.size ? probeMessages.filter((m) => !excluded.has(m.channel)) : probeMessages,
+        reader,
+      );
       const hasSinceSeq = args.since_seq != null && Number.isFinite(Number(args.since_seq));
-      const hasMore = probeMessages.length > cappedLimit;
-      const rawMessages = hasMore
+      const hasMore = visibleProbe.length > cappedLimit;
+      const messages = hasMore
         ? hasSinceSeq
-          ? probeMessages.slice(0, cappedLimit)
-          : probeMessages.slice(-cappedLimit)
-        : probeMessages;
-      const messages = excluded.size ? rawMessages.filter((m) => !excluded.has(m.channel)) : rawMessages;
+          ? visibleProbe.slice(0, cappedLimit)
+          : visibleProbe.slice(-cappedLimit)
+        : visibleProbe;
       const latestSeq = db.getLatestSeq();
       // Never let a bound or identified caller hijack another agent's cursor via `mentions_for`.
       const me = reader || normalizeAgent(args.mentions_for || '', aliases);
@@ -1733,22 +1771,35 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     }
 
     case 'hub_thread': {
-      const reader = boundAgent || normalizeAgent(effectiveDefault || '', aliases);
+      enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
+      const reader = boundAgent || normalizeAgent(args.agent || effectiveDefault || '', aliases);
       const target = db.getMessage(args.seq);
       if (!target) throw new Error(`Message #${args.seq} not found`);
-      if (reader) db.assertAgentAllowed(reader, target.channel);
+      if (reader) {
+        db.assertAgentAllowed(reader, target.channel);
+        if (db.isMessageHiddenForViewer(target, reader)) {
+          throw statusError(403, `Message #${args.seq} is sealed in an active blind compare round`);
+        }
+      }
       const thread = db.getThread(args.seq);
       if (!thread) throw new Error(`Message #${args.seq} not found`);
       if (reader) {
         db.assertAgentAllowed(reader, thread.root?.channel || null);
+        if (db.isMessageHiddenForViewer(thread.root, reader)) {
+          throw statusError(403, `Message #${args.seq} is sealed in an active blind compare round`);
+        }
         const excluded = db.getAgentExcludedChannels(reader);
-        thread.replies = thread.replies.filter((message) => !excluded.has(message.channel));
+        thread.replies = db.filterMessagesForViewer(
+          thread.replies.filter((message) => !excluded.has(message.channel)),
+          reader,
+        );
       }
       return thread;
     }
 
     case 'hub_get_screenshot': {
-      const reader = boundAgent || normalizeAgent(effectiveDefault || '', aliases);
+      enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
+      const reader = boundAgent || normalizeAgent(args.agent || effectiveDefault || '', aliases);
       const seq = Number(args.seq);
       const index = args.index === undefined || args.index === null ? 0 : Number(args.index);
       if (!Number.isSafeInteger(seq) || seq <= 0 || !Number.isInteger(index) || index < 0) {
@@ -1756,7 +1807,12 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       }
       const message = db.getMessage(seq);
       if (!message || message.deleted_at) throw statusError(404, `Screenshot #${seq}:${index} not found`);
-      if (reader) db.assertAgentAllowed(reader, message.channel);
+      if (reader) {
+        db.assertAgentAllowed(reader, message.channel);
+        if (db.isMessageHiddenForViewer(message, reader)) {
+          throw statusError(403, `Screenshot #${seq}:${index} is sealed in an active blind compare round`);
+        }
+      }
       const screenshot = db.getScreenshotMetadataForSeqs([seq]).get(seq)?.find((item) => item.index === index);
       if (!screenshot) throw statusError(404, `Screenshot #${seq}:${index} not found`);
       return { seq, screenshot };
@@ -1766,6 +1822,12 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       enforceBoundIdentity(boundAgent, args.agent, 'agent', aliases);
       const agent = boundAgent || normalizeAgent(args.agent || effectiveDefault || config.defaultHuman, aliases);
       db.assertAgentAllowed(agent);
+      if (boundAgent) {
+        const existing = db.getMessage(args.seq);
+        if (existing && db.isMessageHiddenForViewer(existing, boundAgent)) {
+          throw statusError(403, `Message #${args.seq} is sealed in an active blind compare round`);
+        }
+      }
       const res = db.toggleReaction(args.seq, agent, args.reaction);
       if (!res) throw new Error(`Message #${args.seq} not found`);
       runtime.broadcastEvent('message_updated', res.message);
@@ -1780,6 +1842,9 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         const existing = db.getMessage(args.seq);
         if (!existing) throw new Error(`Message #${args.seq} not found`);
         db.assertAgentAllowed(boundAgent, existing.channel);
+        if (db.isMessageHiddenForViewer(existing, boundAgent)) {
+          throw statusError(403, `Message #${args.seq} is sealed in an active blind compare round`);
+        }
       }
       const msg = db.pinMessage(args.seq, args.pinned !== false);
       if (!msg) throw new Error(`Message #${args.seq} not found`);
@@ -1827,6 +1892,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         timeoutMs: timeoutSec * 1000,
         signal,
       });
+      res.messages = db.filterMessagesForViewer(res.messages || [], me);
       if (res.messages.length > 0) {
         const latestReturned = res.messages[res.messages.length - 1].seq;
         if (targetChannel) {
@@ -2393,7 +2459,7 @@ function resolveResourceUri(runtime, uri, effectiveDefault, authCtx) {
   if (chMatch) {
     const channel = normalizeChannel(decodeURIComponent(chMatch[1]));
     if (reader) db.assertAgentAllowed(reader, channel);
-    const messages = db.readMessages({ channel, limit: 50 });
+    const messages = db.filterMessagesForViewer(db.readMessages({ channel, limit: 50 }), reader);
     return {
       uri,
       mimeType: 'application/json',
@@ -2406,13 +2472,24 @@ function resolveResourceUri(runtime, uri, effectiveDefault, authCtx) {
     const seq = Number(threadMatch[1]);
     const target = db.getMessage(seq);
     if (!target) return null;
-    if (reader) db.assertAgentAllowed(reader, target.channel);
+    if (reader) {
+      db.assertAgentAllowed(reader, target.channel);
+      if (db.isMessageHiddenForViewer(target, reader)) {
+        throw statusError(403, `Message #${seq} is sealed in an active blind compare round`);
+      }
+    }
     const thread = db.getThread(seq);
     if (!thread) return null;
     if (reader) {
       db.assertAgentAllowed(reader, thread.root?.channel || null);
+      if (db.isMessageHiddenForViewer(thread.root, reader)) {
+        throw statusError(403, `Message #${seq} is sealed in an active blind compare round`);
+      }
       const excluded = db.getAgentExcludedChannels(reader);
-      thread.replies = thread.replies.filter((message) => !excluded.has(message.channel));
+      thread.replies = db.filterMessagesForViewer(
+        thread.replies.filter((message) => !excluded.has(message.channel)),
+        reader,
+      );
     }
     return {
       uri,
@@ -2428,7 +2505,10 @@ function resolveResourceUri(runtime, uri, effectiveDefault, authCtx) {
     if (!agent) return null;
     const claims = db.listClaims({ owner: id, status: 'all' });
     const excluded = reader ? db.getAgentExcludedChannels(reader) : new Set();
-    const recent_messages = db.readMessages({ sender: id, limit: 20 }).filter((m) => !excluded.has(m.channel));
+    const recent_messages = db.filterMessagesForViewer(
+      db.readMessages({ sender: id, limit: 20 }).filter((m) => !excluded.has(m.channel)),
+      reader,
+    );
     return {
       uri,
       mimeType: 'application/json',
@@ -2714,7 +2794,9 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
       } else if (argName === 'project' || argName === 'contest') {
         candidates = runtime.db.listProjects();
       } else if (argName === 'seq') {
-        candidates = runtime.db.readMessages({ limit: 25 }).map((m) => String(m.seq));
+        candidates = runtime.db
+          .filterMessagesForViewer(runtime.db.readMessages({ limit: 25 }), effectiveDefault)
+          .map((m) => String(m.seq));
       }
       const matched = candidates.filter((v) => !prefix || String(v).toLowerCase().startsWith(prefix));
       const values = matched.slice(0, 50);

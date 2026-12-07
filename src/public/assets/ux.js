@@ -744,3 +744,138 @@ export function isAgentInChannelRoom(
   if (isColdCli) return membership === 'member';
   return true;
 }
+
+export { SLASH_COMMANDS, matchSlashCommands, parseSlashCommand } from './slash.js';
+
+function normAgentList(arr) {
+  if (!Array.isArray(arr)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of arr) {
+    const clean = String(item || '').trim().replace(/^@/, '').toLowerCase();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+/**
+ * Extract normalized Blind Compare round metadata from a prompt message, or null if not a blind round.
+ */
+export function getBlindRound(msg) {
+  const raw = msg?.meta?.blind_round;
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || '').trim();
+  const targets = normAgentList(raw.targets);
+  if (!id || targets.length < 2) return null;
+  const submitted = normAgentList(raw.submitted);
+  const status = String(raw.status || 'sealed').toLowerCase() === 'revealed' ? 'revealed' : 'sealed';
+  return {
+    id,
+    targets,
+    submitted,
+    status,
+    created_at: raw.created_at || null,
+    revealed_at: raw.revealed_at || null,
+    revealed_by: raw.revealed_by || null,
+  };
+}
+
+/**
+ * Return the ordered compare target list for either a blind compare round or a standard /compare prompt.
+ */
+export function getCompareTargets(msg) {
+  const blind = getBlindRound(msg);
+  if (blind) return blind.targets;
+  const raw = msg?.meta?.compare?.agents;
+  return normAgentList(raw);
+}
+
+/**
+ * Build the 1-click composer prompt to cross-check revealed blind answers.
+ */
+export function buildBlindCrosscheckPrompt(targets = []) {
+  const rawList = Array.isArray(targets) ? targets : String(targets || '').split(',');
+  const list = normAgentList(rawList);
+  const lead = list.length ? `${list.map((t) => `@${t}`).join(' ')} ` : '';
+  return `${lead}Compare the blind answers above, call out where you disagree, and check which reasoning holds.`;
+}
+
+/**
+ * Reconcile a `blind_round_updated`, `blind_round_revealed`, or `/api/blind/:id/reveal` payload
+ * into an existing message array without mutating entries in place.
+ */
+export function mergeBlindRoundIntoMessages(messages = [], payload = {}, { revealed = false } = {}) {
+  const list = Array.isArray(messages) ? messages : [];
+  const prompt = payload?.prompt && Number(payload.prompt.seq) > 0 ? payload.prompt : null;
+  const replyList = Array.isArray(payload?.replies)
+    ? payload.replies.filter((r) => r && Number(r.seq) > 0)
+    : payload?.reply && Number(payload.reply.seq) > 0
+      ? [payload.reply]
+      : [];
+  const rawRound = payload?.round || prompt?.meta?.blind_round || null;
+  const roundId = String(rawRound?.id || payload?.round_id || payload?.id || '').trim();
+  const isRevealed = Boolean(
+    revealed ||
+      payload?.revealed ||
+      String(rawRound?.status || '').toLowerCase() === 'revealed' ||
+      String(prompt?.meta?.blind_round?.status || '').toLowerCase() === 'revealed',
+  );
+  const bySeq = new Map();
+  if (prompt) bySeq.set(Number(prompt.seq), prompt);
+  for (const r of replyList) bySeq.set(Number(r.seq), r);
+
+  let changed = false;
+  const next = list.map((m) => {
+    if (!m) return m;
+    const seqNum = Number(m.seq);
+    if (bySeq.has(seqNum)) {
+      changed = true;
+      const incoming = bySeq.get(seqNum);
+      if (prompt && seqNum === Number(prompt.seq) && replyList.length > Number(incoming.reply_count || 0)) {
+        return { ...incoming, reply_count: Math.max(Number(incoming.reply_count || 0), replyList.length) };
+      }
+      return incoming;
+    }
+    if (roundId && m.meta?.blind_round?.id === roundId) {
+      changed = true;
+      const nextRound = {
+        ...m.meta.blind_round,
+        ...(rawRound && typeof rawRound === 'object' ? rawRound : {}),
+        ...(isRevealed ? { status: 'revealed' } : {}),
+      };
+      const nextReplyCount = Math.max(
+        Number(m.reply_count || 0),
+        replyList.length,
+        Array.isArray(nextRound.submitted) ? nextRound.submitted.length : 0,
+      );
+      return {
+        ...m,
+        reply_count: nextReplyCount,
+        meta: {
+          ...m.meta,
+          blind_round: nextRound,
+        },
+      };
+    }
+    if (roundId && isRevealed && m.meta?.blind_round_id === roundId && m.meta?.blind_sealed === true) {
+      changed = true;
+      return {
+        ...m,
+        meta: {
+          ...m.meta,
+          blind_sealed: false,
+        },
+      };
+    }
+    return m;
+  });
+
+  return {
+    messages: next,
+    changed,
+    roundId,
+    promptSeq: prompt ? Number(prompt.seq) : null,
+  };
+}

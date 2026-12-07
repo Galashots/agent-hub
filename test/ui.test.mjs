@@ -13,6 +13,7 @@ import {
   filterConnectApps,
   renderChannelList,
   renderClaimsList,
+  renderCompareDeck,
   renderCompareGrid,
   renderConnectAppGrid,
   renderConnectDetails,
@@ -29,12 +30,15 @@ import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
 import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
 import {
   WORKSPACE_MODE_STORAGE_KEY,
+  buildBlindCrosscheckPrompt,
   computeTextareaRows,
   countUnmutedUnread,
   findFirstUnreadSeq,
   findLastEditableSeq,
   formatWindowTitle,
+  getBlindRound,
   getChannelDraft,
+  getCompareTargets,
   getLastRead,
   isChannelMuted,
   isEditableTarget,
@@ -43,9 +47,11 @@ import {
   loadLastRead,
   loadMutedChannels,
   loadWorkspaceMode,
+  mergeBlindRoundIntoMessages,
   messageMentionsActor,
   normalizeChannelRoster,
   parseSeqJumpQuery,
+  parseSlashCommand as parseSlashCommandFromUx,
   saveActiveWorkspace,
   saveChannelDraft,
   saveLastRead,
@@ -1755,4 +1761,230 @@ test('Batch 5 hardening: markdown URL protection & streaming fences, recipients 
   assert.match(insp, /data-enable-user-mcp="opencode-2"/);
   assert.match(insp, /data-inspector-retry-run="run_err_1"/);
   assert.doesNotMatch(insp, /\sstyle=/i);
+});
+
+test('v3.2.0 Blind Compare UI: /blind & /compare --blind commands, sealed & revealed Compare Deck, live state merge, strict CSP & CSS vars', async () => {
+  const ctx = { defaultAgentId: 'claude', managedIds: ['claude', 'codex'] };
+
+  // 1. Slash command parsing & autocomplete (/blind and /compare --blind)
+  const blindParsed = parseSlashCommand('/blind @claude @codex Check invariant overflow', ctx);
+  assert.equal(blindParsed.command, 'blind');
+  assert.equal(blindParsed.compare, true);
+  assert.equal(blindParsed.blind, true);
+  assert.deepEqual(blindParsed.agents, ['claude', 'codex']);
+  assert.equal(blindParsed.value, 'Check invariant overflow');
+  assert.deepEqual(parseSlashCommandFromUx('/blind @claude @codex Check invariant overflow', ctx), blindParsed);
+
+  const flagParsed = parseSlashCommand('/compare --blind @claude @codex Check invariant overflow', ctx);
+  assert.equal(flagParsed.command, 'compare');
+  assert.equal(flagParsed.compare, true);
+  assert.equal(flagParsed.blind, true);
+  assert.deepEqual(flagParsed.agents, ['claude', 'codex']);
+  assert.equal(flagParsed.value, 'Check invariant overflow');
+
+  const trailingFlag = parseSlashCommand('/compare @claude @codex --blind Check invariant overflow', ctx);
+  assert.equal(trailingFlag.blind, true);
+  assert.deepEqual(trailingFlag.agents, ['claude', 'codex']);
+  assert.equal(trailingFlag.value, 'Check invariant overflow');
+
+  const normalCompare = parseSlashCommand('/compare @claude @codex Mention --blind inside body', ctx);
+  assert.equal(normalCompare.command, 'compare');
+  assert.equal(normalCompare.compare, true);
+  assert.equal(normalCompare.blind, false);
+  assert.equal(normalCompare.value, 'Mention --blind inside body');
+
+  assert.match(parseSlashCommand('/blind @claude only one agent', ctx).error, /Usage:/);
+  assert.match(parseSlashCommand('/compare --blind @claude only one agent', ctx).error, /Usage:/);
+
+  const blindAc = matchSlashCommands('/bl', { simpleMode: true });
+  assert.equal(blindAc.length, 1);
+  assert.equal(blindAc[0].title, '/blind');
+  assert.equal(blindAc[0].insert, '/blind ');
+  assert.equal(blindAc[0].hint, 'Ask 2+ AIs independently — answers stay sealed until everyone submits');
+
+  const flagAc = matchSlashCommands('/compare --');
+  assert.equal(flagAc.length, 1);
+  assert.equal(flagAc[0].insert, '/compare --blind ');
+
+  // 2. Sealed Blind Compare Deck hides sealed answer body, shows progress chips + 1-click Reveal now
+  const sealedPrompt = {
+    seq: 950,
+    channel: 'general',
+    sender: 'human',
+    kind: 'chat',
+    body: '@claude @codex\n\nCheck invariant overflow',
+    to: ['claude', 'codex'],
+    mentions: ['claude', 'codex'],
+    reply_count: 1,
+    reactions: {},
+    files: [],
+    created_at: '2026-12-07T11:50:00Z',
+    meta: {
+      compare: true,
+      blind_compare: true,
+      blind_round: {
+        id: 'bld_a1b2c3d4e5f6',
+        targets: ['claude', 'codex'],
+        submitted: ['claude'],
+        status: 'sealed',
+        created_at: '2026-12-07T11:50:00Z',
+        revealed_at: null,
+      },
+    },
+  };
+  const claudeSealedReply = {
+    seq: 951,
+    channel: 'general',
+    sender: 'claude',
+    kind: 'chat',
+    reply_to: 950,
+    body: 'SECRET_CLAUDE_ANSWER_MUST_STAY_SEALED',
+    files: ['src/SecretVault.sol'],
+    reactions: {},
+    created_at: '2026-12-07T11:50:12Z',
+    meta: {
+      blind_round_id: 'bld_a1b2c3d4e5f6',
+      blind_sealed: true,
+      managed: true,
+      run_id: 'run_blind_1',
+      provider: 'claude',
+      thinking: 'SECRET_THINKING_TRACE',
+    },
+  };
+  const uiState = {
+    channel: 'general',
+    agents: [agent('human'), agent('claude'), agent('codex')],
+    publicConfig: { defaultHuman: 'human' },
+    messages: [sealedPrompt, claudeSealedReply],
+  };
+
+  assert.equal(getBlindRound(sealedPrompt).status, 'sealed');
+  assert.deepEqual(getCompareTargets(sealedPrompt), ['claude', 'codex']);
+  assert.equal(renderCompareDeck, renderCompareGrid);
+
+  const sealedDeck = renderCompareDeck(sealedPrompt, [claudeSealedReply], uiState);
+  assert.match(sealedDeck, /Blind round · 1\/2 submitted/);
+  assert.match(sealedDeck, /@claude submitted/);
+  assert.match(sealedDeck, /@codex waiting/);
+  assert.match(sealedDeck, /data-reveal-blind="bld_a1b2c3d4e5f6"/);
+  assert.match(sealedDeck, /Reveal now/);
+  assert.match(sealedDeck, /Sealed until all models submit/);
+  assert.match(sealedDeck, /Waiting for @codex to reply/);
+  assert.equal(sealedDeck.includes('SECRET_CLAUDE_ANSWER_MUST_STAY_SEALED'), false, 'sealed deck must never render answer body');
+  assert.equal(sealedDeck.includes('SECRET_THINKING_TRACE'), false, 'sealed deck must never leak thinking trace');
+  assert.doesNotMatch(sealedDeck, /\sstyle=/i);
+  assert.doesNotMatch(sealedDeck, /\son[a-z]+=/i);
+
+  // Feed prompt card & sealed reply card keep live feed blind and CSP-clean
+  const promptFeedHtml = renderMessageHtml(sealedPrompt, uiState);
+  assert.match(promptFeedHtml, /Blind · 1\/2/);
+  assert.match(promptFeedHtml, /Blind round · 1\/2 submitted/);
+  assert.match(promptFeedHtml, /data-reveal-blind="bld_a1b2c3d4e5f6"/);
+  assert.match(promptFeedHtml, /Blind compare \(1\/2\)/);
+  assert.doesNotMatch(promptFeedHtml, /\sstyle=/i);
+  assert.doesNotMatch(promptFeedHtml, /\son[a-z]+=/i);
+
+  const sealedFeedReply = renderMessageHtml(claudeSealedReply, uiState);
+  assert.match(sealedFeedReply, /Sealed until all models submit/);
+  assert.match(sealedFeedReply, /data-reveal-blind="bld_a1b2c3d4e5f6"/);
+  assert.equal(sealedFeedReply.includes('SECRET_CLAUDE_ANSWER_MUST_STAY_SEALED'), false);
+  assert.equal(sealedFeedReply.includes('SecretVault.sol'), false);
+  assert.equal(sealedFeedReply.includes('SECRET_THINKING_TRACE'), false);
+  assert.doesNotMatch(sealedFeedReply, /\sstyle=/i);
+  assert.doesNotMatch(sealedFeedReply, /\son[a-z]+=/i);
+
+  const sealedThreadReply = renderMessageHtml(claudeSealedReply, uiState, { inThread: true });
+  assert.match(sealedThreadReply, /Sealed until all models submit/);
+  assert.equal(sealedThreadReply.includes('SECRET_CLAUDE_ANSWER_MUST_STAY_SEALED'), false);
+  assert.doesNotMatch(sealedThreadReply, /\sstyle=/i);
+
+  // 3. Revealed Blind Compare Deck shows side-by-side answers, Blind · Independent badge & Cross-check differences CTA
+  const revealedPrompt = {
+    ...sealedPrompt,
+    reply_count: 2,
+    meta: {
+      ...sealedPrompt.meta,
+      blind_round: {
+        ...sealedPrompt.meta.blind_round,
+        submitted: ['claude', 'codex'],
+        status: 'revealed',
+        revealed_at: '2026-12-07T11:51:00Z',
+      },
+    },
+  };
+  const claudeOpenReply = { ...claudeSealedReply, body: 'Claude take: round down on withdraw.', meta: { blind_round_id: 'bld_a1b2c3d4e5f6', blind_sealed: false } };
+  const codexOpenReply = {
+    seq: 952,
+    channel: 'general',
+    sender: 'codex',
+    kind: 'chat',
+    reply_to: 950,
+    body: 'Codex take: enforce min shares check.',
+    files: [],
+    reactions: {},
+    created_at: '2026-12-07T11:51:00Z',
+    meta: { blind_round_id: 'bld_a1b2c3d4e5f6', blind_sealed: false },
+  };
+
+  const revealedDeck = renderCompareDeck(revealedPrompt, [claudeOpenReply, codexOpenReply], uiState);
+  assert.match(revealedDeck, /Blind · Independent/);
+  assert.match(revealedDeck, /data-crosscheck-blind="bld_a1b2c3d4e5f6"/);
+  assert.match(revealedDeck, /data-crosscheck-targets="claude,codex"/);
+  assert.match(revealedDeck, /Cross-check differences/);
+  assert.match(revealedDeck, /Claude take: round down on withdraw\./);
+  assert.match(revealedDeck, /Codex take: enforce min shares check\./);
+  assert.doesNotMatch(revealedDeck, /Sealed until all models submit/);
+  assert.doesNotMatch(revealedDeck, /data-reveal-blind=/);
+  assert.doesNotMatch(revealedDeck, /\sstyle=/i);
+  assert.doesNotMatch(revealedDeck, /\son[a-z]+=/i);
+
+  assert.equal(
+    buildBlindCrosscheckPrompt(['claude', 'codex']),
+    '@claude @codex Compare the blind answers above, call out where you disagree, and check which reasoning holds.',
+  );
+
+  // 4. Live SSE reconciliation updates sealed -> revealed cleanly without mutation
+  const mergedFull = mergeBlindRoundIntoMessages(
+    [sealedPrompt, claudeSealedReply],
+    { round: revealedPrompt.meta.blind_round, prompt: revealedPrompt, replies: [claudeOpenReply, codexOpenReply] },
+    { revealed: true },
+  );
+  assert.equal(mergedFull.changed, true);
+  assert.equal(mergedFull.messages[0].meta.blind_round.status, 'revealed');
+  assert.equal(mergedFull.messages[1].meta.blind_sealed, false);
+  assert.equal(sealedPrompt.meta.blind_round.status, 'sealed', 'original prompt not mutated');
+
+  const mergedFallback = mergeBlindRoundIntoMessages(
+    [sealedPrompt, claudeSealedReply],
+    { round: { id: 'bld_a1b2c3d4e5f6', status: 'revealed', submitted: ['claude', 'codex'] } },
+    { revealed: true },
+  );
+  assert.equal(mergedFallback.changed, true);
+  assert.equal(mergedFallback.messages[0].meta.blind_round.status, 'revealed');
+  assert.equal(mergedFallback.messages[1].meta.blind_sealed, false);
+
+  // 5. Verify app.js SSE/API wiring & app.css token + font-size (>= 11px) integrity
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(import.meta.dirname, '..');
+  const appJs = fs.readFileSync(path.join(root, 'src/public/assets/app.js'), 'utf8');
+  assert.match(appJs, /es\.addEventListener\('blind_round_updated'/);
+  assert.match(appJs, /es\.addEventListener\('blind_round_revealed'/);
+  assert.match(appJs, /\/api\/blind\/\$\{encodeURIComponent\(id\)\}\/reveal/);
+  assert.match(appJs, /blind_compare:\s*true/);
+
+  const css = fs.readFileSync(path.join(root, 'src/public/assets/app.css'), 'utf8');
+  const defs = new Set([...css.matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((m) => m[1]));
+  for (const m of css.matchAll(/var\((--[a-z0-9-]+)(?:,[^)]+)?\)/gi)) {
+    assert.ok(defs.has(m[1]), `app.css undefined CSS var ${m[1]}`);
+  }
+  const blindSection = css.slice(css.indexOf('v3.2.0: Blind Compare Mode'));
+  assert.ok(blindSection.length > 200, 'Blind Compare CSS section exists');
+  assert.match(blindSection, /\.blind-round-bar\.is-sealed\b/);
+  assert.match(blindSection, /\.blind-independent-badge\b/);
+  assert.match(blindSection, /\.compare-col-sealed\b/);
+  assert.match(blindSection, /\.notify-blind-toggle\b/);
+  for (const fm of blindSection.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
+    assert.ok(Number(fm[1]) >= 11, `Blind Compare CSS font-size ${fm[1]}px must be >= 11px`);
+  }
 });
