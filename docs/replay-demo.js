@@ -16,7 +16,7 @@
       note: 'Configures detected clients across 35 supported apps (including Hermes) over local stdio MCP with .bak backups and zero secrets in editor configs.',
     },
     docker: {
-      code: 'docker pull ghcr.io/ichikuruma22-star/agent-hub:3.6.0\ndocker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.6.0\n# Local HTTP room and Web UI (127.0.0.1 only):\ndocker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.6.0 src/server.mjs',
+      code: 'docker pull ghcr.io/ichikuruma22-star/agent-hub:3.7.0\ndocker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.7.0\n# Local HTTP room and Web UI (127.0.0.1 only):\ndocker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.7.0 src/server.mjs',
       note: 'Alpine Node 22 OCI container for stdio MCP or loopback HTTP on 127.0.0.1:18790.',
     },
     demo: {

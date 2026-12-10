@@ -310,3 +310,155 @@ export function updateRemoteOrigins(payload = {}) {
     body: JSON.stringify(body),
   });
 }
+
+/**
+ * Fetch local Chromium/Edge/CDP browser preview status (owner only).
+ * @returns {Promise<{ ok: boolean, available: boolean, binaryName?: string, running: boolean, url?: string, title?: string, viewport?: { width: number, height: number }, consoleErrorCount?: number, networkErrorCount?: number }>}
+ */
+export function getBrowserStatus() {
+  return api('/api/browser/status');
+}
+
+/**
+ * Open or navigate the headless CDP browser preview to a URL (owner only).
+ * @param {{ url: string, viewport?: { width: number, height: number }, allowRemote?: boolean }} payload
+ * @returns {Promise<{ ok: boolean, url: string, title: string, viewport: { width: number, height: number }, console_error_count?: number, network_error_count?: number, screenshotDataUrl: string, console?: { entries: Array<object>, network_errors: Array<object> } }>}
+ */
+export function openBrowserPreview({ url, viewport, allowRemote } = {}) {
+  const body = { url: String(url || '').trim() };
+  if (viewport && typeof viewport === 'object') {
+    const width = Number(viewport.width);
+    const height = Number(viewport.height);
+    if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
+      body.viewport = { width: Math.round(width), height: Math.round(height) };
+    }
+  }
+  if (typeof allowRemote === 'boolean') body.allowRemote = allowRemote;
+  return api('/api/browser/open', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+/**
+ * Inspect the DOM element at logical viewport coordinates (x, y) in Design Mode.
+ * Accepts either `({ x, y })` or `(x, y)`.
+ * @param {{ x: number, y: number }|number} xOrCoords
+ * @param {number} [maybeY]
+ * @returns {Promise<{ ok: boolean, x: number, y: number, element: object, cropDataUrl?: string, consoleErrors?: Array<object> }>}
+ */
+export function inspectBrowserAt(xOrCoords, maybeY) {
+  const x = typeof xOrCoords === 'object' && xOrCoords !== null ? Number(xOrCoords.x) : Number(xOrCoords);
+  const y = typeof xOrCoords === 'object' && xOrCoords !== null ? Number(xOrCoords.y) : Number(maybeY);
+  return api('/api/browser/inspect', {
+    method: 'POST',
+    body: JSON.stringify({
+      x: Number.isFinite(x) ? Math.round(x) : 0,
+      y: Number.isFinite(y) ? Math.round(y) : 0,
+    }),
+  });
+}
+
+/**
+ * Click a CSS selector or logical viewport coordinate (x, y) in the live browser preview.
+ * @param {{ selector?: string, x?: number, y?: number }} [payload]
+ * @returns {Promise<{ ok: boolean, url: string, title: string, screenshotDataUrl: string, console?: { entries: Array<object>, network_errors: Array<object> } }>}
+ */
+export function clickBrowserPreview({ selector, x, y } = {}) {
+  const body = {};
+  if (selector !== undefined && String(selector).trim() !== '') {
+    body.selector = String(selector).trim();
+  }
+  if (x !== undefined && y !== undefined && Number.isFinite(Number(x)) && Number.isFinite(Number(y))) {
+    body.x = Math.round(Number(x));
+    body.y = Math.round(Number(y));
+  }
+  return api('/api/browser/click', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+/**
+ * Type text into an element matching a CSS selector in the live browser preview.
+ * @param {{ selector: string, text: string, clear?: boolean, submit?: boolean }} payload
+ * @returns {Promise<{ ok: boolean, url: string, title: string, screenshotDataUrl: string, console?: { entries: Array<object>, network_errors: Array<object> } }>}
+ */
+export function typeBrowserPreview({ selector, text, clear, submit } = {}) {
+  const body = {
+    selector: String(selector || '').trim(),
+    text: String(text ?? ''),
+  };
+  if (typeof clear === 'boolean') body.clear = clear;
+  if (typeof submit === 'boolean') body.submit = submit;
+  return api('/api/browser/type', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+/**
+ * Capture a fresh screenshot and console snapshot of the active browser preview.
+ * @returns {Promise<{ ok: boolean, url: string, title: string, viewport: { width: number, height: number }, screenshotDataUrl: string, console?: { entries: Array<object>, network_errors: Array<object> } }>}
+ */
+export function getBrowserScreenshot() {
+  return api('/api/browser/screenshot');
+}
+
+/**
+ * Fetch buffered console entries and HTTP >= 400 network errors from the active browser preview.
+ * @returns {Promise<{ ok: boolean, count: number, entries: Array<object>, network_errors: Array<object> }>}
+ */
+export function getBrowserConsole() {
+  return api('/api/browser/console');
+}
+
+/**
+ * Post an inspected element, numbered annotated screenshot, or console errors directly to an Agent Hub room.
+ * @param {{ channel: string, to?: string|string[], note?: string, element?: object, includeScreenshot?: boolean, annotations?: Array<{ num: number, kind: 'pin'|'box', x: number, y: number, w?: number, h?: number, note?: string }>, annotatedImageDataUrl?: string }} payload
+ * @returns {Promise<{ ok: boolean, message: object }>}
+ */
+export function sendBrowserToChat(payload = {}) {
+  const body = {
+    channel: String(payload?.channel || 'general').trim() || 'general',
+  };
+  if (payload?.to !== undefined && payload.to !== null && payload.to !== '') {
+    if (Array.isArray(payload.to)) {
+      const cleaned = payload.to.map((t) => String(t || '').trim().replace(/^@/, '')).filter(Boolean);
+      if (cleaned.length) body.to = cleaned;
+    } else {
+      const cleaned = String(payload.to).trim().replace(/^@/, '');
+      if (cleaned) body.to = cleaned;
+    }
+  }
+  if (payload?.note !== undefined && String(payload.note).trim() !== '') {
+    body.note = String(payload.note).trim();
+  }
+  if (payload?.element && typeof payload.element === 'object') {
+    body.element = payload.element;
+  }
+  if (typeof payload?.includeScreenshot === 'boolean') {
+    body.includeScreenshot = payload.includeScreenshot;
+  }
+  if (Array.isArray(payload?.annotations)) {
+    body.annotations = payload.annotations;
+  }
+  if (typeof payload?.annotatedImageDataUrl === 'string' && payload.annotatedImageDataUrl.trim() !== '') {
+    body.annotatedImageDataUrl = payload.annotatedImageDataUrl;
+  }
+  return api('/api/browser/send-to-chat', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+/**
+ * Stop and close the headless browser preview session (owner only).
+ * @returns {Promise<{ ok: boolean, closed: boolean }>}
+ */
+export function closeBrowserPreview() {
+  return api('/api/browser/close', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}

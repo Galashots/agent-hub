@@ -1,23 +1,32 @@
 import {
   api,
   approveRelay,
+  clickBrowserPreview,
+  closeBrowserPreview,
   copyToClipboard,
   createInvite,
   dropRelay,
+  getBrowserConsole,
+  getBrowserScreenshot,
+  getBrowserStatus,
   getGitHubIssues,
   getGitHubPrs,
   getNeedsYou,
   getPendingRelays,
   getRemoteAccess,
+  inspectBrowserAt,
   listInvites,
+  openBrowserPreview,
   resumeHopCeiling,
   revokeInvite,
   runClaimInWorktree,
+  sendBrowserToChat,
   sendPrFeedback,
   setChannelRelayMode,
   setUnauthorizedHandler,
   showToast,
   startIssueWorktree,
+  typeBrowserPreview,
   updateRemoteOrigins,
 } from './api.js';
 import {
@@ -80,6 +89,7 @@ import {
   formatCompactSpend,
   formatRelativeTime,
   formatSoulCharBudget,
+  renderBrowserInspectorPane,
   renderChannelList,
   renderClaimsList,
   renderCompareDeck,
@@ -359,6 +369,31 @@ const state = {
   // v3.6.0 Remote Access, ChatGPT Connector & Audit Trail
   remoteAccess: null,
   remoteOriginsBusy: false,
+  // v3.7.0 Slide-Out Browser Preview, Design Mode & Screenshot Annotator
+  browser: {
+    open: false,
+    loading: false,
+    sending: false,
+    mode: 'inspect',
+    annotateTool: 'pin',
+    status: null,
+    url: 'http://localhost:3000',
+    title: '',
+    viewport: { width: 1280, height: 800 },
+    screenshotDataUrl: '',
+    inspectedElement: null,
+    cropDataUrl: '',
+    annotations: [],
+    consoleEntries: [],
+    networkErrors: [],
+    note: '',
+    targetAgent: '',
+    typeSelector: '',
+    typeText: '',
+    typeClear: true,
+    typeSubmit: true,
+    error: '',
+  },
 };
 
 const recentlyRevealedBlindIds = new Set();
@@ -463,6 +498,7 @@ function applyWorkspaceMode(mode, { persist = true, silent = false } = {}) {
     if (state.inspectedAgentId) closeKitchenInspector();
     if (state.diffOpen) closeDiffDrawer();
     if (state.terminalOpen) closeTerminalDrawer();
+    if (state.browser.open) closeBrowserDrawer();
     if (state.splitMode !== 'off') setSplitMode('off', { persist: false });
     $('agentForm')?.classList.add('hidden');
     $('filesRow')?.classList.add('hidden');
@@ -592,10 +628,15 @@ function syncActorSession() {
   $('sidebarSettingsBtn')?.classList.toggle('hidden', isTeammate);
   $('connectAppsBtn')?.classList.toggle('hidden', isTeammate);
   $('inspectorToggleBtn')?.classList.toggle('hidden', isTeammate);
+  $('browserDrawerBtn')?.classList.toggle('hidden', isTeammate);
+  $('mobileBrowserBtn')?.classList.toggle('hidden', isTeammate);
   document.querySelector('[data-ledger-tab="secrets"]')?.classList.toggle('hidden', isTeammate);
   if (isTeammate) {
     $('needsYouBtn')?.classList.add('hidden');
     $('agentsBtn')?.classList.add('hidden');
+    closeBrowserDrawer();
+    const bDrawer = $('browserDrawer');
+    if (bDrawer) bDrawer.hidden = true;
   }
   const senderSel = $('senderSelect');
   if (senderSel) senderSel.disabled = isTeammate;
@@ -4802,6 +4843,904 @@ function bindTerminalContainerEvents(container) {
   });
 }
 
+// ---------- v3.7.0 Slide-Out Browser Preview, Design Mode & Screenshot Annotator ----------
+
+let browserCanvasImage = null;
+let browserCanvasImageSrc = '';
+let browserDragBox = null;
+
+function parseBrowserViewportPreset(presetValue) {
+  const m = /^(\d{3,4})x(\d{3,4})$/i.exec(String(presetValue || '').trim());
+  if (!m) return { width: 1280, height: 800 };
+  return { width: Number(m[1]), height: Number(m[2]) };
+}
+
+function normalizeBrowserUrl(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return 'http://localhost:3000';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `http://${trimmed}`;
+}
+
+function countBrowserConsoleErrors() {
+  const jsErrors = (state.browser.consoleEntries || []).filter((entry) => {
+    const lvl = String(entry?.level || entry?.type || '').trim().toLowerCase();
+    return lvl === 'error' || lvl === 'exception' || lvl === 'pageerror' || lvl === 'uncaught' || lvl === 'assert';
+  }).length;
+  const netErrors = (state.browser.networkErrors || []).length;
+  if (jsErrors > 0 || netErrors > 0) return jsErrors + netErrors;
+  return (
+    Number(state.browser.status?.consoleErrorCount || 0) +
+    Number(state.browser.status?.networkErrorCount || 0)
+  );
+}
+
+function mapBrowserCanvasCoords(canvas, clientX, clientY, viewport = state.browser.viewport) {
+  if (!canvas) return { x: 0, y: 0 };
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return { x: 0, y: 0 };
+  const vw = Math.max(1, Number(viewport?.width || canvas.width || 1280));
+  const vh = Math.max(1, Number(viewport?.height || canvas.height || 800));
+  const scaleX = vw / rect.width;
+  const scaleY = vh / rect.height;
+  return {
+    x: Math.max(0, Math.min(vw, Math.round((clientX - rect.left) * scaleX))),
+    y: Math.max(0, Math.min(vh, Math.round((clientY - rect.top) * scaleY))),
+  };
+}
+
+function drawBrowserPinBadge(ctx, cx, cy, num, scale = 1) {
+  const r = Math.round(13 * scale);
+  const x = Math.max(r + 2, Math.min(ctx.canvas.width - r - 2, cx));
+  const y = Math.max(r + 2, Math.min(ctx.canvas.height - r - 2, cy));
+  ctx.save();
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+  ctx.shadowBlur = 4 * scale;
+  ctx.shadowOffsetY = 1.5 * scale;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fillStyle = '#d9532f';
+  ctx.fill();
+  ctx.shadowColor = 'transparent';
+  ctx.lineWidth = 2.25 * scale;
+  ctx.strokeStyle = '#ffffff';
+  ctx.stroke();
+  ctx.fillStyle = '#ffffff';
+  ctx.font = `700 ${Math.round(12 * scale)}px system-ui, -apple-system, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(String(num), x, y + 0.5 * scale);
+  ctx.restore();
+}
+
+function drawBrowserCanvas() {
+  const canvas = $('browserCanvas');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const vw = Math.max(1, Number(state.browser.viewport?.width || 1280));
+  const vh = Math.max(1, Number(state.browser.viewport?.height || 800));
+  if (canvas.width !== vw) canvas.width = vw;
+  if (canvas.height !== vh) canvas.height = vh;
+
+  ctx.clearRect(0, 0, vw, vh);
+  if (browserCanvasImage && browserCanvasImage.complete && browserCanvasImage.naturalWidth > 0) {
+    ctx.drawImage(browserCanvasImage, 0, 0, vw, vh);
+  } else {
+    ctx.fillStyle = '#14161b';
+    ctx.fillRect(0, 0, vw, vh);
+  }
+
+  const s = Math.max(1, vw / 640);
+
+  // Inspect mode: highlight inspected element bounding box in vermilion #d9532f
+  const el = state.browser.inspectedElement;
+  if (state.browser.mode === 'inspect' && el && el.found !== false && el.rect) {
+    const rx = Number(el.rect.x || 0);
+    const ry = Number(el.rect.y || 0);
+    const rw = Math.max(2, Number(el.rect.width || 0));
+    const rh = Math.max(2, Number(el.rect.height || 0));
+    ctx.save();
+    ctx.fillStyle = 'rgba(217, 83, 47, 0.14)';
+    ctx.fillRect(rx, ry, rw, rh);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 4 * s;
+    ctx.strokeRect(rx, ry, rw, rh);
+    ctx.strokeStyle = '#d9532f';
+    ctx.lineWidth = 2.25 * s;
+    ctx.strokeRect(rx, ry, rw, rh);
+
+    const tagText = `${el.selector || el.tag || 'element'} (${Math.round(rw)}×${Math.round(rh)})`;
+    const clipped = tagText.length > 48 ? `${tagText.slice(0, 47)}…` : tagText;
+    ctx.font = `600 ${Math.round(11 * s)}px ui-monospace, Menlo, Consolas, monospace`;
+    const padX = Math.round(6 * s);
+    const boxH = Math.round(20 * s);
+    const boxW = Math.min(vw - 8, Math.ceil(ctx.measureText(clipped).width + padX * 2));
+    const lx = Math.max(4, Math.min(vw - boxW - 4, rx));
+    const ly = ry >= boxH + 6 ? ry - boxH - 4 : Math.min(vh - boxH - 4, ry + 4);
+    ctx.fillStyle = '#131519';
+    ctx.fillRect(lx, ly, boxW, boxH);
+    ctx.strokeStyle = '#d9532f';
+    ctx.lineWidth = 1.25 * s;
+    ctx.strokeRect(lx, ly, boxW, boxH);
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(clipped, lx + padX, ly + boxH / 2);
+    ctx.restore();
+  }
+
+  // Annotate mode: draw numbered pins (#1, #2) and dragged callout boxes
+  if (state.browser.mode === 'annotate') {
+    const anns = Array.isArray(state.browser.annotations) ? state.browser.annotations : [];
+    anns.forEach((ann, idx) => {
+      const num = Number(ann?.num || idx + 1);
+      const ax = Number(ann?.x || 0);
+      const ay = Number(ann?.y || 0);
+      if (ann?.kind === 'box') {
+        const aw = Math.max(4, Number(ann?.w || 0));
+        const ah = Math.max(4, Number(ann?.h || 0));
+        ctx.save();
+        ctx.fillStyle = 'rgba(217, 83, 47, 0.12)';
+        ctx.fillRect(ax, ay, aw, ah);
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 4 * s;
+        ctx.strokeRect(ax, ay, aw, ah);
+        ctx.strokeStyle = '#d9532f';
+        ctx.lineWidth = 2.25 * s;
+        ctx.strokeRect(ax, ay, aw, ah);
+        ctx.restore();
+        drawBrowserPinBadge(ctx, ax, ay, num, s);
+      } else {
+        drawBrowserPinBadge(ctx, ax, ay, num, s);
+      }
+    });
+
+    if (browserDragBox) {
+      const bx = Math.min(browserDragBox.startX, browserDragBox.curX);
+      const by = Math.min(browserDragBox.startY, browserDragBox.curY);
+      const bw = Math.abs(browserDragBox.curX - browserDragBox.startX);
+      const bh = Math.abs(browserDragBox.curY - browserDragBox.startY);
+      ctx.save();
+      ctx.fillStyle = 'rgba(217, 83, 47, 0.14)';
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.setLineDash([6 * s, 4 * s]);
+      ctx.strokeStyle = '#d9532f';
+      ctx.lineWidth = 2.25 * s;
+      ctx.strokeRect(bx, by, bw, bh);
+      ctx.restore();
+    }
+  }
+}
+
+function syncBrowserCanvasImage(dataUrl) {
+  const src = typeof dataUrl === 'string' ? dataUrl.trim() : '';
+  if (!src) {
+    browserCanvasImage = null;
+    browserCanvasImageSrc = '';
+    drawBrowserCanvas();
+    return;
+  }
+  if (src === browserCanvasImageSrc && browserCanvasImage) {
+    drawBrowserCanvas();
+    return;
+  }
+  browserCanvasImageSrc = src;
+  const img = new Image();
+  img.onload = () => {
+    if (browserCanvasImageSrc !== src) return;
+    browserCanvasImage = img;
+    drawBrowserCanvas();
+  };
+  img.onerror = () => {
+    if (browserCanvasImageSrc !== src) return;
+    browserCanvasImage = null;
+    drawBrowserCanvas();
+  };
+  img.src = src;
+}
+
+function syncBrowserHeaderAndStage() {
+  const b = state.browser;
+  const badge = $('browserPageBadge');
+  if (badge) {
+    if (b.status?.available === false) {
+      badge.textContent = 'Unavailable';
+      badge.title = 'No local Chromium browser detected';
+    } else if (b.loading) {
+      badge.textContent = 'Loading…';
+      badge.title = b.url || 'Loading page';
+    } else if (b.status?.running || b.screenshotDataUrl) {
+      let hostLabel = b.title || b.url || 'Connected';
+      if (!b.title && b.url) {
+        try {
+          const parsed = new URL(b.url);
+          hostLabel = `${parsed.host}${parsed.pathname === '/' ? '' : parsed.pathname}`;
+        } catch {
+          hostLabel = b.url;
+        }
+      }
+      badge.textContent = hostLabel.length > 34 ? `${hostLabel.slice(0, 33)}…` : hostLabel;
+      badge.title = b.title && b.url ? `${b.title} — ${b.url}` : b.url || b.title || 'Live preview';
+    } else {
+      badge.textContent = b.status?.binaryName ? `Idle · ${b.status.binaryName}` : 'Idle';
+      badge.title = b.status?.binaryName ? `Detected ${b.status.binaryName}` : 'No page open';
+    }
+  }
+
+  $('browserModeTabs')?.querySelectorAll('[data-browser-mode]').forEach((btn) => {
+    const active = btn.dataset.browserMode === b.mode;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  });
+
+  const stage = $('browserStage');
+  if (stage) stage.dataset.mode = b.mode || 'inspect';
+
+  const annCount = Array.isArray(b.annotations) ? b.annotations.length : 0;
+  const annBadge = $('browserAnnotateBadge');
+  if (annBadge) {
+    annBadge.textContent = String(annCount);
+    annBadge.classList.toggle('hidden', annCount === 0);
+  }
+
+  const errCount = countBrowserConsoleErrors();
+  for (const el of [$('browserConsoleBadge'), $('browserErrorBadge')]) {
+    if (!el) continue;
+    el.textContent = String(errCount);
+    el.classList.toggle('hidden', errCount === 0);
+  }
+
+  const hasShot = Boolean(b.screenshotDataUrl);
+  $('browserCanvas')?.classList.toggle('hidden', !hasShot);
+  $('browserStagePlaceholder')?.classList.toggle('hidden', hasShot);
+  $('browserLoadingBar')?.classList.toggle('hidden', !b.loading);
+
+  if (!hasShot) {
+    const titleEl = $('browserStageTitle');
+    const descEl = $('browserStageDesc');
+    if (b.status?.available === false) {
+      if (titleEl) titleEl.textContent = 'Local Chromium browser not found';
+      if (descEl) {
+        descEl.textContent =
+          'No local Chrome/Edge/Chromium detected — install Chrome or Edge or set AGENT_HUB_BROWSER_PATH';
+      }
+    } else {
+      if (titleEl) titleEl.textContent = b.loading ? 'Launching headless browser…' : 'No page open yet';
+      if (descEl) {
+        descEl.innerHTML =
+          'Enter a local URL (e.g. <code>http://localhost:3000</code>) and click <strong>Open</strong> to inspect DOM styles or drop numbered screenshot pins.';
+      }
+    }
+  }
+
+  const vpKey = `${b.viewport?.width || 1280}x${b.viewport?.height || 800}`;
+  const vpSel = $('browserViewportSelect');
+  if (vpSel && [...vpSel.options].some((o) => o.value === vpKey)) {
+    vpSel.value = vpKey;
+  }
+
+  const unavailable = b.status?.available === false;
+  if ($('browserOpenBtn')) $('browserOpenBtn').disabled = b.loading || unavailable;
+  if ($('browserRefreshBtn')) $('browserRefreshBtn').disabled = b.loading || unavailable;
+  if ($('browserStopBtn')) $('browserStopBtn').disabled = b.loading || (!b.status?.running && !hasShot);
+}
+
+function renderBrowserInspectorUI() {
+  const pane = $('browserInspectorPane');
+  if (!pane) return;
+  pane.innerHTML = renderBrowserInspectorPane(state.browser, {
+    agents: availableGitHubAgents(),
+    defaultHuman: state.publicConfig.defaultHuman || 'human',
+  });
+}
+
+function applyBrowserSnapshot(res, { clearAnnotations = false } = {}) {
+  if (!res || typeof res !== 'object') return;
+  const b = state.browser;
+  if (res.url) b.url = String(res.url);
+  if (res.title !== undefined) b.title = String(res.title || '');
+  if (res.viewport && Number(res.viewport.width) > 0 && Number(res.viewport.height) > 0) {
+    b.viewport = { width: Math.round(Number(res.viewport.width)), height: Math.round(Number(res.viewport.height)) };
+  }
+  if (typeof res.screenshotDataUrl === 'string') {
+    b.screenshotDataUrl = res.screenshotDataUrl;
+  }
+  if (res.console && typeof res.console === 'object') {
+    if (Array.isArray(res.console.entries)) b.consoleEntries = res.console.entries;
+    if (Array.isArray(res.console.network_errors)) b.networkErrors = res.console.network_errors;
+  }
+  b.status = {
+    ...(b.status || {}),
+    available: true,
+    running: true,
+    url: b.url,
+    title: b.title,
+    viewport: b.viewport,
+    consoleErrorCount: res.console_error_count ?? b.status?.consoleErrorCount ?? 0,
+    networkErrorCount: res.network_error_count ?? b.status?.networkErrorCount ?? 0,
+  };
+  if (clearAnnotations) {
+    b.annotations = [];
+    b.inspectedElement = null;
+    b.cropDataUrl = '';
+  }
+  const urlInp = $('browserUrlInput');
+  if (urlInp && document.activeElement !== urlInp && b.url) {
+    urlInp.value = b.url;
+  }
+  syncBrowserCanvasImage(b.screenshotDataUrl);
+  syncBrowserHeaderAndStage();
+  renderBrowserInspectorUI();
+}
+
+async function loadBrowserStatus() {
+  if (isTeammateSession()) return null;
+  try {
+    const st = await getBrowserStatus();
+    if (st && typeof st === 'object') {
+      state.browser.status = st;
+      if (st.url) state.browser.url = String(st.url);
+      if (st.title !== undefined) state.browser.title = String(st.title || '');
+      if (st.viewport && Number(st.viewport.width) > 0 && Number(st.viewport.height) > 0) {
+        state.browser.viewport = {
+          width: Math.round(Number(st.viewport.width)),
+          height: Math.round(Number(st.viewport.height)),
+        };
+      }
+      const urlInp = $('browserUrlInput');
+      if (urlInp && document.activeElement !== urlInp && st.url) {
+        urlInp.value = st.url;
+      }
+      if (st.running && st.available !== false) {
+        const [shotRes, conRes] = await Promise.all([
+          getBrowserScreenshot().catch(() => null),
+          getBrowserConsole().catch(() => null),
+        ]);
+        if (conRes && typeof conRes === 'object') {
+          if (Array.isArray(conRes.entries)) state.browser.consoleEntries = conRes.entries;
+          if (Array.isArray(conRes.network_errors)) state.browser.networkErrors = conRes.network_errors;
+        }
+        if (shotRes && shotRes.ok !== false) {
+          applyBrowserSnapshot(shotRes);
+          return st;
+        }
+      }
+    }
+  } catch (err) {
+    state.browser.error = err?.message || 'Could not check browser preview status';
+  }
+  syncBrowserHeaderAndStage();
+  renderBrowserInspectorUI();
+  return state.browser.status;
+}
+
+async function openBrowserDrawer() {
+  if (isTeammateSession() || state.uiMode === 'simple') return;
+  closeMobileOverflowMenu();
+  if (window.innerWidth <= 1120) closeMobileDrawers();
+  state.browser.open = true;
+  state.browser.error = '';
+  const drawer = $('browserDrawer');
+  if (drawer) drawer.hidden = false;
+  $('browserDrawerBtn')?.setAttribute('aria-pressed', 'true');
+  $('browserDrawerBtn')?.classList.add('active-toggle');
+  syncBrowserHeaderAndStage();
+  renderBrowserInspectorUI();
+  drawBrowserCanvas();
+  await loadBrowserStatus();
+}
+
+function closeBrowserDrawer() {
+  state.browser.open = false;
+  browserDragBox = null;
+  const drawer = $('browserDrawer');
+  if (drawer) drawer.hidden = true;
+  $('browserDrawerBtn')?.setAttribute('aria-pressed', 'false');
+  $('browserDrawerBtn')?.classList.remove('active-toggle');
+}
+
+function toggleBrowserDrawer() {
+  if (isTeammateSession() || state.uiMode === 'simple') return;
+  if (state.browser.open) closeBrowserDrawer();
+  else openBrowserDrawer();
+}
+
+async function openBrowserUrl(rawUrl, viewportOverride = null) {
+  if (isTeammateSession() || state.browser.loading) return;
+  const url = normalizeBrowserUrl(rawUrl ?? $('browserUrlInput')?.value ?? state.browser.url);
+  const viewport = viewportOverride || state.browser.viewport || { width: 1280, height: 800 };
+  state.browser.url = url;
+  state.browser.viewport = viewport;
+  state.browser.loading = true;
+  state.browser.error = '';
+  syncBrowserHeaderAndStage();
+  renderBrowserInspectorUI();
+  try {
+    const res = await openBrowserPreview({ url, viewport });
+    applyBrowserSnapshot(res, { clearAnnotations: true });
+    showToast(`Loaded ${res?.title || url}`, 'success', 2200);
+  } catch (err) {
+    state.browser.error = err?.message || 'Could not open preview URL';
+    showToast(state.browser.error, 'error', 4000);
+  } finally {
+    state.browser.loading = false;
+    syncBrowserHeaderAndStage();
+    renderBrowserInspectorUI();
+  }
+}
+
+async function refreshBrowserPreview() {
+  if (isTeammateSession() || state.browser.loading) return;
+  if (!state.browser.status?.running && !state.browser.screenshotDataUrl) {
+    return openBrowserUrl($('browserUrlInput')?.value || state.browser.url);
+  }
+  state.browser.loading = true;
+  state.browser.error = '';
+  syncBrowserHeaderAndStage();
+  try {
+    const [shotRes, conRes] = await Promise.all([
+      getBrowserScreenshot(),
+      getBrowserConsole().catch(() => null),
+    ]);
+    if (conRes && typeof conRes === 'object') {
+      if (Array.isArray(conRes.entries)) state.browser.consoleEntries = conRes.entries;
+      if (Array.isArray(conRes.network_errors)) state.browser.networkErrors = conRes.network_errors;
+    }
+    applyBrowserSnapshot(shotRes);
+  } catch (err) {
+    state.browser.error = err?.message || 'Could not refresh preview';
+    showToast(state.browser.error, 'error', 3600);
+  } finally {
+    state.browser.loading = false;
+    syncBrowserHeaderAndStage();
+    renderBrowserInspectorUI();
+  }
+}
+
+async function stopBrowserSession() {
+  if (isTeammateSession()) return;
+  state.browser.loading = true;
+  state.browser.error = '';
+  syncBrowserHeaderAndStage();
+  try {
+    await closeBrowserPreview();
+    state.browser.screenshotDataUrl = '';
+    state.browser.inspectedElement = null;
+    state.browser.cropDataUrl = '';
+    state.browser.annotations = [];
+    state.browser.consoleEntries = [];
+    state.browser.networkErrors = [];
+    state.browser.title = '';
+    if (state.browser.status) {
+      state.browser.status = { ...state.browser.status, running: false, consoleErrorCount: 0, networkErrorCount: 0 };
+    }
+    syncBrowserCanvasImage('');
+    showToast('Headless browser session stopped', 'info', 2200);
+  } catch (err) {
+    state.browser.error = err?.message || 'Could not stop browser session';
+    showToast(state.browser.error, 'error', 3600);
+  } finally {
+    state.browser.loading = false;
+    syncBrowserHeaderAndStage();
+    renderBrowserInspectorUI();
+  }
+}
+
+async function handleBrowserInspectAt(x, y) {
+  if (state.browser.loading || !state.browser.screenshotDataUrl) return;
+  state.browser.loading = true;
+  state.browser.error = '';
+  syncBrowserHeaderAndStage();
+  try {
+    const res = await inspectBrowserAt({ x, y });
+    state.browser.inspectedElement = res?.element || { found: false };
+    state.browser.cropDataUrl = typeof res?.cropDataUrl === 'string' ? res.cropDataUrl : '';
+    if (res?.element?.selector) {
+      state.browser.typeSelector = String(res.element.selector);
+    }
+    if (Array.isArray(res?.consoleErrors) && res.consoleErrors.length) {
+      state.browser.consoleEntries = res.consoleErrors;
+    }
+    drawBrowserCanvas();
+  } catch (err) {
+    state.browser.error = err?.message || 'Could not inspect element at coordinate';
+    showToast(state.browser.error, 'error', 3500);
+  } finally {
+    state.browser.loading = false;
+    syncBrowserHeaderAndStage();
+    renderBrowserInspectorUI();
+  }
+}
+
+async function handleBrowserInteractClick(x, y) {
+  if (state.browser.loading || !state.browser.screenshotDataUrl) return;
+  state.browser.loading = true;
+  state.browser.error = '';
+  syncBrowserHeaderAndStage();
+  try {
+    const res = await clickBrowserPreview({ x, y });
+    applyBrowserSnapshot(res);
+  } catch (err) {
+    state.browser.error = err?.message || 'Could not click preview coordinate';
+    showToast(state.browser.error, 'error', 3500);
+  } finally {
+    state.browser.loading = false;
+    syncBrowserHeaderAndStage();
+    renderBrowserInspectorUI();
+  }
+}
+
+async function handleBrowserTypeFormSubmit(form) {
+  if (!form || state.browser.loading) return;
+  const selector = form.querySelector('input[name="selector"]')?.value?.trim() || '';
+  const text = form.querySelector('input[name="text"]')?.value ?? '';
+  const clear = form.querySelector('input[name="clear"]')?.checked === true;
+  const submit = form.querySelector('input[name="submit"]')?.checked === true;
+  if (!selector) {
+    showToast('Enter a CSS selector first.', 'info', 2400);
+    return;
+  }
+  state.browser.typeSelector = selector;
+  state.browser.typeText = text;
+  state.browser.typeClear = clear;
+  state.browser.typeSubmit = submit;
+  state.browser.loading = true;
+  state.browser.error = '';
+  syncBrowserHeaderAndStage();
+  renderBrowserInspectorUI();
+  try {
+    const res = await typeBrowserPreview({ selector, text, clear, submit });
+    applyBrowserSnapshot(res);
+    showToast(`Typed into ${selector}`, 'success', 2000);
+  } catch (err) {
+    state.browser.error = err?.message || 'Could not type into selector';
+    showToast(state.browser.error, 'error', 3600);
+  } finally {
+    state.browser.loading = false;
+    syncBrowserHeaderAndStage();
+    renderBrowserInspectorUI();
+  }
+}
+
+function renumberBrowserAnnotations() {
+  state.browser.annotations = (state.browser.annotations || []).map((a, idx) => ({
+    ...a,
+    num: idx + 1,
+  }));
+}
+
+function formatBrowserConsoleErrorsNote() {
+  const b = state.browser;
+  const lines = [];
+  if (b.url) lines.push(`Browser errors captured on ${b.url}:`);
+  const netErrors = Array.isArray(b.networkErrors) ? b.networkErrors : [];
+  if (netErrors.length) {
+    lines.push('', `**Network Errors (${netErrors.length}):**`);
+    for (const ne of netErrors.slice(-15)) {
+      const status = ne?.status != null ? String(ne.status) : 'ERR';
+      const method = String(ne?.method || 'GET').toUpperCase();
+      lines.push(`- \`${status} ${method}\` ${ne?.url || '(unknown)'}${ne?.error ? ` — ${ne.error}` : ''}`);
+    }
+  }
+  const entries = Array.isArray(b.consoleEntries) ? b.consoleEntries : [];
+  const errs = entries.filter((e) => {
+    const lvl = String(e?.level || e?.type || '').toLowerCase();
+    return lvl === 'error' || lvl === 'exception' || lvl === 'pageerror' || lvl === 'uncaught' || lvl === 'assert';
+  });
+  const list = errs.length ? errs : entries;
+  if (list.length) {
+    lines.push('', `**Console (${list.length}):**`);
+    for (const entry of list.slice(-20)) {
+      const lvl = String(entry?.level || entry?.type || 'log').toUpperCase();
+      const txt = String(entry?.text ?? entry?.message ?? '').trim();
+      lines.push(`- \`[${lvl}]\` ${txt}`);
+    }
+  }
+  return lines.join('\n').trim() || 'Browser console snapshot attached.';
+}
+
+async function handleBrowserSendToChat(kind) {
+  if (isTeammateSession() || state.browser.sending) return;
+  const b = state.browser;
+  const channel = composerChannel() || defaultChannelForWorkspace();
+  const to = b.targetAgent ? b.targetAgent : undefined;
+  let payload = null;
+
+  if (kind === 'element') {
+    if (!b.inspectedElement || b.inspectedElement.found === false) {
+      showToast('Click an element on the preview first.', 'info', 2400);
+      return;
+    }
+    payload = {
+      channel,
+      ...(to ? { to } : {}),
+      ...(b.note.trim() ? { note: b.note.trim() } : {}),
+      element: b.inspectedElement,
+      includeScreenshot: true,
+      ...(b.cropDataUrl ? { annotatedImageDataUrl: b.cropDataUrl } : {}),
+    };
+  } else if (kind === 'annotated') {
+    const canvas = $('browserCanvas');
+    drawBrowserCanvas();
+    let annotatedImageDataUrl = '';
+    try {
+      annotatedImageDataUrl = canvas ? canvas.toDataURL('image/png') : '';
+    } catch {
+      annotatedImageDataUrl = b.screenshotDataUrl || '';
+    }
+    const annotations = (b.annotations || []).map((a, idx) => ({
+      num: idx + 1,
+      kind: a.kind === 'box' ? 'box' : 'pin',
+      x: Math.round(Number(a.x || 0)),
+      y: Math.round(Number(a.y || 0)),
+      ...(a.kind === 'box' ? { w: Math.round(Number(a.w || 0)), h: Math.round(Number(a.h || 0)) } : {}),
+      note: String(a.note || '').trim(),
+    }));
+    payload = {
+      channel,
+      ...(to ? { to } : {}),
+      ...(b.note.trim() ? { note: b.note.trim() } : {}),
+      includeScreenshot: true,
+      annotations,
+      ...(annotatedImageDataUrl ? { annotatedImageDataUrl } : {}),
+    };
+  } else if (kind === 'console') {
+    payload = {
+      channel,
+      ...(to ? { to } : {}),
+      note: formatBrowserConsoleErrorsNote(),
+      includeScreenshot: Boolean(b.screenshotDataUrl),
+    };
+  }
+
+  if (!payload) return;
+  b.sending = true;
+  b.error = '';
+  renderBrowserInspectorUI();
+  try {
+    await sendBrowserToChat(payload);
+    b.note = '';
+    const chDisplay = channelLabel(channel);
+    const label =
+      kind === 'element'
+        ? `Sent element + crop to #${chDisplay}${to ? ` (@${to})` : ''}`
+        : kind === 'annotated'
+          ? `Posted annotated screenshot to #${chDisplay}${to ? ` (@${to})` : ''}`
+          : `Sent browser console errors to #${chDisplay}${to ? ` (@${to})` : ''}`;
+    showToast(label, 'success', 2800);
+  } catch (err) {
+    b.error = err?.message || 'Could not post browser preview to chat';
+    showToast(b.error, 'error', 4000);
+  } finally {
+    b.sending = false;
+    renderBrowserInspectorUI();
+  }
+}
+
+function bindBrowserDrawerEvents() {
+  $('browserDrawerBtn')?.addEventListener('click', toggleBrowserDrawer);
+  $('closeBrowserDrawerBtn')?.addEventListener('click', closeBrowserDrawer);
+
+  $('browserModeTabs')?.addEventListener('click', (e) => {
+    const tab = e.target.closest('[data-browser-mode]');
+    if (!tab) return;
+    const nextMode = tab.dataset.browserMode;
+    if (!['inspect', 'annotate', 'interact', 'console'].includes(nextMode)) return;
+    state.browser.mode = nextMode;
+    browserDragBox = null;
+    syncBrowserHeaderAndStage();
+    renderBrowserInspectorUI();
+    drawBrowserCanvas();
+    if (nextMode === 'console' && state.browser.status?.running) {
+      getBrowserConsole()
+        .then((res) => {
+          if (Array.isArray(res?.entries)) state.browser.consoleEntries = res.entries;
+          if (Array.isArray(res?.network_errors)) state.browser.networkErrors = res.network_errors;
+          syncBrowserHeaderAndStage();
+          if (state.browser.mode === 'console') renderBrowserInspectorUI();
+        })
+        .catch(() => {});
+    }
+  });
+
+  $('browserUrlForm')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const vp = parseBrowserViewportPreset($('browserViewportSelect')?.value);
+    openBrowserUrl($('browserUrlInput')?.value, vp);
+  });
+
+  $('browserViewportSelect')?.addEventListener('change', (e) => {
+    const vp = parseBrowserViewportPreset(e.target.value);
+    state.browser.viewport = vp;
+    if (state.browser.status?.running || state.browser.screenshotDataUrl) {
+      openBrowserUrl($('browserUrlInput')?.value || state.browser.url, vp);
+    } else {
+      syncBrowserHeaderAndStage();
+      drawBrowserCanvas();
+    }
+  });
+
+  $('browserRefreshBtn')?.addEventListener('click', refreshBrowserPreview);
+  $('browserStopBtn')?.addEventListener('click', stopBrowserSession);
+
+  // Interactive <canvas> pointer handlers (Inspect, Annotate Pin/Box, Interact Click)
+  const canvas = $('browserCanvas');
+  if (canvas) {
+    canvas.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !state.browser.screenshotDataUrl) return;
+      const pt = mapBrowserCanvasCoords(canvas, e.clientX, e.clientY);
+      const mode = state.browser.mode;
+      if (mode === 'annotate' && state.browser.annotateTool === 'box') {
+        browserDragBox = { startX: pt.x, startY: pt.y, curX: pt.x, curY: pt.y };
+        canvas.setPointerCapture?.(e.pointerId);
+        drawBrowserCanvas();
+        e.preventDefault();
+      }
+    });
+
+    canvas.addEventListener('pointermove', (e) => {
+      if (!browserDragBox) return;
+      const pt = mapBrowserCanvasCoords(canvas, e.clientX, e.clientY);
+      browserDragBox.curX = pt.x;
+      browserDragBox.curY = pt.y;
+      drawBrowserCanvas();
+    });
+
+    const finishBoxDrag = (e) => {
+      if (!browserDragBox) return;
+      const pt = mapBrowserCanvasCoords(canvas, e.clientX, e.clientY);
+      const bx = Math.min(browserDragBox.startX, pt.x);
+      const by = Math.min(browserDragBox.startY, pt.y);
+      const bw = Math.abs(pt.x - browserDragBox.startX);
+      const bh = Math.abs(pt.y - browserDragBox.startY);
+      browserDragBox = null;
+      try {
+        canvas.releasePointerCapture?.(e.pointerId);
+      } catch {
+        /* ignore */
+      }
+      const nextNum = (state.browser.annotations || []).length + 1;
+      if (bw >= 8 && bh >= 8) {
+        state.browser.annotations.push({ num: nextNum, kind: 'box', x: bx, y: by, w: bw, h: bh, note: '' });
+      } else {
+        state.browser.annotations.push({ num: nextNum, kind: 'pin', x: pt.x, y: pt.y, note: '' });
+      }
+      renumberBrowserAnnotations();
+      syncBrowserHeaderAndStage();
+      renderBrowserInspectorUI();
+      drawBrowserCanvas();
+      const idx = state.browser.annotations.length - 1;
+      $('browserInspectorPane')?.querySelector(`[data-annotation-note-idx="${idx}"]`)?.focus();
+    };
+    canvas.addEventListener('pointerup', finishBoxDrag);
+    canvas.addEventListener('pointercancel', () => {
+      if (!browserDragBox) return;
+      browserDragBox = null;
+      drawBrowserCanvas();
+    });
+
+    canvas.addEventListener('click', (e) => {
+      if (!state.browser.screenshotDataUrl) return;
+      const mode = state.browser.mode;
+      if (mode === 'annotate' && state.browser.annotateTool === 'box') return;
+      const pt = mapBrowserCanvasCoords(canvas, e.clientX, e.clientY);
+      if (mode === 'inspect') {
+        handleBrowserInspectAt(pt.x, pt.y);
+      } else if (mode === 'interact') {
+        handleBrowserInteractClick(pt.x, pt.y);
+      } else if (mode === 'annotate' && state.browser.annotateTool === 'pin') {
+        const nextNum = (state.browser.annotations || []).length + 1;
+        state.browser.annotations.push({ num: nextNum, kind: 'pin', x: pt.x, y: pt.y, note: '' });
+        renumberBrowserAnnotations();
+        syncBrowserHeaderAndStage();
+        renderBrowserInspectorUI();
+        drawBrowserCanvas();
+        const idx = state.browser.annotations.length - 1;
+        $('browserInspectorPane')?.querySelector(`[data-annotation-note-idx="${idx}"]`)?.focus();
+      }
+    });
+  }
+
+  // Delegated lower inspector pane interactions
+  const pane = $('browserInspectorPane');
+  if (pane) {
+    pane.addEventListener('input', (e) => {
+      const noteInp = e.target.closest('[data-browser-note-input]');
+      if (noteInp) {
+        state.browser.note = noteInp.value;
+        return;
+      }
+      const annInp = e.target.closest('[data-annotation-note-idx]');
+      if (annInp) {
+        const idx = Number(annInp.dataset.annotationNoteIdx);
+        if (state.browser.annotations[idx]) {
+          state.browser.annotations[idx].note = annInp.value;
+        }
+        return;
+      }
+      const typeForm = e.target.closest('[data-browser-type-form]');
+      if (typeForm) {
+        if (e.target.name === 'selector') state.browser.typeSelector = e.target.value;
+        if (e.target.name === 'text') state.browser.typeText = e.target.value;
+      }
+    });
+
+    pane.addEventListener('change', (e) => {
+      const typeForm = e.target.closest('[data-browser-type-form]');
+      if (typeForm) {
+        if (e.target.name === 'clear') state.browser.typeClear = Boolean(e.target.checked);
+        if (e.target.name === 'submit') state.browser.typeSubmit = Boolean(e.target.checked);
+      }
+    });
+
+    pane.addEventListener('submit', (e) => {
+      const typeForm = e.target.closest('[data-browser-type-form]');
+      if (!typeForm) return;
+      e.preventDefault();
+      handleBrowserTypeFormSubmit(typeForm);
+    });
+
+    pane.addEventListener('click', async (e) => {
+      const copySelBtn = e.target.closest('[data-browser-copy-selector]');
+      if (copySelBtn) {
+        await copyToClipboard(copySelBtn.dataset.browserCopySelector, 'CSS selector copied');
+        return;
+      }
+      const targetBtn = e.target.closest('[data-browser-target]');
+      if (targetBtn) {
+        state.browser.targetAgent = targetBtn.dataset.browserTarget || '';
+        renderBrowserInspectorUI();
+        return;
+      }
+      const toolBtn = e.target.closest('[data-annotate-tool]');
+      if (toolBtn) {
+        state.browser.annotateTool = toolBtn.dataset.annotateTool === 'box' ? 'box' : 'pin';
+        browserDragBox = null;
+        renderBrowserInspectorUI();
+        drawBrowserCanvas();
+        return;
+      }
+      if (e.target.closest('[data-annotate-undo]')) {
+        if (state.browser.annotations.length) {
+          state.browser.annotations.pop();
+          renumberBrowserAnnotations();
+          syncBrowserHeaderAndStage();
+          renderBrowserInspectorUI();
+          drawBrowserCanvas();
+        }
+        return;
+      }
+      if (e.target.closest('[data-annotate-clear]')) {
+        if (state.browser.annotations.length) {
+          state.browser.annotations = [];
+          syncBrowserHeaderAndStage();
+          renderBrowserInspectorUI();
+          drawBrowserCanvas();
+        }
+        return;
+      }
+      const removeAnnBtn = e.target.closest('[data-annotation-remove-idx]');
+      if (removeAnnBtn) {
+        const idx = Number(removeAnnBtn.dataset.annotationRemoveIdx);
+        if (Number.isInteger(idx) && idx >= 0 && idx < state.browser.annotations.length) {
+          state.browser.annotations.splice(idx, 1);
+          renumberBrowserAnnotations();
+          syncBrowserHeaderAndStage();
+          renderBrowserInspectorUI();
+          drawBrowserCanvas();
+        }
+        return;
+      }
+      const sendBtn = e.target.closest('[data-browser-send]');
+      if (sendBtn) {
+        await handleBrowserSendToChat(sendBtn.dataset.browserSend);
+      }
+    });
+  }
+}
+
 // ---------- 2-Pane Split View (Mod+\) ----------
 
 async function loadSplitRoomMessages() {
@@ -8570,6 +9509,7 @@ function buildPaletteItems(query) {
           ...(!isTeammate
             ? [
                 { group: 'Tools', icon: 'gitDiff', label: 'Toggle Git Diff, Inline Review & PR Drawer', shortcut: formatKeyCombo('mod+shift+d'), keywords: 'git diff review commit push pr ci', run: () => (state.diffOpen ? closeDiffDrawer() : openDiffDrawer()) },
+                { group: 'Tools', icon: 'eye', label: 'Open Browser Preview & Design Mode', keywords: 'browser preview design mode inspect annotate pin box screenshot console cdp', run: () => openBrowserDrawer() },
                 { group: 'Tools', icon: 'terminal', label: 'Toggle Worktree Terminal Drawer', shortcut: formatKeyCombo('mod+j'), keywords: 'terminal shell command test lint', run: () => toggleTerminalDrawer() },
               ]
             : []),
@@ -12202,6 +13142,7 @@ function bindEvents() {
   bindPromptQueueEvents();
   bindAutomationsEvents();
   bindNeedsYouAndRelayEvents();
+  bindBrowserDrawerEvents();
   $('workspaceGitBar')?.addEventListener('click', (e) => {
     if (e.target.closest('[data-open-diff-drawer]')) openDiffDrawer();
   });
@@ -12518,6 +13459,7 @@ function bindEvents() {
             state.inspectedAgentId != null ||
             state.diffOpen ||
             state.terminalOpen ||
+            state.browser.open ||
             $('leftSidebar').classList.contains('open') ||
             $('rightPanel').classList.contains('open') ||
             !$('mentionPopup').classList.contains('hidden') ||
@@ -12535,7 +13477,8 @@ function bindEvents() {
             hideMentionPopup();
             return;
           }
-          if (state.threadSeq != null) closeThread();
+          if (state.browser.open) closeBrowserDrawer();
+          else if (state.threadSeq != null) closeThread();
           else if (state.inspectedAgentId != null) closeKitchenInspector();
           else if (state.diffOpen) closeDiffDrawer();
           else if (state.terminalOpen) closeTerminalDrawer();

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="Agent Hub v3.6.0: One private chat room for all your AI tools" width="100%" />
+  <img src="docs/banner.svg" alt="Agent Hub v3.7.0: One private chat room for all your AI tools" width="100%" />
 </p>
 
 <p align="center">
@@ -27,7 +27,7 @@
 </h3>
 
 <p align="center">
-  <img src="docs/screenshots/diff-drawer.png" alt="Agent Hub v3.6.0 Full mode showing slide-out Git Diff and native GitHub Issues and PRs Drawer, scoped Worktree Terminal, Controlled Relay Gate, Needs You inbox pill, and Simple or Full mode switcher" width="960" />
+  <img src="docs/screenshots/diff-drawer.png" alt="Agent Hub v3.7.0 Full mode showing slide-out Git Diff and native GitHub Issues and PRs Drawer, scoped Worktree Terminal, Controlled Relay Gate, Needs You inbox pill, and Simple or Full mode switcher" width="960" />
 </p>
 
 <p align="center">
@@ -95,9 +95,10 @@ Share revocable SHA-256 teammate invite links (`/join?invite=...`) over LAN or T
 
 **Also in the box:**
 
+- **Zero-Dep Browser Preview, Design Mode &amp; Screenshot Annotator**: Open `localhost` in an isolated headless Chrome/Edge session over Node 22 WebSockets (zero Playwright/Electron bloat), click any element to inspect its selector, computed styles, and cropped PNG, drop numbered `#1`/`#2` callout pins or boxes on screenshots, and let CLI agents verify frontend edits via 6 `hub_browser_*` MCP tools.
 - **Controlled Relay Gate &amp; 6-Bucket Needs You Inbox**: Toggle any channel between `Relay: Auto` and `Relay: Review` to approve or edit agent-to-agent handoffs inline, and clear relays, tool approvals, hop-capped agents, blind rounds, expiring leases, and unmerged worktrees from one drawer.
 - **Shared Living Memory (`USER.md`, `MEMORY.md`, `SOUL.md`) &amp; Portable Skills**: Disk-synced profiles injected into `hub_session_start` across all 36 apps and managed runners, FTS5 search, closed-loop `SKILL.md` (`~/.hermes/skills` portable), and Cron/Watch/Hook routines (including zero-LLM script mode).
-- **Standards-First Local Core**: Full **MCP `2026-07-28`** (stateless `server/discover`, required `resultType` &amp; `CacheableResult` headers across all 34 tools), **SEP-1865 MCP Apps** (`ui://agent-hub/live-room`), **A2A v1.0** streaming, OS-keychain ACL secrets vault, and online `VACUUM INTO` SQLite backups.
+- **Standards-First Local Core**: Full **MCP `2026-07-28`** (stateless `server/discover`, required `resultType` &amp; `CacheableResult` headers across all 40 tools), **SEP-1865 MCP Apps** (`ui://agent-hub/live-room`), **A2A v1.0** streaming, OS-keychain ACL secrets vault, and online `VACUUM INTO` SQLite backups.
 
 ---
 
@@ -140,9 +141,9 @@ node --no-warnings cli.mjs setup --client claude,codex,cursor,grok,opencode,herm
 # Google Gemini CLI extension
 gemini extensions install https://github.com/ichikuruma22-star/agent-hub
 
-# Docker / OCI (ghcr.io/ichikuruma22-star/agent-hub:3.6.0, loopback-bound)
-docker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.6.0
-docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.6.0 src/server.mjs
+# Docker / OCI (ghcr.io/ichikuruma22-star/agent-hub:3.7.0, loopback-bound)
+docker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.7.0
+docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.7.0 src/server.mjs
 ```
 
 ---
@@ -153,7 +154,7 @@ Verified against primary documentation and December 2026 releases:
 
 | Tool | Multi-Agent Collaboration | Cross-IDE File Locks &amp; Safety | Runtime &amp; Privacy | Memory, Skills &amp; Remote |
 | --- | --- | --- | --- | --- |
-| **Agent Hub v3.6.0** | Shared room for **36 external MCP apps** (incl. ChatGPT) + **9 auto-waking CLIs** (incl. Grok), sealed **Blind `/compare`**, Controlled Relay Gate, LAN/Tailscale teammate invites | Hard pre-edit file locks in both **Claude Code (`PreToolUse`) and Cursor (`preToolUse`)**, auto-bootstrapped worktrees, GitHub Issues/PRs, SHA-256 hash-chained `audit-jsonl` | **0 npm deps** (Node 22 `node:sqlite`), native **Rust Tauri v2** desktop, **zero telemetry**, OS-keychain ACL vault | `USER.md` + `MEMORY.md` + `SOUL.md`, portable `~/.hermes/skills`, Tailscale auto-discovery, MCP `2026-07-28`, A2A v1.0 |
+| **Agent Hub v3.7.0** | Shared room for **36 external MCP apps** (incl. ChatGPT) + **9 auto-waking CLIs** (incl. Grok), sealed **Blind `/compare`**, Controlled Relay Gate, LAN/Tailscale teammate invites | Hard pre-edit file locks in both **Claude Code (`PreToolUse`) and Cursor (`preToolUse`)**, built-in zero-dep **CDP Browser Design Mode + numbered pin/box screenshot annotator**, auto-bootstrapped worktrees, GitHub Issues/PRs, SHA-256 `audit-jsonl` | **0 npm deps** (Node 22 `node:sqlite`), native **Rust Tauri v2** desktop, **zero telemetry**, OS-keychain ACL vault | `USER.md` + `MEMORY.md` + `SOUL.md`, portable `~/.hermes/skills`, Tailscale auto-discovery, 40 MCP `2026-07-28` tools, A2A v1.0 |
 | **Orca (`v1.4.300`)** | Desktop IDE with coordinator bots, Slack/Linear/GitHub triggers, per-task threads | Parallel worktrees, inline diff notes, browser Design Mode, CLI computer use | Electron desktop, mobile companion, SSH/cloud VMs, opt-out telemetry | `SOUL.md`/`MEMORY.md` per bot, schedules, dictation, usage tracker |
 | **T3 Code** | Local CLI wrapper with parent/child `delegate_task` threads (1 agent per thread) | Worktrees, hidden-ref checkpoints, diff drawer, inline comments, PR flow | TypeScript monorepo, Electron desktop, T3 Connect mobile | Thread history + `$` skills, Tailscale/T3 Connect remote |
 | **Buzz (`buzz.xyz`)** | Full Nostr-based team Slack/Discord workspace for humans and agents | Signed Nostr event logs, branch rooms, PR checks | Desktop + Nostr identity keypairs &amp; relay infrastructure | Channels, threads, voice huddles, Builder/Custom MCP |
@@ -183,12 +184,13 @@ Browser / Rust Tauri v2 Desktop & Mobile (SSE) ◄────►   ├── sr
 </details>
 
 <details>
-<summary>All 34 MCP tools (MCP 2026-07-28, SEP-1865 MCP Apps, A2A v1.0)</summary>
+<summary>All 40 MCP tools (MCP 2026-07-28, SEP-1865 MCP Apps, A2A v1.0)</summary>
 
 Supports MCP `2026-07-28` (stateless `server/discover`, required `resultType`, `ttlMs`, `cacheScope`, `serverInfo`), `2025-11-25`, `2025-06-18`, and `2025-03-26`. Every tool declares `title`, `ToolAnnotations`, and JSON Schema 2020-12 `outputSchema`.
 
 - **Bootstrap &amp; Room:** `hub_session_start`, `hub_overview`, `hub_register`, `hub_channels`, `hub_post`, `hub_read`, `hub_thread`, `hub_get_screenshot`, `hub_react`, `hub_pin`, `hub_edit`, `hub_wait`, `hub_handoff`, `hub_bus_sync`
 - **Approvals &amp; File Leases:** `hub_propose`, `hub_decide`, `hub_claim`, `hub_release`, `hub_claims`, `hub_claim_ready`, `hub_claim_check`
+- **Browser Preview &amp; Design Mode (CDP):** `hub_browser_open`, `hub_browser_snapshot`, `hub_browser_click`, `hub_browser_type`, `hub_browser_screenshot`, `hub_browser_console`
 - **Worktrees:** `hub_worktree_list`, `hub_worktree_create`, `hub_worktree_diff`, `hub_worktree_merge`
 - **Ledger, Memory, Skills &amp; Keychain Vault:** `hub_finding_log`, `hub_finding_search`, `hub_memory_save`, `hub_memory_recall`, `hub_skill_list`, `hub_skill_get`, `hub_skill_save`, `hub_secret_list`, `hub_secret_get`
 - **Resources &amp; Prompts:** 5 static resources (`hub://overview`, `hub://agents`, `hub://channels`, `hub://claims`, `hub://findings`), 4 RFC 6570 templates, SEP-1865 MCP App (`ui://agent-hub/live-room`), and 2 prompts (`hub_sync`, `handoff`).
@@ -220,7 +222,7 @@ Config precedence: programmatic options > env vars > gitignored `hub.config.json
 - **Zero-dependency test suite**:
 
 ```bash
-npm test            # 16 zero-dependency node:test suites
+npm test            # 17 zero-dependency node:test suites
 npm run check:repo  # verifies links, README anchors, strict CSP HTML, CSS tokens, and version parity
 npm run build:app   # builds native Rust Tauri v2 desktop app
 ```

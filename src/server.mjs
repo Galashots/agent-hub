@@ -20,6 +20,7 @@ import {
 } from './automations.mjs';
 import { AutoWakeEngine } from './auto-wake.mjs';
 import { AgentBusBridge, TELEGRAM_TOKEN_KEY, TelegramBridge } from './bridge.mjs';
+import { createBrowserCdpManager } from './browser-cdp.mjs';
 import {
   VERSION,
   compareSemver,
@@ -1456,6 +1457,7 @@ export function createHubServer(options = {}) {
   }
 
   let terminalManager = null;
+  let browserCdp = null;
   let automationEngine = null;
   let telegramBridge = null;
   let runnerTurnCounter = 0;
@@ -1743,6 +1745,8 @@ export function createHubServer(options = {}) {
     baseEnv: options.runnerEnv || process.env,
   });
 
+  browserCdp = createBrowserCdpManager(options.browserCdpOptions || {});
+
   telegramBridge = new TelegramBridge({
     db,
     secretKeychain,
@@ -1861,6 +1865,7 @@ export function createHubServer(options = {}) {
     config,
     bridge,
     terminalManager,
+    browserCdp,
     automationEngine,
     telegramBridge,
     autoWake,
@@ -4375,6 +4380,258 @@ export function createHubServer(options = {}) {
             timeoutMs: body.timeoutMs ?? body.timeout_ms,
           });
           return sendJson(res, 201, { ok: true, run });
+        }
+      }
+
+      // ---------------- v3.7.0 Native CDP Browser Preview & Design Mode (/api/browser/*, owner-only) ----------------
+      if (pathname.startsWith('/api/browser/')) {
+        requireOwner('Browser preview and design mode are limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+
+        if (req.method === 'GET' && pathname === '/api/browser/status') {
+          return sendJson(res, 200, browserCdp.status());
+        }
+
+        if (req.method === 'POST' && pathname === '/api/browser/open') {
+          const body = await readJsonBody(req);
+          const opened = await browserCdp.open({
+            url: body.url,
+            viewport: body.viewport,
+            width: body.width,
+            height: body.height,
+            allowRemote: Boolean(body.allowRemote ?? body.allow_remote),
+          });
+          const shot = await browserCdp.screenshot();
+          return sendJson(res, 200, {
+            ...opened,
+            screenshotDataUrl: shot.dataUrl,
+            console: browserCdp.console({ limit: 30 }),
+          });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/browser/inspect') {
+          const body = await readJsonBody(req);
+          const inspected = await browserCdp.inspectAt({ x: body.x, y: body.y });
+          return sendJson(res, 200, inspected);
+        }
+
+        if (req.method === 'POST' && pathname === '/api/browser/click') {
+          const body = await readJsonBody(req);
+          const clicked = await browserCdp.click({
+            selector: body.selector,
+            x: body.x,
+            y: body.y,
+          });
+          const shot = await browserCdp.screenshot();
+          return sendJson(res, 200, {
+            ...clicked,
+            screenshotDataUrl: shot.dataUrl,
+            console: browserCdp.console({ limit: 30 }),
+          });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/browser/type') {
+          const body = await readJsonBody(req);
+          const typed = await browserCdp.type({
+            selector: body.selector,
+            text: body.text,
+            clear: Boolean(body.clear),
+            submit: Boolean(body.submit),
+          });
+          const shot = await browserCdp.screenshot();
+          return sendJson(res, 200, {
+            ...typed,
+            screenshotDataUrl: shot.dataUrl,
+            console: browserCdp.console({ limit: 30 }),
+          });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/browser/screenshot') {
+          const fullPage = urlObj.searchParams.get('fullPage') === '1' || urlObj.searchParams.get('full_page') === '1';
+          const shot = await browserCdp.screenshot({ fullPage });
+          return sendJson(res, 200, {
+            ok: true,
+            url: shot.url,
+            title: shot.title,
+            viewport: shot.viewport,
+            screenshotDataUrl: shot.dataUrl,
+            console: browserCdp.console({ limit: 30 }),
+          });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/browser/console') {
+          const limitRaw = urlObj.searchParams.get('limit');
+          const limit = limitRaw != null && limitRaw !== '' ? Number(limitRaw) : 50;
+          const level = urlObj.searchParams.get('level') || 'all';
+          const clear = urlObj.searchParams.get('clear') === '1' || urlObj.searchParams.get('clear') === 'true';
+          return sendJson(res, 200, browserCdp.console({ limit, level, clear }));
+        }
+
+        if (req.method === 'POST' && pathname === '/api/browser/send-to-chat') {
+          const MAX_ANNOTATED_PNG_BYTES = 6 * 1024 * 1024;
+          const body = await readJsonBody(req, 9 * 1024 * 1024);
+          const channel = normalizeChannel(body.channel || 'general');
+          const curStatus = browserCdp.status();
+          const pageUrl = String(body.url || curStatus.url || '').trim().slice(0, 2048);
+          const pageTitle = String(body.title || curStatus.title || '').trim().slice(0, 200);
+
+          const rawTo = Array.isArray(body.to)
+            ? body.to
+            : typeof body.to === 'string' && body.to.trim()
+              ? body.to.trim().split(/[,\s]+/)
+              : [];
+          const toList = rawTo
+            .map((t) => String(t || '').trim().replace(/^@/, ''))
+            .filter(Boolean);
+
+          const lines = [];
+          const note = String(body.note || '').trim().slice(0, 4000);
+          if (note) {
+            lines.push(note);
+          } else {
+            lines.push(`**Design inspection**${pageTitle ? ` — ${pageTitle}` : ''}`);
+          }
+          if (pageUrl) {
+            lines.push(`- **Page:** ${pageUrl}`);
+          }
+          if (body.element && typeof body.element === 'object') {
+            const el = body.element;
+            const sel = String(el.selector || el.tag || '').trim().slice(0, 300);
+            if (sel) lines.push(`- **Element:** \`${sel}\``);
+            if (el.text) {
+              lines.push(`- **Text:** "${String(el.text).trim().replace(/\s+/g, ' ').slice(0, 160)}"`);
+            }
+            if (el.rect && typeof el.rect === 'object') {
+              const rx = Math.round(Number(el.rect.x) || 0);
+              const ry = Math.round(Number(el.rect.y) || 0);
+              const rw = Math.round(Number(el.rect.width) || 0);
+              const rh = Math.round(Number(el.rect.height) || 0);
+              lines.push(`- **Box:** ${rw}x${rh} at (${rx}, ${ry})`);
+            }
+            if (el.styles && typeof el.styles === 'object') {
+              const styleKeys = [
+                'display',
+                'position',
+                'fontFamily',
+                'fontSize',
+                'fontWeight',
+                'color',
+                'backgroundColor',
+                'padding',
+                'margin',
+                'borderRadius',
+                'width',
+                'height',
+                'gap',
+                'zIndex',
+              ];
+              const stylePairs = [];
+              for (const k of styleKeys) {
+                const v = el.styles[k];
+                if (v !== undefined && v !== null && String(v).trim() !== '') {
+                  stylePairs.push(`${k}: ${String(v).trim().slice(0, 80)}`);
+                }
+              }
+              if (stylePairs.length) {
+                lines.push(`- **Styles:** \`${stylePairs.join('; ')}\``);
+              }
+            }
+          }
+
+          if (Array.isArray(body.annotations) && body.annotations.length > 0) {
+            lines.push('');
+            lines.push('**Annotations:**');
+            const capped = body.annotations.slice(0, 30);
+            for (let i = 0; i < capped.length; i++) {
+              const ann = capped[i] || {};
+              const num = Number.isInteger(ann.num) ? ann.num : i + 1;
+              const kind = ann.kind === 'box' || ann.type === 'box' ? 'box' : 'pin';
+              const label = String(ann.label || ann.note || ann.text || '').trim().slice(0, 240);
+              const sel = String(ann.selector || '').trim().slice(0, 160);
+              const annW = ann.width ?? ann.w;
+              const annH = ann.height ?? ann.h;
+              const coords =
+                kind === 'box' && annW != null && annH != null
+                  ? `(${Math.round(Number(ann.x) || 0)}, ${Math.round(Number(ann.y) || 0)}, ${Math.round(Number(annW) || 0)}x${Math.round(Number(annH) || 0)})`
+                  : ann.x != null && ann.y != null
+                    ? `(${Math.round(Number(ann.x) || 0)}, ${Math.round(Number(ann.y) || 0)})`
+                    : '';
+              const parts = [`${num}. [${kind}]`];
+              if (sel) parts.push(`\`${sel}\``);
+              if (coords) parts.push(coords);
+              if (label) parts.push(`— ${label}`);
+              lines.push(parts.join(' '));
+            }
+          }
+
+          if (body.includeConsoleErrors === true || body.includeConsole === true) {
+            const con = browserCdp.console({ limit: 10, level: 'error' });
+            const errLines = [];
+            for (const entry of con.entries || []) {
+              errLines.push(`  - [console.${entry.level}] ${String(entry.text || '').slice(0, 240)}`);
+            }
+            for (const netErr of (con.network_errors || []).slice(-5)) {
+              errLines.push(
+                `  - [network ${netErr.status || 'ERR'}] ${String(netErr.url || '').slice(0, 200)} ${String(netErr.errorText || '').slice(0, 120)}`.trim(),
+              );
+            }
+            if (errLines.length) {
+              lines.push('');
+              lines.push('**Recent console/network errors:**');
+              lines.push(...errLines);
+            }
+          }
+
+          const screenshots = [];
+          if (typeof body.annotatedImageDataUrl === 'string' && body.annotatedImageDataUrl.trim()) {
+            const rawDataUrl = body.annotatedImageDataUrl.trim();
+            const match = /^data:image\/png;base64,([A-Za-z0-9+/=\s]+)$/.exec(rawDataUrl);
+            if (!match) {
+              throw new HttpError(400, 'annotatedImageDataUrl must be a valid data:image/png;base64,... URL');
+            }
+            const b64Clean = match[1].replace(/\s+/g, '');
+            if (b64Clean.length > 4 * Math.ceil(MAX_ANNOTATED_PNG_BYTES / 3)) {
+              throw new HttpError(413, 'Annotated screenshot exceeds 6 MB limit');
+            }
+            const decoded = decodeScreenshot(b64Clean);
+            if (decoded.mime !== 'image/png') {
+              throw new HttpError(400, 'Annotated screenshot must be a valid PNG image');
+            }
+            if (decoded.image.length > MAX_ANNOTATED_PNG_BYTES) {
+              throw new HttpError(413, 'Annotated screenshot exceeds 6 MB limit');
+            }
+            screenshots.push(decoded);
+          } else if (body.includeScreenshot !== false && curStatus.running) {
+            const shot = await browserCdp.screenshot();
+            screenshots.push(decodeScreenshot(shot.base64));
+          }
+
+          const messageBody = lines.join('\n').trim() || 'Browser design snapshot';
+          const posted = postAndBroadcast({
+            channel,
+            sender: config.defaultHuman,
+            to: toList,
+            kind: 'chat',
+            subject: pageTitle ? `Design note: ${pageTitle}`.slice(0, 160) : 'Browser design note',
+            body: messageBody,
+            screenshots,
+            meta: {
+              actor: actor === 'human' ? 'human' : 'api',
+              browser_inspect: true,
+              ...(pageUrl ? { browser_url: pageUrl } : {}),
+              ...(body.element?.selector ? { browser_selector: String(body.element.selector).slice(0, 200) } : {}),
+              ...(Array.isArray(body.annotations) && body.annotations.length
+                ? { browser_annotations_count: body.annotations.length }
+                : {}),
+            },
+            wake: body.wake !== false,
+            client: actor === 'human' ? 'web' : 'api',
+          });
+          return sendJson(res, 201, { ok: true, message: posted.message, delivery: posted.delivery });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/browser/close') {
+          const closed = await browserCdp.close();
+          return sendJson(res, 200, closed);
         }
       }
 
@@ -7373,6 +7630,7 @@ export function createHubServer(options = {}) {
     token,
     runtime,
     terminalManager,
+    browserCdp,
     automationEngine,
     telegramBridge,
     autoWake,
@@ -7411,6 +7669,7 @@ export function createHubServer(options = {}) {
       telegramBridge?.stop();
       await automationEngine?.shutdown().catch(() => {});
       await terminalManager?.shutdown().catch(() => {});
+      await browserCdp?.close().catch(() => {});
       await runner?.close();
       for (const w of [...waiters]) {
         clearTimeout(w.timer);

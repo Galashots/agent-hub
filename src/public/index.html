@@ -185,6 +185,12 @@
             <span id="diffCountPill" class="mini-count hidden"></span>
           </button>
 
+          <button type="button" id="browserDrawerBtn" class="btn-secondary btn-xs desktop-topbar-tool browser-drawer-btn" data-dev-only="1" aria-pressed="false" aria-controls="browserDrawer" title="Open Browser Preview, Design Mode &amp; Screenshot Annotator" aria-label="Toggle Browser Preview and Design Mode">
+            <span data-icon="eye"></span>
+            <span>Browser</span>
+            <span id="browserErrorBadge" class="mini-count browser-err-badge hidden"></span>
+          </button>
+
           <button type="button" id="terminalToggleBtn" class="ghost-icon-btn topbar-ghost-btn chat-only desktop-topbar-tool" data-dev-only="1" aria-pressed="false" title="Worktree Terminal drawer (Ctrl+J)" aria-label="Toggle worktree terminal drawer">
             <span data-icon="terminal"></span>
           </button>
@@ -236,6 +242,10 @@
               <button type="button" class="mobile-overflow-item" data-dev-only="1" data-mobile-proxy="diffToggleBtn" role="menuitem">
                 <span data-icon="gitDiff"></span>
                 <span>Git Diff</span>
+              </button>
+              <button type="button" id="mobileBrowserBtn" class="mobile-overflow-item" data-dev-only="1" data-mobile-proxy="browserDrawerBtn" role="menuitem">
+                <span data-icon="eye"></span>
+                <span>Browser</span>
               </button>
               <button type="button" class="mobile-overflow-item" data-dev-only="1" data-mobile-proxy="terminalToggleBtn" role="menuitem">
                 <span data-icon="terminal"></span>
@@ -884,6 +894,67 @@
       </button>
     </nav>
   </div>
+
+  <!-- SLIDE-OUT BROWSER PREVIEW, DESIGN MODE & ANNOTATOR DRAWER (v3.7.0) -->
+  <aside id="browserDrawer" class="browser-drawer" data-dev-only="1" hidden aria-label="Browser Preview and Design Mode">
+    <header class="browser-drawer-head">
+      <div class="browser-drawer-title-group">
+        <h2 class="browser-drawer-title">Browser Preview</h2>
+        <span id="browserPageBadge" class="tag-pill browser-page-badge" title="Current page status">Idle</span>
+      </div>
+      <div class="browser-drawer-head-right">
+        <div id="browserModeTabs" class="segmented-toggle browser-mode-tabs" role="tablist" aria-label="Browser preview modes">
+          <button type="button" class="segmented-btn active" data-browser-mode="inspect" role="tab" aria-selected="true">Inspect</button>
+          <button type="button" class="segmented-btn" data-browser-mode="annotate" role="tab" aria-selected="false">
+            <span>Annotate</span>
+            <span id="browserAnnotateBadge" class="browser-tab-count hidden">0</span>
+          </button>
+          <button type="button" class="segmented-btn" data-browser-mode="interact" role="tab" aria-selected="false">Interact</button>
+          <button type="button" class="segmented-btn" data-browser-mode="console" role="tab" aria-selected="false">
+            <span>Console</span>
+            <span id="browserConsoleBadge" class="browser-tab-count is-error hidden">0</span>
+          </button>
+        </div>
+        <button type="button" id="closeBrowserDrawerBtn" class="ghost-icon-btn" title="Close Browser Preview (Esc)" aria-label="Close Browser Preview">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+    </header>
+
+    <form id="browserUrlForm" class="browser-toolbar" autocomplete="off">
+      <label class="sr-only" for="browserUrlInput">Preview URL</label>
+      <input id="browserUrlInput" class="field-input compact mono-input browser-url-input" type="text" inputmode="url" spellcheck="false" value="http://localhost:3000" placeholder="http://localhost:3000" aria-label="Preview URL" />
+      <button type="submit" id="browserOpenBtn" class="btn-primary btn-xs">Open</button>
+      <label class="sr-only" for="browserViewportSelect">Viewport preset</label>
+      <select id="browserViewportSelect" class="field-select compact browser-viewport-select" aria-label="Viewport preset">
+        <option value="1280x800" selected>Desktop 1280×800</option>
+        <option value="768x1024">Tablet 768×1024</option>
+        <option value="390x844">Mobile 390×844</option>
+      </select>
+      <button type="button" id="browserRefreshBtn" class="btn-secondary btn-xs" title="Refresh preview screenshot and console">
+        <span data-icon="refresh"></span>
+        <span>Refresh</span>
+      </button>
+      <button type="button" id="browserStopBtn" class="btn-ghost-danger btn-xs" title="Stop headless browser session">
+        <span data-icon="stop"></span>
+        <span>Stop</span>
+      </button>
+    </form>
+
+    <div class="browser-stage-wrap">
+      <div id="browserStage" class="browser-stage" data-mode="inspect">
+        <canvas id="browserCanvas" class="browser-canvas hidden" width="1280" height="800" aria-label="Interactive live browser preview canvas"></canvas>
+        <div id="browserStagePlaceholder" class="browser-stage-placeholder" role="status" aria-live="polite">
+          <span class="browser-stage-icon" data-icon="eye" aria-hidden="true"></span>
+          <strong id="browserStageTitle" class="browser-stage-title">No page open yet</strong>
+          <p id="browserStageDesc" class="browser-stage-desc">Enter a local URL (e.g. <code>http://localhost:3000</code>) and click <strong>Open</strong> to launch headless preview, click-to-inspect design mode, and numbered screenshot annotations.</p>
+        </div>
+        <div id="browserLoadingBar" class="browser-loading-bar hidden" role="status" aria-live="polite">Capturing live preview…</div>
+      </div>
+    </div>
+
+    <div id="browserInspectorPane" class="browser-inspector-pane" aria-label="Browser inspector and annotation controls"></div>
+  </aside>
 
   <!-- AUTH MODAL -->
   <dialog id="authDialog" class="modal-dialog" aria-labelledby="authTitle">

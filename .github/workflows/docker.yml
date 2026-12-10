@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'OCI image version tag (without leading v, e.g. 3.6.0)'
+        description: 'OCI image version tag (without leading v, e.g. 3.7.0)'
         required: true
-        default: '3.6.0'
+        default: '3.7.0'
         type: string
 
 permissions:

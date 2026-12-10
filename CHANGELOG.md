@@ -4,6 +4,25 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [3.7.0] - 2026-12-10
+
+### Added
+- **Zero-Dependency Native CDP Browser Engine (`src/browser-cdp.mjs`, `src/server.mjs`, `test/v3-browser-cdp.test.mjs`)**:
+  - Built a pure Node 22 WebSocket Chrome DevTools Protocol manager (`findBrowserBinary`, `validateBrowserUrl`, `createBrowserCdpManager`) that drives the user's already-installed Chrome, Edge, Brave, or Chromium inside an isolated ephemeral profile with an ephemeral loopback port and automatic idle teardown (zero Playwright/Electron dependencies, never touches personal browser cookies).
+  - Enforced loopback-only URLs by default (`localhost`, `127.0.0.1`, `[::1]`), optional explicit `allowRemote`, and unconditional blocking of dangerous schemes (`file:`, `javascript:`, `data:`, `chrome:`, `edge:`), embedded credentials, `0.0.0.0`, `169.254.*`, `fe80::/10`, and cloud metadata hosts.
+  - Added 9 strictly owner-only `/api/browser/*` routes (`status`, `open`, `inspect`, `click`, `type`, `screenshot`, `console`, `send-to-chat`, `close`) enforcing `403` for teammate cookies and scoped agent tokens.
+- **Click-to-Inspect Design Mode & Numbered Pin/Box Screenshot Annotator (`src/public/index.html`, `src/public/assets/{api,views,app}.js`, `src/public/assets/app.css`, `test/ui.test.mjs`)**:
+  - Added the owner-only slide-out **Browser Preview & Design Mode** drawer (`#browserDrawer`, topbar `Browser` toggle, and `Ctrl+K` `Open Browser Preview & Design Mode`) with `Inspect`, `Annotate`, `Interact`, and `Console` tabs and desktop/tablet/mobile viewport presets.
+  - Built a strict-CSP `<canvas>` overlay renderer (zero inline `style=` or `on*=`) supporting click-to-inspect element bounding boxes, CSS selector + computed style pills + cropped element PNGs, numbered vermilion pin (`#1`, `#2`) and dragged box screenshot annotations composited to PNG, and 1-click **Send to Chat** targeting `@claude`, `@codex`, or the room.
+- **6 Browser MCP Tools (`src/mcp-core.mjs` — 40 MCP Tools Total)**:
+  - Added `hub_browser_open`, `hub_browser_snapshot`, `hub_browser_click`, `hub_browser_type`, `hub_browser_screenshot` (inline MCP image block + optional channel post), and `hub_browser_console` (secret-redacted console + HTTP `>= 400` network errors), all MCP `2026-07-28` compliant and gated from teammate sessions.
+- **v3.7.0 Test Suite (`test/v3-browser-cdp.test.mjs`, `package.json`)**:
+  - Added `test/v3-browser-cdp.test.mjs` with a deterministic zero-dependency RFC 6455 mock CDP WebSocket server and wired it into `npm test`, expanding verification to **17** zero-dependency test suites.
+
+### Fixed
+- **CodeQL Security Alert Hygiene (`src/public/assets/settings.js`, `test/v3-cursor-chatgpt.test.mjs`, `test/ui.test.mjs`)**:
+  - Replaced unanchored URL regexes and dynamic array `.includes('https://...')` checks flagged by CodeQL `#95`–`#101` with exact origin equality, `new URL().origin` parsing, and `assert.deepEqual`, restoring `0` open CodeQL alerts.
+
 ## [3.6.0] - 2026-12-10
 
 ### Added

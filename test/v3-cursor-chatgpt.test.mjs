@@ -587,8 +587,22 @@ test('v3.6.0 ChatGPT (36th external MCP app): remote-mcp metadata, connector sni
     assert.match(cg.snippet || '', /Authorization: Bearer /);
     assert.match(cg.snippet || '', /tailscale funnel 18790/);
     assert.match(cg.snippet || '', /cloudflared tunnel --url http:\/\/127\.0\.0\.1:18790/);
-    assert.match(cg.snippet || '', /https:\/\/chatgpt\.com/);
-    assert.match(cg.snippet || '', /https:\/\/chat\.openai\.com/);
+    const snippetOrigins = new Set(
+      String(cg.snippet || '')
+        .split(/\s+/)
+        .map((tok) => tok.replace(/^["'`(]+|[.,;:"'`)]+$/g, ''))
+        .filter((tok) => tok.startsWith('https://'))
+        .map((tok) => {
+          try {
+            return new URL(tok).origin;
+          } catch {
+            return '';
+          }
+        })
+        .filter(Boolean),
+    );
+    assert.ok(snippetOrigins.has('https://chatgpt.com'));
+    assert.ok(snippetOrigins.has('https://chat.openai.com'));
 
     const directSnippet = buildChatGptConnectorSnippet({ agent: 'chatgpt', port: 19999 });
     assert.match(directSnippet, /tailscale funnel 19999/);
@@ -761,8 +775,7 @@ test('v3.6.0 GET /api/remote-access & POST /api/remote-access/origins manage HTT
     assert.equal(enableCg.status, 200);
     assert.equal(enableCg.json.ok, true);
     assert.equal(enableCg.json.chatgptOriginsEnabled, true);
-    assert.ok(enableCg.json.allowedOrigins.includes('https://chatgpt.com'));
-    assert.ok(enableCg.json.allowedOrigins.includes('https://chat.openai.com'));
+    assert.deepEqual(enableCg.json.allowedOrigins, ['https://chatgpt.com', 'https://chat.openai.com']);
 
     const afterOrigin = await rawHttpRequest(ctx.port, 'GET', '/health', {
       Host: `127.0.0.1:${ctx.port}`,
@@ -792,7 +805,11 @@ test('v3.6.0 GET /api/remote-access & POST /api/remote-access/origins manage HTT
       addOrigin: 'https://devbox.tailnet-abc.ts.net',
     });
     assert.equal(addTs.status, 200);
-    assert.ok(addTs.json.allowedOrigins.includes('https://devbox.tailnet-abc.ts.net'));
+    assert.deepEqual(addTs.json.allowedOrigins, [
+      'https://chatgpt.com',
+      'https://chat.openai.com',
+      'https://devbox.tailnet-abc.ts.net',
+    ]);
 
     // Toggle enableChatGPT: false removes ChatGPT origins while preserving custom HTTPS origin
     const disableCg = await ctx.req('POST', '/api/remote-access/origins', { enableChatGPT: false });

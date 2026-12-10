@@ -1313,6 +1313,202 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: 'hub_browser_open',
+    title: 'Open URL in Headless Browser',
+    description:
+      'Open a localhost/loopback URL (or remote http(s) URL when allow_remote=true) in Agent Hub\'s isolated ephemeral headless Chromium/Edge browser via native Chrome DevTools Protocol.',
+    annotations: {
+      title: 'Open URL in Headless Browser',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      required: ['url'],
+      properties: {
+        url: { type: 'string', description: 'URL to open (localhost/loopback by default; pass allow_remote=true for remote http(s) URLs).' },
+        width: { type: 'integer', description: 'Viewport width in pixels (320-1920, default 1280).' },
+        height: { type: 'integer', description: 'Viewport height in pixels (320-1200, default 800).' },
+        allow_remote: { type: 'boolean', description: 'Explicitly allow non-localhost http(s) URLs (default: false).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        url: { type: 'string' },
+        title: { type: 'string' },
+        viewport: { type: 'object' },
+        console_error_count: { type: 'integer' },
+        network_error_count: { type: 'integer' },
+      },
+    },
+  },
+  {
+    name: 'hub_browser_snapshot',
+    title: 'Snapshot Browser DOM & Text',
+    description:
+      'Capture a compact DOM outline of interactive elements and headings (with CSS selectors and bounding rects), visible text excerpt, and recent console/network error counts from the active browser page.',
+    annotations: {
+      title: 'Snapshot Browser DOM & Text',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        max_nodes: { type: 'integer', description: 'Maximum interactive/heading DOM nodes to return (default 80, max 250).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        url: { type: 'string' },
+        title: { type: 'string' },
+        viewport: { type: 'object' },
+        node_count: { type: 'integer' },
+        nodes: { type: 'array' },
+        text: { type: 'string' },
+        console_error_count: { type: 'integer' },
+        network_error_count: { type: 'integer' },
+        recent_errors: { type: 'array' },
+      },
+    },
+  },
+  {
+    name: 'hub_browser_click',
+    title: 'Click Element or Point in Browser',
+    description: 'Click the center of an element matching CSS `selector` (scrolled into view) or explicit viewport coordinates `(x, y)` in the active headless browser page.',
+    annotations: {
+      title: 'Click Element or Point in Browser',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        selector: { type: 'string', description: 'CSS selector of the element to click.' },
+        x: { type: 'number', description: 'Viewport X coordinate to click (used when selector is omitted).' },
+        y: { type: 'number', description: 'Viewport Y coordinate to click (used when selector is omitted).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        clicked: { type: 'string' },
+        x: { type: 'number' },
+        y: { type: 'number' },
+        url: { type: 'string' },
+        title: { type: 'string' },
+        console_error_count: { type: 'integer' },
+      },
+    },
+  },
+  {
+    name: 'hub_browser_type',
+    title: 'Type Text into Browser Input',
+    description: 'Focus an element matching CSS `selector`, optionally clear its existing value, insert `text`, and optionally press Enter to submit.',
+    annotations: {
+      title: 'Type Text into Browser Input',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      required: ['selector', 'text'],
+      properties: {
+        selector: { type: 'string', description: 'CSS selector of the input, textarea, or editable element.' },
+        text: { type: 'string', description: 'Text to type into the focused element.' },
+        clear: { type: 'boolean', description: 'Clear existing input value before typing (default: false).' },
+        submit: { type: 'boolean', description: 'Send Enter key after typing (default: false).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        selector: { type: 'string' },
+        typedLength: { type: 'integer' },
+        submitted: { type: 'boolean' },
+        url: { type: 'string' },
+        title: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'hub_browser_screenshot',
+    title: 'Capture Browser Screenshot',
+    description:
+      'Capture a PNG screenshot of the active headless browser page, returning metadata plus an inline MCP image block. Optionally posts the screenshot into a shared Agent Hub channel.',
+    annotations: {
+      title: 'Capture Browser Screenshot',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        full_page: { type: 'boolean', description: 'Capture full scrollable page beyond the viewport (default: false).' },
+        channel: { type: 'string', description: 'Optional Agent Hub channel to post the screenshot into so teammates and the Web UI see it.' },
+        caption: { type: 'string', description: 'Optional caption when posting the screenshot to a channel.' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        mimeType: { type: 'string' },
+        bytes: { type: 'integer' },
+        url: { type: 'string' },
+        title: { type: 'string' },
+        viewport: { type: 'object' },
+        posted_seq: { type: ['integer', 'null'] },
+        posted_channel: { type: ['string', 'null'] },
+      },
+    },
+  },
+  {
+    name: 'hub_browser_console',
+    title: 'Read Browser Console & Network Errors',
+    description: 'Read buffered console logs, uncaught exceptions, and failed/4xx+/5xx network requests from the active headless browser page (with secrets automatically redacted).',
+    annotations: {
+      title: 'Read Browser Console & Network Errors',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', description: 'Maximum console entries to return (default 50, max 200).' },
+        level: { type: 'string', enum: ['all', 'error', 'warn', 'info', 'log', 'debug'], description: 'Filter by log level (default: all).' },
+        clear: { type: 'boolean', description: 'Clear buffered console and network error logs after reading (default: false).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        count: { type: 'integer' },
+        entries: { type: 'array' },
+        network_errors: { type: 'array' },
+      },
+    },
+  },
 ];
 
 export const MCP_RESOURCE_TEMPLATES = [
@@ -1560,6 +1756,12 @@ const TEAMMATE_FORBIDDEN_TOOLS = new Set([
   'hub_skill_save',
   'hub_bus_sync',
   'hub_sync',
+  'hub_browser_open',
+  'hub_browser_snapshot',
+  'hub_browser_click',
+  'hub_browser_type',
+  'hub_browser_screenshot',
+  'hub_browser_console',
 ]);
 
 export async function executeTool(runtime, toolName, args = {}, defaultAgent = '', signal = null, authCtx = {}) {
@@ -2564,6 +2766,108 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
       return merged;
     }
 
+    case 'hub_browser_open': {
+      if (caller && caller !== 'system') db.assertAgentAllowed(caller);
+      if (!runtime.browserCdp) throw statusError(503, 'Headless browser engine is unavailable');
+      return runtime.browserCdp.open({
+        url: args.url,
+        width: args.width,
+        height: args.height,
+        allowRemote: Boolean(args.allow_remote ?? args.allowRemote),
+      });
+    }
+
+    case 'hub_browser_snapshot': {
+      if (caller && caller !== 'system') db.assertAgentAllowed(caller);
+      if (!runtime.browserCdp) throw statusError(503, 'Headless browser engine is unavailable');
+      return runtime.browserCdp.snapshot({
+        maxNodes: args.max_nodes ?? args.maxNodes,
+      });
+    }
+
+    case 'hub_browser_click': {
+      if (caller && caller !== 'system') db.assertAgentAllowed(caller);
+      if (!runtime.browserCdp) throw statusError(503, 'Headless browser engine is unavailable');
+      return runtime.browserCdp.click({
+        selector: args.selector,
+        x: args.x,
+        y: args.y,
+      });
+    }
+
+    case 'hub_browser_type': {
+      if (caller && caller !== 'system') db.assertAgentAllowed(caller);
+      if (!runtime.browserCdp) throw statusError(503, 'Headless browser engine is unavailable');
+      return runtime.browserCdp.type({
+        selector: args.selector,
+        text: args.text,
+        clear: Boolean(args.clear),
+        submit: Boolean(args.submit),
+      });
+    }
+
+    case 'hub_browser_screenshot': {
+      if (caller && caller !== 'system') db.assertAgentAllowed(caller);
+      if (!runtime.browserCdp) throw statusError(503, 'Headless browser engine is unavailable');
+      const shot = await runtime.browserCdp.screenshot({
+        fullPage: Boolean(args.full_page ?? args.fullPage),
+      });
+      let postedSeq = null;
+      let postedChannel = null;
+      if (args.channel) {
+        enforceBoundIdentity(boundAgent, args.from || args.sender, 'from', aliases);
+        const ch = normalizeChannel(args.channel);
+        if (caller && caller !== 'system') db.assertAgentAllowed(caller, ch);
+        const sender = boundAgent || normalizeAgent(args.from || args.sender || effectiveDefault || 'system', aliases);
+        const imgBuf = Buffer.from(shot.base64, 'base64');
+        const caption = String(args.caption || '').trim().slice(0, 2000);
+        const bodyText = caption
+          ? `${caption}${shot.url ? `\n\nURL: ${shot.url}` : ''}`
+          : `Browser screenshot${shot.title ? ` — ${shot.title}` : ''}${shot.url ? `\n${shot.url}` : ''}`;
+        const posted = postAndBroadcast({
+          channel: ch,
+          sender,
+          body: bodyText,
+          screenshots: [{ mime: shot.mimeType || 'image/png', image: imgBuf }],
+          meta: {
+            browser_screenshot: true,
+            ...(shot.url ? { browser_url: shot.url } : {}),
+            ...(boundAgent ? { scoped_token: true } : {}),
+          },
+          wake: args.wake !== false,
+          client: 'mcp',
+        });
+        postedSeq = posted?.message?.seq ?? null;
+        postedChannel = ch;
+      }
+      const result = {
+        ok: true,
+        mimeType: shot.mimeType || 'image/png',
+        bytes: shot.bytes,
+        url: shot.url,
+        title: shot.title,
+        viewport: shot.viewport,
+        posted_seq: postedSeq,
+        posted_channel: postedChannel,
+      };
+      Object.defineProperty(result, '_inlineImage', {
+        value: { data: shot.base64, mimeType: shot.mimeType || 'image/png' },
+        enumerable: false,
+        configurable: true,
+      });
+      return result;
+    }
+
+    case 'hub_browser_console': {
+      if (caller && caller !== 'system') db.assertAgentAllowed(caller);
+      if (!runtime.browserCdp) throw statusError(503, 'Headless browser engine is unavailable');
+      return runtime.browserCdp.console({
+        limit: args.limit,
+        level: args.level,
+        clear: Boolean(args.clear),
+      });
+    }
+
     default:
       throw new Error(`Unknown tool: ${toolName}`);
   }
@@ -2918,8 +3222,19 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
       const name = params?.name;
       const args = params?.arguments || {};
       const data = await executeTool(runtime, name, args, effectiveDefault, signal, authCtx);
+      const inlineImage = data && typeof data === 'object' && data._inlineImage ? data._inlineImage : null;
+      if (inlineImage && Object.prototype.hasOwnProperty.call(data, '_inlineImage')) {
+        delete data._inlineImage;
+      }
       const images = attachToolScreenshots(runtime.db, name, data, args);
       const content = [{ type: 'text', text: JSON.stringify(data, null, 2) }];
+      if (inlineImage && inlineImage.data) {
+        content.push({
+          type: 'image',
+          data: inlineImage.data,
+          mimeType: inlineImage.mimeType || 'image/png',
+        });
+      }
       for (const { seq, index, mime, image } of images) {
         content.push({ type: 'text', text: `Screenshot #${seq} index ${index}` });
         content.push({ type: 'image', data: image.toString('base64'), mimeType: mime });

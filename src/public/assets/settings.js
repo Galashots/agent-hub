@@ -527,7 +527,7 @@ export function renderRemoteAccessSection(remoteAccess = null, opts = {}) {
   const chatgptEnabled =
     typeof ra?.chatgptOriginsEnabled === 'boolean'
       ? ra.chatgptOriginsEnabled
-      : allowedOrigins.some((o) => /chatgpt\.com/i.test(String(o || '')));
+      : allowedOrigins.some((o) => String(o || '').trim().toLowerCase() === 'https://chatgpt.com');
   const tsFunnelCmd = String(ra?.tunnelCommands?.tailscaleFunnel || `tailscale funnel ${port}`).trim();
   const cfCmd = String(ra?.tunnelCommands?.cloudflared || `cloudflared tunnel --url http://127.0.0.1:${port}`).trim();
 

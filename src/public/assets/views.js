@@ -4496,3 +4496,332 @@ export function renderSoulProfileEditor({
     </div>
   </form>`;
 }
+
+/* ==========================================================================
+   v3.7.0: Browser Preview, Click-to-Inspect Design Mode & Screenshot Annotator
+   ========================================================================== */
+
+const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+
+function browserTargetAgentOptions(opts = {}) {
+  const defaultHuman = String(opts?.defaultHuman || 'human').toLowerCase();
+  const fromOpts = Array.isArray(opts?.agents)
+    ? opts.agents
+        .map((a) => (typeof a === 'string' ? a : a?.id))
+        .map((id) => String(id || '').trim().replace(/^@/, ''))
+        .filter((id) => id && id !== 'system' && id.toLowerCase() !== defaultHuman)
+    : [];
+  const merged = fromOpts.length ? fromOpts : ['claude', 'codex'];
+  return [...new Set(merged)].slice(0, 6);
+}
+
+function renderBrowserTargetPicker(targetAgent = '', opts = {}) {
+  const cleanTarget = String(targetAgent || '').trim().replace(/^@/, '');
+  const agents = browserTargetAgentOptions(opts);
+  const pills = [
+    `<button type="button" class="browser-target-chip${!cleanTarget ? ' active' : ''}" data-browser-target="" aria-pressed="${!cleanTarget ? 'true' : 'false'}">Room</button>`,
+    ...agents.map((id) => {
+      const active = cleanTarget.toLowerCase() === id.toLowerCase();
+      return `<button type="button" class="browser-target-chip${active ? ' active' : ''}" data-browser-target="${escHtml(id)}" aria-pressed="${active ? 'true' : 'false'}">@${escHtml(id)}</button>`;
+    }),
+  ].join('');
+  return `<div class="browser-target-row" role="group" aria-label="Target recipient for browser feedback">
+    <span class="browser-target-label">Send to</span>
+    <div class="browser-target-chips">${pills}</div>
+  </div>`;
+}
+
+function isConsoleErrorEntry(entry) {
+  const lvl = String(entry?.level || entry?.type || '').trim().toLowerCase();
+  return lvl === 'error' || lvl === 'exception' || lvl === 'pageerror' || lvl === 'uncaught' || lvl === 'assert';
+}
+
+/**
+ * Pure renderer for the Browser Preview Console & Network Errors pane (strict CSP, XSS-safe).
+ */
+export function renderBrowserConsolePane(browserState = {}, opts = {}) {
+  const entries = Array.isArray(browserState?.consoleEntries)
+    ? browserState.consoleEntries
+    : Array.isArray(browserState?.entries)
+      ? browserState.entries
+      : Array.isArray(browserState?.console?.entries)
+        ? browserState.console.entries
+        : [];
+  const networkErrors = Array.isArray(browserState?.networkErrors)
+    ? browserState.networkErrors
+    : Array.isArray(browserState?.network_errors)
+      ? browserState.network_errors
+      : Array.isArray(browserState?.console?.network_errors)
+        ? browserState.console.network_errors
+        : [];
+  const jsErrorCount = entries.filter(isConsoleErrorEntry).length;
+  const netErrorCount = networkErrors.length;
+  const totalIssues = jsErrorCount + netErrorCount;
+  const hasAny = entries.length > 0 || netErrorCount > 0;
+  const sending = Boolean(browserState?.sending || opts?.sending);
+  const targetAgent = String(browserState?.targetAgent || '').trim();
+
+  const headerHtml = `<div class="browser-console-head">
+    <div class="browser-console-counts">
+      <span class="tag-pill ${jsErrorCount > 0 ? 'browser-pill-err' : ''}">${jsErrorCount} JS ${jsErrorCount === 1 ? 'error' : 'errors'}</span>
+      <span class="tag-pill ${netErrorCount > 0 ? 'browser-pill-err' : ''}">${netErrorCount} HTTP ${netErrorCount === 1 ? 'error' : 'errors'}</span>
+      <span class="mono-meta">${entries.length} ${entries.length === 1 ? 'log' : 'logs'}</span>
+    </div>
+    <button type="button" class="btn-primary btn-xs browser-send-btn" data-browser-send="console"${sending || !hasAny ? ' disabled' : ''}>${iconSvg('send')}<span>${sending ? 'Sending…' : 'Send Errors to Chat'}</span></button>
+  </div>`;
+
+  const targetRowHtml = renderBrowserTargetPicker(targetAgent, opts);
+
+  if (!hasAny) {
+    return `<div class="browser-console-pane">
+      ${headerHtml}
+      ${targetRowHtml}
+      <p class="browser-hint-text">No console logs, uncaught JS exceptions, or HTTP &gt;= 400 network errors captured yet.</p>
+    </div>`;
+  }
+
+  const netSectionHtml = netErrorCount
+    ? `<section class="browser-console-section" aria-label="Network errors">
+        <h4 class="browser-sub-heading">Network Errors (${netErrorCount})</h4>
+        <ul class="browser-console-list">
+          ${networkErrors
+            .slice(-40)
+            .map((ne) => {
+              const status = ne?.status != null && ne.status !== '' ? String(ne.status) : 'ERR';
+              const method = String(ne?.method || 'GET').toUpperCase();
+              const url = String(ne?.url || '(unknown URL)');
+              const detail = String(ne?.statusText || ne?.error || ne?.errorText || '').trim();
+              return `<li class="browser-console-row is-error">
+                <span class="browser-console-level is-error">${escHtml(status)}</span>
+                <span class="browser-console-method mono-meta">${escHtml(method)}</span>
+                <code class="browser-console-text">${escHtml(url)}${detail ? ` — ${escHtml(detail)}` : ''}</code>
+              </li>`;
+            })
+            .join('')}
+        </ul>
+      </section>`
+    : '';
+
+  const logSectionHtml = entries.length
+    ? `<section class="browser-console-section" aria-label="Console messages">
+        <h4 class="browser-sub-heading">Console &amp; Exceptions (${entries.length}${totalIssues > 0 ? ` · ${jsErrorCount} errors` : ''})</h4>
+        <ul class="browser-console-list">
+          ${entries
+            .slice(-60)
+            .map((entry) => {
+              const rawLevel = String(entry?.level || entry?.type || 'log').trim().toLowerCase();
+              const tone = isConsoleErrorEntry(entry)
+                ? 'is-error'
+                : rawLevel === 'warn' || rawLevel === 'warning'
+                  ? 'is-warn'
+                  : 'is-info';
+              const text = String(entry?.text ?? entry?.message ?? '').trim() || '(empty message)';
+              const src = String(entry?.url || entry?.source || '').trim();
+              const lineSuffix = entry?.line != null ? `:${Number(entry.line)}` : '';
+              const ts = entry?.timestamp || entry?.ts ? formatTime(entry.timestamp || entry.ts) : '';
+              return `<li class="browser-console-row ${tone}">
+                <span class="browser-console-level ${tone}">${escHtml(rawLevel)}</span>
+                <div class="browser-console-body">
+                  <code class="browser-console-text">${escHtml(text)}</code>
+                  ${src || ts ? `<span class="browser-console-meta mono-meta">${src ? escHtml(`${src}${lineSuffix}`) : ''}${src && ts ? ' · ' : ''}${ts ? escHtml(ts) : ''}</span>` : ''}
+                </div>
+              </li>`;
+            })
+            .join('')}
+        </ul>
+      </section>`
+    : '';
+
+  return `<div class="browser-console-pane">
+    ${headerHtml}
+    ${targetRowHtml}
+    ${netSectionHtml}
+    ${logSectionHtml}
+  </div>`;
+}
+
+/**
+ * Pure renderer for the lower inspector & action panel inside #browserDrawer (strict CSP, XSS-safe).
+ */
+export function renderBrowserInspectorPane(browserState = {}, opts = {}) {
+  if (browserState?.status?.available === false) {
+    return `<div class="browser-unavailable-box" role="alert">
+      <div class="browser-unavailable-head">
+        ${iconSvg('info')}
+        <strong>Headless Browser Unavailable</strong>
+      </div>
+      <p class="browser-unavailable-copy">No local Chrome/Edge/Chromium detected — install Chrome or Edge or set AGENT_HUB_BROWSER_PATH</p>
+    </div>`;
+  }
+
+  const mode = String(browserState?.mode || 'inspect').toLowerCase();
+  if (mode === 'console') {
+    return renderBrowserConsolePane(browserState, opts);
+  }
+
+  const sending = Boolean(browserState?.sending || opts?.sending);
+  const loading = Boolean(browserState?.loading);
+  const running = Boolean(browserState?.status?.running || browserState?.screenshotDataUrl);
+  const note = String(browserState?.note || '');
+  const targetAgent = String(browserState?.targetAgent || '').trim();
+  const errorBanner = browserState?.error
+    ? `<div class="browser-inline-error" role="alert">${escHtml(String(browserState.error))}</div>`
+    : '';
+
+  if (mode === 'annotate') {
+    const tool = browserState?.annotateTool === 'box' ? 'box' : 'pin';
+    const annotations = Array.isArray(browserState?.annotations) ? browserState.annotations : [];
+    const hasScreenshot = Boolean(browserState?.screenshotDataUrl);
+
+    const listHtml = annotations.length
+      ? `<ol class="browser-ann-list" aria-label="Numbered screenshot annotations">
+          ${annotations
+            .map((a, idx) => {
+              const num = Number(a?.num || idx + 1);
+              const isBox = a?.kind === 'box';
+              const coordsLabel = isBox
+                ? `box ${Math.round(Number(a?.w || 0))}×${Math.round(Number(a?.h || 0))} @ ${Math.round(Number(a?.x || 0))},${Math.round(Number(a?.y || 0))}`
+                : `pin @ ${Math.round(Number(a?.x || 0))},${Math.round(Number(a?.y || 0))}`;
+              return `<li class="browser-ann-item" data-annotation-idx="${idx}">
+                <span class="browser-ann-num" aria-hidden="true">#${num}</span>
+                <div class="browser-ann-main">
+                  <div class="browser-ann-meta mono-meta">${escHtml(coordsLabel)}</div>
+                  <input type="text" class="field-input compact browser-ann-note-input" data-annotation-note-idx="${idx}" value="${escHtml(String(a?.note || ''))}" placeholder="Describe change for #${num}…" maxlength="300" aria-label="Note for annotation #${num}" />
+                </div>
+                <button type="button" class="ghost-icon-btn browser-ann-remove-btn" data-annotation-remove-idx="${idx}" title="Remove annotation #${num}" aria-label="Remove annotation #${num}">${iconSvg('close')}</button>
+              </li>`;
+            })
+            .join('')}
+        </ol>`
+      : `<p class="browser-hint-text">Click the preview to drop numbered pins (#1, #2) or switch to Draw Box and drag a callout rectangle.</p>`;
+
+    return `<div class="browser-annotate-pane">
+      ${errorBanner}
+      <div class="browser-annotate-toolbar">
+        <div class="segmented-toggle" role="group" aria-label="Annotation drawing tool">
+          <button type="button" class="segmented-btn${tool === 'pin' ? ' active' : ''}" data-annotate-tool="pin" aria-pressed="${tool === 'pin' ? 'true' : 'false'}">Drop Pin (#1, #2)</button>
+          <button type="button" class="segmented-btn${tool === 'box' ? ' active' : ''}" data-annotate-tool="box" aria-pressed="${tool === 'box' ? 'true' : 'false'}">Draw Box</button>
+        </div>
+        <div class="browser-annotate-btns">
+          <button type="button" class="btn-secondary btn-xs" data-annotate-undo="1"${annotations.length === 0 ? ' disabled' : ''}>Undo</button>
+          <button type="button" class="btn-ghost-danger btn-xs" data-annotate-clear="1"${annotations.length === 0 ? ' disabled' : ''}>Clear</button>
+        </div>
+      </div>
+      ${listHtml}
+      <div class="browser-send-footer">
+        <input type="text" class="field-input compact browser-note-input" data-browser-note-input="1" value="${escHtml(note)}" placeholder="Optional summary note for this annotated screenshot…" maxlength="500" aria-label="Summary note for annotated screenshot" />
+        ${renderBrowserTargetPicker(targetAgent, opts)}
+        <div class="browser-send-actions">
+          <span class="mono-meta">${annotations.length} ${annotations.length === 1 ? 'callout' : 'callouts'}</span>
+          <button type="button" class="btn-primary btn-xs browser-send-btn" data-browser-send="annotated"${sending || !hasScreenshot ? ' disabled' : ''}>${iconSvg('send')}<span>${sending ? 'Posting…' : 'Post Annotated Screenshot to Chat'}</span></button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  if (mode === 'interact') {
+    const typeSelector = String(browserState?.typeSelector || browserState?.inspectedElement?.selector || '');
+    const typeText = String(browserState?.typeText || '');
+    const typeClear = browserState?.typeClear !== false;
+    const typeSubmit = browserState?.typeSubmit !== false;
+
+    return `<div class="browser-interact-pane">
+      ${errorBanner}
+      <p class="browser-hint-text">Click anywhere on the preview to interact with the live page, or type into an input below.</p>
+      <form class="browser-type-form" data-browser-type-form="1" autocomplete="off">
+        <div class="browser-type-fields">
+          <label class="field-label">
+            <span>CSS Selector</span>
+            <input type="text" name="selector" class="field-input compact mono-input" value="${escHtml(typeSelector)}" placeholder="e.g. input[name=&quot;q&quot;], #search" required />
+          </label>
+          <label class="field-label">
+            <span>Text to type</span>
+            <input type="text" name="text" class="field-input compact" value="${escHtml(typeText)}" placeholder="Text to enter into the element…" />
+          </label>
+        </div>
+        <div class="browser-type-actions">
+          <label class="browser-check-inline">
+            <input type="checkbox" name="clear"${typeClear ? ' checked' : ''} />
+            <span>Clear first</span>
+          </label>
+          <label class="browser-check-inline">
+            <input type="checkbox" name="submit"${typeSubmit ? ' checked' : ''} />
+            <span>Submit (Enter)</span>
+          </label>
+          <button type="submit" class="btn-primary btn-xs"${loading || !running ? ' disabled' : ''}>Type into Page</button>
+        </div>
+      </form>
+    </div>`;
+  }
+
+  // Default: Inspect (Design Mode)
+  const el = browserState?.inspectedElement;
+  if (!el || el.found === false) {
+    return `<div class="browser-inspect-pane browser-inspect-empty">
+      ${errorBanner}
+      <p class="browser-hint-text">Click anywhere on the preview to inspect its CSS selector, styles, and cropped screenshot.</p>
+      ${el && el.found === false ? '<p class="mono-meta">No DOM element matched that coordinate — click another spot on the preview.</p>' : ''}
+    </div>`;
+  }
+
+  const tag = String(el.tag || '').toLowerCase();
+  const selector = String(el.selector || tag || '(unknown)');
+  const role = String(el.role || '').trim();
+  const rect = el.rect && typeof el.rect === 'object' ? el.rect : null;
+  const dimText =
+    rect && Number.isFinite(Number(rect.width)) && Number.isFinite(Number(rect.height))
+      ? `${Math.round(Number(rect.width))}×${Math.round(Number(rect.height))}`
+      : '';
+  const styles = el.styles && typeof el.styles === 'object' ? el.styles : {};
+  const styleKeys = [
+    ['fontSize', 'font-size'],
+    ['color', 'color'],
+    ['backgroundColor', 'background-color'],
+    ['padding', 'padding'],
+    ['display', 'display'],
+  ];
+  const stylePills = styleKeys
+    .map(([camel, kebab]) => {
+      const val = styles[camel] ?? styles[kebab];
+      const str = String(val ?? '').trim();
+      if (!str) return '';
+      return `<span class="browser-style-pill"><span class="browser-style-key">${escHtml(camel)}</span><code>${escHtml(str)}</code></span>`;
+    })
+    .filter(Boolean)
+    .join('');
+
+  const rawOuterHtml = String(el.outerHtml || el.outerHTML || '').trim();
+  const clippedOuterHtml = rawOuterHtml.length > 480 ? `${rawOuterHtml.slice(0, 480)}…` : rawOuterHtml;
+  const cropUrl = typeof browserState?.cropDataUrl === 'string' && SAFE_IMAGE_DATA_URL_RE.test(browserState.cropDataUrl.trim())
+    ? browserState.cropDataUrl.trim()
+    : '';
+
+  return `<div class="browser-inspect-pane">
+    ${errorBanner}
+    <div class="browser-inspect-head">
+      <div class="browser-inspect-ident">
+        ${tag ? `<span class="tag-pill browser-tag-pill">&lt;${escHtml(tag)}&gt;</span>` : ''}
+        <code class="browser-selector-pill" title="${escHtml(selector)}">${escHtml(selector)}</code>
+        ${role ? `<span class="tag-pill">role=${escHtml(role)}</span>` : ''}
+        ${dimText ? `<span class="tag-pill mono-meta browser-dim-pill">${escHtml(dimText)}</span>` : ''}
+      </div>
+      <button type="button" class="btn-secondary btn-xs" data-browser-copy-selector="${escHtml(selector)}" title="Copy CSS selector">${iconSvg('copy')}<span>Copy</span></button>
+    </div>
+    ${stylePills ? `<div class="browser-style-pills" aria-label="Computed styles">${stylePills}</div>` : ''}
+    ${
+      cropUrl || clippedOuterHtml
+        ? `<div class="browser-inspect-preview-row">
+            ${cropUrl ? `<img class="browser-crop-thumb" src="${escHtml(cropUrl)}" alt="Cropped element preview" />` : ''}
+            ${clippedOuterHtml ? `<pre class="browser-html-preview"><code>${escHtml(clippedOuterHtml)}</code></pre>` : ''}
+          </div>`
+        : ''
+    }
+    <div class="browser-send-footer">
+      <input type="text" class="field-input compact browser-note-input" data-browser-note-input="1" value="${escHtml(note)}" placeholder="Add design feedback or fix note (optional)…" maxlength="500" aria-label="Design feedback note" />
+      ${renderBrowserTargetPicker(targetAgent, opts)}
+      <div class="browser-send-actions">
+        <button type="button" class="btn-primary btn-xs browser-send-btn" data-browser-send="element"${sending ? ' disabled' : ''}>${iconSvg('send')}<span>${sending ? 'Sending…' : 'Send Element + Crop to Chat'}</span></button>
+      </div>
+    </div>
+  </div>`;
+}

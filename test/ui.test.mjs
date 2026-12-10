@@ -14,6 +14,8 @@ import {
   filterConnectApps,
   formatSoulCharBudget,
   parseClaimWorktree,
+  renderBrowserConsolePane,
+  renderBrowserInspectorPane,
   renderChannelList,
   renderClaimsList,
   renderCompareDeck,
@@ -37,21 +39,30 @@ import {
 import { DIFF_SCOPES, renderDiffDrawer, renderGitHubIssuesAndPrs } from '../src/public/assets/diff-drawer.js';
 import {
   approveRelay,
+  clickBrowserPreview,
+  closeBrowserPreview,
   createInvite,
   dropRelay,
+  getBrowserConsole,
+  getBrowserScreenshot,
+  getBrowserStatus,
   getGitHubIssues,
   getGitHubPrs,
   getNeedsYou,
   getPendingRelays,
   getPrFeedback,
   getRemoteAccess,
+  inspectBrowserAt,
   listInvites,
+  openBrowserPreview,
   resumeHopCeiling,
   revokeInvite,
   runClaimInWorktree,
+  sendBrowserToChat,
   sendPrFeedback,
   setChannelRelayMode,
   startIssueWorktree,
+  typeBrowserPreview,
   updateRemoteOrigins,
 } from '../src/public/assets/api.js';
 import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
@@ -3054,10 +3065,10 @@ test('v3.6.0 Settings Remote Access, Tailscale, ChatGPT Origins & Audit Log sect
   });
   assert.match(runningHtml, /Phone &amp; LAN URLs/);
   assert.match(runningHtml, /Tailscale HTTPS/);
-  assert.match(runningHtml, /https:\/\/hub\.tail42\.ts\.net/);
-  assert.match(runningHtml, /http:\/\/192\.168\.1\.50:18790/);
-  assert.match(runningHtml, /http:\/\/10\.0\.0\.7:18790\/&lt;xss&gt;/);
-  assert.match(runningHtml, /chatgpt\.com Allowed/);
+  assert.ok(runningHtml.includes('<code class="remote-url-code">https://hub.tail42.ts.net</code>'));
+  assert.ok(runningHtml.includes('<code class="remote-url-code">http://192.168.1.50:18790</code>'));
+  assert.ok(runningHtml.includes('<code class="remote-url-code">http://10.0.0.7:18790/&lt;xss&gt;</code>'));
+  assert.ok(runningHtml.includes('chatgpt.com Allowed'));
   assert.match(runningHtml, /tailscale funnel 18790/);
   assert.match(runningHtml, /cloudflared tunnel --url http:\/\/127\.0\.0\.1:18790/);
   assert.match(runningHtml, /data-toggle-chatgpt-origins="disable"[^>]*aria-pressed="true"/);
@@ -3225,5 +3236,275 @@ test('v3.6.0 API helpers, app.js Ctrl+K Jump Anywhere + teammate gating + audit 
   assert.match(v360Section, /\.msg-wake-chip\.is-external-protected\b/);
   for (const fm of v360Section.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
     assert.ok(Number(fm[1]) >= 11, `v3.6.0 CSS font-size ${fm[1]}px must be >= 11px`);
+  }
+});
+
+test('v3.7.0 renderBrowserInspectorPane & renderBrowserConsolePane cover all 4 modes, unavailable fallback, XSS escaping & strict CSP', () => {
+  // 1. Binary-unavailable fallback
+  const unavailHtml = renderBrowserInspectorPane({
+    mode: 'inspect',
+    status: { ok: true, available: false, running: false },
+  });
+  assert.match(unavailHtml, /No local Chrome\/Edge\/Chromium detected — install Chrome or Edge or set AGENT_HUB_BROWSER_PATH/);
+  assert.doesNotMatch(unavailHtml, /\sstyle=/i);
+  assert.doesNotMatch(unavailHtml, /\son[a-z]+=/i);
+
+  // 2. Inspect mode (empty guidance)
+  const emptyInspectHtml = renderBrowserInspectorPane({
+    mode: 'inspect',
+    status: { ok: true, available: true, running: true },
+    inspectedElement: null,
+  });
+  assert.match(emptyInspectHtml, /Click anywhere on the preview to inspect its CSS selector, styles, and cropped screenshot\./);
+  assert.doesNotMatch(emptyInspectHtml, /\sstyle=/i);
+  assert.doesNotMatch(emptyInspectHtml, /\son[a-z]+=/i);
+
+  // 3. Inspect mode (populated element with styles, dimensions, crop, target quick-pick & XSS escaping)
+  const validPngDataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const inspectHtml = renderBrowserInspectorPane(
+    {
+      mode: 'inspect',
+      status: { ok: true, available: true, running: true },
+      note: 'Increase padding & <contrast>',
+      targetAgent: 'claude',
+      cropDataUrl: validPngDataUrl,
+      inspectedElement: {
+        found: true,
+        tag: 'button',
+        selector: 'header > button.cta-<xss>',
+        role: 'button',
+        rect: { x: 24, y: 18, width: 142.4, height: 39.6 },
+        styles: {
+          fontSize: '14px',
+          color: 'rgb(255, 255, 255)',
+          backgroundColor: 'rgb(189, 67, 34)',
+          padding: '8px 14px',
+          display: 'inline-flex',
+        },
+        outerHtml: '<button class="cta" onclick="alert(1)"><script>xss()</script>Sign up</button>',
+      },
+    },
+    { agents: ['claude', 'codex'] },
+  );
+  assert.match(inspectHtml, /&lt;button&gt;/);
+  assert.match(inspectHtml, /header &gt; button\.cta-&lt;xss&gt;/);
+  assert.match(inspectHtml, /142×40/);
+  assert.match(inspectHtml, /fontSize[\s\S]*?14px/);
+  assert.match(inspectHtml, /color[\s\S]*?rgb\(255, 255, 255\)/);
+  assert.match(inspectHtml, /backgroundColor[\s\S]*?rgb\(189, 67, 34\)/);
+  assert.match(inspectHtml, /padding[\s\S]*?8px 14px/);
+  assert.match(inspectHtml, /display[\s\S]*?inline-flex/);
+  assert.match(inspectHtml, /data-browser-note-input="1"/);
+  assert.match(inspectHtml, /Increase padding &amp; &lt;contrast&gt;/);
+  assert.match(inspectHtml, /data-browser-target="claude"[^>]*aria-pressed="true"/);
+  assert.match(inspectHtml, /data-browser-target="codex"/);
+  assert.match(inspectHtml, /data-browser-send="element"[^>]*>[\s\S]*?Send Element \+ Crop to Chat/);
+  assert.match(inspectHtml, /class="browser-crop-thumb" src="data:image\/png;base64,/);
+  assert.equal(inspectHtml.toLowerCase().includes('<script'), false, 'outerHtml script tags must be escaped');
+  assert.match(inspectHtml, /&lt;button class=&quot;cta&quot; onclick=&quot;alert\(1\)&quot;&gt;/, 'outerHtml event handlers stay inert text');
+  assert.doesNotMatch(inspectHtml, /<[^>]*\s(?:style|on[a-z]+)=/i, 'zero inline style or on* attributes on any rendered HTML tag');
+
+  // Defense-in-depth: unsafe cropDataUrl scheme is dropped, and clean inspect output has zero style=/on*= anywhere
+  const badCropHtml = renderBrowserInspectorPane({
+    mode: 'inspect',
+    status: { available: true, running: true },
+    cropDataUrl: 'javascript:alert(1)',
+    inspectedElement: { found: true, tag: 'div', selector: '#hero', rect: { x: 0, y: 0, width: 100, height: 50 }, styles: {} },
+  });
+  assert.doesNotMatch(badCropHtml, /javascript:/i);
+  assert.doesNotMatch(badCropHtml, /browser-crop-thumb/);
+  assert.doesNotMatch(badCropHtml, /\sstyle=/i);
+  assert.doesNotMatch(badCropHtml, /\son[a-z]+=/i);
+
+  // 4. Annotate mode (Pin vs Box toggle, Undo/Clear, numbered #1/#2 list + XSS escaping)
+  const annotateHtml = renderBrowserInspectorPane(
+    {
+      mode: 'annotate',
+      annotateTool: 'box',
+      status: { available: true, running: true },
+      screenshotDataUrl: validPngDataUrl,
+      targetAgent: 'codex',
+      annotations: [
+        { num: 1, kind: 'pin', x: 120, y: 80, note: 'Fix <alignment> here' },
+        { num: 2, kind: 'box', x: 200, y: 150, w: 320, h: 110, note: 'Make card <script>safe</script>' },
+      ],
+    },
+    { agents: ['claude', 'codex'] },
+  );
+  assert.match(annotateHtml, /data-annotate-tool="pin"[^>]*aria-pressed="false"[^>]*>Drop Pin \(#1, #2\)<\/button>/);
+  assert.match(annotateHtml, /data-annotate-tool="box"[^>]*aria-pressed="true"[^>]*>Draw Box<\/button>/);
+  assert.match(annotateHtml, /data-annotate-undo="1"/);
+  assert.match(annotateHtml, /data-annotate-clear="1"/);
+  assert.match(annotateHtml, /#1<\/span>/);
+  assert.match(annotateHtml, /#2<\/span>/);
+  assert.match(annotateHtml, /data-annotation-note-idx="0"[^>]*value="Fix &lt;alignment&gt; here"/);
+  assert.match(annotateHtml, /data-annotation-note-idx="1"[^>]*value="Make card &lt;script&gt;safe&lt;\/script&gt;"/);
+  assert.match(annotateHtml, /data-annotation-remove-idx="0"/);
+  assert.match(annotateHtml, /data-annotation-remove-idx="1"/);
+  assert.match(annotateHtml, /data-browser-send="annotated"[^>]*>[\s\S]*?Post Annotated Screenshot to Chat/);
+  assert.equal(annotateHtml.toLowerCase().includes('<script'), false);
+  assert.doesNotMatch(annotateHtml, /\sstyle=/i);
+  assert.doesNotMatch(annotateHtml, /\son[a-z]+=/i);
+
+  // 5. Interact mode (click guidance + quick type form)
+  const interactHtml = renderBrowserInspectorPane({
+    mode: 'interact',
+    status: { available: true, running: true },
+    typeSelector: 'input[name="email"]',
+    typeText: 'dev@example.com',
+  });
+  assert.match(interactHtml, /Click anywhere on the preview to interact with the live page/);
+  assert.match(interactHtml, /data-browser-type-form="1"/);
+  assert.match(interactHtml, /name="selector"[^>]*value="input\[name=&quot;email&quot;\]"/);
+  assert.match(interactHtml, /name="text"[^>]*value="dev@example\.com"/);
+  assert.doesNotMatch(interactHtml, /\sstyle=/i);
+  assert.doesNotMatch(interactHtml, /\son[a-z]+=/i);
+
+  // 6. Console mode (JS exceptions, logs, HTTP >= 400 network errors, Send Errors to Chat & XSS escaping)
+  const consoleHtml = renderBrowserInspectorPane(
+    {
+      mode: 'console',
+      status: { available: true, running: true },
+      consoleEntries: [
+        { level: 'error', text: 'Uncaught TypeError: Cannot read <x>', url: 'http://localhost:3000/app.js', line: 42 },
+        { level: 'warn', text: 'Deprecated prop used' },
+        { level: 'log', text: 'Mounted <script>bad()</script>' },
+      ],
+      networkErrors: [
+        { status: 500, method: 'POST', url: 'http://localhost:3000/api/checkout?x=<1>', error: 'Internal Server Error' },
+      ],
+    },
+    { agents: ['claude', 'codex'] },
+  );
+  assert.match(consoleHtml, /1 JS error/);
+  assert.match(consoleHtml, /1 HTTP error/);
+  assert.match(consoleHtml, /3 logs/);
+  assert.match(consoleHtml, /Uncaught TypeError: Cannot read &lt;x&gt;/);
+  assert.match(consoleHtml, /http:\/\/localhost:3000\/api\/checkout\?x=&lt;1&gt;/);
+  assert.match(consoleHtml, /data-browser-send="console"[^>]*>[\s\S]*?Send Errors to Chat/);
+  assert.equal(consoleHtml.toLowerCase().includes('<script'), false);
+  assert.doesNotMatch(consoleHtml, /\sstyle=/i);
+  assert.doesNotMatch(consoleHtml, /\son[a-z]+=/i);
+
+  // Direct renderBrowserConsolePane empty state
+  const emptyConsoleHtml = renderBrowserConsolePane({ entries: [], network_errors: [] });
+  assert.match(emptyConsoleHtml, /No console logs, uncaught JS exceptions, or HTTP &gt;= 400 network errors captured yet\./);
+  assert.doesNotMatch(emptyConsoleHtml, /\sstyle=/i);
+});
+
+test('v3.7.0 API helpers (all 9 endpoints), index.html strict CSP, app.js canvas/teammate/Ctrl+K wiring & CSS integrity', async () => {
+  // 1. Verify all 9 browser API helpers hit exact locked backend routes & payloads
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null });
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  try {
+    await getBrowserStatus();
+    await openBrowserPreview({ url: 'http://localhost:3000', viewport: { width: 1280, height: 800 }, allowRemote: false });
+    await inspectBrowserAt({ x: 320, y: 180 });
+    await clickBrowserPreview({ x: 400, y: 210 });
+    await typeBrowserPreview({ selector: '#email', text: 'hi@local', clear: true, submit: true });
+    await getBrowserScreenshot();
+    await getBrowserConsole();
+    await sendBrowserToChat({
+      channel: 'general',
+      to: '@claude',
+      note: 'Fix CTA contrast',
+      includeScreenshot: true,
+      annotations: [{ num: 1, kind: 'pin', x: 100, y: 60, note: 'Darken background' }],
+      annotatedImageDataUrl: 'data:image/png;base64,AAAA',
+    });
+    await closeBrowserPreview();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  assert.equal(calls.length, 9);
+  assert.equal(calls[0].method, 'GET');
+  assert.equal(calls[0].url, '/api/browser/status');
+  assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[1].url, '/api/browser/open');
+  assert.deepEqual(calls[1].body, { url: 'http://localhost:3000', viewport: { width: 1280, height: 800 }, allowRemote: false });
+  assert.equal(calls[2].method, 'POST');
+  assert.equal(calls[2].url, '/api/browser/inspect');
+  assert.deepEqual(calls[2].body, { x: 320, y: 180 });
+  assert.equal(calls[3].method, 'POST');
+  assert.equal(calls[3].url, '/api/browser/click');
+  assert.deepEqual(calls[3].body, { x: 400, y: 210 });
+  assert.equal(calls[4].method, 'POST');
+  assert.equal(calls[4].url, '/api/browser/type');
+  assert.deepEqual(calls[4].body, { selector: '#email', text: 'hi@local', clear: true, submit: true });
+  assert.equal(calls[5].method, 'GET');
+  assert.equal(calls[5].url, '/api/browser/screenshot');
+  assert.equal(calls[6].method, 'GET');
+  assert.equal(calls[6].url, '/api/browser/console');
+  assert.equal(calls[7].method, 'POST');
+  assert.equal(calls[7].url, '/api/browser/send-to-chat');
+  assert.deepEqual(calls[7].body, {
+    channel: 'general',
+    to: 'claude',
+    note: 'Fix CTA contrast',
+    includeScreenshot: true,
+    annotations: [{ num: 1, kind: 'pin', x: 100, y: 60, note: 'Darken background' }],
+    annotatedImageDataUrl: 'data:image/png;base64,AAAA',
+  });
+  assert.equal(calls[8].method, 'POST');
+  assert.equal(calls[8].url, '/api/browser/close');
+
+  // 2. Verify index.html #browserDrawerBtn & #browserDrawer markup + strict CSP (0 inline style/on*)
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(import.meta.dirname, '..');
+  const html = fs.readFileSync(path.join(root, 'src/public/index.html'), 'utf8');
+  assert.match(html, /id="browserDrawerBtn"[^>]*class="btn-secondary btn-xs\b/);
+  assert.match(html, /id="browserDrawerBtn"[^>]*data-dev-only="1"/);
+  assert.match(html, /<aside id="browserDrawer" class="browser-drawer"[^>]*hidden[^>]*aria-label="Browser Preview and Design Mode">/);
+  assert.match(html, /id="closeBrowserDrawerBtn"/);
+  assert.match(html, /id="browserUrlInput"[^>]*placeholder="http:\/\/localhost:3000"/);
+  assert.match(html, /id="browserViewportSelect"/);
+  assert.match(html, /Desktop 1280×800/);
+  assert.match(html, /Tablet 768×1024/);
+  assert.match(html, /Mobile 390×844/);
+  assert.match(html, /<canvas id="browserCanvas"/);
+  assert.match(html, /id="browserInspectorPane"/);
+  assert.match(html, /data-browser-mode="inspect"/);
+  assert.match(html, /data-browser-mode="annotate"/);
+  assert.match(html, /data-browser-mode="interact"/);
+  assert.match(html, /data-browser-mode="console"/);
+  assert.doesNotMatch(html, /\sstyle=/i, 'index.html must contain zero inline style attributes');
+  assert.doesNotMatch(html, /\son[a-z]+=/i, 'index.html must contain zero inline event handlers');
+
+  // 3. Verify app.js v3.7.0 wiring (canvas draw, coordinate mapping, teammate gating, Ctrl+K, sendBrowserToChat)
+  const appJs = fs.readFileSync(path.join(root, 'src/public/assets/app.js'), 'utf8');
+  assert.match(appJs, /function mapBrowserCanvasCoords\(/);
+  assert.match(appJs, /function drawBrowserCanvas\(/);
+  assert.match(appJs, /#d9532f/);
+  assert.match(appJs, /canvas\.toDataURL\('image\/png'\)/);
+  assert.match(appJs, /sendBrowserToChat\(/);
+  assert.match(appJs, /\$\('browserDrawerBtn'\)\?\.classList\.toggle\('hidden',\s*isTeammate\)/);
+  assert.match(appJs, /if \(isTeammateSession\(\) \|\| state\.uiMode === 'simple'\) return;/);
+  assert.match(appJs, /group:\s*'Tools',\s*icon:\s*'eye',\s*label:\s*'Open Browser Preview & Design Mode'/);
+  assert.match(appJs, /bindBrowserDrawerEvents\(\)/);
+
+  // 4. Verify app.css zero undefined CSS custom properties & all v3.7.0 font-sizes >= 11px
+  const css = fs.readFileSync(path.join(root, 'src/public/assets/app.css'), 'utf8');
+  const defs = new Set([...css.matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((m) => m[1]));
+  for (const m of css.matchAll(/var\((--[a-z0-9-]+)(?:,[^)]+)?\)/gi)) {
+    assert.ok(defs.has(m[1]), `app.css undefined CSS var ${m[1]}`);
+  }
+  const v370Idx = css.indexOf('v3.7.0: Browser Preview, Design Mode & Screenshot Annotator');
+  assert.ok(v370Idx > 0, 'v3.7.0 CSS section exists');
+  const v370Section = css.slice(v370Idx);
+  assert.match(v370Section, /\.browser-drawer\b/);
+  assert.match(v370Section, /\.browser-drawer\[hidden\]\s*\{\s*display:\s*none;/);
+  assert.match(v370Section, /\.browser-canvas\b/);
+  assert.match(v370Section, /\.browser-ann-num\b/);
+  assert.match(v370Section, /\.browser-selector-pill\b/);
+  assert.match(v370Section, /\.browser-console-row\b/);
+  assert.match(v370Section, /@media\s*\(max-width:\s*780px\)/);
+  for (const fm of v370Section.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
+    assert.ok(Number(fm[1]) >= 11, `v3.7.0 CSS font-size ${fm[1]}px must be >= 11px`);
   }
 });

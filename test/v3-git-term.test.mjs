@@ -1315,7 +1315,7 @@ process.exit(1);
   assert.equal(missingFb.ghMissing, true);
 });
 
-test('mcp v3.4: 34 MCP tools including hub_worktree_list/create/diff/merge & hub_claim worktree arg', async (t) => {
+test('mcp v3.4: 40 MCP tools including hub_worktree_list/create/diff/merge & hub_claim worktree arg', async (t) => {
   const repoDir = await initTempRepo('ahub-v34-mcp-');
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ahub-v34-mcpdata-'));
   const db = new HubDB(':memory:', { aliases: DEFAULT_ALIASES, defaultHuman: 'human' });
@@ -1347,11 +1347,11 @@ test('mcp v3.4: 34 MCP tools including hub_worktree_list/create/diff/merge & hub
     waitForMessages: async () => ({ woke: false, timeout: true, messages: [] }),
   };
 
-  // 1. tools/list exposes 34 tools including the 4 worktree tools
-  assert.equal(MCP_TOOLS.length, 34);
+  // 1. tools/list exposes 40 tools including the 4 worktree tools
+  assert.equal(MCP_TOOLS.length, 40);
   const listRpc = await handleMcpRpc(runtime, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, 'claude');
   const toolNames = new Set(listRpc.result.tools.map((tool) => tool.name));
-  assert.equal(listRpc.result.tools.length, 34);
+  assert.equal(listRpc.result.tools.length, 40);
   for (const name of ['hub_worktree_list', 'hub_worktree_create', 'hub_worktree_diff', 'hub_worktree_merge']) {
     assert.ok(toolNames.has(name), `expected MCP tool ${name}`);
   }
