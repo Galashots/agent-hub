@@ -20,6 +20,7 @@ import {
   synthesizeUntrackedDiff,
   truncateUtf8Bytes,
 } from './git.mjs';
+import { loadProjectConfig, sanitizeSafeRelativePath } from './project-config.mjs';
 
 export { MAX_DIFF_BYTES };
 export const WORKTREE_DIR_NAME = '.agent-hub-worktrees';
@@ -65,19 +66,163 @@ export function detectWorktreeKey(cwdPath) {
   return 'main';
 }
 
-async function bootstrapWorktree(repoRoot, wtPath, env, gitCommonDir = '') {
+function matchSimpleGlob(pattern, candidate) {
+  // Linear-time iterative glob matcher (no backtracking/ReDoS):
+  // supports '**' (cross-segment), '*' (single segment), and '?' (single non-slash char).
+  const patSegs = String(pattern || '').split('/');
+  const candSegs = String(candidate || '').split('/');
+
+  const matchSegment = (pSeg, cSeg) => {
+    let pi = 0;
+    let ci = 0;
+    let starPi = -1;
+    let starCi = -1;
+    while (ci < cSeg.length) {
+      if (pi < pSeg.length && (pSeg[pi] === '?' || pSeg[pi] === cSeg[ci])) {
+        pi += 1;
+        ci += 1;
+      } else if (pi < pSeg.length && pSeg[pi] === '*') {
+        starPi = pi;
+        starCi = ci;
+        pi += 1;
+      } else if (starPi !== -1) {
+        pi = starPi + 1;
+        starCi += 1;
+        ci = starCi;
+      } else {
+        return false;
+      }
+    }
+    while (pi < pSeg.length && pSeg[pi] === '*') pi += 1;
+    return pi === pSeg.length;
+  };
+
+  let pi = 0;
+  let ci = 0;
+  let dblPi = -1;
+  let dblCi = -1;
+  while (ci < candSegs.length) {
+    if (pi < patSegs.length && patSegs[pi] === '**') {
+      dblPi = pi;
+      dblCi = ci;
+      pi += 1;
+    } else if (pi < patSegs.length && matchSegment(patSegs[pi], candSegs[ci])) {
+      pi += 1;
+      ci += 1;
+    } else if (dblPi !== -1) {
+      pi = dblPi + 1;
+      dblCi += 1;
+      ci = dblCi;
+    } else {
+      return false;
+    }
+  }
+  while (pi < patSegs.length && patSegs[pi] === '**') pi += 1;
+  return pi === patSegs.length;
+}
+
+async function hasNoSymlinkSegments(baseDir, relPosix) {
+  const segs = String(relPosix || '').split('/').filter(Boolean);
+  let cur = baseDir;
+  for (const seg of segs) {
+    cur = path.join(cur, seg);
+    try {
+      const st = await fs.lstat(cur);
+      if (st.isSymbolicLink()) return false;
+    } catch (err) {
+      if (err?.code === 'ENOENT') return true;
+      return false;
+    }
+  }
+  return true;
+}
+
+async function isStrictChildPath(targetPath, rootPath) {
+  const [normTarget, normRoot] = await Promise.all([
+    normPathForCompare(targetPath),
+    normPathForCompare(rootPath),
+  ]);
+  const rootPrefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`;
+  return normTarget !== normRoot && normTarget.startsWith(rootPrefix);
+}
+
+export async function bootstrapWorktree(repoRoot, wtPath, env = process.env, gitCommonDir = '') {
   const copied = [];
   const linked = [];
   const excludeNeeded = [];
 
-  // 1. Copy untracked regular local env files (never follow symlinks or overwrite existing/tracked files)
-  for (const name of BOOTSTRAP_ENV_FILES) {
+  // Load optional repo-level config (agent-hub.json / t3.json / .worktreeinclude) non-fatally
+  let projectConfig = null;
+  try {
+    projectConfig = loadProjectConfig(repoRoot);
+  } catch {
+    projectConfig = null;
+  }
+
+  const copyEntries = [];
+  const copySeen = new Set();
+  for (const raw of [...BOOTSTRAP_ENV_FILES, ...(projectConfig?.worktree?.copyIgnored || [])]) {
+    const safe = sanitizeSafeRelativePath(String(raw ?? ''), { allowWildcards: true, allowTrailingSlash: false });
+    if (!safe || copySeen.has(safe)) continue;
+    copySeen.add(safe);
+    copyEntries.push(safe);
+  }
+
+  // Expand any wildcard entries strictly against untracked/ignored files inside repoRoot
+  const concreteFiles = [];
+  const concreteFileSeen = new Set();
+  const wildcardPatterns = [];
+  for (const entry of copyEntries) {
+    if (/[*?[\]{}]/.test(entry)) {
+      wildcardPatterns.push(entry);
+    } else if (!concreteFileSeen.has(entry)) {
+      concreteFileSeen.add(entry);
+      concreteFiles.push(entry);
+    }
+  }
+
+  if (wildcardPatterns.length > 0) {
     try {
-      const src = path.join(repoRoot, name);
-      const dst = path.join(wtPath, name);
+      const [ignoredUntracked, otherUntracked] = await Promise.all([
+        execGit(['ls-files', '--others', '--ignored', '--exclude-standard', '-z'], repoRoot, { env }),
+        execGit(['ls-files', '--others', '--exclude-standard', '-z'], repoRoot, { env }),
+      ]);
+      const candidates = new Set();
+      for (const res of [ignoredUntracked, otherUntracked]) {
+        if (!res.ok || !res.stdout) continue;
+        for (const item of res.stdout.split('\0')) {
+          if (!item) continue;
+          const safe = sanitizeSafeRelativePath(item, { allowWildcards: false, allowTrailingSlash: false });
+          if (safe) candidates.add(safe);
+        }
+      }
+      let wildcardHits = 0;
+      for (const cand of candidates) {
+        if (wildcardHits >= 100) break;
+        if (concreteFileSeen.has(cand)) continue;
+        if (wildcardPatterns.some((pat) => matchSimpleGlob(pat, cand))) {
+          concreteFileSeen.add(cand);
+          concreteFiles.push(cand);
+          wildcardHits += 1;
+        }
+      }
+    } catch {
+      /* best-effort non-fatal */
+    }
+  }
+
+  // 1. Copy untracked regular local files (never follow symlinks, never escape repoRoot, never overwrite tracked/existing)
+  for (const rel of concreteFiles) {
+    try {
+      const safeRel = sanitizeSafeRelativePath(rel, { allowWildcards: false, allowTrailingSlash: false });
+      if (!safeRel) continue;
+      const src = path.resolve(repoRoot, safeRel);
+      const dst = path.resolve(wtPath, safeRel);
+      if (!(await isStrictChildPath(src, repoRoot)) || !(await isStrictChildPath(dst, wtPath))) continue;
+      if (!(await hasNoSymlinkSegments(repoRoot, safeRel))) continue;
       const srcStat = await fs.lstat(src);
       if (!srcStat.isFile() || srcStat.isSymbolicLink()) continue;
-      const tracked = await execGit(['ls-files', '--error-unmatch', '--', name], repoRoot, { env });
+      const tracked = await execGit(['ls-files', '--error-unmatch', '--', safeRel], repoRoot, { env });
       if (tracked.ok) continue;
       let dstExists = false;
       try {
@@ -87,21 +232,38 @@ async function bootstrapWorktree(repoRoot, wtPath, env, gitCommonDir = '') {
         dstExists = false;
       }
       if (dstExists) continue;
+      const dstDir = path.dirname(dst);
+      if (dstDir !== wtPath) {
+        const parentRel = safeRel.split('/').slice(0, -1).join('/');
+        if (parentRel && !(await hasNoSymlinkSegments(wtPath, parentRel))) continue;
+        await fs.mkdir(dstDir, { recursive: true });
+      }
       await fs.copyFile(src, dst, fs.constants.COPYFILE_EXCL);
-      copied.push(name);
+      copied.push(safeRel);
     } catch {
       /* best-effort non-fatal */
     }
   }
 
-  // 2. Link git-ignored dependency directories (NTFS junction on Windows, dir symlink on POSIX)
-  for (const name of BOOTSTRAP_DEP_DIRS) {
+  // 2. Link git-ignored dependency / shared directories (NTFS junction on Windows, dir symlink on POSIX)
+  const sharedDirs = [];
+  const sharedDirSeen = new Set();
+  for (const raw of [...BOOTSTRAP_DEP_DIRS, ...(projectConfig?.worktree?.sharedDirectories || [])]) {
+    const safe = sanitizeSafeRelativePath(String(raw ?? ''), { allowWildcards: false, allowTrailingSlash: true });
+    if (!safe || sharedDirSeen.has(safe)) continue;
+    sharedDirSeen.add(safe);
+    sharedDirs.push(safe);
+  }
+
+  for (const rel of sharedDirs) {
     try {
-      const src = path.join(repoRoot, name);
-      const dst = path.join(wtPath, name);
+      const src = path.resolve(repoRoot, rel);
+      const dst = path.resolve(wtPath, rel);
+      if (!(await isStrictChildPath(src, repoRoot)) || !(await isStrictChildPath(dst, wtPath))) continue;
+      if (!(await hasNoSymlinkSegments(repoRoot, rel))) continue;
       const srcStat = await fs.lstat(src);
       if (!srcStat.isDirectory() || srcStat.isSymbolicLink()) continue;
-      const ignored = await execGit(['check-ignore', '-q', '--', name], repoRoot, { env });
+      const ignored = await execGit(['check-ignore', '-q', '--', rel], repoRoot, { env });
       if (!ignored.ok) continue;
       let dstExists = false;
       try {
@@ -111,15 +273,21 @@ async function bootstrapWorktree(repoRoot, wtPath, env, gitCommonDir = '') {
         dstExists = false;
       }
       if (dstExists) continue;
+      const dstDir = path.dirname(dst);
+      if (dstDir !== wtPath) {
+        const parentRel = rel.split('/').slice(0, -1).join('/');
+        if (parentRel && !(await hasNoSymlinkSegments(wtPath, parentRel))) continue;
+        await fs.mkdir(dstDir, { recursive: true });
+      }
       await fs.symlink(src, dst, IS_WIN ? 'junction' : 'dir');
-      linked.push(name);
+      linked.push(rel);
       // On POSIX, .gitignore trailing-slash rules like "node_modules/" ignore real directories
       // but NOT symlinks (S_IFLNK), leaving newly bootstrapped worktrees dirty. Add a root-anchored
-      // non-trailing-slash rule ("/node_modules") to .git/info/exclude when git still reports it unignored.
+      // non-trailing-slash rule ("/<rel>") to .git/info/exclude when git still reports it unignored.
       if (gitCommonDir) {
-        const wtIgnored = await execGit(['check-ignore', '-q', '--', name], wtPath, { env });
+        const wtIgnored = await execGit(['check-ignore', '-q', '--', rel], wtPath, { env });
         if (!wtIgnored.ok) {
-          excludeNeeded.push(`/${name}`);
+          excludeNeeded.push(`/${rel}`);
         }
       }
     } catch {

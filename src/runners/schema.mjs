@@ -160,6 +160,7 @@ export const APPROVAL_MODES = {
 };
 
 const ID_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const AGENT_HANDLE_RE = /^[a-z][a-z0-9_-]{0,31}$/i;
 const MODEL_RE = /^[A-Za-z0-9._:/@\-[\]]{0,120}$/;
 const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]{0,63}$/;
 const TOOL_RE = /^[A-Za-z0-9_*:()\-./ "'=,]{1,200}$/;
@@ -276,6 +277,13 @@ export function normalizeAgentConfig(input = {}, existing = null) {
   const fallbackModels = cleanList(merged.fallbackModels, MODEL_RE, 'fallbackModels', 20)
     .filter((m, i, arr) => m !== model && arr.indexOf(m) === i)
     .slice(0, 5);
+  const rawFallbackAgents = Array.isArray(merged.fallbackAgents)
+    ? merged.fallbackAgents.map((a) => String(a ?? '').trim().toLowerCase().replace(/^@/, ''))
+    : typeof merged.fallbackAgents === 'string'
+      ? merged.fallbackAgents.split(',').map((a) => a.trim().toLowerCase().replace(/^@/, ''))
+      : merged.fallbackAgents;
+  const fallbackAgents = cleanList(rawFallbackAgents, AGENT_HANDLE_RE, 'fallbackAgents', 10)
+    .filter((a, i, arr) => a !== id && !RESERVED_IDS.has(a) && arr.indexOf(a) === i);
 
   const approvalMode = pickEnum(merged.approvalMode, p.approvalModes, p.approvalModes[0], 'approvalMode');
   const prevMode = existing?.approvalMode;
@@ -391,6 +399,7 @@ export function normalizeAgentConfig(input = {}, existing = null) {
     readOnlyDirs: cleanPathList(merged.readOnlyDirs, 'readOnlyDirs', 10),
     model,
     fallbackModels,
+    fallbackAgents,
     effort: pickEnum(merged.effort, p.efforts, '', 'effort'),
     speed: pickEnum(merged.speed, p.speeds, 'standard', 'speed'),
     context: pickEnum(merged.context, p.contexts, 'default', 'context'),

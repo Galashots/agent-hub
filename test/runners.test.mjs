@@ -211,6 +211,17 @@ test('buildChildEnv strips host-session vars only when nested inside an agent ho
   const standalone = buildChildEnv({}, { PATH: '/bin', ANTHROPIC_BASE_URL: 'https://gateway.example', CLAUDE_CODE_SESSION_ID: 'mine' });
   assert.equal(standalone.ANTHROPIC_BASE_URL, 'https://gateway.example');
   assert.equal(standalone.CLAUDE_CODE_SESSION_ID, 'mine');
+
+  // Windows case-insensitive alias replacement & deletion (Path vs PATH)
+  const winEnv = buildChildEnv(
+    { PATH: 'C:\\custom\\bin', SECRET_KEY: null },
+    { Path: 'C:\\Windows\\System32', secret_key: 'old-val', KeepMe: 'ok' },
+    { platform: 'win32' },
+  );
+  assert.equal(winEnv.PATH, 'C:\\custom\\bin');
+  assert.equal(Object.hasOwn(winEnv, 'Path'), false, 'must replace mixed-case Path alias on win32');
+  assert.equal(Object.hasOwn(winEnv, 'secret_key'), false, 'null extra must remove differently-cased alias on win32');
+  assert.equal(winEnv.KeepMe, 'ok');
 });
 
 test('resolveCommand finds absolute executables and refuses unknown names', () => {

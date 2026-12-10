@@ -579,3 +579,117 @@ export function getComputerAudit(opts = {}) {
   });
   return api(`/api/computer/audit${qs}`);
 }
+
+/**
+ * Fetch active workspace project configuration (`agent-hub.json` / `.agent-hub.json`, owner only).
+ * @param {{ workspace?: string, workspace_id?: string, cwd?: string }} [opts]
+ * @returns {Promise<{ ok: boolean, found: boolean, source?: string, defaultWorktreeMode?: string, ignoreRepositories?: string[], worktree?: { copyIgnored?: string[], sharedDirectories?: string[] }, scripts?: Array<{ name: string, command: string, runOnWorktreeCreate?: boolean, previewUrl?: string, autoOpenPreview?: boolean }>, defaultAgents?: string[], rules?: string[] }>}
+ */
+export function getProjectConfig(opts = {}) {
+  const qs = toQueryString({
+    workspace: opts?.workspace,
+    workspace_id: opts?.workspace_id,
+    cwd: opts?.cwd,
+  });
+  return api(`/api/project-config${qs}`);
+}
+
+/**
+ * Create a starter `agent-hub.json` project config in the active workspace (owner only).
+ * @param {{ dryRun?: boolean, overwrite?: boolean, workspace?: string, cwd?: string }} [payload]
+ * @returns {Promise<{ ok: boolean, created: boolean, path?: string, config?: object }>}
+ */
+export function initProjectConfig(payload = {}) {
+  const body = {};
+  if (typeof payload?.dryRun === 'boolean') body.dryRun = payload.dryRun;
+  if (typeof payload?.overwrite === 'boolean') body.overwrite = payload.overwrite;
+  if (payload?.workspace !== undefined && String(payload.workspace).trim() !== '') {
+    body.workspace = String(payload.workspace).trim();
+  }
+  if (payload?.cwd !== undefined && String(payload.cwd).trim() !== '') {
+    body.cwd = String(payload.cwd).trim();
+  }
+  return api('/api/project-config/init', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+/**
+ * Discover Git repositories under the active workspace for multi-repo switching (owner only).
+ * @param {{ workspace?: string, workspace_id?: string, cwd?: string }} [opts]
+ * @returns {Promise<{ ok: boolean, rootDir?: string, multiRepo: boolean, count: number, repos: Array<{ id: string, name: string, relPath: string, path: string, branch?: string, dirtyCount?: number, isRoot?: boolean }> }>}
+ */
+export function getWorkspaceRepos(opts = {}) {
+  const qs = toQueryString({
+    workspace: opts?.workspace,
+    workspace_id: opts?.workspace_id,
+    cwd: opts?.cwd,
+  });
+  return api(`/api/workspaces/repos${qs}`);
+}
+
+/**
+ * Fetch Git repository status for the active workspace or selected child repository (owner only).
+ * @param {{ channel?: string, workspace?: string, workspace_id?: string, cwd?: string, repo?: string }} [opts]
+ * @returns {Promise<object>}
+ */
+export function getGitStatus(opts = {}) {
+  const repo = typeof opts?.repo === 'string' ? opts.repo.trim() : '';
+  const qs = toQueryString({
+    channel: opts?.channel,
+    workspace: opts?.workspace,
+    workspace_id: opts?.workspace_id,
+    cwd: opts?.cwd,
+    repo: repo || undefined,
+  });
+  return api(`/api/git/status${qs}`);
+}
+
+/**
+ * Fetch Git diff for the active workspace or selected child repository (owner only).
+ * @param {{ scope?: string, file?: string, base?: string, from?: string, to?: string, fromRef?: string, toRef?: string, channel?: string, workspace?: string, workspace_id?: string, cwd?: string, repo?: string }} [opts]
+ * @returns {Promise<object>}
+ */
+export function getGitDiff(opts = {}) {
+  const repo = typeof opts?.repo === 'string' ? opts.repo.trim() : '';
+  const qs = toQueryString({
+    scope: opts?.scope,
+    file: opts?.file,
+    base: opts?.base,
+    from: opts?.from ?? opts?.fromRef,
+    to: opts?.to ?? opts?.toRef,
+    channel: opts?.channel,
+    workspace: opts?.workspace,
+    workspace_id: opts?.workspace_id,
+    cwd: opts?.cwd,
+    repo: repo || undefined,
+  });
+  return api(`/api/git/diff${qs}`);
+}
+
+/**
+ * Hand off the active thread mid-conversation to another agent with portable context (owner only).
+ * @param {{ from_agent?: string, to_agent: string, channel?: string, prompt?: string, max_chars?: number }} payload
+ * @returns {Promise<{ ok: boolean, from_agent?: string, to_agent: string, channel: string, handoff_seq?: number, context_chars?: number }>}
+ */
+export function handoffAgentRun(payload = {}) {
+  const toAgent = String(payload?.to_agent || '').trim().replace(/^@/, '');
+  const body = { to_agent: toAgent };
+  if (payload?.from_agent !== undefined && String(payload.from_agent).trim() !== '') {
+    body.from_agent = String(payload.from_agent).trim().replace(/^@/, '');
+  }
+  if (payload?.channel !== undefined && String(payload.channel).trim() !== '') {
+    body.channel = String(payload.channel).trim();
+  }
+  if (payload?.prompt !== undefined && String(payload.prompt).trim() !== '') {
+    body.prompt = String(payload.prompt).trim();
+  }
+  if (payload?.max_chars !== undefined && Number.isFinite(Number(payload.max_chars)) && Number(payload.max_chars) > 0) {
+    body.max_chars = Math.round(Number(payload.max_chars));
+  }
+  return api('/api/runner/handoff', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}

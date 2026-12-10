@@ -43,6 +43,7 @@ import {
   createPr,
   diffCheckpoint,
   discardFiles,
+  execGit,
   getGitDiff,
   getGitStatus,
   getPrFeedback,
@@ -51,6 +52,7 @@ import {
   listCheckpoints,
   listGitHubIssues,
   listGitHubPrs,
+  parsePorcelainV2Z,
   pullBranch,
   pushBranch,
   resolveGitRoot,
@@ -80,7 +82,14 @@ import {
   createMcpTraceBuffer,
   executeTool,
   handleMcpRpc,
+  stripVisualHtmlFromMessage,
 } from './mcp-core.mjs';
+import {
+  discoverWorkspaceRepos,
+  initProjectConfig,
+  loadProjectConfig,
+  resolveWorkspaceRepo,
+} from './project-config.mjs';
 import { Keychain, KEY_NAME_RE } from './runners/keychain.mjs';
 import { RunnerManager } from './runners/manager.mjs';
 import { ACP_PRESETS, CLI_PRESETS, MODEL_PRESETS } from './runners/presets.mjs';
@@ -1062,7 +1071,7 @@ export function createHubServer(options = {}) {
   }
 
   function broadcastNewMessage(message, wake) {
-    broadcastEvent('message', message, message.seq);
+    broadcastEvent('message', stripVisualHtmlFromMessage(message), message.seq);
     const owner = config.defaultHuman;
     if (wake && message.sender !== owner && (message.mentions.includes(owner) || message.to.includes(owner))) {
       const { seq, channel, sender } = message;
@@ -3380,7 +3389,7 @@ export function createHubServer(options = {}) {
         );
 
         for (const msg of missed) {
-          res.write(`id: ${msg.seq}\nevent: message\ndata: ${JSON.stringify(msg)}\n\n`);
+          res.write(`id: ${msg.seq}\nevent: message\ndata: ${JSON.stringify(stripVisualHtmlFromMessage(msg))}\n\n`);
         }
         if (truncated) {
           sseSubSeq += 1;
@@ -4147,14 +4156,28 @@ export function createHubServer(options = {}) {
         return defWs?.cwd || config.rootDir || process.cwd();
       };
 
-      const resolveTargetCwd = async ({ cwd = '', channel = '', workspace = '', workspace_id = '' } = {}) => {
+      const resolveTargetCwd = async ({ cwd = '', channel = '', workspace = '', workspace_id = '', repo = '' } = {}) => {
         const cleanChannel = channel ? normalizeChannel(channel) : '';
         const chRow = cleanChannel ? db.getChannel(cleanChannel) : null;
         const cleanWs = String(workspace || workspace_id || chRow?.workspace_id || 'default').trim().toLowerCase() || 'default';
         const binding = cleanChannel ? db.getChannelWorktree(cleanChannel, cleanWs) : null;
 
         let targetCwd = '';
-        if (cwd && String(cwd).trim()) {
+        let repoInfo = null;
+        if (repo && String(repo).trim()) {
+          const rawRepo = String(repo);
+          if (/[\0\r\n]/.test(rawRepo)) throw new HttpError(400, 'Invalid repo parameter');
+          const wsRoot = resolveWorktreeRepoRoot(cleanWs);
+          const projCfg = loadProjectConfig(wsRoot);
+          const matchedRepo = resolveWorkspaceRepo(wsRoot, rawRepo, {
+            ignoreRepositories: projCfg.ignoreRepositories,
+          });
+          if (!matchedRepo) {
+            throw new HttpError(403, 'Repository is outside discovered workspace repositories');
+          }
+          targetCwd = matchedRepo.path;
+          repoInfo = matchedRepo;
+        } else if (cwd && String(cwd).trim()) {
           const raw = String(cwd).trim();
           if (/[\0\r\n]/.test(raw)) throw new HttpError(400, 'Invalid cwd parameter');
           targetCwd = path.resolve(raw);
@@ -4177,8 +4200,36 @@ export function createHubServer(options = {}) {
           channel: cleanChannel || (cleanWs === 'default' ? 'general' : `${cleanWs}__general`),
           workspaceId: cleanWs,
           worktreeBinding: binding,
+          repoInfo,
         };
       };
+
+      // ---------------- v3.9.0 Project Config (agent-hub.json / t3.json / .worktreeinclude) ----------------
+      if (pathname === '/api/project-config' && req.method === 'GET') {
+        requireOwner('Viewing project configuration is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const wsId = urlObj.searchParams.get('workspace_id') || urlObj.searchParams.get('workspace') || '';
+        const wsCwd = resolveWorktreeRepoRoot(wsId);
+        const cfg = loadProjectConfig(wsCwd);
+        return sendJson(res, 200, { ok: true, rootDir: wsCwd, ...cfg });
+      }
+
+      if (pathname === '/api/project-config/init' && req.method === 'POST') {
+        requireLocalOwner(
+          req,
+          'Initializing agent-hub.json is limited to the local owner in the web UI',
+          'Initializing project configuration is only available directly on the computer running Agent Hub',
+        );
+        const body = await readJsonBody(req).catch(() => ({}));
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new HttpError(400, 'Request body must be a JSON object');
+        }
+        const wsId = body.workspace_id || body.workspace || '';
+        const wsCwd = resolveWorktreeRepoRoot(wsId);
+        const dryRun = Boolean(body.dryRun ?? body.dry_run);
+        const overwrite = Boolean(body.overwrite);
+        const result = initProjectConfig(wsCwd, { dryRun, overwrite });
+        return sendJson(res, dryRun ? 200 : 201, result);
+      }
 
       if (pathname === '/api/worktrees' && req.method === 'GET') {
         const wsId = urlObj.searchParams.get('workspace_id') || '';
@@ -4306,12 +4357,23 @@ export function createHubServer(options = {}) {
             cwd: urlObj.searchParams.get('cwd') || '',
             channel: urlObj.searchParams.get('channel') || '',
             workspace: urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || '',
+            repo: urlObj.searchParams.get('repo') || '',
           });
           const status = await getGitStatus(target.cwd, { env: gitEnv });
           return sendJson(res, 200, {
             ...status,
             worktree: target.worktreeBinding || null,
             channel_worktree: target.worktreeBinding || null,
+            ...(target.repoInfo
+              ? {
+                  repo: {
+                    id: target.repoInfo.id,
+                    name: target.repoInfo.name,
+                    relPath: target.repoInfo.relPath,
+                    isRoot: target.repoInfo.isRoot,
+                  },
+                }
+              : {}),
           });
         }
 
@@ -4320,6 +4382,7 @@ export function createHubServer(options = {}) {
             cwd: urlObj.searchParams.get('cwd') || '',
             channel: urlObj.searchParams.get('channel') || '',
             workspace: urlObj.searchParams.get('workspace') || urlObj.searchParams.get('workspace_id') || '',
+            repo: urlObj.searchParams.get('repo') || '',
           });
           const diff = await getGitDiff(target.cwd, {
             scope: urlObj.searchParams.get('scope') || 'unstaged',
@@ -4329,7 +4392,19 @@ export function createHubServer(options = {}) {
             toRef: urlObj.searchParams.get('to') || urlObj.searchParams.get('toRef') || '',
             env: gitEnv,
           });
-          return sendJson(res, 200, diff);
+          return sendJson(res, 200, {
+            ...diff,
+            ...(target.repoInfo
+              ? {
+                  repo: {
+                    id: target.repoInfo.id,
+                    name: target.repoInfo.name,
+                    relPath: target.repoInfo.relPath,
+                    isRoot: target.repoInfo.isRoot,
+                  },
+                }
+              : {}),
+          });
         }
 
         if (req.method === 'POST' && pathname === '/api/git/stage') {
@@ -5643,6 +5718,48 @@ export function createHubServer(options = {}) {
       }
 
       // ---------------- Workspaces / Multi-Session Projects (Phase 8) ----------------
+      if (pathname === '/api/workspaces/repos' && req.method === 'GET') {
+        requireOwner('Discovering workspace repositories is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const wsId = urlObj.searchParams.get('workspace_id') || urlObj.searchParams.get('workspace') || '';
+        const wsCwd = resolveWorktreeRepoRoot(wsId);
+        const projCfg = loadProjectConfig(wsCwd);
+        const discovered = discoverWorkspaceRepos(wsCwd, {
+          ignoreRepositories: projCfg.ignoreRepositories,
+        });
+        const gitEnv = options.runnerEnv || process.env;
+        const repos = await Promise.all(
+          discovered.repos.map(async (repo) => {
+            let branch = '';
+            let dirtyCount = 0;
+            try {
+              const st = await execGit(['status', '--porcelain=v2', '--branch', '-z'], repo.path, {
+                env: gitEnv,
+                timeout: 5000,
+              });
+              if (st.ok) {
+                const parsed = parsePorcelainV2Z(st.stdout);
+                branch = parsed.branch || '';
+                dirtyCount = parsed.entries.length;
+              }
+            } catch {
+              /* best-effort non-fatal */
+            }
+            return {
+              ...repo,
+              branch,
+              dirtyCount,
+              clean: dirtyCount === 0,
+            };
+          }),
+        );
+        return sendJson(res, 200, {
+          ok: true,
+          rootDir: discovered.rootDir,
+          multiRepo: discovered.multiRepo,
+          count: repos.length,
+          repos,
+        });
+      }
       if (pathname === '/api/workspaces' && req.method === 'GET') {
         const includeArchived = urlObj.searchParams.get('include_archived') === 'true';
         return sendJson(res, 200, { workspaces: db.listWorkspaces({ includeArchived }) });
@@ -7505,6 +7622,32 @@ export function createHubServer(options = {}) {
         res.writeHead(200, { ...BASE_SECURITY_HEADERS, 'Content-Type': screenshot.mime,
           'Cache-Control': 'private, no-store', 'Content-Security-Policy': "default-src 'none'; sandbox" });
         return res.end(screenshot.image);
+      }
+
+      const visualMatch = /^\/api\/messages\/(\d+)\/visual$/.exec(pathname);
+      if (req.method === 'GET' && visualMatch) {
+        const seq = Number(visualMatch[1]);
+        const msg = db.getMessage(seq);
+        if (!msg || msg.deleted_at) throw new HttpError(404, 'Visual reply not found');
+        if (boundAgent) db.assertAgentAllowed(boundAgent, msg.channel);
+        const visualViewer = boundAgent || urlObj.searchParams.get('agent') || '';
+        if (visualViewer && db.isMessageHiddenForViewer(msg, visualViewer)) {
+          throw new HttpError(403, 'Visual reply is sealed in an active blind compare round');
+        }
+        const visualHtml = typeof msg.meta?.visual_html === 'string' ? msg.meta.visual_html : '';
+        if (!visualHtml) throw new HttpError(404, 'Message has no visual reply');
+        const bodyBuf = Buffer.from(visualHtml, 'utf8');
+        res.writeHead(200, {
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'X-Frame-Options': 'SAMEORIGIN',
+          'Content-Security-Policy':
+            "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; script-src 'none'; form-action 'none'; frame-ancestors 'self'",
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': String(bodyBuf.length),
+          'Cache-Control': 'private, no-store',
+        });
+        return res.end(bodyBuf);
       }
 
       if (req.method === 'POST' && pathname === '/api/messages') {

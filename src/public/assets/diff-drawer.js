@@ -163,7 +163,111 @@ function formatCiPill(pr) {
 
 function safeHttpUrl(raw) {
   const s = String(raw || '').trim();
-  return /^https?:\/\/[^\s]+$/i.test(s) ? s : '';
+  if (!s) return '';
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+/**
+ * Render the multi-repo repository selector in the Diff Drawer header (strict CSP, XSS-safe).
+ * Omitted cleanly when 0 or 1 repository is present.
+ */
+export function renderRepoSwitcherHtml(repos = [], selectedRepo = '') {
+  const list = Array.isArray(repos) ? repos.filter((r) => r && typeof r === 'object') : [];
+  if (list.length <= 1) return '';
+
+  const normalized = list.map((r) => {
+    const value = String(r.relPath ?? r.id ?? r.name ?? '').trim();
+    const name = String(r.name || r.relPath || r.id || 'repo').trim();
+    const branch = String(r.branch || '').trim();
+    const dirtyCount = Math.max(0, Number(r.dirtyCount ?? r.dirty_count ?? 0) || 0);
+    return {
+      value,
+      name,
+      branch,
+      dirtyCount,
+      isRoot: Boolean(r.isRoot),
+    };
+  });
+
+  const wanted = String(selectedRepo ?? '').trim();
+  const active =
+    normalized.find((r) => r.value === wanted) ||
+    normalized.find((r) => r.isRoot) ||
+    normalized[0];
+
+  const optionsHtml = normalized
+    .map((r) => {
+      const parts = [r.name];
+      if (r.branch) parts.push(`(${r.branch})`);
+      if (r.dirtyCount > 0) parts.push(`· ${r.dirtyCount} dirty`);
+      const label = parts.join(' ');
+      return `<option value="${escHtml(r.value)}"${r.value === active.value ? ' selected' : ''}>${escHtml(label)}</option>`;
+    })
+    .join('');
+
+  const dirtyBadgeHtml =
+    active.dirtyCount > 0
+      ? `<span class="tag-pill diff-repo-dirty-badge" title="${active.dirtyCount} uncommitted ${active.dirtyCount === 1 ? 'change' : 'changes'} in ${escHtml(active.name)}">${active.dirtyCount} dirty</span>`
+      : `<span class="tag-pill diff-repo-count-badge">${normalized.length} repos</span>`;
+
+  return `<div class="diff-repo-switcher">
+    <select id="diffRepoSelect" class="field-select field-select-xs" data-diff-repo-select="1" aria-label="Select repository">${optionsHtml}</select>
+    ${dirtyBadgeHtml}
+  </div>`;
+}
+
+/**
+ * Render clickable `agent-hub.json` project script chips & Preview URL shortcuts,
+ * or a clean `Create agent-hub.json` CTA when no project config exists (strict CSP, XSS-safe).
+ */
+export function renderProjectScriptsBar(projectConfig = null) {
+  if (!projectConfig || !projectConfig.found) {
+    return `<div class="project-scripts-bar is-empty" role="region" aria-label="Project scripts">
+      <span class="project-scripts-label">Project Config</span>
+      <button type="button" class="btn-secondary btn-xs project-config-init-btn" data-init-project-config="1">${iconSvg('plus')}<span>Create agent-hub.json</span></button>
+    </div>`;
+  }
+
+  const scripts = (Array.isArray(projectConfig.scripts) ? projectConfig.scripts : []).filter(
+    (s) => s && typeof s === 'object' && String(s.command || '').trim(),
+  );
+
+  if (!scripts.length) {
+    const srcLabel = String(projectConfig.source || 'agent-hub.json').trim() || 'agent-hub.json';
+    return `<div class="project-scripts-bar is-empty" role="region" aria-label="Project scripts">
+      <span class="project-scripts-label">${escHtml(srcLabel)}</span>
+      <span class="mono-meta">No scripts configured</span>
+    </div>`;
+  }
+
+  const chipsHtml = scripts
+    .slice(0, 12)
+    .map((s) => {
+      const name = String(s.name || s.command || 'Script').trim();
+      const command = String(s.command || '').trim();
+      const previewUrl = safeHttpUrl(s.previewUrl);
+      const autoPreview = Boolean(s.autoOpenPreview && previewUrl);
+      const previewBtn = previewUrl
+        ? `<button type="button" class="project-script-preview-btn" data-open-preview-url="${escHtml(previewUrl)}" title="Open Browser Preview at ${escHtml(previewUrl)}" aria-label="Preview ${escHtml(name)}">${iconSvg('eye')}<span>Preview</span></button>`
+        : '';
+      return `<span class="project-script-group${previewUrl ? ' has-preview' : ''}">
+        <button type="button" class="project-script-chip" data-run-project-script="${escHtml(command)}" data-project-script-name="${escHtml(name)}"${previewUrl ? ` data-project-script-preview="${escHtml(previewUrl)}"` : ''}${autoPreview ? ' data-project-script-auto-preview="1"' : ''} title="${escHtml(command)}">${iconSvg('play')}<span>${escHtml(name)}</span></button>${previewBtn}
+      </span>`;
+    })
+    .join('');
+
+  return `<div class="project-scripts-bar" role="region" aria-label="Project scripts">
+    <span class="project-scripts-label">Scripts</span>
+    <div class="project-scripts-list">${chipsHtml}</div>
+  </div>`;
 }
 
 function normalizeAuthor(author) {
@@ -357,6 +461,9 @@ export function renderDiffDrawer({
   branches = null,
   checkpoints = [],
   prStatus = null,
+  repos = [],
+  selectedRepo = '',
+  projectConfig = null,
   scope = 'unstaged',
   viewMode = 'unified',
   selectedFile = '',
@@ -377,8 +484,14 @@ export function renderDiffDrawer({
   githubCompareAgent = '',
 } = {}) {
   const isGithubTab = scope === 'github';
+  const repoSwitcherHtml = renderRepoSwitcherHtml(repos, selectedRepo);
+  const projectScriptsHtml = projectConfig !== null ? renderProjectScriptsBar(projectConfig) : '';
   if (status && status.isGit === false && !isGithubTab) {
-    return `<div class="empty-state compact">
+    const topBar =
+      repoSwitcherHtml || projectScriptsHtml
+        ? `<div class="diff-drawer-top">${repoSwitcherHtml ? `<div class="diff-branch-row">${repoSwitcherHtml}</div>` : ''}${projectScriptsHtml}</div>`
+        : '';
+    return `${topBar}<div class="empty-state compact">
       <h3>Not a Git workspace</h3>
       <p>Point this session at a Git repository in Session Settings to inspect diffs, attach inline review comments, commit, push, or open PRs.</p>
     </div>`;
@@ -588,6 +701,7 @@ export function renderDiffDrawer({
   return `<div class="diff-drawer-shell kitchen-diff-box">
     <div class="diff-drawer-top">
       <div class="diff-branch-row">
+        ${repoSwitcherHtml}
         ${branchSelectHtml}
         ${syncMeta ? `<span class="tag-pill mono-meta">${escHtml(syncMeta)}</span>` : ''}
         ${ciPillHtml}
@@ -599,6 +713,7 @@ export function renderDiffDrawer({
         <div class="diff-scope-tabs" role="tablist" aria-label="Diff scope">${scopeTabsHtml}</div>
         ${modeToggleHtml}
       </div>
+      ${projectScriptsHtml}
       ${checkpointPickerHtml}
       ${error ? `<div class="form-error" role="alert">${escHtml(error)}</div>` : ''}
     </div>

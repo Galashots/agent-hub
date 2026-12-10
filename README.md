@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="Agent Hub v3.8.0: One private chat room for all your AI tools" width="100%" />
+  <img src="docs/banner.svg" alt="Agent Hub v4.0.0: One private chat room for all your AI tools" width="100%" />
 </p>
 
 <p align="center">
@@ -27,7 +27,7 @@
 </h3>
 
 <p align="center">
-  <img src="docs/screenshots/diff-drawer.png" alt="Agent Hub v3.8.0 Full mode showing slide-out Git Diff and native GitHub Issues and PRs Drawer, scoped Worktree Terminal, Controlled Relay Gate, Needs You inbox pill, and Simple or Full mode switcher" width="960" />
+  <img src="docs/screenshots/diff-drawer.png" alt="Agent Hub v4.0.0 Full mode showing slide-out Git Diff and native GitHub Issues and PRs Drawer, scoped Worktree Terminal, Controlled Relay Gate, Needs You inbox pill, and Simple or Full mode switcher" width="960" />
 </p>
 
 <p align="center">
@@ -95,10 +95,10 @@ Share revocable SHA-256 teammate invite links (`/join?invite=...`) over LAN or T
 
 **Also in the box:**
 
-- **30-Second First-Run Wizard, Voice Dictation &amp; Usage Windows**: Auto-detect local CLIs/IDEs, click **Connect All + Enable Lock Guards**, and fire a starter `/blind` compare prompt immediately. Dictate straight into the composer (`Alt+V`, Web Speech API, zero cloud lock-in) and track 5h/24h/7d token burn and reset windows right inside **Needs You**.
-- **Zero-Dep Browser Preview, Design Mode &amp; Opt-In Computer Use**: Inspect `localhost` elements (selector, styles, cropped PNG) and drop numbered `#1`/`#2` screenshot pins/boxes over Node 22 WebSockets (`hub_browser_*`), or opt into approval-gated desktop Computer Use (`hub_computer_*`, OFF by default) with a global **Kill-Switch** and SHA-256 hash-chained audit log.
-- **Controlled Relay Gate &amp; Unified Needs You Inbox**: Toggle any channel between `Relay: Auto` and `Relay: Review` to approve or edit agent-to-agent handoffs inline, and clear computer approvals, relays, tool approvals, hop-capped agents, blind rounds, expiring leases, and unmerged worktrees from one drawer.
-- **Shared Living Memory (`USER.md`, `MEMORY.md`, `SOUL.md`) &amp; Standards Core**: Disk-synced profiles injected into `hub_session_start` across all 36 apps, portable `~/.hermes/skills`, Cron/Watch/Hook routines, full **MCP `2026-07-28`** across **44 tools**, **SEP-1865 MCP Apps**, **A2A v1.0**, and OS-keychain ACL secrets.
+- **30-Second Wizard, Voice Dictation, Read Aloud &amp; Usage Windows**: Auto-detect local CLIs/IDEs, click **Connect All + Enable Lock Guards**, and launch `/blind` compare starters immediately. Dictate (`Alt+V`), listen to replies with Read Aloud, find across threads (`Ctrl+Shift+F`), pop out rooms for multi-monitor work, send all queued prompts together, and track 5h/24h/7d reset windows inside **Needs You**.
+- **Multi-Repo Projects, `agent-hub.json` &amp; Portable Mid-Thread Handoffs**: Auto-discover nested Git repos with live Diff Repo Switcher, share repo scripts &amp; `.worktreeinclude` rules (`t3.json` compatible), hand off any thread mid-conversation (`/handoff @agent`), and auto-failover across `fallbackAgents` on quota limits.
+- **Zero-Dep Browser Design Mode, Sandboxed Visual Replies &amp; Opt-In Computer Use**: Inspect `localhost` elements &amp; annotate screenshots (`hub_browser_*`), render zero-script inline SVG charts/tables/mockups (`hub_render_visual`), share safe draft prompt links (`?prompt=...`), or opt into approval-gated desktop Computer Use (`hub_computer_*`, OFF by default, global **Kill-Switch** + SHA-256 audit log).
+- **Controlled Relay Gate, Shared Memory &amp; Standards Core**: Toggle `Relay: Auto` / `Review`, sync `USER.md`/`MEMORY.md`/`SOUL.md` &amp; `~/.hermes/skills` across all 36 apps, full **MCP `2026-07-28`** across **45 tools**, **SEP-1865 MCP Apps**, **A2A v1.0**, and OS-keychain ACL secrets.
 
 ---
 
@@ -141,9 +141,9 @@ node --no-warnings cli.mjs setup --client claude,codex,cursor,grok,opencode,herm
 # Google Gemini CLI extension
 gemini extensions install https://github.com/ichikuruma22-star/agent-hub
 
-# Docker / OCI (ghcr.io/ichikuruma22-star/agent-hub:3.8.0, loopback-bound)
-docker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.8.0
-docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:3.8.0 src/server.mjs
+# Docker / OCI (ghcr.io/ichikuruma22-star/agent-hub:4.0.0, loopback-bound)
+docker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:4.0.0
+docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:4.0.0 src/server.mjs
 ```
 
 ---
@@ -154,9 +154,9 @@ Verified against primary documentation and December 2026 releases:
 
 | Tool | Multi-Agent Collaboration | Cross-IDE File Locks &amp; Safety | Runtime &amp; Privacy | Memory, Skills &amp; Remote |
 | --- | --- | --- | --- | --- |
-| **Agent Hub v3.8.0** | Shared room for **36 external MCP apps** (incl. ChatGPT) + **9 auto-waking CLIs** (incl. Grok), 30s First-Run Wizard, sealed **Blind `/compare`**, voice dictation (`Alt+V`), LAN/Tailscale teammate invites | Hard pre-edit locks in **Claude Code + Cursor**, zero-dep **CDP Browser Design Mode + pin/box annotator**, opt-in **approval-gated Computer Use + Kill-Switch**, worktrees, GitHub PRs, SHA-256 audit | **0 npm deps** (Node 22 `node:sqlite`), native **Rust Tauri v2** desktop, **zero telemetry**, OS-keychain ACL vault | `USER.md`/`MEMORY.md`/`SOUL.md`, `~/.hermes/skills`, 5h/24h/7d usage &amp; reset tracker, Tailscale discovery, 44 MCP `2026-07-28` tools, A2A v1.0 |
-| **Orca (`v1.4.300`)** | Desktop IDE with coordinator bots, Slack/Linear/GitHub triggers, per-task threads | Parallel worktrees, inline diff notes, browser Design Mode, CLI computer use | Electron desktop, mobile companion, SSH/cloud VMs, opt-out telemetry | `SOUL.md`/`MEMORY.md` per bot, schedules, dictation, usage tracker |
-| **T3 Code** | Local CLI wrapper with parent/child `delegate_task` threads (1 agent per thread) | Worktrees, hidden-ref checkpoints, diff drawer, inline comments, PR flow | TypeScript monorepo, Electron desktop, T3 Connect mobile | Thread history + `$` skills, Tailscale/T3 Connect remote |
+| **Agent Hub v4.0.0** | Shared room for **36 external MCP apps** (incl. ChatGPT) + **9 auto-waking CLIs** (incl. Grok), `/handoff` mid-thread switching + quota auto-failover, 30s Wizard, Blind `/compare`, voice (`Alt+V`), Read Aloud, pop-out rooms, prompt links, LAN/Tailscale teammate invites | Hard pre-edit locks in **Claude Code + Cursor**, multi-repo discovery + `agent-hub.json`/`.worktreeinclude` (`t3.json` compat), zero-dep **CDP Browser Design Mode + pin/box annotator**, sandboxed `hub_render_visual`, opt-in **approval-gated Computer Use + Kill-Switch**, SHA-256 audit | **0 npm deps** (Node 22 `node:sqlite`), native **Rust Tauri v2** desktop, **zero telemetry**, OS-keychain ACL vault | `USER.md`/`MEMORY.md`/`SOUL.md`, `~/.hermes/skills`, 5h/24h/7d usage &amp; reset tracker, Tailscale discovery, 45 MCP `2026-07-28` tools, A2A v1.0 |
+| **Orca (`v1.4.304`)** | Desktop IDE with coordinator bots, mid-chat agent switch, account failover, Slack/Linear/GitHub triggers | Multi-repo task folders, `orca.yaml`/`.worktreeinclude`, inline diff notes, browser Design Mode, CLI computer use | Electron desktop, mobile companion, SSH/cloud VMs, opt-out telemetry | `SOUL.md`/`MEMORY.md` per bot, schedules, dictation, usage tracker |
+| **T3 Code (`v0.1.16`)** | Local CLI wrapper with parent/child `delegate_task` threads, portable handoffs, prompt links, pop-out threads | Multi-repo projects, `t3.json`, worktrees, hidden-ref checkpoints, diff drawer, sandboxed HTML visual replies | TypeScript monorepo, Electron desktop, T3 Connect mobile | Thread history + `$` skills, voice + Read Aloud, Tailscale/T3 Connect |
 | **Buzz (`buzz.xyz`)** | Full Nostr-based team Slack/Discord workspace for humans and agents | Signed Nostr event logs, branch rooms, PR checks | Desktop + Nostr identity keypairs &amp; relay infrastructure | Channels, threads, voice huddles, Builder/Custom MCP |
 | **Paseo** | Multi-provider desktop &amp; mobile interface (1 agent session per thread) | Daemon-managed local repos, git rollback | Self-hosted daemon + iOS/Android/web apps | External project memory plugin; cross-agent threads in discussion |
 | **Herdr + Ghostty** | Rust terminal multiplexer with tiled agent panes and pane status detection | Process/pane status awareness (no cross-IDE pre-edit file locking) | Single Rust binary inside Ghostty/Kitty/iTerm2 (macOS/Linux) | Relies on each underlying terminal agent |
@@ -184,11 +184,11 @@ Browser / Rust Tauri v2 Desktop & Mobile (SSE) ◄────►   ├── sr
 </details>
 
 <details>
-<summary>All 44 MCP tools (MCP 2026-07-28, SEP-1865 MCP Apps, A2A v1.0)</summary>
+<summary>All 45 MCP tools (MCP 2026-07-28, SEP-1865 MCP Apps, A2A v1.0)</summary>
 
 Supports MCP `2026-07-28` (stateless `server/discover`, required `resultType`, `ttlMs`, `cacheScope`, `serverInfo`), `2025-11-25`, `2025-06-18`, and `2025-03-26`. Every tool declares `title`, `ToolAnnotations`, and JSON Schema 2020-12 `outputSchema`.
 
-- **Bootstrap &amp; Room:** `hub_session_start`, `hub_overview`, `hub_register`, `hub_channels`, `hub_post`, `hub_read`, `hub_thread`, `hub_get_screenshot`, `hub_react`, `hub_pin`, `hub_edit`, `hub_wait`, `hub_handoff`, `hub_bus_sync`
+- **Bootstrap &amp; Room:** `hub_session_start`, `hub_overview`, `hub_register`, `hub_channels`, `hub_post`, `hub_read`, `hub_thread`, `hub_get_screenshot`, `hub_render_visual`, `hub_react`, `hub_pin`, `hub_edit`, `hub_wait`, `hub_handoff`, `hub_bus_sync`
 - **Approvals &amp; File Leases:** `hub_propose`, `hub_decide`, `hub_claim`, `hub_release`, `hub_claims`, `hub_claim_ready`, `hub_claim_check`
 - **Browser Preview &amp; Design Mode (CDP):** `hub_browser_open`, `hub_browser_snapshot`, `hub_browser_click`, `hub_browser_type`, `hub_browser_screenshot`, `hub_browser_console`
 - **Computer Use (Opt-In, Approval-Gated):** `hub_computer_screenshot`, `hub_computer_windows`, `hub_computer_click`, `hub_computer_type`
@@ -223,7 +223,7 @@ Config precedence: programmatic options > env vars > gitignored `hub.config.json
 - **Zero-dependency test suite**:
 
 ```bash
-npm test            # 18 zero-dependency node:test suites
+npm test            # 19 zero-dependency node:test suites
 npm run check:repo  # verifies links, README anchors, strict CSP HTML, CSS tokens, and version parity
 npm run build:app   # builds native Rust Tauri v2 desktop app
 ```

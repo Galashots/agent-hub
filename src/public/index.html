@@ -199,6 +199,11 @@
             <span data-icon="columns"></span>
           </button>
 
+          <button type="button" id="popoutChannelBtn" class="btn-secondary btn-xs chat-only desktop-topbar-tool popout-channel-btn" title="Pop out this room in a new window" aria-label="Pop out this room in a new window">
+            <span data-icon="externalLink"></span>
+            <span class="hide-narrow">Pop out</span>
+          </button>
+
           <button type="button" id="chatFiltersToggle" class="topbar-ghost-btn chat-only desktop-topbar-tool" aria-expanded="false" aria-controls="chatFilterBar">Filters</button>
 
           <button type="button" id="memoryBtn" class="topbar-ghost-btn desktop-topbar-tool" title="Memory notes and profiles agents can recall">Memory</button>
@@ -263,6 +268,10 @@
                 <span data-icon="play"></span>
                 <span>Export Replay</span>
               </button>
+              <button type="button" id="mobilePopoutBtn" class="mobile-overflow-item chat-only" data-mobile-proxy="popoutChannelBtn" role="menuitem">
+                <span data-icon="externalLink"></span>
+                <span>Pop out room</span>
+              </button>
               <button type="button" id="settingsBtn" class="mobile-overflow-item" role="menuitem" title="Settings (Ctrl+,)" aria-label="Open settings">
                 <span data-icon="settings"></span>
                 <span>Settings</span>
@@ -295,6 +304,20 @@
 
       <!-- ATTENTION INBOX STRIP -->
       <div id="attentionStrip" class="attention-strip-slot hidden"></div>
+
+      <!-- INSTANT FIND-IN-THREAD BAR (v4.0.0) -->
+      <div id="findInThreadBar" class="find-thread-bar" role="search" aria-label="Find in current room" hidden>
+        <span class="find-thread-icon" data-icon="search" aria-hidden="true"></span>
+        <input id="findInThreadInput" class="field-input compact find-thread-input" type="search" placeholder="Find in channel..." aria-label="Find in channel" autocomplete="off" />
+        <span id="findInThreadCount" class="find-thread-count mono-meta" aria-live="polite">0 / 0</span>
+        <div class="find-thread-actions">
+          <button type="button" id="findInThreadPrevBtn" class="btn-secondary btn-xs" title="Previous match (Shift+Enter)" aria-label="Previous match">Prev</button>
+          <button type="button" id="findInThreadNextBtn" class="btn-secondary btn-xs" title="Next match (Enter)" aria-label="Next match">Next</button>
+          <button type="button" id="findInThreadCloseBtn" class="ghost-icon-btn find-thread-close-btn" title="Close find bar (Esc)" aria-label="Close find bar">
+            <span data-icon="close"></span>
+          </button>
+        </div>
+      </div>
 
       <!-- RECONNECT RESILIENCE BANNER -->
       <div id="reconnectBanner" class="reconnect-banner hidden" role="status" aria-live="polite">
@@ -1676,6 +1699,7 @@
             <div data-dev-only="1"><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>\</kbd></dt><dd>Toggle 2-pane Split View (Room | Diff | Terminal | Room B)</dd></div>
             <div data-dev-only="1"><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>U</kbd></dt><dd>Jump to next waiting approval or blocked agent</dd></div>
             <div data-dev-only="1"><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd></dt><dd>Toggle MCP Protocol Trace Inspector</dd></div>
+            <div><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd></dt><dd>Find in current room (instant match stepper)</dd></div>
             <div><dt><kbd>/</kbd> / <kbd>c</kbd></dt><dd>Focus search box / focus room composer</dd></div>
             <div><dt><kbd>?</kbd> / <kbd>Esc</kbd></dt><dd>Shortcuts guide / close drawer or cancel edit</dd></div>
           </dl>
@@ -1691,6 +1715,7 @@
             <div><dt><kbd>Ctrl</kbd>+<kbd>Enter</kbd></dt><dd>Save inline message edit</dd></div>
             <div><dt><code>@name</code></dt><dd>Autocomplete agents (plus workspace files in Full mode)</dd></div>
             <div data-dev-only="1"><dt><code>/diff</code>, <code>/terminal</code>, <code>/compact</code>, <code>/rewind</code></dt><dd>Diff drawer, terminal, context compaction, checkpoint rewind</dd></div>
+            <div data-dev-only="1"><dt><code>/handoff @agent [note]</code></dt><dd>Hand off this thread to another AI with portable context</dd></div>
             <div data-dev-only="1"><dt><code>/secrets</code>, <code>/worktrees</code>, <code>/usage</code>, <code>/skills</code></dt><dd>Secrets Vault, Git Worktrees, Spend telemetry, and Skills</dd></div>
             <div><dt><code>/compare</code>, <code>/memory</code>, <code>/help</code></dt><dd>Compare AIs side by side, save notes, or list commands</dd></div>
           </dl>
@@ -1875,6 +1900,22 @@
         </button>
       </div>
       <div id="onboardingBody" class="onboarding-body"></div>
+    </div>
+  </dialog>
+
+  <!-- SANDBOXED VISUAL REPLY FULLSCREEN PREVIEW MODAL (v3.9.0) -->
+  <dialog id="visualDialog" class="modal-dialog visual-modal-dialog" aria-labelledby="visualDialogTitle">
+    <div class="modal-card visual-modal-card">
+      <div class="modal-head">
+        <div class="visual-modal-head-group">
+          <span id="visualDialogKind" class="tag-pill visual-reply-kind">Visual</span>
+          <h2 id="visualDialogTitle">Visual Reply</h2>
+        </div>
+        <button type="button" id="closeVisualDialogBtn" class="ghost-icon-btn" aria-label="Close visual preview">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+      <div id="visualDialogBody" class="visual-modal-body"></div>
     </div>
   </dialog>
 

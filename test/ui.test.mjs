@@ -6,14 +6,25 @@ import { renderMarkdown } from '../src/public/assets/markdown.js';
 import {
   CONNECT_APPS,
   EVERYDAY_STARTERS,
+  MAX_SPEECH_CHARS,
+  PINNED_CHANNELS_STORAGE_KEY,
   PLAYBOOK_TEMPLATES,
   SOUL_PROFILE_LIMIT,
   agentBadges,
+  buildChannelPinMenuItem,
   buildConnectSnippet,
+  buildPromptLinkUrl,
+  combineQueuedPrompts,
   computeRoomRosterBuckets,
   filterConnectApps,
+  findThreadMatches,
   formatSoulCharBudget,
+  isGeneralChannel,
+  loadPinnedChannels,
   parseClaimWorktree,
+  parseHandoffSlashCommand,
+  parsePromptLinkQuery,
+  partitionChannelsByPinned,
   renderBrowserConsolePane,
   renderBrowserInspectorPane,
   renderChannelList,
@@ -31,14 +42,24 @@ import {
   renderNeedsYouDrawer,
   renderOnboardingWizard,
   renderPlaybookCards,
+  renderPromptQueueStrip,
   renderRoomStage,
   renderRosterList,
   renderScopedTokensList,
   renderScopesKanban,
   renderSoulProfileEditor,
   renderUsageWindowsSummary,
+  renderVisualReplyCard,
+  savePinnedChannels,
+  stripMarkdownForSpeech,
 } from '../src/public/assets/views.js';
-import { DIFF_SCOPES, renderDiffDrawer, renderGitHubIssuesAndPrs } from '../src/public/assets/diff-drawer.js';
+import {
+  DIFF_SCOPES,
+  renderDiffDrawer,
+  renderGitHubIssuesAndPrs,
+  renderProjectScriptsBar,
+  renderRepoSwitcherHtml,
+} from '../src/public/assets/diff-drawer.js';
 import {
   approveRelay,
   clickBrowserPreview,
@@ -53,14 +74,20 @@ import {
   getComputerApprovals,
   getComputerAudit,
   getComputerUseStatus,
+  getGitDiff,
   getGitHubIssues,
   getGitHubPrs,
+  getGitStatus,
   getNeedsYou,
   getOnboardingStatus,
   getPendingRelays,
   getPrFeedback,
+  getProjectConfig,
   getRemoteAccess,
   getUsageWindows,
+  getWorkspaceRepos,
+  handoffAgentRun,
+  initProjectConfig,
   inspectBrowserAt,
   listInvites,
   onboardingConnectAll,
@@ -3888,5 +3915,587 @@ test('v3.8.0 API helpers (all 9 endpoints), index.html markup, app.js wizard/voi
   assert.match(v380Section, /@media\s*\(max-width:\s*780px\)/);
   for (const fm of v380Section.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
     assert.ok(Number(fm[1]) >= 11, `v3.8.0 CSS font-size ${fm[1]}px must be >= 11px`);
+  }
+});
+
+// ============================================================================
+// v3.9.0: Multi-Repo Diff Switcher, Project Scripts, /handoff, Visual Replies & Prompt Links
+// ============================================================================
+
+test('v3.9.0 renderRepoSwitcherHtml omits single repo and renders multi-repo select with dirty badges, XSS escaping & strict CSP', () => {
+  assert.equal(renderRepoSwitcherHtml([]), '');
+  assert.equal(
+    renderRepoSwitcherHtml([{ id: 'root', name: 'agent-hub', relPath: '.', branch: 'main', dirtyCount: 0, isRoot: true }]),
+    '',
+  );
+
+  const repos = [
+    { id: 'root', name: 'workspace-root', relPath: '.', branch: 'main', dirtyCount: 0, isRoot: true },
+    { id: 'api', name: 'api<script>alert(1)</script>', relPath: 'apps/api', branch: 'feat/v39', dirtyCount: 4, isRoot: false },
+    { id: 'web', name: 'web-client', relPath: 'apps/web', branch: 'dev', dirtyCount: 2, isRoot: false },
+  ];
+  const html = renderRepoSwitcherHtml(repos, 'apps/api');
+
+  assert.match(html, /<select id="diffRepoSelect" class="field-select field-select-xs"[^>]*aria-label="Select repository">/);
+  assert.match(html, /value="apps\/api" selected/);
+  assert.match(html, /api&lt;script&gt;alert\(1\)&lt;\/script&gt; \(feat\/v39\) · 4 dirty/);
+  assert.match(html, /web-client \(dev\) · 2 dirty/);
+  assert.match(html, /class="tag-pill diff-repo-dirty-badge"[^>]*>4 dirty<\/span>/);
+  assert.doesNotMatch(html, /<script>/i);
+  assert.doesNotMatch(html, /\sstyle=/i);
+  assert.doesNotMatch(html, /\son[a-z]+=/i);
+
+  // Verify Diff Drawer header integrates repo switcher when repos.length > 1
+  const drawerHtml = renderDiffDrawer({
+    status: { isGit: true, branch: 'feat/v39', files: [] },
+    diffData: { files: [], diff: '' },
+    repos,
+    selectedRepo: 'apps/api',
+  });
+  assert.match(drawerHtml, /id="diffRepoSelect"/);
+});
+
+test('v3.9.0 renderProjectScriptsBar renders script chips, previewUrl shortcuts, empty init CTA, XSS escaping & strict CSP', () => {
+  // Missing / not-found config -> Create agent-hub.json CTA
+  const emptyHtml = renderProjectScriptsBar({ ok: true, found: false, scripts: [] });
+  assert.match(emptyHtml, /data-init-project-config="1"/);
+  assert.match(emptyHtml, /Create agent-hub\.json/);
+  assert.doesNotMatch(emptyHtml, /\sstyle=/i);
+  assert.doesNotMatch(emptyHtml, /\son[a-z]+=/i);
+
+  const nullHtml = renderProjectScriptsBar(null);
+  assert.match(nullHtml, /Create agent-hub\.json/);
+
+  // Configured scripts with safe previewUrl + blocked javascript: URL + XSS name/command
+  const scriptsHtml = renderProjectScriptsBar({
+    ok: true,
+    found: true,
+    source: 'agent-hub.json',
+    scripts: [
+      { name: 'Setup', command: 'npm ci', runOnWorktreeCreate: true },
+      { name: 'Dev', command: 'npm run dev', previewUrl: 'http://localhost:3000/app', autoOpenPreview: true },
+      { name: 'Evil<img src=x>', command: 'echo "<b>hi</b>"', previewUrl: 'javascript:alert(1)' },
+    ],
+  });
+
+  assert.match(scriptsHtml, /data-run-project-script="npm ci"/);
+  assert.match(scriptsHtml, />Setup<\/span>/);
+  assert.match(scriptsHtml, /data-run-project-script="npm run dev"/);
+  assert.match(scriptsHtml, /data-project-script-auto-preview="1"/);
+  assert.match(scriptsHtml, /data-open-preview-url="http:\/\/localhost:3000\/app"/);
+  assert.match(scriptsHtml, /Evil&lt;img src=x&gt;/);
+  assert.doesNotMatch(scriptsHtml, /javascript:/i);
+  assert.doesNotMatch(scriptsHtml, /<img /i);
+  assert.doesNotMatch(scriptsHtml, /\sstyle=/i);
+  assert.doesNotMatch(scriptsHtml, /\son[a-z]+=/i);
+});
+
+test('v3.9.0 renderVisualReplyCard renders strict sandbox="" iframe, escaped title/kind, Expand button & integrates in renderMessageHtml', () => {
+  assert.equal(renderVisualReplyCard(null), '');
+  assert.equal(renderVisualReplyCard({ seq: 5, meta: {} }), '');
+  assert.equal(renderVisualReplyCard({ seq: 5, deleted_at: '2026-12-10T00:00:00Z', meta: { has_visual: true } }), '');
+  assert.equal(renderVisualReplyCard({ seq: 5, meta: { has_visual: true, blind_sealed: true } }), '');
+
+  const chartMsg = {
+    seq: 42,
+    channel: 'general',
+    sender: 'claude',
+    kind: 'chat',
+    body: 'Here is the latency breakdown.',
+    created_at: '2026-12-10T10:00:00Z',
+    meta: {
+      has_visual: true,
+      visual_title: 'P95 Latency <script>xss()</script>',
+      visual_kind: 'chart',
+    },
+  };
+  const cardHtml = renderVisualReplyCard(chartMsg);
+  assert.match(cardHtml, /class="visual-reply-card"/);
+  assert.match(cardHtml, /class="tag-pill visual-reply-kind">Chart<\/span>/);
+  assert.match(cardHtml, /P95 Latency &lt;script&gt;xss\(\)&lt;\/script&gt;/);
+  assert.match(cardHtml, /data-expand-visual-seq="42"/);
+  assert.match(
+    cardHtml,
+    /<iframe class="visual-reply-frame" sandbox="" src="\/api\/messages\/42\/visual" title="P95 Latency &lt;script&gt;xss\(\)&lt;\/script&gt;" loading="lazy"><\/iframe>/,
+  );
+  assert.doesNotMatch(cardHtml, /<script>/i);
+  assert.doesNotMatch(cardHtml, /\sstyle=/i);
+  assert.doesNotMatch(cardHtml, /\son[a-z]+=/i);
+
+  // SVG kind via visual_html flag
+  const svgHtml = renderVisualReplyCard({
+    seq: 43,
+    meta: { visual_html: '<svg></svg>', visual_title: 'Architecture Flow', visual_kind: 'svg' },
+  });
+  assert.match(svgHtml, /class="tag-pill visual-reply-kind">SVG<\/span>/);
+  assert.match(svgHtml, /src="\/api\/messages\/43\/visual"/);
+
+  // Integrated in renderMessageHtml (both feed and thread) + Copy Prompt Link button
+  const msgState = {
+    agents: [{ id: 'claude', display_name: 'Claude' }],
+    channels: [{ name: 'general' }],
+    channel: 'general',
+    publicConfig: { defaultHuman: 'human' },
+    messages: [chartMsg],
+  };
+  const feedHtml = renderMessageHtml(chartMsg, msgState);
+  assert.match(feedHtml, /class="visual-reply-card"/);
+  assert.match(feedHtml, /data-copy-prompt-link-seq="42"/);
+  const threadHtml = renderMessageHtml(chartMsg, msgState, { inThread: true });
+  assert.match(threadHtml, /class="visual-reply-card"/);
+  assert.match(threadHtml, /data-copy-prompt-link-seq="42"/);
+});
+
+test('v3.9.0 parsePromptLinkQuery, buildPromptLinkUrl & parseHandoffSlashCommand handle round-trips, clamps, blind mode & edge cases', () => {
+  assert.equal(parsePromptLinkQuery(''), null);
+  assert.equal(parsePromptLinkQuery('?channel=general&blind=1'), null);
+  assert.equal(parsePromptLinkQuery('?prompt=   '), null);
+  assert.equal(buildPromptLinkUrl('http://127.0.0.1:3737', { prompt: '   ' }), '');
+
+  // Clean round-trip with channel + blind=1
+  const built = buildPromptLinkUrl('http://127.0.0.1:3737/', {
+    prompt: 'Review auth.mjs for race conditions\nInclude line numbers.',
+    channel: 'security-audit',
+    blind: true,
+  });
+  const parsedUrl = new URL(built);
+  assert.equal(parsedUrl.origin, 'http://127.0.0.1:3737');
+  assert.equal(parsedUrl.pathname, '/');
+  assert.equal(parsedUrl.searchParams.get('channel'), 'security-audit');
+  assert.equal(parsedUrl.searchParams.get('blind'), '1');
+
+  const parsed = parsePromptLinkQuery(parsedUrl.search);
+  assert.deepEqual(parsed, {
+    prompt: 'Review auth.mjs for race conditions\nInclude line numbers.',
+    channel: 'security-audit',
+    blind: true,
+  });
+
+  // blind=true also accepted, invalid channel sanitized away, prompt clamped to <= 8000 chars
+  const hugePrompt = 'A'.repeat(9500);
+  const clamped = parsePromptLinkQuery(`?prompt=${hugePrompt}&channel=..%2Fevil%3Cscript%3E&blind=true`);
+  assert.equal(clamped.prompt.length, 8000);
+  assert.equal(clamped.channel, '');
+  assert.equal(clamped.blind, true);
+
+  // Channel 'all' omitted in buildPromptLinkUrl
+  const noAllUrl = buildPromptLinkUrl('http://127.0.0.1:3737', { prompt: 'Hello team', channel: 'all', blind: false });
+  const noAllParsed = new URL(noAllUrl);
+  assert.equal(noAllParsed.searchParams.get('channel'), null);
+  assert.equal(noAllParsed.searchParams.get('blind'), null);
+
+  // /handoff slash command parsing
+  assert.equal(parseHandoffSlashCommand('hello world'), null);
+  assert.equal(parseHandoffSlashCommand('/diff'), null);
+  assert.match(parseHandoffSlashCommand('/handoff').error, /Usage:/);
+  assert.deepEqual(parseHandoffSlashCommand('/handoff @codex Finish the diff switcher tests'), {
+    command: 'handoff',
+    to_agent: 'codex',
+    prompt: 'Finish the diff switcher tests',
+  });
+  assert.deepEqual(parseHandoffSlashCommand('/handoff gemini'), {
+    command: 'handoff',
+    to_agent: 'gemini',
+    prompt: '',
+  });
+});
+
+test('v3.9.0 API helpers, index.html strict CSP, app.js wiring & app.css integrity (>= 11px fonts, zero undefined vars)', async () => {
+  // 1. Verify all 4 new API helpers + optional repo param on getGitStatus & getGitDiff
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null });
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  try {
+    await getProjectConfig();
+    await initProjectConfig({ dryRun: false, overwrite: false });
+    await getWorkspaceRepos();
+    await handoffAgentRun({ from_agent: '@claude', to_agent: '@codex', channel: 'general', prompt: 'Take over UI', max_chars: 12000 });
+    await getGitStatus({ channel: 'general' });
+    await getGitStatus({ channel: 'general', repo: 'apps/web' });
+    await getGitDiff({ scope: 'unstaged' });
+    await getGitDiff({ scope: 'staged', repo: 'apps/web', file: 'src/app.js' });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  assert.equal(calls.length, 8);
+  assert.equal(calls[0].method, 'GET');
+  assert.equal(calls[0].url, '/api/project-config');
+  assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[1].url, '/api/project-config/init');
+  assert.deepEqual(calls[1].body, { dryRun: false, overwrite: false });
+  assert.equal(calls[2].method, 'GET');
+  assert.equal(calls[2].url, '/api/workspaces/repos');
+  assert.equal(calls[3].method, 'POST');
+  assert.equal(calls[3].url, '/api/runner/handoff');
+  assert.deepEqual(calls[3].body, {
+    from_agent: 'claude',
+    to_agent: 'codex',
+    channel: 'general',
+    prompt: 'Take over UI',
+    max_chars: 12000,
+  });
+  assert.equal(calls[4].url, '/api/git/status?channel=general');
+  assert.equal(calls[5].url, '/api/git/status?channel=general&repo=apps%2Fweb');
+  assert.equal(calls[6].url, '/api/git/diff?scope=unstaged');
+  assert.equal(calls[7].url, '/api/git/diff?scope=staged&file=src%2Fapp.js&repo=apps%2Fweb');
+
+  // 2. Verify index.html v3.9.0 modal & strict CSP (zero inline style= or on*=)
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(import.meta.dirname, '..');
+  const html = fs.readFileSync(path.join(root, 'src/public/index.html'), 'utf8');
+  assert.match(html, /<dialog id="visualDialog" class="modal-dialog visual-modal-dialog"/);
+  assert.match(html, /id="visualDialogBody"/);
+  assert.match(html, /\/handoff @agent \[note\]/);
+  assert.doesNotMatch(html, /\sstyle=/i, 'index.html must contain zero inline style attributes');
+  assert.doesNotMatch(html, /\son[a-z]+=/i, 'index.html must contain zero inline event handlers');
+
+  // 3. Verify app.js v3.9.0 wiring
+  const appJs = fs.readFileSync(path.join(root, 'src/public/assets/app.js'), 'utf8');
+  assert.match(appJs, /async function loadWorkspaceRepos\(/);
+  assert.match(appJs, /async function loadProjectConfig\(/);
+  assert.match(appJs, /#diffRepoSelect/);
+  assert.match(appJs, /async function handleProjectScriptClick\(/);
+  assert.match(appJs, /async function executeThreadHandoff\(/);
+  assert.match(appJs, /Handed off thread to @\$\{target\} with portable context/);
+  assert.match(appJs, /Hand Off Thread to Another Agent\.\.\./);
+  assert.match(appJs, /\/handoff @agent \[note\]/);
+  assert.match(appJs, /function openVisualReplyModal\(/);
+  assert.match(appJs, /data-expand-visual-seq/);
+  assert.match(appJs, /function hydratePromptLinkFromUrl\(/);
+  assert.match(appJs, /Loaded shared prompt draft — review and press Send/);
+  assert.match(appJs, /window\.history\.replaceState/);
+  assert.match(appJs, /Copy Prompt Link from Draft/);
+  assert.match(appJs, /data-copy-prompt-link-seq/);
+
+  // 4. Verify app.css zero undefined CSS vars & all v3.9.0 font-sizes >= 11px
+  const css = fs.readFileSync(path.join(root, 'src/public/assets/app.css'), 'utf8');
+  const defs = new Set([...css.matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((m) => m[1]));
+  for (const m of css.matchAll(/var\((--[a-z0-9-]+)(?:,[^)]+)?\)/gi)) {
+    assert.ok(defs.has(m[1]), `app.css undefined CSS var ${m[1]}`);
+  }
+  const v390Idx = css.indexOf('v3.9.0: Multi-Repo Switcher, Project Scripts, Visual Replies & Prompt Links');
+  assert.ok(v390Idx > 0, 'v3.9.0 CSS section exists');
+  const v390Section = css.slice(v390Idx);
+  assert.match(v390Section, /\.field-select-xs\b/);
+  assert.match(v390Section, /\.diff-repo-switcher\b/);
+  assert.match(v390Section, /\.project-scripts-bar\b/);
+  assert.match(v390Section, /\.project-script-chip\b/);
+  assert.match(v390Section, /\.project-script-preview-btn\b/);
+  assert.match(v390Section, /\.visual-reply-card\b/);
+  assert.match(v390Section, /\.visual-reply-frame\b/);
+  assert.match(v390Section, /\.visual-modal-dialog\b/);
+  assert.match(v390Section, /@media\s*\(max-width:\s*780px\)/);
+  for (const fm of v390Section.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
+    assert.ok(Number(fm[1]) >= 11, `v3.9.0 CSS font-size ${fm[1]}px must be >= 11px`);
+  }
+});
+
+// ============================================================================
+// v4.0.0: Read Aloud TTS, Find-in-Thread, Pop-Out Mode, Send-All Queue & Pinned Rooms
+// ============================================================================
+
+test('v4.0.0 stripMarkdownForSpeech strips markdown cleanly and Read Aloud button renders on message cards (XSS + strict CSP)', () => {
+  assert.equal(stripMarkdownForSpeech(''), '');
+  assert.equal(stripMarkdownForSpeech(null), '');
+
+  const md = [
+    '# Deployment Summary',
+    '## Key Changes',
+    'Updated `src/server.mjs` and checked [Agent Hub Docs](https://example.com/docs_(v4)) with ![status badge](https://example.com/ok.png).',
+    '```js',
+    'const secretCode = 42;',
+    'console.log(secretCode);',
+    '```',
+    '> This is **critical**, *fast*, ***clean***, __verified__, _ready_, and ~~deprecated~~ for `my_var_name`.',
+    '---',
+    '~~~sh',
+    'rm -rf /should-not-speak',
+    '~~~',
+    'Unclosed fence follows:',
+    '```python',
+    'def ignored_stream(): pass',
+  ].join('\n');
+
+  const spoken = stripMarkdownForSpeech(md);
+  assert.match(spoken, /^Deployment Summary Key Changes Updated src\/server\.mjs and checked Agent Hub Docs with status badge\./);
+  assert.match(spoken, /This is critical, fast, clean, verified, ready, and deprecated for my_var_name\./);
+  assert.match(spoken, /Unclosed fence follows:$/);
+  assert.equal(spoken.includes('secretCode'), false, 'closed backtick code fences must be stripped');
+  assert.equal(spoken.includes('should-not-speak'), false, 'tilde code fences must be stripped');
+  assert.equal(spoken.includes('ignored_stream'), false, 'unclosed streaming code fences must be stripped');
+  assert.equal(spoken.includes('docs_(v4)'), false, 'link URLs must be stripped');
+  assert.equal(spoken.includes('ok.png'), false, 'image URLs must be stripped');
+  assert.equal(spoken.includes('`'), false, 'inline backticks must be stripped');
+  assert.equal(spoken.includes('#'), false, 'heading markers must be stripped');
+  assert.equal(spoken.includes('**'), false, 'bold markers must be stripped');
+
+  // Bounded to MAX_SPEECH_CHARS (4,000)
+  assert.equal(MAX_SPEECH_CHARS, 4000);
+  const longSpoken = stripMarkdownForSpeech('hello '.repeat(1200));
+  assert.ok(longSpoken.length <= 4000, `Expected <= 4000 chars, got ${longSpoken.length}`);
+  assert.ok(longSpoken.length >= 3990);
+
+  // Message cards render .msg-card + Read Aloud button with aria-label & aria-pressed, XSS-safe & strict CSP
+  const msg = {
+    seq: 401,
+    channel: 'general',
+    sender: 'claude<xss>',
+    kind: 'chat',
+    body: 'Hello **world** <script>alert(1)</script>',
+    reactions: {},
+    files: [],
+    meta: {},
+    created_at: '2026-12-10T18:00:00Z',
+  };
+  const baseState = {
+    agents: [agent('claude<xss>')],
+    channels: [{ name: 'general' }],
+    channel: 'general',
+    publicConfig: { defaultHuman: 'human' },
+    messages: [msg],
+  };
+
+  const idleCard = renderMessageHtml(msg, baseState);
+  assert.match(idleCard, /<article class="msg-row msg-card\b/);
+  assert.match(idleCard, /data-read-aloud-seq="401"/);
+  assert.match(idleCard, /aria-label="Read message aloud"/);
+  assert.match(idleCard, /aria-pressed="false"/);
+  assert.doesNotMatch(idleCard, /is-speaking/);
+  assert.equal(idleCard.toLowerCase().includes('<script'), false);
+  assert.doesNotMatch(idleCard, /\sstyle=/i);
+  assert.doesNotMatch(idleCard, /\son[a-z]+=/i);
+
+  const speakingCard = renderMessageHtml(msg, { ...baseState, speakingSeq: 401 });
+  assert.match(speakingCard, /msg-row msg-card[^"]*is-speaking/);
+  assert.match(speakingCard, /data-read-aloud-seq="401"[^>]*aria-pressed="true"/);
+
+  const threadCard = renderMessageHtml(msg, baseState, { inThread: true });
+  assert.match(threadCard, /thread-item msg-card/);
+  assert.match(threadCard, /data-read-aloud-seq="401"/);
+  assert.doesNotMatch(threadCard, /\sstyle=/i);
+});
+
+test('v4.0.0 findThreadMatches matches body/subject/sender case-insensitively and #findInThreadBar enforces strict CSP', async () => {
+  const msgs = [
+    { seq: 10, sender: 'claude', subject: 'Auth Middleware', body: 'Checking JWT rotation', meta: {} },
+    { seq: 11, sender: 'Codex', subject: '', body: 'Updated router tests', meta: {} },
+    { seq: 12, sender: 'human', subject: '', body: 'Deleted JWT note', deleted_at: '2026-12-10T18:00:00Z', meta: {} },
+    { seq: 13, sender: 'gemini', subject: 'Sealed', body: 'Secret JWT answer', meta: { blind_sealed: true } },
+    { seq: 14, sender: 'human', subject: 'Follow-up', body: 'Please re-check jwt expiry with @claude', meta: {} },
+  ];
+
+  assert.deepEqual(findThreadMatches(msgs, ''), []);
+  assert.deepEqual(findThreadMatches(msgs, '   '), []);
+  assert.deepEqual(findThreadMatches(null, 'jwt'), []);
+  assert.deepEqual(findThreadMatches(msgs, 'JWT'), [10, 14], 'matches body case-insensitively while skipping deleted and sealed replies');
+  assert.deepEqual(findThreadMatches(msgs, 'middleware'), [10], 'matches subject case-insensitively');
+  assert.deepEqual(findThreadMatches(msgs, 'codex'), [11], 'matches sender case-insensitively');
+  assert.deepEqual(findThreadMatches(msgs, 'claude'), [10, 14], 'matches across sender and body');
+
+  // Message card reflects active/match classes during re-render when findInThread is open
+  const cardState = {
+    agents: [agent('claude')],
+    channels: [{ name: 'general' }],
+    channel: 'general',
+    publicConfig: { defaultHuman: 'human' },
+    messages: msgs,
+    findInThread: { open: true, query: 'jwt', matches: [10, 14], activeSeq: 14, activeIndex: 1 },
+  };
+  const m10Html = renderMessageHtml(msgs[0], cardState);
+  const m14Html = renderMessageHtml(msgs[4], cardState);
+  assert.match(m10Html, /is-find-match/);
+  assert.doesNotMatch(m10Html, /is-find-active/);
+  assert.match(m14Html, /is-find-match/);
+  assert.match(m14Html, /is-find-active/);
+
+  // Verify #findInThreadBar markup & strict CSP in index.html
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(import.meta.dirname, '..');
+  const html = fs.readFileSync(path.join(root, 'src/public/index.html'), 'utf8');
+  assert.match(html, /<div id="findInThreadBar" class="find-thread-bar"[^>]*hidden>/);
+  assert.match(html, /<input id="findInThreadInput"[^>]*type="search"[^>]*placeholder="Find in channel\.\.\."[^>]*aria-label="Find in channel"/);
+  assert.match(html, /<span id="findInThreadCount" class="find-thread-count\b[^>]*>0 \/ 0<\/span>/);
+  assert.match(html, /id="findInThreadPrevBtn"[^>]*>Prev<\/button>/);
+  assert.match(html, /id="findInThreadNextBtn"[^>]*>Next<\/button>/);
+  assert.match(html, /id="findInThreadCloseBtn"/);
+  assert.doesNotMatch(html, /\sstyle=/i);
+  assert.doesNotMatch(html, /\son[a-z]+=/i);
+});
+
+test('v4.0.0 combineQueuedPrompts and renderPromptQueueStrip render Send all (N) button safely when >= 2 prompts are queued', () => {
+  assert.deepEqual(combineQueuedPrompts([]), { count: 0, combinedText: '', ids: [] });
+  assert.deepEqual(combineQueuedPrompts(null), { count: 0, combinedText: '', ids: [] });
+
+  const combined = combineQueuedPrompts([
+    { id: 'q1', text: '  Fix auth edge case  ' },
+    { id: 'q2', text: '   ' },
+    { id: 'q3', text: 'Run full test suite' },
+  ]);
+  assert.deepEqual(combined, {
+    count: 2,
+    combinedText: 'Fix auth edge case\n\n---\n\nRun full test suite',
+    ids: ['q1', 'q3'],
+  });
+
+  // Single queued prompt -> NO Send all button
+  const singleHtml = renderPromptQueueStrip({
+    claude: [{ id: 'q1', mode: 'queue', text: 'Only one prompt' }],
+  });
+  assert.match(singleHtml, /Prompt Queue \(1\)/);
+  assert.doesNotMatch(singleHtml, /data-send-all-queue-agent/);
+  assert.doesNotMatch(singleHtml, /\sstyle=/i);
+
+  // >= 2 queued prompts -> renders crisp Send all (count) button with XSS escaping & strict CSP
+  const multiHtml = renderPromptQueueStrip({
+    'claude<x>': [
+      { id: 'q1', mode: 'queue', text: 'Step 1 <script>bad()</script>' },
+      { id: 'q2', mode: 'steer', text: 'Step 2 verify' },
+      { id: 'q3', mode: 'queue', text: 'Step 3 ship' },
+    ],
+  });
+  assert.match(multiHtml, /Prompt Queue \(3\)/);
+  assert.match(multiHtml, /data-send-all-queue-agent="claude&lt;x&gt;"/);
+  assert.match(multiHtml, /Send all \(3\)/);
+  assert.equal(multiHtml.toLowerCase().includes('<script'), false);
+  assert.doesNotMatch(multiHtml, /\sstyle=/i);
+  assert.doesNotMatch(multiHtml, /\son[a-z]+=/i);
+});
+
+test('v4.0.0 loadPinnedChannels, savePinnedChannels, partitionChannelsByPinned, sidebar Pinned group & Pin/Unpin menu item', () => {
+  assert.equal(PINNED_CHANNELS_STORAGE_KEY, 'agent-hub.pinnedChannels.v1');
+
+  const backing = new Map();
+  const storage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => backing.set(k, String(v)),
+    removeItem: (k) => backing.delete(k),
+  };
+
+  // Empty & corrupt storage degrade cleanly
+  assert.equal(loadPinnedChannels(storage).size, 0);
+  backing.set(PINNED_CHANNELS_STORAGE_KEY, '{not-valid-json');
+  assert.equal(loadPinnedChannels(storage).size, 0);
+
+  // Save and reload round-trip under exact storage key
+  const saved = savePinnedChannels(storage, new Set(['design', 'security', 'all', '  ']));
+  assert.deepEqual([...saved], ['design', 'security']);
+  assert.equal(backing.get(PINNED_CHANNELS_STORAGE_KEY), '["design","security"]');
+  assert.deepEqual([...loadPinnedChannels(storage)], ['design', 'security']);
+
+  // partitionChannelsByPinned keeps #general pinned first, user-pinned custom rooms next, then unpinned, then archived
+  const channels = [
+    { name: 'backend', display_name: 'backend', workspace_id: 'default', message_count: 5, archived: false },
+    { name: 'general', display_name: 'general', workspace_id: 'default', message_count: 20, archived: false },
+    { name: 'design', display_name: 'design', workspace_id: 'default', message_count: 8, archived: false },
+    { name: 'security', display_name: 'security', workspace_id: 'default', message_count: 3, archived: false },
+    { name: 'legacy', display_name: 'legacy', workspace_id: 'default', message_count: 1, archived: true },
+  ];
+  const part = partitionChannelsByPinned(channels, saved);
+  assert.deepEqual(part.pinned.map((c) => c.name), ['general', 'design', 'security']);
+  assert.deepEqual(part.unpinned.map((c) => c.name), ['backend']);
+  assert.deepEqual(part.archived.map((c) => c.name), ['legacy']);
+
+  // Multi-workspace #general stays pinned at top too
+  assert.equal(isGeneralChannel({ name: 'general', workspace_id: 'default' }), true);
+  assert.equal(isGeneralChannel({ name: 'acme__general', workspace_id: 'acme' }), true);
+  assert.equal(isGeneralChannel({ name: 'design', workspace_id: 'default' }), false);
+
+  // Channel context menu Pin room / Unpin room protects #general and works for custom rooms
+  assert.equal(buildChannelPinMenuItem({ name: 'general', workspace_id: 'default' }, { pinned: false }), null);
+  assert.equal(buildChannelPinMenuItem({ name: 'acme__general', workspace_id: 'acme' }, { pinned: false }), null);
+  assert.equal(buildChannelPinMenuItem({ name: 'all' }, { pinned: false }), null);
+  const pinItem = buildChannelPinMenuItem({ name: 'design', archived: false }, { pinned: false });
+  assert.equal(pinItem.id, 'pin');
+  assert.equal(pinItem.label, 'Pin room');
+  const unpinItem = buildChannelPinMenuItem({ name: 'design', archived: false }, { pinned: true });
+  assert.equal(unpinItem.id, 'unpin');
+  assert.equal(unpinItem.label, 'Unpin room');
+
+  // renderChannelList renders collapsible Pinned group above Channels when user pins custom rooms
+  const chHtml = renderChannelList({
+    view: 'chat',
+    workspaceId: 'default',
+    channel: 'general',
+    channels,
+    unreadByChannel: {},
+    drafts: {},
+    mutedChannels: new Set(),
+    pinnedChannels: saved,
+    pinnedGroupOpen: true,
+    agents: [agent('human')],
+    publicConfig: { defaultHuman: 'human' },
+  });
+  assert.match(chHtml, /<details class="channel-group channel-pinned-group" id="pinnedChannels" open>/);
+  assert.match(chHtml, /<span>Pinned<\/span>/);
+  assert.match(chHtml, /class="channel-group-divider"[^>]*><span>Channels<\/span>/);
+  const idxGen = chHtml.indexOf('data-ch="general"');
+  const idxPinned = chHtml.indexOf('id="pinnedChannels"');
+  const idxDesign = chHtml.indexOf('data-ch="design"');
+  const idxBackend = chHtml.indexOf('data-ch="backend"');
+  assert.ok(idxGen < idxPinned && idxPinned < idxDesign && idxDesign < idxBackend, '#general -> Pinned group -> unpinned Channels');
+  assert.doesNotMatch(chHtml, /\sstyle=/i);
+  assert.doesNotMatch(chHtml, /\son[a-z]+=/i);
+});
+
+test('v4.0.0 Pop-Out mode (#popoutChannelBtn, .is-popout-mode), app.js wiring & app.css token + >= 11px font-size integrity', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(import.meta.dirname, '..');
+
+  // 1. index.html pop-out button & strict CSP
+  const html = fs.readFileSync(path.join(root, 'src/public/index.html'), 'utf8');
+  assert.match(html, /id="popoutChannelBtn" class="btn-secondary btn-xs\b[^>]*title="Pop out this room in a new window"/);
+  assert.doesNotMatch(html, /\sstyle=/i, 'index.html must contain zero inline style attributes');
+  assert.doesNotMatch(html, /\son[a-z]+=/i, 'index.html must contain zero inline event handlers');
+
+  // 2. app.js wiring for all 5 v4.0.0 features
+  const appJs = fs.readFileSync(path.join(root, 'src/public/assets/app.js'), 'utf8');
+  assert.match(appJs, /function toggleReadAloud\(/);
+  assert.match(appJs, /window\.speechSynthesis/);
+  assert.match(appJs, /SpeechSynthesisUtterance/);
+  assert.match(appJs, /Read Aloud is not supported in this browser/);
+  assert.match(appJs, /stripMarkdownForSpeech\(/);
+  assert.match(appJs, /function openFindInThread\(/);
+  assert.match(appJs, /function stepFindInThread\(/);
+  assert.match(appJs, /combo:\s*'mod\+shift\+f'/);
+  assert.match(appJs, /Find in Current Room/);
+  assert.match(appJs, /function openPopoutChannelWindow\(/);
+  assert.match(appJs, /\/\?channel=\$\{encodeURIComponent\(ch\)\}&popout=1/);
+  assert.match(appJs, /window\.open\(url,\s*'_blank',\s*'noopener,noreferrer'\)/);
+  assert.match(appJs, /Pop Out Current Room in New Window/);
+  assert.match(appJs, /params\.get\('popout'\)\s*===\s*'1'/);
+  assert.match(appJs, /document\.body\.classList\.add\('is-popout-mode'\)/);
+  assert.match(appJs, /async function sendAllQueuedPromptsForAgent\(/);
+  assert.match(appJs, /\[data-send-all-queue-agent\]/);
+  assert.match(appJs, /combineQueuedPrompts\(/);
+  assert.match(appJs, /function togglePinnedChannel\(/);
+  assert.match(appJs, /function injectPinMenuItemForChannel\(/);
+  assert.match(appJs, /loadPinnedChannels\(/);
+  assert.match(appJs, /savePinnedChannels\(/);
+
+  // 3. app.css zero undefined CSS custom properties, v4.0.0 selectors, mobile rules & all font-sizes >= 11px
+  const css = fs.readFileSync(path.join(root, 'src/public/assets/app.css'), 'utf8');
+  const defs = new Set([...css.matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((m) => m[1]));
+  for (const m of css.matchAll(/var\((--[a-z0-9-]+)(?:,[^)]+)?\)/gi)) {
+    assert.ok(defs.has(m[1]), `app.css undefined CSS var ${m[1]}`);
+  }
+  const v400Idx = css.indexOf('v4.0.0: Read Aloud, Find-in-Thread, Pop-Out Mode, Send-All Queue & Pinned Rooms');
+  assert.ok(v400Idx > 0, 'v4.0.0 CSS section exists');
+  const v400Section = css.slice(v400Idx);
+  assert.match(v400Section, /\.msg-card\.is-speaking\b/);
+  assert.match(v400Section, /\.find-thread-bar\[hidden\]\s*\{\s*display:\s*none;/);
+  assert.match(v400Section, /\.msg-card\.is-find-active\b/);
+  assert.match(v400Section, /body\.is-popout-mode\b/);
+  assert.match(v400Section, /\.queue-send-all-btn\b/);
+  assert.match(v400Section, /\.channel-pinned-group\b/);
+  assert.match(v400Section, /@media\s*\(max-width:\s*780px\)/);
+  for (const fm of v400Section.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
+    assert.ok(Number(fm[1]) >= 11, `v4.0.0 CSS font-size ${fm[1]}px must be >= 11px`);
   }
 });

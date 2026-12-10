@@ -97,7 +97,7 @@ export function isFatalAuthError(text) {
 }
 
 const QUOTA_ERROR_RE =
-  /\b(?:quota(?:\s+exceeded|\s+exhausted|\s+limit)?|insufficient[_ ]?quota|credit(?:s)?\s+(?:exhausted|depleted|balance|low)|out of credits|billing(?:\s+limit|\s+error)?|payment required|http\s*402|plan limit|usage limit|limit reached|exceeded your current quota|resource_exhausted)\b/i;
+  /\b(?:quota(?:\s+exceeded|\s+exhausted|\s+limit)?|insufficient[_ ]?quota|credit(?:s)?\s+(?:exhausted|depleted|balance|low)|out of credits|billing(?:\s+limit|\s+error)?|budget(?:\s+(?:cap|limit|exceeded|exhausted))|payment required|http\s*402|plan limit|usage limit|limit reached|exceeded your current quota|resource_exhausted)\b/i;
 const RATE_LIMIT_ERROR_RE =
   /\b(?:rate[- ]?limit(?:ed|s)?|too many requests|http\s*429|429\b|overloaded|high demand|server busy|try again (?:shortly|later)|requests per minute|tokens per minute|capacity|throttl(?:ed|ing))\b/i;
 const MODEL_UNAVAILABLE_RE =
@@ -266,6 +266,158 @@ class RunnerHttpError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+/**
+ * Build a bounded, portable mid-thread handoff prompt from channel/thread messages and active claims.
+ * Keeps the original thread goal (first message) intact, prioritizes newest turns fitting inside `maxChars`,
+ * summarizes active claimed scopes, and emits an explicit pointer to any omitted `seq` range.
+ */
+export function buildPortableHandoffContext(
+  messages = [],
+  { fromAgent = '', toAgent = '', maxChars = 16000, activeClaims = [] } = {},
+) {
+  const budget = Math.max(400, Math.min(Number(maxChars) || 16000, 100_000));
+  const cleanFrom = String(fromAgent || '').trim().replace(/^@/, '');
+  const cleanTo = String(toAgent || '').trim().replace(/^@/, '');
+
+  const headerLines = [
+    `[Portable Thread Handoff${cleanFrom ? ` from @${cleanFrom}` : ''}${cleanTo ? ` to @${cleanTo}` : ''}]`,
+    'Continue this in-progress thread seamlessly using the original goal, active scopes, and recent turns below.',
+  ];
+  const headerBlock = headerLines.join('\n');
+
+  const rawMsgs = Array.isArray(messages) ? messages : [];
+  const filtered = rawMsgs
+    .filter((m) => m && typeof m === 'object' && !m.deleted_at && !m.meta?.managed_notice)
+    .slice()
+    .sort((a, b) => {
+      const sa = Number(a.seq);
+      const sb = Number(b.seq);
+      if (Number.isFinite(sa) && Number.isFinite(sb)) return sa - sb;
+      return 0;
+    });
+
+  // Active claimed scopes summary (bounded to at most 20% of budget)
+  const claimsList = Array.isArray(activeClaims) ? activeClaims.filter((c) => c && !c.expired) : [];
+  let claimsBlock = '';
+  if (claimsList.length > 0) {
+    const claimsCap = Math.min(2000, Math.floor(budget * 0.2));
+    const claimLines = ['Active claimed scopes:'];
+    for (const c of claimsList.slice(0, 12)) {
+      const key = String(c.scope_key || c.target || 'scope').trim();
+      const owner = String(c.owner || 'unknown').trim();
+      const target = String(c.target || '').trim();
+      const paths = Array.isArray(c.paths) && c.paths.length ? ` [paths: ${c.paths.slice(0, 4).join(', ')}]` : '';
+      const line = redactSecrets(`- ${key} (@${owner})${target && target !== key ? `: ${target}` : ''}${paths}`).slice(0, 200);
+      const candidate = [...claimLines, line].join('\n');
+      if (candidate.length > claimsCap && claimLines.length > 1) break;
+      claimLines.push(line);
+    }
+    if (claimLines.length > 1) {
+      claimsBlock = claimLines.join('\n');
+    }
+  }
+
+  const formatTurnLine = (m, maxBody) => {
+    const sender = String(m.sender || 'unknown').trim();
+    const seqTag = m.seq != null ? ` (#${m.seq})` : '';
+    const kindTag = m.kind && m.kind !== 'chat' ? ` [${m.kind}]` : '';
+    const subj = m.subject ? `${redactSecrets(String(m.subject)).replace(/\s+/g, ' ').trim()} — ` : '';
+    const body = redactSecrets(String(m.body || '')).replace(/\r\n/g, '\n').trim();
+    const full = `${subj}${body}`.trim() || '(empty)';
+    const clipped = full.length > maxBody ? `${full.slice(0, Math.max(0, maxBody - 1))}…` : full;
+    return `- @${sender}${seqTag}${kindTag}: ${clipped}`;
+  };
+
+  if (filtered.length === 0) {
+    const emptyParts = [headerBlock, claimsBlock, 'No prior messages in thread.'].filter(Boolean);
+    const out = emptyParts.join('\n\n');
+    return out.length > budget ? `${out.slice(0, Math.max(0, budget - 1))}…` : out;
+  }
+
+  const firstMsg = filtered[0];
+  const goalCap = Math.min(2000, Math.max(120, Math.floor(budget * 0.25)));
+  const goalSender = String(firstMsg.sender || 'unknown').trim();
+  const goalSeqTag = firstMsg.seq != null ? ` (#${firstMsg.seq})` : '';
+  const goalBodyRaw = redactSecrets(String(firstMsg.body || firstMsg.subject || '')).replace(/\r\n/g, '\n').trim() || '(empty)';
+  const goalBody = goalBodyRaw.length > goalCap ? `${goalBodyRaw.slice(0, Math.max(0, goalCap - 1))}…` : goalBodyRaw;
+  const goalBlock = `Original thread goal (@${goalSender}${goalSeqTag}):\n${goalBody}`;
+
+  const fixedParts = [headerBlock, claimsBlock, goalBlock].filter(Boolean);
+  const fixedLen = fixedParts.join('\n\n').length;
+
+  const rest = filtered.slice(1);
+  if (rest.length === 0) {
+    const out = fixedParts.join('\n\n');
+    return out.length > budget ? `${out.slice(0, Math.max(0, budget - 1))}…` : out;
+  }
+
+  const makeOmittedPointer = (omittedSlice) => {
+    const count = omittedSlice.length;
+    const firstSeq = omittedSlice[0]?.seq;
+    const lastSeq = omittedSlice[omittedSlice.length - 1]?.seq;
+    const sinceSeq =
+      firstMsg.seq != null && Number.isFinite(Number(firstMsg.seq))
+        ? Number(firstMsg.seq)
+        : firstSeq != null && Number.isFinite(Number(firstSeq))
+          ? Math.max(0, Number(firstSeq) - 1)
+          : 0;
+    const rangeText =
+      firstSeq != null && lastSeq != null
+        ? firstSeq === lastSeq
+          ? ` (seq #${firstSeq})`
+          : ` (seq #${firstSeq}..#${lastSeq})`
+        : '';
+    return `[Omitted ${count} earlier message(s)${rangeText}. Use hub_read(since_seq=${sinceSeq}) to inspect earlier messages if needed.]`;
+  };
+
+  // Reserve room for separator + "Recent turns:\n" + worst-case omitted pointer line (~160 chars)
+  const pointerReserve = 170;
+  const turnsHeader = 'Recent turns:';
+  const maxTurnBody = Math.min(2000, Math.max(160, Math.floor(budget * 0.35)));
+  const availableForTurns = budget - fixedLen - 2 - turnsHeader.length - 1;
+
+  // First try fitting ALL remaining turns without needing an omitted pointer
+  const allFormatted = rest.map((m) => formatTurnLine(m, maxTurnBody));
+  const allTurnsJoined = allFormatted.join('\n');
+  if (allTurnsJoined.length <= availableForTurns) {
+    const out = [...fixedParts, `${turnsHeader}\n${allTurnsJoined}`].join('\n\n');
+    return out.length > budget ? `${out.slice(0, Math.max(0, budget - 1))}…` : out;
+  }
+
+  // Otherwise prioritize newest turns while reserving space for the omitted seq pointer
+  const turnBudget = Math.max(0, availableForTurns - pointerReserve - 2);
+  const selectedRev = [];
+  let usedChars = 0;
+  let firstIncludedRestIdx = rest.length;
+
+  for (let i = rest.length - 1; i >= 0; i--) {
+    const line = allFormatted[i];
+    const addLen = (selectedRev.length > 0 ? 1 : 0) + line.length;
+    if (usedChars + addLen <= turnBudget) {
+      selectedRev.push(line);
+      usedChars += addLen;
+      firstIncludedRestIdx = i;
+    } else if (selectedRev.length === 0 && turnBudget >= 60) {
+      // Ensure at least a clipped version of the newest turn fits
+      const clippedNewest = formatTurnLine(rest[i], Math.max(40, turnBudget - 40));
+      selectedRev.push(clippedNewest.slice(0, turnBudget));
+      usedChars += selectedRev[0].length;
+      firstIncludedRestIdx = i;
+      break;
+    } else {
+      break;
+    }
+  }
+
+  const omittedSlice = rest.slice(0, firstIncludedRestIdx);
+  const pointerLine = omittedSlice.length > 0 ? makeOmittedPointer(omittedSlice) : '';
+  const selectedTurns = selectedRev.reverse();
+  const turnsBlock = selectedTurns.length ? `${turnsHeader}\n${selectedTurns.join('\n')}` : '';
+
+  const assembled = [...fixedParts, pointerLine, turnsBlock].filter(Boolean).join('\n\n');
+  return assembled.length > budget ? `${assembled.slice(0, Math.max(0, budget - 1))}…` : assembled;
 }
 
 export class RunnerManager {
@@ -2836,7 +2988,10 @@ export class RunnerManager {
       );
     }
 
-    if (c.contextMessages > 0) {
+    const portableHandoff = typeof msg.meta?._handoff_context === 'string' ? msg.meta._handoff_context.trim() : '';
+    if (portableHandoff) {
+      parts.push(portableHandoff);
+    } else if (c.contextMessages > 0) {
       const since = this.store.lastFinishedRunSeq(c.uid, msg.channel);
       const history = this.db.readMessages({
         channel: msg.channel,
@@ -2900,9 +3055,32 @@ export class RunnerManager {
         const errText = st.budgetPausedReason || `budget cap reached ($${spentUsd.toFixed(4)} / ${capStr})`;
         st.budgetPaused = true;
         st.budgetPausedReason = errText;
-        this.store.updateRun(run.id, { status: 'not_started', error: errText, ended_at: nowIso() });
-        this.#notice(msg, `\`${st.config.id}\` is budget-paused: ${errText}. Raise or clear Max Budget ($) in Agents to resume.`, `${st.config.id}:maxbudget`);
+        this.store.updateRun(run.id, { status: 'not_started', error: errText, error_kind: 'budget', ended_at: nowIso() });
         this.#syncAgentRow(st.config, 'offline', st);
+        const alreadyFailedOver = Boolean(msg.meta?._agent_failover_used || msg.meta?._agentFailoverUsed);
+        const nextAgent = !alreadyFailedOver ? this.#pickFallbackAgent(st, msg.channel) : null;
+        if (nextAgent) {
+          try {
+            const handoffRes = this.handoffRun({
+              fromAgent: st.config.id,
+              toAgent: nextAgent,
+              channel: msg.channel,
+              prompt: msg.body || '',
+              triggerReason: 'quota_failover',
+              replyTo: msg.reply_to ?? msg.seq ?? null,
+              _agentFailoverUsed: true,
+              hop,
+            });
+            if (handoffRes.queued) {
+              this.#broadcastAgents();
+              setImmediate(() => this.#runNext(st));
+              return;
+            }
+          } catch {
+            /* fall through to budget pause notice */
+          }
+        }
+        this.#notice(msg, `\`${st.config.id}\` is budget-paused: ${errText}. Raise or clear Max Budget ($) in Agents to resume.`, `${st.config.id}:maxbudget`);
         this.#broadcastAgents();
         setImmediate(() => this.#runNext(st));
         return;
@@ -2922,7 +3100,30 @@ export class RunnerManager {
       const { spent_usd } = this.store.agentDailySpend(st.config.id, since);
       if (spent_usd >= st.config.dailyBudgetUsd) {
         const errText = `daily budget cap reached ($${spent_usd.toFixed(4)} / $${st.config.dailyBudgetUsd.toFixed(2)})`;
-        this.store.updateRun(run.id, { status: 'not_started', error: errText, ended_at: nowIso() });
+        this.store.updateRun(run.id, { status: 'not_started', error: errText, error_kind: 'budget', ended_at: nowIso() });
+        const alreadyFailedOver = Boolean(msg.meta?._agent_failover_used || msg.meta?._agentFailoverUsed);
+        const nextAgent = !alreadyFailedOver ? this.#pickFallbackAgent(st, msg.channel) : null;
+        if (nextAgent) {
+          try {
+            const handoffRes = this.handoffRun({
+              fromAgent: st.config.id,
+              toAgent: nextAgent,
+              channel: msg.channel,
+              prompt: msg.body || '',
+              triggerReason: 'quota_failover',
+              replyTo: msg.reply_to ?? msg.seq ?? null,
+              _agentFailoverUsed: true,
+              hop,
+            });
+            if (handoffRes.queued) {
+              this.#broadcastAgents();
+              setImmediate(() => this.#runNext(st));
+              return;
+            }
+          } catch {
+            /* fall through to daily budget notice */
+          }
+        }
         this.#notice(msg, `\`${st.config.id}\` did not start: ${errText}. Raise or clear its daily budget cap in Agents to continue.`, `${st.config.id}:budget`);
         this.#broadcastAgents();
         setImmediate(() => this.#runNext(st));
@@ -2982,6 +3183,7 @@ export class RunnerManager {
           : [],
       fallbackFrom: String(msg.meta?._fallback_from || ''),
       fallbackReason: String(msg.meta?._fallback_reason || ''),
+      agentFailoverUsed: Boolean(msg.meta?._agent_failover_used || msg.meta?._agentFailoverUsed),
       overrides: overrides ? { ...overrides, approvalMode: effectiveMode, planMode } : { approvalMode: effectiveMode, planMode },
       resolvedWorktreeCwd: '',
       effectiveCwd: c.cwd || this.config.rootDir || '',
@@ -3702,6 +3904,73 @@ export class RunnerManager {
         }
       }
 
+      // Automatic cross-agent quota/rate-limit/budget failover (once per turn; prevents bounce loops):
+      // runs right after `fallbackModels` are exhausted on a quota, rate_limit, or budget error.
+      if (
+        !r.ok &&
+        !ctx.interrupted &&
+        !ctx.text.trim() &&
+        errInfo &&
+        ['quota', 'rate_limit', 'budget'].includes(errInfo.kind) &&
+        Array.isArray(c.fallbackAgents) &&
+        c.fallbackAgents.length > 0 &&
+        !ctx.agentFailoverUsed
+      ) {
+        const nextAgent = this.#pickFallbackAgent(st, ctx.channel);
+        if (nextAgent) {
+          this.store.updateRun(ctx.run_id, {
+            status: 'error',
+            model: turnModel,
+            error_kind: errInfo.kind,
+            error: errStr,
+            ended_at: nowIso(),
+          });
+          st.lastError = errStr;
+          st.lastErrorKind = errInfo.kind;
+          st.lastErrorAt = nowIso();
+          st.lastFailedRunId = ctx.run_id;
+          this.live.delete(ctx.run_id);
+          st.logs.push({
+            at: nowIso(),
+            stream: 'fallback',
+            text: `@${c.id} failed (${errInfo.kind}); auto-failing over to @${nextAgent}`,
+          });
+          if (st.logs.length > 40) st.logs.splice(0, st.logs.length - 40);
+          try {
+            const handoffRes = this.handoffRun({
+              fromAgent: c.id,
+              toAgent: nextAgent,
+              channel: ctx.channel,
+              prompt: ctx.msg?.body || '',
+              triggerReason: 'quota_failover',
+              replyTo: ctx.msg?.reply_to ?? ctx.msg?.seq ?? null,
+              _agentFailoverUsed: true,
+              hop: ctx.hop,
+            });
+            if (handoffRes?.queued) {
+              if (!st.budgetPaused && !st.authPaused && st.config.enabled) {
+                this.db.touchAgent(c.id, 'online');
+              }
+              this.#broadcast('run_finished', {
+                run_id: ctx.run_id,
+                agent: c.id,
+                channel: ctx.channel,
+                status: 'error',
+                error: redactSecrets(errStr),
+                error_kind: errInfo.kind,
+                failover_to: nextAgent,
+                handoff_seq: handoffRes.handoff_seq,
+                message_seq: null,
+              });
+              this.#broadcastAgents();
+              return;
+            }
+          } catch (failoverErr) {
+            st.logs.push({ at: nowIso(), stream: 'warning', text: `quota failover to @${nextAgent} failed: ${failoverErr?.message || failoverErr}` });
+          }
+        }
+      }
+
       if (status === 'done') {
         st.lastError = '';
         st.lastErrorKind = '';
@@ -4151,7 +4420,7 @@ export class RunnerManager {
     const p = urlObj.pathname;
     const m = req.method;
     try {
-      if (m !== 'GET' && boundAgent) {
+      if (m !== 'GET' && (boundAgent || actor === 'teammate')) {
         throw new RunnerHttpError(403, 'scoped participant tokens cannot modify managed agents, rules, or approvals');
       }
       // Every state change is the owner's: an agent holding the API token must not be able to create
@@ -4395,6 +4664,19 @@ export class RunnerManager {
       if (m === 'POST' && p === '/api/runner/compare') {
         const body = await readJsonBody(req);
         return sendJson(res, 201, this.dispatchCompare({ ...body, defaultHuman, actor })), true;
+      }
+      if (m === 'POST' && p === '/api/runner/handoff') {
+        const body = await readJsonBody(req);
+        const result = this.handoffRun({
+          fromAgent: body.from_agent ?? body.fromAgent ?? '',
+          toAgent: body.to_agent ?? body.toAgent ?? '',
+          channel: body.channel || 'general',
+          prompt: body.prompt ?? '',
+          maxChars: body.max_chars ?? body.maxChars ?? 16000,
+          triggerReason: body.trigger_reason ?? body.triggerReason ?? 'manual',
+          replyTo: body.reply_to ?? body.replyTo ?? null,
+        });
+        return sendJson(res, 200, result), true;
       }
       const retry = /^\/api\/runner\/runs\/([A-Za-z0-9_-]+)\/retry$/.exec(p);
       if (retry && m === 'POST') {
@@ -4702,6 +4984,146 @@ export class RunnerManager {
       channel: ch.name,
       agents: list,
       message: posted.message,
+    };
+  }
+
+  /** Pick the first healthy, enabled, non-paused fallback agent allowed in `channel`. */
+  #pickFallbackAgent(st, channel) {
+    const candidates = Array.isArray(st?.config?.fallbackAgents) ? st.config.fallbackAgents : [];
+    for (const rawId of candidates) {
+      const candId = String(rawId || '').trim().toLowerCase().replace(/^@/, '');
+      if (!candId || candId === st.config.id) continue;
+      const candSt = this.agents.get(candId);
+      if (!candSt || candSt.deleted) continue;
+      if (!candSt.config.enabled || candSt.config.noChannels) continue;
+      if (candSt.authPaused || candSt.budgetPaused) continue;
+      if (candSt.config.channels.length && !candSt.config.channels.includes(channel)) continue;
+      if (!this.#isAllowedByChannelRoster(candSt, channel, { isBroadcastAll: false })) continue;
+      return candId;
+    }
+    return null;
+  }
+
+  /**
+   * Portable mid-thread handoff from one agent (or current conversation) to another managed agent.
+   * Builds a bounded portable handoff prompt from recent channel history & active claims, posts a
+   * transparent handoff message into the channel, and dispatches the turn to `toAgent`.
+   */
+  handoffRun({
+    fromAgent = '',
+    toAgent = '',
+    channel = 'general',
+    prompt = '',
+    maxChars = 16000,
+    triggerReason = 'manual',
+    replyTo = null,
+    _agentFailoverUsed = false,
+    hop = 0,
+  } = {}) {
+    if (this.closed) throw new RunnerHttpError(409, 'RunnerManager is closed');
+    const cleanTo = String(toAgent || '').trim().toLowerCase().replace(/^@/, '');
+    if (!cleanTo) throw new RunnerHttpError(400, 'to_agent is required');
+    const cleanFrom = String(fromAgent || '').trim().toLowerCase().replace(/^@/, '');
+    const cleanChannel = String(channel || 'general').trim().toLowerCase().replace(/^#/, '') || 'general';
+    const cleanReason = String(triggerReason || 'manual').trim().slice(0, 64) || 'manual';
+    const cleanPrompt = String(prompt || '').trim().slice(0, 16000);
+
+    const ch = this.db.getChannel(cleanChannel);
+    if (!ch) throw new RunnerHttpError(404, `channel '#${cleanChannel}' not found`);
+    if (ch.archived) throw new RunnerHttpError(409, `channel '#${ch.name}' is archived`);
+
+    const targetSt = this.agents.get(cleanTo);
+    if (!targetSt || targetSt.deleted) throw new RunnerHttpError(404, `managed agent '@${cleanTo}' not found`);
+    if (!targetSt.config.enabled) throw new RunnerHttpError(409, `managed agent '@${cleanTo}' is disabled`);
+    if (targetSt.config.noChannels) throw new RunnerHttpError(409, `managed agent '@${cleanTo}' is not listening in any channel`);
+    if (targetSt.authPaused) throw new RunnerHttpError(409, `managed agent '@${cleanTo}' is auth-paused`);
+    if (targetSt.budgetPaused) throw new RunnerHttpError(409, `managed agent '@${cleanTo}' is budget-paused`);
+    if (targetSt.config.channels.length && !targetSt.config.channels.includes(ch.name)) {
+      throw new RunnerHttpError(409, `managed agent '@${cleanTo}' is not configured for #${ch.name}`);
+    }
+    if (!this.#isAllowedByChannelRoster(targetSt, ch.name, { isBroadcastAll: false })) {
+      throw new RunnerHttpError(403, `managed agent '@${cleanTo}' is blocked from #${ch.name}`);
+    }
+
+    const boundedMaxChars = Math.max(400, Math.min(Number(maxChars) || 16000, 100_000));
+    const rawHistory = typeof this.db.readMessages === 'function' ? this.db.readMessages({ channel: ch.name, limit: 100 }) : [];
+    const visibleHistory =
+      typeof this.db.filterMessagesForViewer === 'function' ? this.db.filterMessagesForViewer(rawHistory, cleanTo) : rawHistory;
+    const activeClaims =
+      typeof this.db.listClaims === 'function' ? this.db.listClaims({ status: 'active' }).filter((c) => !c.expired) : [];
+
+    const handoffContext = buildPortableHandoffContext(visibleHistory, {
+      fromAgent: cleanFrom,
+      toAgent: cleanTo,
+      maxChars: boundedMaxChars,
+      activeClaims,
+    });
+
+    const isAutoFailover = cleanReason === 'quota_failover' || Boolean(_agentFailoverUsed);
+    const headline = cleanFrom
+      ? `Handed off from @${cleanFrom} to @${cleanTo} (${cleanReason})`
+      : `Handed off to @${cleanTo} (${cleanReason})`;
+    const postBody = cleanPrompt ? `${headline}\n\n${cleanPrompt}` : headline;
+
+    const posted = this.runtime.postAndBroadcast({
+      channel: ch.name,
+      sender: isAutoFailover ? 'system' : this.config.defaultHuman || 'human',
+      to: [cleanTo],
+      reply_to: replyTo ?? null,
+      kind: 'handoff',
+      subject: headline.slice(0, 180),
+      body: postBody,
+      meta: {
+        ...(isAutoFailover ? { auto_failover: true } : { actor: 'human', human: true }),
+        agent_handoff: {
+          from_agent: cleanFrom || null,
+          to_agent: cleanTo,
+          trigger_reason: cleanReason,
+          context_chars: handoffContext.length,
+        },
+        _agent_failover_used: Boolean(_agentFailoverUsed),
+      },
+      wake: false,
+      skipAutoWake: true,
+      client: isAutoFailover ? 'agent-hub' : 'web',
+    });
+
+    const dispatchMsg = {
+      ...posted.message,
+      body:
+        cleanPrompt ||
+        `Continue this thread after handoff${cleanFrom ? ` from @${cleanFrom}` : ''} (${cleanReason}).`,
+      meta: {
+        ...(posted.message.meta || {}),
+        priority: 'front',
+        _handoff_context: handoffContext,
+        _handoff_from: cleanFrom || '',
+        _handoff_reason: cleanReason,
+        _agent_failover_used: Boolean(_agentFailoverUsed),
+      },
+    };
+    const enq = this.#enqueue(targetSt, dispatchMsg, isAutoFailover ? Number(hop || 0) : 0);
+    this.#broadcast('runner_handoff', {
+      from_agent: cleanFrom || null,
+      to_agent: cleanTo,
+      channel: ch.name,
+      trigger_reason: cleanReason,
+      handoff_seq: posted.message.seq,
+      run_id: enq?.run_id || null,
+      context_chars: handoffContext.length,
+    });
+
+    return {
+      ok: Boolean(enq?.queued),
+      queued: Boolean(enq?.queued),
+      from_agent: cleanFrom || null,
+      to_agent: cleanTo,
+      channel: ch.name,
+      trigger_reason: cleanReason,
+      handoff_seq: posted.message.seq,
+      run_id: enq?.run_id || null,
+      context_chars: handoffContext.length,
+      ...(enq?.reason ? { reason: enq.reason } : {}),
     };
   }
 

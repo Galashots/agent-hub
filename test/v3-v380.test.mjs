@@ -565,10 +565,10 @@ test('v3.8.0 Live Usage & Window Reset Tracker: exact 5h/24h/7d sums, resets_at,
 });
 
 // ---------------------------------------------------------------------------
-// 4. End-to-End Computer Use: 44 MCP Tools, OFF-by-Default, Approval Gate, Needs You, Kill-Switch, Redaction, Audit, & 403
+// 4. End-to-End Computer Use: 45 MCP Tools, OFF-by-Default, Approval Gate, Needs You, Kill-Switch, Redaction, Audit, & 403
 // ---------------------------------------------------------------------------
 
-test('v3.8.0 Computer Use E2E: 44 MCP tools, OFF by default, inline screenshot, approval approve/deny, kill-switch, secret redaction, SHA-256 audit & 403 guards', async () => {
+test('v3.8.0 Computer Use E2E: 45 MCP tools, OFF by default, inline screenshot, approval approve/deny, kill-switch, secret redaction, SHA-256 audit & 403 guards', async () => {
   const mock = createMockDriver();
   const dataDir = createTempDir('ahub-v380-cu-data-');
   let ctx = await startTestHub({
@@ -578,11 +578,11 @@ test('v3.8.0 Computer Use E2E: 44 MCP tools, OFF by default, inline screenshot, 
   });
 
   try {
-    // 4a. Verify 44 MCP tools & metadata annotations for all 4 hub_computer_* tools
-    assert.equal(MCP_TOOLS.length, 44);
+    // 4a. Verify 45 MCP tools & metadata annotations for all 4 hub_computer_* tools
+    assert.equal(MCP_TOOLS.length, 45);
     const listRes = await ctx.mcpRpc('tools/list', {}, { id: 1 });
     assert.equal(listRes.status, 200);
-    assert.equal(listRes.json.result.tools.length, 44);
+    assert.equal(listRes.json.result.tools.length, 45);
     const byName = new Map(listRes.json.result.tools.map((t) => [t.name, t]));
     for (const [name, readOnly, destructive] of [
       ['hub_computer_screenshot', true, false],

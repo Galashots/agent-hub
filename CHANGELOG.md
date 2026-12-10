@@ -4,6 +4,32 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-10
+
+### Added
+- **Repo-Committed Project Config (`agent-hub.json` + `.worktreeinclude` + `t3.json` Compatibility) (`src/project-config.mjs`, `src/worktrees.mjs`, `src/server.mjs`, `src/public/assets/{api,diff-drawer,app}.js`)**:
+  - Added `loadProjectConfig()` and `initProjectConfig()` supporting repo-committed `agent-hub.json`, `.worktreeinclude` ignored-file rules, and automatic `t3.json` fallback (`scripts`, `ignoreRepositories`, `defaultThreadEnvMode`).
+  - Wired `bootstrapWorktree()` to copy declared gitignored files from `.worktreeinclude` / `worktree.copyIgnored` (skipping symlinks and tracked files) and link `worktree.sharedDirectories` with root-anchored `.git/info/exclude` hygiene.
+  - Added owner-only `GET /api/project-config`, local-owner `POST /api/project-config/init`, and clickable project script chips (`Setup`, `Dev`, `Test`, plus `previewUrl` Browser Preview shortcuts) in the Diff Drawer and Worktree Terminal.
+- **Multi-Repo Workspace Discovery & Repo-Scoped Git Diff (`src/project-config.mjs`, `src/server.mjs`, `src/public/assets/diff-drawer.js`)**:
+  - Added `discoverWorkspaceRepos()` scanning nested Git repositories (depth 1–2, excluding worktrees, build artifacts, and `ignoreRepositories`), owner-only `GET /api/workspaces/repos` with live branch and dirty counts, strict allowlisted `?repo=` scoping on `GET /api/git/status` & `GET /api/git/diff`, and a live **Repo Switcher** dropdown in the Diff Drawer.
+- **Portable Mid-Thread Agent Handoff (`/handoff`) & Automatic Quota-Limit Failover (`src/runners/{schema,manager}.mjs`, `src/server.mjs`, `src/public/assets/{views,app}.js`)**:
+  - Added `fallbackAgents` on managed agent configs, `buildPortableHandoffContext()` (bounded context transfer preserving original goal, recent turns, active claims, and omitted `seq` pointers), owner-only `POST /api/runner/handoff`, `/handoff @agent [prompt]` slash command, and automatic cross-agent failover when a provider exhausts quota/rate limits without bounce loops.
+- **Sandboxed Inline Visual Replies (`hub_render_visual`, 45 MCP Tools Total) (`src/mcp-core.mjs`, `src/server.mjs`, `src/public/*`)**:
+  - Added MCP Tool #45 `hub_render_visual` supporting structured `chart` JSON (zero-JS accessible inline SVG bar charts and tables), raw `svg`, and raw `html` (`<= 128 KiB`), sanitized via a strict linear-time allowlist tokenizer with zero regex tag filters.
+  - Served authenticated `GET /api/messages/:seq/visual` with `script-src 'none'; connect-src 'none'; form-action 'none'` CSP and rendered inline inside `<iframe sandbox="">` cards with fullscreen modal expand.
+- **Safe Shareable Prompt Links, Read Aloud TTS, Find-in-Thread Stepper, Pop-Out Window, Send-All Prompt Queue & Pinned Rooms (`src/public/*`, `test/ui.test.mjs`)**:
+  - Added safe `?prompt=...&channel=...&blind=1` URL draft hydration (never auto-sends or changes permissions) plus 1-click **Copy Prompt Link** on messages and in `Ctrl+K`.
+  - Added zero-dependency **Read Aloud** (`window.speechSynthesis`) on message cards, **Find-in-Thread** (`Ctrl+Shift+F`, `1 / N` match stepper preserving match across theme changes), **Pop-Out Multi-Monitor Window** (`?channel=<ch>&popout=1`), **Send All (`N`)** merged prompt queue dispatch, and collapsible sidebar **Pinned Rooms** (`agent-hub.pinnedChannels.v1`).
+- **v4.0.0 Test Suites (`test/v3-v390.test.mjs`, `test/ui.test.mjs`, `package.json`)**:
+  - Wired `test/v3-v390.test.mjs` into `npm test`, expanding verification to **19** zero-dependency test suites (`72` UI tests).
+
+### Fixed
+- **Windows Case-Insensitive Child Env Deduplication (`src/runners/env.mjs`, `test/runners.test.mjs`)**:
+  - Deduplicated differently-cased environment variable aliases (such as `Path` vs `PATH`) when setting or deleting keys in `buildChildEnv` on Windows.
+- **Node 22 Event Loop & CodeQL Hygiene (`src/computer-use.mjs`, `test/v3-v380.test.mjs`)**:
+  - Kept active in-flight approval timeout timers ref'd on Node 22 and eliminated file-tainted test tokens in `test/v3-v380.test.mjs` (`0/0/0` CodeQL/Dependabot/PRs).
+
 ## [3.8.0] - 2026-12-10
 
 ### Added

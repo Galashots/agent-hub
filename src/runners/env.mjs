@@ -73,19 +73,37 @@ export function isNestedInAgentHost(env = process.env) {
  * - strips host-session variables when nested inside another agent host
  * - applies `extra` (explicit values set by the runner, e.g. AGENT_HUB_* for the hub MCP bridge)
  */
-export function buildChildEnv(extra = {}, baseEnv = process.env) {
+export function buildChildEnv(extra = {}, baseEnv = process.env, { platform = process.platform } = {}) {
   const nested = isNestedInAgentHost(baseEnv);
+  const caseInsensitive = platform === 'win32';
   const out = {};
+  const keyByLower = new Map();
+  const removeKey = (name) => {
+    if (caseInsensitive) {
+      const lower = name.toLowerCase();
+      const existing = keyByLower.get(lower);
+      if (existing !== undefined) {
+        delete out[existing];
+        keyByLower.delete(lower);
+      }
+    }
+    delete out[name];
+  };
+  const setKey = (name, val) => {
+    if (caseInsensitive) removeKey(name);
+    out[name] = val;
+    if (caseInsensitive) keyByLower.set(name.toLowerCase(), name);
+  };
   for (const [k, v] of Object.entries(baseEnv)) {
     if (v === undefined) continue;
     if (nested && HOST_SESSION_VAR_RE.test(k) && !KEEP_PROVIDER_VAR_RE.test(k)) continue;
     // The host's base URL points at the host's private proxy, not at the user's endpoint.
-    if (nested && k === 'ANTHROPIC_BASE_URL') continue;
-    out[k] = v;
+    if (nested && (caseInsensitive ? k.toLowerCase() === 'anthropic_base_url' : k === 'ANTHROPIC_BASE_URL')) continue;
+    setKey(k, v);
   }
   for (const [k, v] of Object.entries(extra)) {
-    if (v === undefined || v === null) delete out[k];
-    else out[k] = String(v);
+    if (v === undefined || v === null) removeKey(k);
+    else setKey(k, String(v));
   }
   return out;
 }

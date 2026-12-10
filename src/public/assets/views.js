@@ -82,13 +82,17 @@ export function renderChannelList(state) {
 
   const attnMap = state.channelAttention || {};
   const wtMap = state.channelWorktrees || {};
+  const pinnedSet =
+    state.pinnedChannels instanceof Set
+      ? state.pinnedChannels
+      : new Set(Array.isArray(state.pinnedChannels) ? state.pinnedChannels : []);
   const attnTitle = {
     approval: 'Needs approval or input',
     running: 'Agent running',
     done: 'Completed reply unread',
     error: 'Error or budget cap reached',
   };
-  const row = (c) => {
+  const row = (c, { isPinned = false } = {}) => {
     const isActive = state.view === 'chat' && state.channel === c.name;
     const unread = state.unreadByChannel[c.name] || 0;
     const hasDraft = Boolean(getChannelDraft(state.drafts, c.name, wsId).trim());
@@ -102,13 +106,17 @@ export function renderChannelList(state) {
     const wtBadge = chWt?.branch
       ? `<span class="channel-wt-tag mono-meta" data-dev-only="1" title="Bound worktree: ${escHtml(chWt.branch)}">${iconSvg('gitBranch')}<span>${escHtml(chWt.branch)}</span></span>`
       : '';
+    const pinMark = isPinned && !isGeneralChannel(c)
+      ? `<span class="channel-pin-mark" title="Pinned room" aria-label="Pinned">${iconSvg('pin')}</span>`
+      : '';
     return `
-      <div class="channel-row${c.archived ? ' archived' : ''}${isMuted ? ' is-muted' : ''}${attn ? ` has-attn-${escHtml(attn)}` : ''}">
+      <div class="channel-row${c.archived ? ' archived' : ''}${isMuted ? ' is-muted' : ''}${isPinned ? ' is-pinned' : ''}${attn ? ` has-attn-${escHtml(attn)}` : ''}">
         <button type="button" class="channel-btn ${isActive ? 'active' : ''}" data-ch="${escHtml(c.name)}" title="${escHtml(c.topic || label)}${isMuted ? ' (muted)' : ''}">
           <span class="channel-name-wrap">
             ${attnDot}
             <span class="channel-prefix">#</span>
             <span class="channel-label">${escHtml(label)}</span>
+            ${pinMark}
             ${wtBadge}
             ${hasDraft ? '<span class="channel-draft-dot" title="Unsent draft" aria-label="Unsent draft"></span>' : ''}
             ${isMuted ? '<span class="channel-muted-tag" title="Channel muted (direct @mentions still notify)" aria-label="Muted">muted</span>' : ''}
@@ -118,19 +126,30 @@ export function renderChannelList(state) {
             <span class="channel-count">${c.message_count || 0}</span>
           </span>
         </button>
-        <button type="button" class="channel-more" data-ch-menu="${escHtml(c.name)}" aria-label="Channel settings for #${escHtml(label)}" title="Mute, rename, archive or delete">⋯</button>
+        <button type="button" class="channel-more" data-ch-menu="${escHtml(c.name)}" aria-label="Channel settings for #${escHtml(label)}" title="Pin, mute, rename, archive or delete">⋯</button>
       </div>
     `;
   };
-  const active = wsChannels.filter((c) => !c.archived);
-  const archived = wsChannels.filter((c) => c.archived);
+  const { pinned, unpinned, archived } = partitionChannelsByPinned(wsChannels, pinnedSet);
+  const generalRows = pinned.filter((c) => isGeneralChannel(c));
+  const customPinnedRows = pinned.filter((c) => !isGeneralChannel(c));
+  const pinnedGroupOpen = state.pinnedGroupOpen !== false;
+  const pinnedGroupBlock = customPinnedRows.length
+    ? `<details class="channel-group channel-pinned-group" id="pinnedChannels"${pinnedGroupOpen ? ' open' : ''}>
+         <summary class="channel-group-summary">
+           <span class="channel-group-title">${iconSvg('pin')}<span>Pinned</span></span>
+           <span class="channel-group-count mono-meta">${customPinnedRows.length}</span>
+         </summary>
+         <div class="channel-group-list">${customPinnedRows.map((c) => row(c, { isPinned: true })).join('')}</div>
+       </details>${unpinned.length ? '<div class="channel-group-divider" aria-hidden="true"><span>Channels</span></div>' : ''}`
+    : '';
   const archivedBlock = archived.length
     ? `<details class="channel-archived" id="archivedChannels"${state.archivedOpen ? ' open' : ''}>
          <summary>Archived (${archived.length})</summary>
-         ${archived.map(row).join('')}
+         ${archived.map((c) => row(c)).join('')}
        </details>`
     : '';
-  return allRow + active.map(row).join('') + archivedBlock;
+  return allRow + generalRows.map((c) => row(c, { isPinned: false })).join('') + pinnedGroupBlock + unpinned.map((c) => row(c, { isPinned: false })).join('') + archivedBlock;
 }
 
 const EMBLEMS = new Map(Object.entries({
@@ -1279,6 +1298,9 @@ export function renderMessageHtml(
   }
 
   const proposalHtml = !isBlindSealedReply && m.kind === 'proposal' && !m.deleted_at ? renderProposalCard(m) : '';
+  const visualHtml = !isBlindSealedReply && !m.deleted_at && (m.meta?.has_visual || m.meta?.visual_html)
+    ? renderVisualReplyCard(m)
+    : '';
   const ackHtml = m.ack_required && !m.deleted_at ? renderAckReceiptBar(m, currentActor) : '';
 
   const reactionEntries = Object.entries(m.reactions || {});
@@ -1358,10 +1380,17 @@ export function renderMessageHtml(
       ? sealedReplyPlaceholder
       : `<div class="msg-body">${renderMarkdown(m.body, knownAgents)}</div>`;
 
+  const seqNum = Number(m.seq);
+  const isSpeaking = Number(state?.speakingSeq) === seqNum && seqNum > 0;
+  const findState = state?.findInThread?.open ? state.findInThread : null;
+  const isFindActive = Boolean(!inThread && findState && Number(findState.activeSeq) === seqNum && seqNum > 0);
+  const isFindMatch = Boolean(!inThread && findState && Array.isArray(findState.matches) && findState.matches.includes(seqNum));
+  const readAloudBtnHtml = `<button type="button" class="msg-act-btn msg-act-read-aloud${isSpeaking ? ' is-active' : ''}" data-read-aloud-seq="${m.seq}" aria-label="Read message aloud" aria-pressed="${isSpeaking ? 'true' : 'false'}" title="${isSpeaking ? 'Stop reading aloud' : 'Read message aloud'}">${iconSvg('volume')}</button>`;
+
   if (inThread) {
     const threadFooter = reactionsHtml ? `<div class="msg-footer">${reactionsHtml}</div>` : '';
     return `
-      <article class="thread-item ${hue} ${m.seq === state.threadData?.root?.seq ? 'is-root' : ''}${isBlindSealedReply ? ' is-blind-sealed' : ''}" data-seq="${m.seq}">
+      <article class="thread-item msg-card ${hue} ${m.seq === state.threadData?.root?.seq ? 'is-root' : ''}${isBlindSealedReply ? ' is-blind-sealed' : ''}${isSpeaking ? ' is-speaking' : ''}" data-seq="${m.seq}">
         <div class="thread-item-head">
           <div class="msg-head">
             ${senderIdentity(m.sender, state)}
@@ -1370,7 +1399,9 @@ export function renderMessageHtml(
             ${editedDetail(m)}
           </div>
           <div class="thread-actions" role="toolbar" aria-label="Thread message actions">
+            ${readAloudBtnHtml}
             <button type="button" class="msg-act-btn" data-copy-msg="${m.seq}" title="Copy message text">${iconSvg('copy')}</button>
+            <button type="button" class="msg-act-btn" data-copy-prompt-link-seq="${m.seq}" title="Copy shareable prompt link">Link</button>
             <button type="button" class="msg-act-btn" data-react-seq="${m.seq}" data-reaction="ack" title="React: ack">ack</button>
             <button type="button" class="msg-act-btn" data-jump-seq="${m.seq}" data-jump-ch="${escHtml(m.channel)}" title="Jump to #${m.seq} in channel">#${m.seq}</button>
           </div>
@@ -1378,6 +1409,7 @@ export function renderMessageHtml(
         ${m.subject ? `<div class="msg-subject">${escHtml(m.subject)}</div>` : ''}
         ${!isBlindSealedReply && m.meta?.handoff ? renderHandoffCard(m.meta.handoff) : ''}
         ${isBlindSealedReply ? sealedReplyPlaceholder : `<div class="msg-body">${renderMarkdown(m.body, knownAgents)}</div>`}
+        ${visualHtml}
         ${proposalHtml}${ackHtml}
         ${runMetaHtml}
         ${screenshotHtml}${attachmentsHtml}${filesHtml}
@@ -1388,7 +1420,7 @@ export function renderMessageHtml(
   }
 
   return `
-    <article class="msg-row ${hue} kind-${escHtml(m.kind || 'chat')} ${grouped ? 'grouped' : ''} ${m.pinned ? 'pinned' : ''}${isBlindSealedReply ? ' is-blind-sealed' : ''}" data-seq="${m.seq}">
+    <article class="msg-row msg-card ${hue} kind-${escHtml(m.kind || 'chat')} ${grouped ? 'grouped' : ''} ${m.pinned ? 'pinned' : ''}${isBlindSealedReply ? ' is-blind-sealed' : ''}${isSpeaking ? ' is-speaking' : ''}${isFindMatch ? ' is-find-match' : ''}${isFindActive ? ' is-find-active' : ''}" data-seq="${m.seq}">
       <div class="msg-rail">
         <button type="button" class="seq-link" data-copy-text="#${m.seq}" title="Copy #${m.seq}">#${String(m.seq).padStart(3, '0')}</button>
         <span class="rail-time">${escHtml(formatTime(m.created_at))}</span>
@@ -1413,6 +1445,7 @@ export function renderMessageHtml(
         ${m.subject ? `<div class="msg-subject">${escHtml(m.subject)}</div>` : ''}
         ${!isBlindSealedReply && m.meta?.handoff ? renderHandoffCard(m.meta.handoff) : ''}
         ${bodyBlock}
+        ${visualHtml}
         ${blindFeedBarHtml}
         ${proposalHtml}${ackHtml}
         ${runMetaHtml}
@@ -1429,9 +1462,11 @@ export function renderMessageHtml(
               `<button type="button" class="msg-act-btn" data-react-seq="${m.seq}" data-reaction="${rx}" title="React: ${rx}">${rx}</button>`,
           )
           .join('')}
+        ${readAloudBtnHtml}
         <button type="button" class="msg-act-btn" data-reply-seq="${m.seq}" data-reply-sender="${escHtml(m.sender)}" title="Reply">${iconSvg('reply')}</button>
         <button type="button" class="msg-act-btn" data-open-thread="${m.seq}" title="Open thread">Thread</button>
         <button type="button" class="msg-act-btn" data-copy-msg="${m.seq}" title="Copy message text">${iconSvg('copy')}</button>
+        <button type="button" class="msg-act-btn" data-copy-prompt-link-seq="${m.seq}" title="Copy shareable prompt link">Link</button>
         <button type="button" class="msg-act-btn" data-remember-seq="${m.seq}" title="Remember: save as a memory note">Remember</button>
         <button type="button" class="msg-act-btn" data-save-skill-seq="${m.seq}" data-dev-only="1" title="Save as reusable /skill">${iconSvg('bookmark')}</button>
         <button type="button" class="msg-act-btn" data-pin-seq="${m.seq}" data-pinned="${m.pinned ? 'true' : 'false'}" title="${m.pinned ? 'Unpin' : 'Pin'}">${iconSvg('pin')}</button>
@@ -5217,4 +5252,458 @@ export function renderUsageWindowsSummary(usageWindows = null, { nowMs = Date.no
     ${tilesHtml}
     ${agentsHtml}
   </section>`;
+}
+
+/* ==========================================================================
+   v3.9.0: Sandboxed Visual Replies, Portable Handoff & Safe Prompt Links
+   ========================================================================== */
+
+export const MAX_PROMPT_LINK_CHARS = 8000;
+
+const VISUAL_KIND_LABELS = {
+  chart: 'Chart',
+  svg: 'SVG',
+  diagram: 'Diagram',
+  table: 'Table',
+  html: 'Visual',
+  visual: 'Visual',
+};
+
+function formatVisualKindLabel(rawKind) {
+  const key = String(rawKind || '').trim().toLowerCase();
+  if (!key) return 'Visual';
+  if (Object.prototype.hasOwnProperty.call(VISUAL_KIND_LABELS, key)) {
+    return VISUAL_KIND_LABELS[key];
+  }
+  const clean = key.slice(0, 24);
+  return clean.charAt(0).toUpperCase() + clean.slice(1);
+}
+
+/**
+ * Pure renderer for a strictly sandboxed inline Visual Reply card (`sandbox=""`, zero scripts, strict CSP).
+ * Renders whenever `message.meta?.has_visual || message.meta?.visual_html` is truthy.
+ */
+export function renderVisualReplyCard(message) {
+  if (!message || typeof message !== 'object') return '';
+  if (message.deleted_at || message.meta?.blind_sealed === true) return '';
+  const hasVisual = Boolean(message.meta?.has_visual || message.meta?.visual_html);
+  if (!hasVisual) return '';
+  const seq = Number(message.seq);
+  if (!Number.isFinite(seq) || seq <= 0) return '';
+
+  const title = String(message.meta?.visual_title || message.subject || 'Visual reply').trim() || 'Visual reply';
+  const kindLabel = formatVisualKindLabel(message.meta?.visual_kind);
+
+  return `<div class="visual-reply-card" data-visual-seq="${seq}" role="region" aria-label="${escHtml(title)}">
+    <div class="visual-reply-head">
+      <div class="visual-reply-title-group">
+        <span class="tag-pill visual-reply-kind">${escHtml(kindLabel)}</span>
+        <strong class="visual-reply-title" title="${escHtml(title)}">${escHtml(title)}</strong>
+      </div>
+      <div class="visual-reply-actions">
+        <button type="button" class="btn-secondary btn-xs visual-reply-expand-btn" data-expand-visual-seq="${seq}" data-visual-title="${escHtml(title)}" data-visual-kind="${escHtml(kindLabel)}" title="Expand visual reply in fullscreen modal" aria-label="Expand ${escHtml(title)}">${iconSvg('externalLink')}<span>Expand</span></button>
+      </div>
+    </div>
+    <div class="visual-reply-body">
+      <iframe class="visual-reply-frame" sandbox="" src="/api/messages/${seq}/visual" title="${escHtml(title)}" loading="lazy"></iframe>
+    </div>
+  </div>`;
+}
+
+/**
+ * Parse `/handoff @target [optional prompt]` for portable mid-thread agent handoff.
+ * Returns `null` if input is not a `/handoff` command.
+ */
+export function parseHandoffSlashCommand(rawInput) {
+  const trimmed = String(rawInput || '').trim();
+  const match = /^\/handoff(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (!match) return null;
+  const rest = String(match[1] || '').trim();
+  if (!rest) {
+    return { command: 'handoff', error: 'Usage: /handoff @agent [optional prompt]' };
+  }
+  const tokenMatch = /^(\S+)(?:\s+([\s\S]*))?$/.exec(rest);
+  const rawTarget = tokenMatch ? tokenMatch[1] : '';
+  const target = rawTarget.replace(/^@/, '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  if (!target) {
+    return { command: 'handoff', error: 'Usage: /handoff @agent [optional prompt]' };
+  }
+  const prompt = tokenMatch && tokenMatch[2] ? tokenMatch[2].trim() : '';
+  return { command: 'handoff', to_agent: target, prompt };
+}
+
+function sanitizePromptLinkChannel(raw) {
+  const cleaned = String(raw || '').trim().replace(/^#/, '');
+  if (!cleaned || cleaned.toLowerCase() === 'all') return '';
+  if (!/^[a-z0-9][a-z0-9_-]{0,79}$/i.test(cleaned)) return '';
+  return cleaned.toLowerCase();
+}
+
+/**
+ * Safely parse shareable prompt link query params (`?prompt=...&channel=...&blind=1`).
+ * Never executes anything or alters permissions/branches; bounds prompt to <= 8000 chars.
+ */
+export function parsePromptLinkQuery(searchStr) {
+  const raw = String(searchStr || '').trim();
+  if (!raw) return null;
+  const qsStr = raw.startsWith('?') ? raw.slice(1) : raw;
+  if (!qsStr) return null;
+  let params;
+  try {
+    params = new URLSearchParams(qsStr);
+  } catch {
+    return null;
+  }
+  const rawPrompt = params.get('prompt');
+  if (rawPrompt == null) return null;
+  const prompt = String(rawPrompt).replace(/\u0000/g, '').slice(0, MAX_PROMPT_LINK_CHARS);
+  if (!prompt.trim()) return null;
+
+  const channel = sanitizePromptLinkChannel(params.get('channel'));
+  const rawBlind = String(params.get('blind') || '').trim().toLowerCase();
+  const blind = rawBlind === '1' || rawBlind === 'true';
+
+  return { prompt, channel, blind };
+}
+
+/**
+ * Build a clean, safe shareable prompt draft URL (`${origin}/?prompt=...&channel=...&blind=1`).
+ */
+export function buildPromptLinkUrl(origin, { prompt = '', channel = '', blind = false } = {}) {
+  const cleanPrompt = String(prompt || '').replace(/\u0000/g, '').slice(0, MAX_PROMPT_LINK_CHARS);
+  if (!cleanPrompt.trim()) return '';
+  const base = String(origin || '').trim().replace(/\/+$/, '');
+  const qs = new URLSearchParams();
+  qs.set('prompt', cleanPrompt);
+  const cleanChannel = sanitizePromptLinkChannel(channel);
+  if (cleanChannel) qs.set('channel', cleanChannel);
+  if (blind) qs.set('blind', '1');
+  return `${base}/?${qs.toString()}`;
+}
+
+/* ==========================================================================
+   v4.0.0: Read Aloud TTS, Find-in-Thread, Send-All Queue & Pinned Rooms
+   ========================================================================== */
+
+export const MAX_SPEECH_CHARS = 4000;
+export const PINNED_CHANNELS_STORAGE_KEY = 'agent-hub.pinnedChannels.v1';
+
+/**
+ * Linear-time scanner replacing `[text](url)` and `![alt](url)` with `text`/`alt`
+ * (supports balanced parentheses inside URLs without backtracking regexes).
+ */
+function replaceMarkdownLinksForSpeech(input) {
+  let out = '';
+  let i = 0;
+  const n = input.length;
+  while (i < n) {
+    const isImg = input[i] === '!' && i + 1 < n && input[i + 1] === '[';
+    if (isImg || input[i] === '[') {
+      const openBracket = isImg ? i + 1 : i;
+      let closeBracket = -1;
+      for (let j = openBracket + 1; j < n; j++) {
+        if (input[j] === '\n') break;
+        if (input[j] === ']') {
+          closeBracket = j;
+          break;
+        }
+      }
+      if (closeBracket !== -1 && closeBracket + 1 < n && input[closeBracket + 1] === '(') {
+        let depth = 0;
+        let closeParen = -1;
+        for (let k = closeBracket + 1; k < n; k++) {
+          const ch = input[k];
+          if (ch === '\n') break;
+          if (ch === '(') depth += 1;
+          else if (ch === ')') {
+            depth -= 1;
+            if (depth === 0) {
+              closeParen = k;
+              break;
+            }
+          }
+        }
+        if (closeParen !== -1) {
+          out += input.slice(openBracket + 1, closeBracket);
+          i = closeParen + 1;
+          continue;
+        }
+      }
+    }
+    out += input[i];
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * Strip markdown syntax for clean Web Speech API Read Aloud playback (O(n), bounded to 4,000 chars).
+ */
+export function stripMarkdownForSpeech(body) {
+  const raw = String(body ?? '');
+  if (!raw.trim()) return '';
+
+  // 1. Strip fenced code blocks (``` or ~~~), including unclosed streaming fences
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+  const keptLines = [];
+  let fenceChar = '';
+  for (const line of lines) {
+    const trimmed = line.trimStart();
+    if (!fenceChar) {
+      if (trimmed.startsWith('```')) {
+        const rest = trimmed.slice(3);
+        if (!rest.includes('```')) fenceChar = '`';
+        continue;
+      }
+      if (trimmed.startsWith('~~~')) {
+        const rest = trimmed.slice(3);
+        if (!rest.includes('~~~')) fenceChar = '~';
+        continue;
+      }
+      // Strip horizontal rules (---, ***, ___)
+      const compact = trimmed.replace(/\s+/g, '');
+      if (compact.length >= 3 && (compact === '-'.repeat(compact.length) || compact === '*'.repeat(compact.length) || compact === '_'.repeat(compact.length))) {
+        continue;
+      }
+      // Strip heading prefixes (#) and blockquote markers (>)
+      let cleanLine = line;
+      while (/^\s*>/.test(cleanLine)) {
+        cleanLine = cleanLine.replace(/^\s*>\s?/, '');
+      }
+      cleanLine = cleanLine.replace(/^\s{0,3}#{1,6}\s+/, '');
+      keptLines.push(cleanLine);
+    } else if ((fenceChar === '`' && trimmed.startsWith('```')) || (fenceChar === '~' && trimmed.startsWith('~~~'))) {
+      fenceChar = '';
+    }
+  }
+
+  // 2. Replace markdown links [text](url) and images ![alt](url) with label text
+  let text = replaceMarkdownLinksForSpeech(keptLines.join('\n'));
+
+  // 3. Strip inline backticks
+  text = text.replace(/`+/g, '');
+
+  // 4. Strip bold, italic, and strikethrough markers while preserving snake_case identifiers
+  text = text
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/__([^_\n]+)__/g, '$1')
+    .replace(/~~([^~\n]+)~~/g, '$1')
+    .replace(/\*([^*\n]+)\*/g, '$1')
+    .replace(/(^|[^\w])_([^_\n]+)_(?=[^\w]|$)/g, '$1$2')
+    .replace(/\*\*|~~/g, '');
+
+  // 5. Collapse whitespace and bound to 4,000 chars
+  text = text.replace(/\s+/g, ' ').trim();
+  if (text.length > MAX_SPEECH_CHARS) {
+    text = text.slice(0, MAX_SPEECH_CHARS).trimEnd();
+  }
+  return text;
+}
+
+/**
+ * Pure case-insensitive Find-in-Thread matcher returning matching message `seq` numbers
+ * across `body`, `subject`, and `sender` (skips deleted and sealed blind replies).
+ */
+export function findThreadMatches(messages, query) {
+  if (!Array.isArray(messages)) return [];
+  const q = String(query ?? '').trim().toLowerCase();
+  if (!q) return [];
+  const seqs = [];
+  const seen = new Set();
+  for (const m of messages) {
+    if (!m || m.deleted_at || m.meta?.blind_sealed === true) continue;
+    const seq = Number(m.seq);
+    if (!Number.isFinite(seq) || seq <= 0 || seen.has(seq)) continue;
+    const hay = `${m.body || ''}\n${m.subject || ''}\n${m.sender || ''}`.toLowerCase();
+    if (hay.includes(q)) {
+      seen.add(seq);
+      seqs.push(seq);
+    }
+  }
+  return seqs;
+}
+
+/**
+ * Combine multiple queued prompt items cleanly into a single consolidated prompt payload.
+ */
+export function combineQueuedPrompts(items) {
+  const list = Array.isArray(items) ? items : [];
+  const texts = [];
+  const ids = [];
+  for (const item of list) {
+    if (item == null) continue;
+    const rawText = typeof item === 'string' ? item : (item.text ?? item.prompt ?? item.body ?? '');
+    const cleanText = String(rawText).trim();
+    if (!cleanText) continue;
+    texts.push(cleanText);
+    if (typeof item === 'object' && item.id != null && String(item.id).trim() !== '') {
+      ids.push(String(item.id));
+    }
+  }
+  return {
+    count: texts.length,
+    combinedText: texts.join('\n\n---\n\n'),
+    ids,
+  };
+}
+
+/**
+ * Pure renderer for the Prompt Queue Strip with 1-click "Send all (N)" per agent when >= 2 prompts are queued (strict CSP).
+ */
+export function renderPromptQueueStrip(queues = {}, { editingQueueKey = null } = {}) {
+  const entries = [];
+  const multiQueuedAgents = [];
+  for (const [agentId, items] of Object.entries(queues || {})) {
+    if (!Array.isArray(items) || !items.length) continue;
+    const combined = combineQueuedPrompts(items);
+    if (combined.count >= 2) {
+      multiQueuedAgents.push({ agentId, count: combined.count });
+    }
+    items.forEach((item, idx) => entries.push({ agentId, item, idx, total: items.length }));
+  }
+  if (!entries.length) return '';
+
+  const showAgentOnSendAll = multiQueuedAgents.length > 1;
+  const sendAllBtnsHtml = multiQueuedAgents.length
+    ? `<div class="queue-strip-head-actions">${multiQueuedAgents
+        .map(
+          ({ agentId, count }) =>
+            `<button type="button" class="btn-primary btn-xs queue-send-all-btn" data-send-all-queue-agent="${escHtml(agentId)}" title="Combine and send all ${count} queued prompts to @${escHtml(agentId)} together">${iconSvg('send')}<span>Send all (${count})${showAgentOnSendAll ? ` · @${escHtml(agentId)}` : ''}</span></button>`,
+        )
+        .join('')}</div>`
+    : '';
+
+  const rowsHtml = entries
+    .map(({ agentId, item, idx, total }) => {
+      const id = String(item?.id ?? idx);
+      const key = `${agentId}:${id}`;
+      const isEditing = editingQueueKey === key;
+      const mode = item?.mode === 'steer' ? 'steer' : 'queue';
+      const itemText = String(item?.text || '');
+      const bodyPart = isEditing
+        ? `<form class="queue-edit-form" data-queue-edit-form="${escHtml(agentId)}" data-queue-item="${escHtml(id)}">
+             <input type="text" name="text" class="field-input compact flex-1" value="${escHtml(itemText)}" maxlength="2000" />
+             <button type="submit" class="btn-primary btn-xs">Save</button>
+             <button type="button" class="btn-secondary btn-xs" data-queue-cancel-edit="1">Cancel</button>
+           </form>`
+        : `<span class="queue-item-text" title="${escHtml(itemText)}">${escHtml(itemText.slice(0, 140))}${itemText.length > 140 ? '…' : ''}</span>`;
+      return `<div class="queue-strip-row">
+        <span class="tag-pill">@${escHtml(agentId)}</span>
+        <button type="button" class="tag-pill clickable" data-queue-toggle-mode="${escHtml(agentId)}" data-queue-item="${escHtml(id)}" data-mode="${mode}" title="Click to toggle Steer vs Queue">${mode}</button>
+        ${bodyPart}
+        ${!isEditing ? `<div class="queue-item-actions">
+          <button type="button" class="ghost-icon-btn" data-queue-edit="${escHtml(key)}" title="Edit queued prompt" aria-label="Edit queued prompt">${iconSvg('edit')}</button>
+          <button type="button" class="ghost-icon-btn" data-queue-move="${escHtml(agentId)}" data-queue-item="${escHtml(id)}" data-dir="-1" title="Move up" aria-label="Move up"${idx === 0 ? ' disabled' : ''}>${iconSvg('chevronUp')}</button>
+          <button type="button" class="ghost-icon-btn" data-queue-move="${escHtml(agentId)}" data-queue-item="${escHtml(id)}" data-dir="1" title="Move down" aria-label="Move down"${idx === total - 1 ? ' disabled' : ''}>${iconSvg('chevronDown')}</button>
+          <button type="button" class="ghost-icon-btn" data-queue-remove="${escHtml(agentId)}" data-queue-item="${escHtml(id)}" title="Remove from queue" aria-label="Remove from queue">${iconSvg('close')}</button>
+        </div>` : ''}
+      </div>`;
+    })
+    .join('');
+
+  return `<div class="queue-strip-head"><span class="mono-meta">Prompt Queue (${entries.length})</span>${sendAllBtnsHtml}</div><div class="queue-strip-list">${rowsHtml}</div>`;
+}
+
+/**
+ * Identify default #general channels (including multi-workspace `<wsId>__general`).
+ */
+export function isGeneralChannel(channel) {
+  if (!channel) return false;
+  const name = typeof channel === 'string' ? channel.trim() : String(channel.name || '').trim();
+  if (!name) return false;
+  const wsId = typeof channel === 'object' && channel.workspace_id ? String(channel.workspace_id).trim() : 'default';
+  return name === 'general' || (wsId !== 'default' && name === `${wsId}__general`);
+}
+
+/**
+ * Load user-pinned room names from storage (`agent-hub.pinnedChannels.v1`).
+ */
+export function loadPinnedChannels(storage) {
+  const result = new Set();
+  try {
+    const raw = storage?.getItem?.(PINNED_CHANNELS_STORAGE_KEY);
+    if (!raw) return result;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return result;
+    for (const item of parsed) {
+      const clean = String(item || '').trim();
+      if (clean && clean !== 'all') result.add(clean);
+    }
+  } catch {
+    /* ignore malformed or inaccessible storage */
+  }
+  return result;
+}
+
+/**
+ * Save user-pinned room names to storage (`agent-hub.pinnedChannels.v1`).
+ */
+export function savePinnedChannels(storage, set) {
+  const normalized = new Set();
+  const iter = set instanceof Set ? set : Array.isArray(set) ? set : [];
+  for (const item of iter) {
+    const clean = String(item || '').trim();
+    if (clean && clean !== 'all') normalized.add(clean);
+  }
+  try {
+    storage?.setItem?.(PINNED_CHANNELS_STORAGE_KEY, JSON.stringify([...normalized]));
+  } catch {
+    /* ignore quota/privacy storage errors */
+  }
+  return normalized;
+}
+
+/**
+ * Partition channels into `{ pinned, unpinned, archived }` keeping `#general` pinned at the top,
+ * followed by user-pinned custom rooms, then remaining unpinned rooms, then archived rooms.
+ */
+export function partitionChannelsByPinned(channels, pinnedSet = new Set()) {
+  const list = Array.isArray(channels) ? channels : [];
+  const pinnedNames =
+    pinnedSet instanceof Set
+      ? pinnedSet
+      : new Set(Array.isArray(pinnedSet) ? pinnedSet : []);
+  const general = [];
+  const customPinned = [];
+  const unpinned = [];
+  const archived = [];
+
+  for (const ch of list) {
+    if (!ch || !ch.name) continue;
+    if (ch.archived) {
+      archived.push(ch);
+      continue;
+    }
+    if (isGeneralChannel(ch)) {
+      general.push(ch);
+    } else if (pinnedNames.has(ch.name)) {
+      customPinned.push(ch);
+    } else {
+      unpinned.push(ch);
+    }
+  }
+
+  return {
+    pinned: [...general, ...customPinned],
+    unpinned,
+    archived,
+  };
+}
+
+/**
+ * Pure descriptor builder for the "Pin room" / "Unpin room" channel context menu item.
+ * Always returns `null` for `#general` (and `all`) so `#general` can never be unpinned or broken.
+ */
+export function buildChannelPinMenuItem(channel, { pinned = false, onTogglePin = null } = {}) {
+  const name = typeof channel === 'string' ? channel.trim() : String(channel?.name || '').trim();
+  if (!name || name === 'all' || isGeneralChannel(channel)) return null;
+  const archived = Boolean(typeof channel === 'object' && channel?.archived);
+  if (archived && !pinned) return null;
+  const isPinned = Boolean(pinned);
+  return {
+    id: isPinned ? 'unpin' : 'pin',
+    label: isPinned ? 'Unpin room' : 'Pin room',
+    pinned: isPinned,
+    action: onTogglePin,
+  };
 }

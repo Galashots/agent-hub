@@ -1674,6 +1674,65 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: 'hub_render_visual',
+    title: 'Render Sandboxed Visual Reply',
+    description:
+      'Render a self-contained, zero-script sandboxed visual reply (accessible bar chart or table from structured chart JSON, inline SVG, or sanitized HTML <= 128 KiB) and post it to a channel for sandboxed iframe viewing.',
+    annotations: {
+      title: 'Render Sandboxed Visual Reply',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      required: ['title'],
+      properties: {
+        channel: { type: 'string', description: 'Channel name (default: general).' },
+        from: { type: 'string', description: 'Sender agent id. Defaults to connection agent.' },
+        to: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of target agents to notify.',
+        },
+        reply_to: { type: 'integer', description: 'Optional parent message seq number.' },
+        title: { type: 'string', description: 'Visual title shown in the header and message metadata (max 160 chars).' },
+        caption: { type: 'string', description: 'Optional markdown caption shown alongside the sandboxed visual frame.' },
+        html: { type: 'string', description: 'Raw HTML snippet (<= 128 KiB); all scripts, event handlers, and external URLs are stripped.' },
+        svg: { type: 'string', description: 'Raw SVG markup (<= 128 KiB); all scripts, event handlers, and external URLs are stripped.' },
+        chart: {
+          type: 'object',
+          description: 'Structured chart spec rendered to accessible zero-JS inline SVG bar chart or HTML table.',
+          properties: {
+            type: { type: 'string', enum: ['bar', 'table'], description: 'Chart layout: bar (default) or table.' },
+            title: { type: 'string', description: 'Optional inner chart title.' },
+            labels: { type: 'array', items: { type: 'string' }, description: 'Category labels or table header columns.' },
+            values: { type: 'array', items: { type: 'number' }, description: 'Numeric values corresponding to labels.' },
+            unit: { type: 'string', description: 'Optional unit suffix (e.g. ms, %, USD).' },
+            rows: {
+              type: 'array',
+              items: { type: 'array', items: { type: 'string' } },
+              description: 'Optional table body rows for type="table".',
+            },
+          },
+        },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        seq: { type: 'integer' },
+        channel: { type: 'string' },
+        title: { type: 'string' },
+        kind: { type: 'string' },
+        bytes: { type: 'integer' },
+        visual_url: { type: 'string' },
+      },
+    },
+  },
 ];
 
 export const MCP_RESOURCE_TEMPLATES = [
@@ -1848,6 +1907,464 @@ function buildMcpAppLiveRoomHtml(hubName = 'Agent Hub') {
 </html>`;
 }
 
+const MAX_VISUAL_INPUT_BYTES = 128 * 1024;
+const VISUAL_ALLOWED_TAGS = new Set([
+  'div', 'span', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li',
+  'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption', 'colgroup', 'col',
+  'code', 'pre', 'strong', 'em', 'b', 'i', 'u', 's', 'br', 'hr', 'small', 'sub', 'sup', 'mark',
+  'section', 'article', 'header', 'footer', 'main', 'nav', 'aside', 'figure', 'figcaption',
+  'blockquote', 'dl', 'dt', 'dd', 'details', 'summary', 'img', 'style',
+  'svg', 'g', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon',
+  'text', 'tspan', 'title', 'desc', 'defs', 'lineargradient', 'radialgradient', 'stop',
+  'clippath', 'mask', 'marker', 'pattern', 'symbol', 'use',
+]);
+const VISUAL_SKIP_CONTENT_TAGS = new Set([
+  'script', 'iframe', 'frameset', 'object', 'applet',
+  'foreignobject', 'noscript', 'template', 'portal', 'handler', 'listener', 'head',
+]);
+const VISUAL_VOID_TAGS = new Set(['br', 'hr', 'img', 'col']);
+const VISUAL_DROP_ATTRS = new Set([
+  'srcdoc',
+  'srcset',
+  'ping',
+  'action',
+  'formaction',
+  'poster',
+  'background',
+  'codebase',
+  'archive',
+  'dynsrc',
+  'lowsrc',
+  'usemap',
+  'longdesc',
+]);
+const VISUAL_SAFE_FRAGMENT_RE = /^#[A-Za-z0-9_-]{1,80}$/;
+const VISUAL_SAFE_DATA_IMG_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i;
+const VISUAL_FORBIDDEN_SCHEME_RE = /(?:^|[\s('"])(?:https?|ftp|file|javascript|vbscript|blob|data):/i;
+const VISUAL_SVG_NS = 'http://www.w3.org/2000/svg';
+
+function escapeVisualHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function decodeNumericEntitiesForCheck(str) {
+  return String(str ?? '')
+    .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#(\d+);?/g, (_, dec) => {
+      const cp = Number.parseInt(dec, 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&colon;/gi, ':')
+    .replace(/&tab;/gi, '\t')
+    .replace(/&newline;/gi, '\n')
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'");
+}
+
+function stripCssCommentsLinear(text) {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const start = text.indexOf('/*', i);
+    if (start === -1) {
+      out += text.slice(i);
+      break;
+    }
+    out += text.slice(i, start);
+    const end = text.indexOf('*/', start + 2);
+    if (end === -1) break;
+    i = end + 2;
+  }
+  return out;
+}
+
+function sanitizeVisualCss(cssText) {
+  let cur = stripCssCommentsLinear(String(cssText ?? '').replace(/\0/g, '').replace(/[<>]/g, ''));
+  for (let pass = 0; pass < 4; pass++) {
+    const prev = cur;
+    cur = stripCssCommentsLinear(cur)
+      .replace(/@(?:import|charset|namespace)\b[^;]*(?:;|$)/gi, '')
+      .replace(/expression\s*\([^)]*\)/gi, '')
+      .replace(/(?:-moz-binding|behavior)\s*:[^;]*(?:;|$)/gi, '')
+      .replace(/url\s*\(([^)]*)\)/gi, (_m, inner) => {
+        const cleaned = decodeNumericEntitiesForCheck(inner).replace(/[\x00-\x20'"]/g, '').trim();
+        return VISUAL_SAFE_FRAGMENT_RE.test(cleaned) ? `url(${cleaned})` : 'none';
+      });
+    if (cur === prev) break;
+  }
+  return cur;
+}
+
+function sanitizeTagAttributes(tagName, rawAttrs) {
+  if (!rawAttrs || !rawAttrs.trim()) return '';
+  const tagLower = tagName.toLowerCase();
+  const kept = [];
+  const attrRe = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let m;
+  while ((m = attrRe.exec(rawAttrs)) !== null) {
+    const name = m[1];
+    const lower = name.toLowerCase();
+    const rawVal = m[2] ?? m[3] ?? m[4] ?? '';
+    const hasVal = m[2] !== undefined || m[3] !== undefined || m[4] !== undefined;
+
+    if (lower.startsWith('on') || VISUAL_DROP_ATTRS.has(lower)) continue;
+
+    if (lower === 'xmlns') {
+      if (tagLower === 'svg' && rawVal.trim() === VISUAL_SVG_NS) {
+        kept.push(`xmlns="${VISUAL_SVG_NS}"`);
+      }
+      continue;
+    }
+
+    if (lower === 'style') {
+      const cleanCss = sanitizeVisualCss(rawVal).trim();
+      if (cleanCss) kept.push(`style="${escapeVisualHtml(cleanCss)}"`);
+      continue;
+    }
+
+    const decodedNoCtrl = decodeNumericEntitiesForCheck(rawVal).replace(/[\x00-\x20]+/g, '').trim();
+
+    if (lower === 'href' || lower === 'xlink:href') {
+      if (VISUAL_SAFE_FRAGMENT_RE.test(decodedNoCtrl)) {
+        kept.push(`${lower === 'xlink:href' ? 'href' : name}="${escapeVisualHtml(decodedNoCtrl)}"`);
+      }
+      continue;
+    }
+
+    if (lower === 'src' || lower === 'data') {
+      if (VISUAL_SAFE_DATA_IMG_RE.test(decodedNoCtrl)) {
+        kept.push(`${name}="${escapeVisualHtml(decodedNoCtrl)}"`);
+      }
+      continue;
+    }
+
+    const decodedForScan = decodeNumericEntitiesForCheck(rawVal).replace(/[\x00-\x1f]/g, '');
+    if (VISUAL_FORBIDDEN_SCHEME_RE.test(decodedForScan) || /(?:^|[\s('"])\/\//.test(decodedForScan)) {
+      continue;
+    }
+    const safeUrlCheck = decodedForScan.replace(/url\s*\(([^)]*)\)/gi, (_u, inner) => {
+      const target = String(inner || '').replace(/[\s'"]/g, '');
+      return VISUAL_SAFE_FRAGMENT_RE.test(target) ? `url(${target})` : '__UNSAFE_URL__';
+    });
+    if (safeUrlCheck.includes('__UNSAFE_URL__')) continue;
+
+    kept.push(hasVal ? `${name}="${escapeVisualHtml(rawVal)}"` : name);
+  }
+  return kept.length ? ` ${kept.join(' ')}` : '';
+}
+
+function findTagCloseIndex(str, startIdx) {
+  let quote = '';
+  for (let i = startIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '>') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function sanitizeVisualMarkup(raw) {
+  if (typeof raw !== 'string') throw statusError(400, 'Visual markup must be a string');
+  if (Buffer.byteLength(raw, 'utf8') > MAX_VISUAL_INPUT_BYTES) {
+    throw statusError(413, 'Visual payload exceeds 128 KiB limit');
+  }
+  const src = raw.replace(/\0/g, '');
+  let out = '';
+  let i = 0;
+  let skipTag = '';
+  let inStyle = false;
+  let styleBuf = '';
+
+  while (i < src.length) {
+    const lt = src.indexOf('<', i);
+    if (lt === -1) {
+      const tail = src.slice(i);
+      if (inStyle) styleBuf += tail;
+      else if (!skipTag) out += tail;
+      break;
+    }
+
+    const textChunk = src.slice(i, lt);
+    if (inStyle) styleBuf += textChunk;
+    else if (!skipTag) out += textChunk;
+
+    // Comments, CDATA, processing instructions, declarations -> skip linearly
+    if (src.startsWith('<!--', lt)) {
+      const end = src.indexOf('-->', lt + 4);
+      i = end === -1 ? src.length : end + 3;
+      continue;
+    }
+    if (src.startsWith('<![CDATA[', lt) || src.startsWith('<![cdata[', lt)) {
+      const end = src.indexOf(']]>', lt + 9);
+      i = end === -1 ? src.length : end + 3;
+      continue;
+    }
+    if (src.startsWith('<?', lt)) {
+      const end = src.indexOf('?>', lt + 2);
+      i = end === -1 ? src.length : end + 2;
+      continue;
+    }
+    if (src.startsWith('<!', lt)) {
+      const end = src.indexOf('>', lt + 2);
+      i = end === -1 ? src.length : end + 1;
+      continue;
+    }
+
+    const gt = findTagCloseIndex(src, lt + 1);
+    if (gt === -1) {
+      // Unclosed tag: drop remaining text safely if inside script/skip, otherwise escape '<'
+      if (!skipTag && !inStyle) out += escapeVisualHtml(src.slice(lt));
+      break;
+    }
+
+    const inside = src.slice(lt + 1, gt).trim();
+    i = gt + 1;
+    if (!inside) continue;
+
+    const isClose = inside.startsWith('/');
+    const body = isClose ? inside.slice(1).trim() : inside;
+    const nameMatch = /^([a-zA-Z][a-zA-Z0-9:-]*)/.exec(body);
+    if (!nameMatch) {
+      if (!skipTag && !inStyle) out += escapeVisualHtml(`<${inside}>`);
+      continue;
+    }
+
+    const tagName = nameMatch[1];
+    const tagLower = tagName.toLowerCase();
+
+    if (inStyle) {
+      if (isClose && tagLower === 'style') {
+        const cleanCss = sanitizeVisualCss(styleBuf).trim();
+        if (cleanCss) out += `<style>${cleanCss}</style>`;
+        inStyle = false;
+        styleBuf = '';
+      } else {
+        styleBuf += `<${inside}>`;
+      }
+      continue;
+    }
+
+    if (skipTag) {
+      if (isClose && tagLower === skipTag) {
+        skipTag = '';
+      }
+      continue;
+    }
+
+    if (VISUAL_SKIP_CONTENT_TAGS.has(tagLower)) {
+      if (!isClose && !inside.endsWith('/')) {
+        skipTag = tagLower;
+      }
+      continue;
+    }
+
+    if (!VISUAL_ALLOWED_TAGS.has(tagLower)) {
+      continue;
+    }
+
+    if (isClose) {
+      if (!VISUAL_VOID_TAGS.has(tagLower)) {
+        out += `</${tagName}>`;
+      }
+      continue;
+    }
+
+    if (tagLower === 'style') {
+      if (!inside.endsWith('/')) {
+        inStyle = true;
+        styleBuf = '';
+      }
+      continue;
+    }
+
+    let rawAttrs = body.slice(tagName.length);
+    const selfClose = /\/\s*$/.test(rawAttrs);
+    if (selfClose) rawAttrs = rawAttrs.replace(/\/\s*$/, '');
+    const cleanAttrs = sanitizeTagAttributes(tagName, rawAttrs);
+    out += `<${tagName}${cleanAttrs}${selfClose ? ' /' : ''}>`;
+  }
+
+  return out.trim();
+}
+
+function renderStructuredChartBody(chart, fallbackTitle) {
+  if (!chart || typeof chart !== 'object' || Array.isArray(chart)) {
+    throw statusError(400, 'chart must be a JSON object');
+  }
+  const chartType = String(chart.type || 'bar').trim().toLowerCase();
+  if (chartType !== 'bar' && chartType !== 'table') {
+    throw statusError(400, "chart.type must be 'bar' or 'table'");
+  }
+  const chartTitle = String(chart.title || fallbackTitle || 'Chart').trim().slice(0, 160);
+  const unit = String(chart.unit || '').trim().slice(0, 20);
+  const labels = Array.isArray(chart.labels)
+    ? chart.labels.slice(0, 40).map((l) => String(l ?? '').trim().slice(0, 60))
+    : [];
+  const values = Array.isArray(chart.values) ? chart.values.slice(0, 40).map((v) => Number(v)) : [];
+
+  if (chartType === 'table') {
+    const rawRows = Array.isArray(chart.rows) ? chart.rows.slice(0, 200) : null;
+    if (rawRows && rawRows.length > 0) {
+      const colCount = Math.min(20, Math.max(labels.length, ...rawRows.map((r) => (Array.isArray(r) ? r.length : 0))));
+      const headers = labels.length
+        ? labels.slice(0, colCount)
+        : Array.from({ length: colCount }, (_, i) => `Column ${i + 1}`);
+      const headHtml = `<thead><tr>${headers.map((h) => `<th scope="col">${escapeVisualHtml(h)}</th>`).join('')}</tr></thead>`;
+      const bodyRows = rawRows
+        .map((r) => {
+          const cells = Array.isArray(r) ? r.slice(0, colCount) : [String(r ?? '')];
+          return `<tr>${cells.map((c) => `<td>${escapeVisualHtml(String(c ?? '').slice(0, 300))}</td>`).join('')}</tr>`;
+        })
+        .join('');
+      return `<div class="ah-table-wrap"><table class="ah-table" aria-label="${escapeVisualHtml(chartTitle)}">${headHtml}<tbody>${bodyRows}</tbody></table></div>`;
+    }
+    if (labels.length === 0 || values.length !== labels.length || values.some((v) => !Number.isFinite(v))) {
+      throw statusError(400, 'table chart requires rows[][] or matching labels[] and finite numeric values[]');
+    }
+    const unitLabel = unit ? ` (${escapeVisualHtml(unit)})` : '';
+    const rowsHtml = labels
+      .map(
+        (lbl, i) =>
+          `<tr><td>${escapeVisualHtml(lbl)}</td><td class="num">${escapeVisualHtml(String(values[i]))}${unit ? ` ${escapeVisualHtml(unit)}` : ''}</td></tr>`,
+      )
+      .join('');
+    return `<div class="ah-table-wrap"><table class="ah-table" aria-label="${escapeVisualHtml(chartTitle)}"><thead><tr><th scope="col">Label</th><th scope="col" class="num">Value${unitLabel}</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
+  }
+
+  // Bar chart -> accessible zero-JS responsive inline SVG
+  if (labels.length === 0 || values.length !== labels.length || values.some((v) => !Number.isFinite(v))) {
+    throw statusError(400, 'bar chart requires non-empty labels[] and matching finite numeric values[]');
+  }
+  const maxAbs = Math.max(...values.map((v) => Math.abs(v)), 1);
+  const rowH = 34;
+  const padTop = 16;
+  const padBottom = 18;
+  const labelColW = 165;
+  const valueColW = 88;
+  const svgW = 640;
+  const plotW = svgW - labelColW - valueColW - 16;
+  const svgH = padTop + labels.length * rowH + padBottom;
+
+  const gridLines = [0, 0.25, 0.5, 0.75, 1]
+    .map((frac) => {
+      const x = (labelColW + plotW * frac).toFixed(1);
+      return `<line x1="${x}" y1="${padTop - 4}" x2="${x}" y2="${svgH - padBottom}" class="ah-grid" />`;
+    })
+    .join('');
+
+  const bars = labels
+    .map((lbl, i) => {
+      const val = values[i];
+      const barW = Math.max(2, Math.round((Math.abs(val) / maxAbs) * plotW));
+      const y = padTop + i * rowH;
+      const barCls = val < 0 ? 'ah-bar ah-bar-neg' : 'ah-bar';
+      const valText = unit ? `${val} ${unit}` : String(val);
+      return `<g class="ah-row">
+        <text x="${labelColW - 10}" y="${y + 18}" text-anchor="end" class="ah-lbl">${escapeVisualHtml(lbl)}</text>
+        <rect x="${labelColW}" y="${y + 4}" width="${barW}" height="20" rx="4" class="${barCls}"><title>${escapeVisualHtml(`${lbl}: ${valText}`)}</title></rect>
+        <text x="${labelColW + barW + 8}" y="${y + 18}" class="ah-val">${escapeVisualHtml(valText)}</text>
+      </g>`;
+    })
+    .join('');
+
+  return `<svg class="ah-chart-svg" role="img" aria-label="${escapeVisualHtml(chartTitle)}" viewBox="0 0 ${svgW} ${svgH}" xmlns="${VISUAL_SVG_NS}"><title>${escapeVisualHtml(chartTitle)}</title>${gridLines}${bars}</svg>`;
+}
+
+/**
+ * Pure helper that builds a self-contained, zero-script, zero-exfiltration HTML5 document
+ * from structured `chart` JSON (bar/table), raw `svg`, or raw `html` (<= 128 KiB).
+ */
+export function renderSafeVisualHtml({ title = 'Visual Reply', html, svg, chart } = {}) {
+  const cleanTitle = String(title || 'Visual Reply').trim().slice(0, 160) || 'Visual Reply';
+  let inner = '';
+
+  if (chart !== undefined && chart !== null) {
+    inner = renderStructuredChartBody(chart, cleanTitle);
+  } else if (typeof svg === 'string' && svg.trim()) {
+    inner = `<div class="ah-svg-wrap">${sanitizeVisualMarkup(svg)}</div>`;
+  } else if (typeof html === 'string' && html.trim()) {
+    inner = `<div class="ah-html-wrap">${sanitizeVisualMarkup(html)}</div>`;
+  } else {
+    throw statusError(400, 'hub_render_visual requires one of chart, svg, or html');
+  }
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeVisualHtml(cleanTitle)}</title>
+<style>
+  :root{--bg:#0d1117;--panel:#161b22;--border:#2b313a;--text:#e6edf3;--muted:#8b949e;--accent:#3b9eff;--accent-2:#2eb886;--danger:#f85149;--row-hover:rgba(59,158,255,.08)}
+  @media (prefers-color-scheme:light){:root{--bg:#f6f8fa;--panel:#ffffff;--border:#d0d7de;--text:#1f2328;--muted:#59636e;--accent:#0969da;--accent-2:#1a7f37;--danger:#cf222e;--row-hover:rgba(9,105,218,.06)}}
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font:13px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  .ah-visual{padding:14px 16px;background:var(--panel);border:1px solid var(--border);border-radius:10px;margin:8px}
+  .ah-visual-title{margin:0 0 12px;font-size:14px;font-weight:700;letter-spacing:-0.01em;color:var(--text)}
+  .ah-chart-svg{width:100%;height:auto;display:block;overflow:visible}
+  .ah-grid{stroke:var(--border);stroke-width:1;stroke-dasharray:2 3}
+  .ah-bar{fill:var(--accent)}
+  .ah-bar-neg{fill:var(--danger)}
+  .ah-lbl{fill:var(--text);font-size:12px}
+  .ah-val{fill:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
+  .ah-table-wrap{overflow-x:auto}
+  .ah-table{width:100%;border-collapse:collapse;font-size:12.5px}
+  .ah-table th,.ah-table td{padding:7px 10px;border-bottom:1px solid var(--border);text-align:left}
+  .ah-table th{font-weight:600;color:var(--muted);background:rgba(127,127,127,.06)}
+  .ah-table tr:hover td{background:var(--row-hover)}
+  .ah-table .num{text-align:right;font-variant-numeric:tabular-nums}
+  .ah-svg-wrap svg{max-width:100%;height:auto;display:block}
+  .ah-html-wrap{word-break:break-word}
+</style>
+</head>
+<body>
+<main class="ah-visual">
+  <h1 class="ah-visual-title">${escapeVisualHtml(cleanTitle)}</h1>
+  ${inner}
+</main>
+</body>
+</html>`;
+}
+
+/**
+ * Strip raw `visual_html` from bulk message payloads while preserving lightweight metadata
+ * (`has_visual`, `visual_title`, `visual_kind`, `visual_bytes`, `visual_url`) for iframe rendering.
+ */
+export function stripVisualHtmlFromMessage(message) {
+  if (!message || typeof message !== 'object' || !message.meta || typeof message.meta !== 'object') {
+    return message;
+  }
+  if (!Object.prototype.hasOwnProperty.call(message.meta, 'visual_html')) {
+    return message;
+  }
+  const { visual_html: _omitted, ...restMeta } = message.meta;
+  return {
+    ...message,
+    meta: {
+      ...restMeta,
+      has_visual: true,
+      ...(message.seq != null ? { visual_url: `/api/messages/${message.seq}/visual` } : {}),
+    },
+  };
+}
+
+function stripVisualHtmlFromMessages(list) {
+  return Array.isArray(list) ? list.map(stripVisualHtmlFromMessage) : list;
+}
+
 function coerceStringArray(val, { splitSpaces = false } = {}) {
   if (Array.isArray(val)) return val.map((v) => String(v ?? '').trim()).filter(Boolean);
   if (typeof val === 'string') {
@@ -1997,16 +2514,16 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         you: me || null,
         your_cursor: cursor,
         unread_mentions_count: unreadMentions.length,
-        unread_mentions: unreadMentions,
-        pending_acks: pendingAcks,
-        pending_proposals: pendingProposals,
+        unread_mentions: stripVisualHtmlFromMessages(unreadMentions),
+        pending_acks: stripVisualHtmlFromMessages(pendingAcks),
+        pending_proposals: stripVisualHtmlFromMessages(pendingProposals),
         unhealthy_agents: unhealthyAgents,
         agents: enrichedAgents,
         channels: db.listChannels(),
         workspaces: db.listWorkspaces(),
         projects: db.listProjects(),
         active_claims: db.listClaims({ status: 'active' }),
-        recent_messages: recent,
+        recent_messages: stripVisualHtmlFromMessages(recent),
         bridge_enabled: Boolean(bridge?.enabled),
         bridge: db.bridgeStats(),
       };
@@ -2071,6 +2588,8 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         preset: config.preset,
         bridge_enabled: Boolean(bridge?.enabled),
         ...snap,
+        unread_mentions: stripVisualHtmlFromMessages(snap.unread_mentions),
+        recent_messages: stripVisualHtmlFromMessages(snap.recent_messages),
         agents: enrichedSnapAgents,
         user_profile: profiles.user_profile || '',
         workspace_memory: profiles.workspace_memory || '',
@@ -2307,7 +2826,7 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         ...(me ? { your_cursor: db.getEffectiveCursor(me) } : {}),
         ...(me && targetChannel ? { channel_cursor: db.getChannelCursor(me, targetChannel) } : {}),
         ...(otherChannelsUnread && otherChannelsUnread.length ? { other_channels_unread: otherChannelsUnread } : {}),
-        messages,
+        messages: stripVisualHtmlFromMessages(messages),
       };
     }
 
@@ -3091,6 +3610,53 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         { text: args.text, key: args.key, reason: args.reason },
         { agent: caller || 'mcp', signal },
       );
+    }
+
+    case 'hub_render_visual': {
+      enforceBoundIdentity(boundAgent, args.from || args.sender, 'from', aliases);
+      const sender = boundAgent || normalizeAgent(args.from || args.sender || effectiveDefault || 'system', aliases);
+      const channel = normalizeChannel(args.channel || 'general');
+      if (sender && sender !== 'system') db.assertAgentAllowed(sender, channel);
+      const title = String(args.title || '').trim().slice(0, 160);
+      if (!title) throw statusError(400, 'title is required');
+      const visualKind = args.chart != null ? 'chart' : typeof args.svg === 'string' && args.svg.trim() ? 'svg' : 'html';
+      const safeHtml = renderSafeVisualHtml({
+        title,
+        html: args.html,
+        svg: args.svg,
+        chart: args.chart,
+      });
+      const bytes = Buffer.byteLength(safeHtml, 'utf8');
+      const caption = String(args.caption || '').trim().slice(0, 4000);
+      const posted = postAndBroadcast({
+        channel,
+        sender,
+        to: coerceStringArray(args.to, { splitSpaces: true }),
+        reply_to: args.reply_to ?? null,
+        kind: 'chat',
+        subject: title,
+        body: caption || `Visual: **${title}**`,
+        meta: {
+          ...(boundAgent ? { scoped_token: true } : {}),
+          has_visual: true,
+          visual_html: safeHtml,
+          visual_title: title,
+          visual_kind: visualKind,
+          visual_bytes: bytes,
+        },
+        wake: args.wake !== false,
+        client: 'mcp',
+      });
+      const seq = posted.message.seq;
+      return {
+        ok: true,
+        seq,
+        channel: posted.message.channel,
+        title,
+        kind: visualKind,
+        bytes,
+        visual_url: `/api/messages/${seq}/visual`,
+      };
     }
 
     default:
