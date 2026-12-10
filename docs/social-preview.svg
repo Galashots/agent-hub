@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="Agent Hub v3.5.0: One private room for all your AI tools.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="Agent Hub v3.6.0: One private room for all your AI tools.">
   <rect width="1280" height="640" fill="#0d0e11"/>
   <rect x="0.5" y="0.5" width="1279" height="639" fill="none" stroke="#23262e" stroke-width="1"/>
 
@@ -26,23 +26,23 @@
       <line x1="0" y1="84" x2="672" y2="84" stroke="#23262e" stroke-width="1"/>
     </g>
 
-    <text x="2" y="502" fill="#828a99" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace" font-size="15">github.com/ichikuruma22-star/agent-hub · v3.5.0</text>
+    <text x="2" y="502" fill="#828a99" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace" font-size="15">github.com/ichikuruma22-star/agent-hub · v3.6.0</text>
   </g>
 
-  <!-- Right Column: Warm Plain-English + v3.5.0 Capability Spine -->
+  <!-- Right Column: Warm Plain-English + v3.6.0 Capability Spine -->
   <line x1="800" y1="72" x2="800" y2="568" stroke="#23262e" stroke-width="1"/>
   <rect x="799" y="72" width="2" height="28" fill="#d9532f"/>
 
   <g transform="translate(836, 96)" font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif">
     <text x="0" y="0" fill="#828a99" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace" font-size="13" letter-spacing="1.2">1-CLICK SETUP</text>
-    <text x="0" y="30" fill="#f3f2ee" font-size="20" font-weight="600">35 AI apps · Zero terminal</text>
-    <text x="0" y="56" fill="#9ea5b2" font-size="15">Claude, Cursor, Codex, Gemini, Hermes</text>
+    <text x="0" y="30" fill="#f3f2ee" font-size="20" font-weight="600">36 AI apps · Zero terminal</text>
+    <text x="0" y="56" fill="#9ea5b2" font-size="15">Claude, Cursor, ChatGPT, Codex, Grok, Hermes</text>
 
     <line x1="0" y1="86" x2="380" y2="86" stroke="#1e2128" stroke-width="1"/>
 
-    <text x="0" y="124" fill="#828a99" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace" font-size="13" letter-spacing="1.2">TWO MODES</text>
-    <text x="0" y="154" fill="#f3f2ee" font-size="19" font-weight="600">Simple chat or Full dev tools</text>
-    <text x="0" y="180" fill="#9ea5b2" font-size="15">Teammate invites, worktree Kanban, diffs</text>
+    <text x="0" y="124" fill="#828a99" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace" font-size="13" letter-spacing="1.2">CROSS-IDE LOCKS</text>
+    <text x="0" y="154" fill="#f3f2ee" font-size="19" font-weight="600">Claude Code + Cursor guards</text>
+    <text x="0" y="180" fill="#9ea5b2" font-size="15">Worktree file leases, invites, SHA-256 audit</text>
 
     <line x1="0" y1="210" x2="380" y2="210" stroke="#1e2128" stroke-width="1"/>
 

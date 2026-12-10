@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -21,7 +21,6 @@ import {
 import { AutoWakeEngine } from './auto-wake.mjs';
 import { AgentBusBridge, TELEGRAM_TOKEN_KEY, TelegramBridge } from './bridge.mjs';
 import {
-  SUPPORTED_SETUP_CLIENTS,
   VERSION,
   compareSemver,
   ensureDataDir,
@@ -30,6 +29,7 @@ import {
   normalizeAgent,
   normalizeChannel,
   nowIso,
+  parseAllowedOrigins,
   resolveDefaultDataDir,
   timingSafeTokenEqual,
 } from './config.mjs';
@@ -59,6 +59,8 @@ import {
 import { MAX_SCREENSHOTS, MAX_SCREENSHOT_BYTES, MAX_GALLERY_BYTES } from './public/assets/chat-images.js';
 import { desktopInventoryFile, readDesktopClients } from './desktop-clients.mjs';
 import {
+  SUPPORTED_HOOK_CLIENTS,
+  SUPPORTED_SETUP_CLIENTS,
   applyHooksConfig,
   buildClientDefinitions,
   getClientRestartHint,
@@ -93,6 +95,246 @@ import {
 import { WEBHOOK_TOKEN_KEY, sendWebhookNotification, validateWebhookConfigInput } from './notify.mjs';
 
 export { compareSemver };
+
+const CHATGPT_ORIGINS = Object.freeze(['https://chatgpt.com', 'https://chat.openai.com']);
+const AUDIT_GENESIS_HASH = '0'.repeat(64);
+const AUDIT_SHA256_RE = /^[0-9a-f]{64}$/;
+
+function validateStrictHttpsOrigin(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 255 || trimmed.includes('*')) return null;
+  let u;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== 'https:') return null;
+  if (u.username || u.password || u.search || u.hash) return null;
+  if (u.pathname && u.pathname !== '/') return null;
+  if (!u.hostname || u.origin !== trimmed) return null;
+  return u.origin;
+}
+
+function detectLanUrls(portNum, netIfacesFn = os.networkInterfaces) {
+  const urls = [];
+  const seen = new Set();
+  let ifaces = {};
+  try {
+    ifaces = netIfacesFn() || {};
+  } catch {
+    ifaces = {};
+  }
+  for (const list of Object.values(ifaces)) {
+    if (!Array.isArray(list)) continue;
+    for (const info of list) {
+      if (!info || info.internal) continue;
+      if (info.family !== 'IPv4' && info.family !== 4) continue;
+      const ip = String(info.address || '').trim();
+      if (!ip || ip === '127.0.0.1' || ip.startsWith('169.254.')) continue;
+      const candidate = `http://${ip}:${portNum}`;
+      if (!seen.has(candidate)) {
+        seen.add(candidate);
+        urls.push(candidate);
+      }
+    }
+  }
+  return urls;
+}
+
+function detectTailscaleStatus(execFileFn = execFile) {
+  return new Promise((resolve) => {
+    try {
+      execFileFn(
+        'tailscale',
+        ['status', '--json'],
+        { shell: false, windowsHide: true, timeout: 2000, maxBuffer: 1024 * 1024 },
+        (err, stdout) => {
+          if (err) {
+            const notFound = err.code === 'ENOENT';
+            return resolve({
+              installed: !notFound,
+              running: false,
+              dnsName: null,
+              httpsUrl: null,
+              ip: null,
+            });
+          }
+          try {
+            const parsed = JSON.parse(String(stdout || '{}'));
+            const rawDns = typeof parsed?.Self?.DNSName === 'string' ? parsed.Self.DNSName.trim() : '';
+            const dnsName = rawDns.replace(/\.+$/, '') || null;
+            const ipList = Array.isArray(parsed?.Self?.TailscaleIPs) ? parsed.Self.TailscaleIPs : [];
+            const ip = typeof ipList[0] === 'string' && ipList[0].trim() ? ipList[0].trim() : null;
+            const state = String(parsed?.BackendState || '');
+            const running =
+              state === 'Running' ||
+              (state !== 'Stopped' &&
+                state !== 'NeedsLogin' &&
+                state !== 'NoState' &&
+                Boolean(parsed?.Self?.Online || dnsName));
+            const httpsUrl = dnsName ? `https://${dnsName}` : null;
+            resolve({
+              installed: true,
+              running,
+              dnsName,
+              httpsUrl,
+              ip,
+            });
+          } catch {
+            resolve({
+              installed: true,
+              running: false,
+              dnsName: null,
+              httpsUrl: null,
+              ip: null,
+            });
+          }
+        },
+      );
+    } catch {
+      resolve({
+        installed: false,
+        running: false,
+        dnsName: null,
+        httpsUrl: null,
+        ip: null,
+      });
+    }
+  });
+}
+
+export function buildAuditChainJsonl(
+  messages = [],
+  { hubName = 'Agent Hub', workspaceId = 'all', exportedAt = nowIso(), redact = true } = {},
+) {
+  const list = Array.isArray(messages) ? messages : [];
+  const lines = [];
+  let prevHash = AUDIT_GENESIS_HASH;
+
+  for (let index = 0; index < list.length; index++) {
+    const m = list[index] || {};
+    const rawSubject = String(m.subject ?? '');
+    const rawBody = String(m.body ?? '');
+    const canonicalPayload = {
+      type: 'message',
+      index,
+      seq: m.seq ?? null,
+      channel: String(m.channel || 'general'),
+      timestamp: String(m.created_at || m.timestamp || ''),
+      sender: String(m.sender || ''),
+      kind: String(m.kind || 'chat'),
+      subject: redact !== false ? redactSecrets(rawSubject) : rawSubject,
+      body: redact !== false ? redactSecrets(rawBody) : rawBody,
+    };
+    const entryHash = crypto
+      .createHash('sha256')
+      .update(`${prevHash}\n${JSON.stringify(canonicalPayload)}`)
+      .digest('hex');
+    lines.push(JSON.stringify({ ...canonicalPayload, prev_hash: prevHash, entry_hash: entryHash }));
+    prevHash = entryHash;
+  }
+
+  const manifest = {
+    type: 'audit_manifest',
+    version: 1,
+    hub_name: String(hubName || 'Agent Hub'),
+    workspace_id: String(workspaceId || 'all'),
+    entries: list.length,
+    root_hash: prevHash,
+    exported_at: String(exportedAt || nowIso()),
+  };
+  lines.push(JSON.stringify(manifest));
+  return `${lines.join('\n')}\n`;
+}
+
+export function verifyAuditChainJsonl(jsonlText) {
+  if (typeof jsonlText !== 'string' || !jsonlText.trim()) {
+    return { ok: false, entries: 0, root_hash: null, error: 'Audit log is empty' };
+  }
+  const rawLines = jsonlText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (rawLines.length === 0) {
+    return { ok: false, entries: 0, root_hash: null, error: 'Audit log has no records' };
+  }
+
+  const records = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    try {
+      const parsed = JSON.parse(rawLines[i]);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, entries: 0, root_hash: null, error: `Line ${i + 1} is not a JSON object` };
+      }
+      records.push(parsed);
+    } catch {
+      return { ok: false, entries: 0, root_hash: null, error: `Malformed JSON on line ${i + 1}` };
+    }
+  }
+
+  const manifest = records[records.length - 1];
+  if (manifest.type !== 'audit_manifest' || manifest.version !== 1) {
+    return { ok: false, entries: 0, root_hash: null, error: 'Missing or unsupported audit_manifest trailer' };
+  }
+
+  const msgCount = records.length - 1;
+  let prevHash = AUDIT_GENESIS_HASH;
+  for (let index = 0; index < msgCount; index++) {
+    const rec = records[index];
+    if (rec.type !== 'message') {
+      return { ok: false, entries: index, root_hash: null, error: `Unexpected record type at index ${index}` };
+    }
+    if (rec.index !== index) {
+      return {
+        ok: false,
+        entries: index,
+        root_hash: null,
+        error: `Index mismatch at line ${index + 1}: expected ${index}, got ${rec.index}`,
+      };
+    }
+    if (typeof rec.prev_hash !== 'string' || rec.prev_hash !== prevHash) {
+      return { ok: false, entries: index, root_hash: null, error: `Hash chain broken (prev_hash mismatch) at index ${index}` };
+    }
+    if (typeof rec.entry_hash !== 'string' || !AUDIT_SHA256_RE.test(rec.entry_hash)) {
+      return { ok: false, entries: index, root_hash: null, error: `Invalid entry_hash at index ${index}` };
+    }
+    const canonicalPayload = {
+      type: 'message',
+      index: rec.index,
+      seq: rec.seq ?? null,
+      channel: String(rec.channel ?? ''),
+      timestamp: String(rec.timestamp ?? ''),
+      sender: String(rec.sender ?? ''),
+      kind: String(rec.kind ?? ''),
+      subject: String(rec.subject ?? ''),
+      body: String(rec.body ?? ''),
+    };
+    const expectedHash = crypto
+      .createHash('sha256')
+      .update(`${prevHash}\n${JSON.stringify(canonicalPayload)}`)
+      .digest('hex');
+    if (!timingSafeTokenEqual(rec.entry_hash, expectedHash)) {
+      return { ok: false, entries: index, root_hash: null, error: `Tamper detected (entry_hash mismatch) at index ${index}` };
+    }
+    prevHash = expectedHash;
+  }
+
+  if (manifest.entries !== msgCount) {
+    return {
+      ok: false,
+      entries: msgCount,
+      root_hash: null,
+      error: `Manifest entries count mismatch: expected ${msgCount}, got ${manifest.entries}`,
+    };
+  }
+  if (typeof manifest.root_hash !== 'string' || !timingSafeTokenEqual(manifest.root_hash, prevHash)) {
+    return { ok: false, entries: msgCount, root_hash: null, error: 'Manifest root_hash mismatch' };
+  }
+
+  return { ok: true, entries: msgCount, root_hash: prevHash };
+}
 
 const ABOUT_LINKS = Object.freeze({
   repo: 'https://github.com/ichikuruma22-star/agent-hub',
@@ -1759,23 +2001,69 @@ export function createHubServer(options = {}) {
   const allowedOriginSet = new Set();
   const allowedHostPorts = new Set();
   const allowedHttpsHosts = new Set();
-  for (const rawOrigin of config.allowedOrigins || []) {
+
+  function syncAllowedOrigins(rawList) {
+    const clean = parseAllowedOrigins(rawList);
+    config.allowedOrigins = clean;
+    allowedOriginSet.clear();
+    allowedHostPorts.clear();
+    allowedHttpsHosts.clear();
+    for (const rawOrigin of clean) {
+      try {
+        const u = new URL(rawOrigin);
+        allowedOriginSet.add(u.origin);
+        const normPort = u.port || (u.protocol === 'https:' ? '443' : '80');
+        const hostKey = `${u.hostname.toLowerCase()}:${normPort}`;
+        allowedHostPorts.add(hostKey);
+        // Reverse proxies like `tailscale serve` may send `Host: <name>.ts.net` without `:443`
+        if (!u.port) allowedHostPorts.add(u.hostname.toLowerCase());
+        if (u.protocol === 'https:') {
+          allowedHttpsHosts.add(hostKey);
+          if (!u.port) allowedHttpsHosts.add(u.hostname.toLowerCase());
+        }
+      } catch {
+        /* already validated in config */
+      }
+    }
+    return clean;
+  }
+
+  function loadPersistedOriginsState() {
     try {
-      const u = new URL(rawOrigin);
-      allowedOriginSet.add(u.origin);
-      const normPort = u.port || (u.protocol === 'https:' ? '443' : '80');
-      const hostKey = `${u.hostname.toLowerCase()}:${normPort}`;
-      allowedHostPorts.add(hostKey);
-      // Reverse proxies like `tailscale serve` may send `Host: <name>.ts.net` without `:443`
-      if (!u.port) allowedHostPorts.add(u.hostname.toLowerCase());
-      if (u.protocol === 'https:') {
-        allowedHttpsHosts.add(hostKey);
-        if (!u.port) allowedHttpsHosts.add(u.hostname.toLowerCase());
+      const row = db.db.prepare("SELECT value FROM hub_meta WHERE key = 'allowed_origins_v1'").get();
+      if (!row?.value) return null;
+      const parsed = JSON.parse(row.value);
+      if (Array.isArray(parsed)) {
+        return { added: parseAllowedOrigins(parsed), removed: [] };
+      }
+      if (parsed && typeof parsed === 'object') {
+        return {
+          added: parseAllowedOrigins(parsed.added || parsed.origins || []),
+          removed: parseAllowedOrigins(parsed.removed || []),
+        };
       }
     } catch {
-      /* already validated in config */
+      /* ignore malformed meta */
+    }
+    return null;
+  }
+
+  function savePersistedOriginsState(state) {
+    try {
+      db.db
+        .prepare("INSERT INTO hub_meta (key, value) VALUES ('allowed_origins_v1', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .run(JSON.stringify(state));
+    } catch {
+      /* non-fatal */
     }
   }
+
+  const baseConfigOrigins = parseAllowedOrigins(config.allowedOrigins || []);
+  let persistedOriginsState = loadPersistedOriginsState() || { added: [], removed: [] };
+  syncAllowedOrigins([
+    ...baseConfigOrigins.filter((o) => !persistedOriginsState.removed.includes(o)),
+    ...persistedOriginsState.added,
+  ]);
 
   function isLoopbackHost(hostname) {
     return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]' || hostname === '::1';
@@ -2262,8 +2550,11 @@ export function createHubServer(options = {}) {
         );
       }
 
-      // Loopback-only P3 turn-boundary HTTP hooks (<2ms; Claude Code & Antigravity)
-      if (req.method === 'POST' && (pathname === '/api/hooks/claude' || pathname === '/api/hooks/antigravity')) {
+      // Loopback-only P3 turn-boundary HTTP hooks (<2ms; Claude Code, Antigravity & Cursor)
+      if (
+        req.method === 'POST' &&
+        (pathname === '/api/hooks/claude' || pathname === '/api/hooks/antigravity' || pathname === '/api/hooks/cursor')
+      ) {
         if (!isDirectLoopbackRequest(req)) {
           return sendJson(res, 403, { error: 'Hook endpoints are strictly loopback-only' });
         }
@@ -2292,7 +2583,9 @@ export function createHubServer(options = {}) {
         const out =
           pathname === '/api/hooks/claude'
             ? autoWake.handleClaudeHook(payload, hookCtx)
-            : autoWake.handleAntigravityHook(payload, hookCtx);
+            : pathname === '/api/hooks/cursor'
+              ? autoWake.handleCursorHook(payload, hookCtx)
+              : autoWake.handleAntigravityHook(payload, hookCtx);
         return sendJson(res, 200, out);
       }
 
@@ -3122,6 +3415,122 @@ export function createHubServer(options = {}) {
         };
         broadcastEvent('settings_updated', { settings, effective }, null, true);
         return sendJson(res, 200, { settings, effective });
+      }
+
+      // ---------------- v3.6 Remote / Mobile One-Tap Pairing & Tailscale / Origin Helper (owner-only) ----------------
+      if (pathname === '/api/remote-access' && req.method === 'GET') {
+        requireOwner('Viewing remote access settings is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const tailscale = options.detectTailscale
+          ? await options.detectTailscale()
+          : await detectTailscaleStatus(options.tailscaleExecFile || execFile);
+        const lanUrls = detectLanUrls(serverPort, options.networkInterfacesImpl || os.networkInterfaces);
+        const localHost = host === '0.0.0.0' ? '127.0.0.1' : host;
+        const chatgptOriginsEnabled = CHATGPT_ORIGINS.every((o) => allowedOriginSet.has(o));
+        return sendJson(res, 200, {
+          ok: true,
+          port: serverPort,
+          localUrl: `http://${localHost}:${serverPort}`,
+          lanUrls,
+          tailscale,
+          allowedOrigins: [...config.allowedOrigins],
+          chatgptOriginsEnabled,
+          tunnelCommands: {
+            tailscaleFunnel: `tailscale funnel ${serverPort}`,
+            cloudflared: `cloudflared tunnel --url http://127.0.0.1:${serverPort}`,
+          },
+        });
+      }
+
+      if (pathname === '/api/remote-access/origins' && req.method === 'POST') {
+        requireOwner('Updating allowed remote origins is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const body = await readJsonBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new HttpError(400, 'Request body must be a JSON object');
+        }
+        if (body.enableChatGPT !== undefined && typeof body.enableChatGPT !== 'boolean') {
+          throw new HttpError(400, 'enableChatGPT must be a boolean');
+        }
+
+        const nextSet = new Set(config.allowedOrigins);
+        const addedSet = new Set(persistedOriginsState.added);
+        const removedSet = new Set(persistedOriginsState.removed);
+
+        const addOriginEntry = (origin) => {
+          nextSet.add(origin);
+          addedSet.add(origin);
+          removedSet.delete(origin);
+        };
+        const removeOriginEntry = (origin) => {
+          nextSet.delete(origin);
+          addedSet.delete(origin);
+          if (baseConfigOrigins.includes(origin)) removedSet.add(origin);
+        };
+
+        if (body.addOrigin !== undefined) {
+          const valid = validateStrictHttpsOrigin(body.addOrigin);
+          if (!valid) {
+            throw new HttpError(
+              400,
+              'addOrigin must be an exact https:// origin with no wildcards, credentials, paths, queries, or fragments',
+            );
+          }
+          addOriginEntry(valid);
+        }
+
+        if (body.removeOrigin !== undefined) {
+          if (typeof body.removeOrigin !== 'string' || !body.removeOrigin.trim()) {
+            throw new HttpError(400, 'removeOrigin must be a non-empty origin string');
+          }
+          const trimmed = body.removeOrigin.trim();
+          let normalized = trimmed;
+          try {
+            normalized = new URL(trimmed).origin;
+          } catch {
+            normalized = trimmed;
+          }
+          removeOriginEntry(trimmed);
+          removeOriginEntry(normalized);
+        }
+
+        if (body.enableChatGPT === true) {
+          for (const origin of CHATGPT_ORIGINS) addOriginEntry(origin);
+        } else if (body.enableChatGPT === false) {
+          for (const origin of CHATGPT_ORIGINS) removeOriginEntry(origin);
+        }
+
+        persistedOriginsState = { added: [...addedSet], removed: [...removedSet] };
+        savePersistedOriginsState(persistedOriginsState);
+        const allowedOrigins = syncAllowedOrigins([...nextSet]);
+        const chatgptOriginsEnabled = CHATGPT_ORIGINS.every((o) => allowedOriginSet.has(o));
+        broadcastEvent(
+          'settings_updated',
+          {
+            settings: db.getHubSettings(),
+            effective: {
+              hubName: config.hubName,
+              defaultHuman: config.defaultHuman,
+              maxHops: runner ? runner.maxHops : config.runners.maxHops,
+              preset: config.preset,
+              host,
+              port: serverPort,
+              baseUrl: `http://${host}:${serverPort}`,
+              rootDir: process.env.AGENT_HUB_DISPLAY_ROOT || config.rootDir,
+              version: VERSION,
+              uiHash: uiBuildHash,
+              allowedOrigins: [...allowedOrigins],
+              bridgeEnabled: Boolean(bridge?.enabled),
+              runnersEnabled: Boolean(runner),
+              protectedFolders: config.runners.protectedFolders,
+            },
+          },
+          null,
+          true,
+        );
+        return sendJson(res, 200, {
+          ok: true,
+          allowedOrigins,
+          chatgptOriginsEnabled,
+        });
       }
       if (pathname === '/api/backups' && req.method === 'GET') {
         requireOwner('Viewing backups is limited to the owner in the web UI');
@@ -4738,6 +5147,7 @@ export function createHubServer(options = {}) {
 
           return {
             config,
+            port: serverPort,
             scope,
             cwd,
             homeDir: setupHomeDir,
@@ -4839,12 +5249,13 @@ export function createHubServer(options = {}) {
           }
 
           const setupOpts = buildLocalSetupOptions({ scope: 'user' });
-          const listing = listSetupClients(setupOpts);
+          const listing = listSetupClients({ ...setupOpts, port: serverPort });
           const clients = listing.clients.map((c) => ({
             ...c,
             detectedBy: [...c.detectedBy],
             configuredPaths: [...c.configuredPaths],
             restart_hint: c.restartHint,
+            supports_auto_connect: c.supportsAutoConnect !== false,
           }));
           const byId = new Map(clients.map((c) => [c.id, c]));
           const byLowerLabel = new Map(clients.map((c) => [c.label.toLowerCase(), c]));
@@ -4931,6 +5342,7 @@ export function createHubServer(options = {}) {
             agent: resolvedAgent,
             action,
             already_connected: alreadyConnected,
+            supports_auto_connect: def?.supportsAutoConnect !== false,
             restart_hint: restartHint,
             files,
           });
@@ -4960,9 +5372,12 @@ export function createHubServer(options = {}) {
             label: r.label,
             agent: r.agent,
             path: r.path,
+            format: r.format || null,
             status: r.status,
             backup: r.backup || null,
+            ...(r.supportsAutoConnect === false ? { supports_auto_connect: false } : {}),
             ...(r.reason ? { reason: r.reason } : {}),
+            ...(r.status === 'skipped' && r.preview ? { preview: r.preview } : {}),
             ...(r.error ? { error: r.error } : {}),
           }));
           const connected =
@@ -5023,7 +5438,7 @@ export function createHubServer(options = {}) {
           }
           const hookClient = resolveHooksClientId(body.client);
           if (!hookClient) {
-            throw new HttpError(400, `Unsupported hooks client '${body.client}'. Supported: claude-code, antigravity`);
+            throw new HttpError(400, `Unsupported hooks client '${body.client}'. Supported: ${SUPPORTED_HOOK_CLIENTS.join(', ')}`);
           }
           const hookAction = String(body.action || 'install').trim().toLowerCase();
           if (hookAction !== 'install' && hookAction !== 'uninstall') {
@@ -6861,11 +7276,26 @@ export function createHubServer(options = {}) {
         if (boundAgent) {
           db.assertAgentAllowed(boundAgent, channel && channel !== 'all' ? channel : null);
           const excluded = db.getAgentExcludedChannels(boundAgent);
-          if (excluded.size && (!channel || channel === 'all') && format !== 'json') {
+          if (excluded.size && (!channel || channel === 'all') && format !== 'json' && format !== 'audit-jsonl') {
             throw new HttpError(403, `Scoped token for @${boundAgent} cannot export all channels while excluded from one or more channels`);
           }
         }
         const exportExcluded = boundAgent ? db.getAgentExcludedChannels(boundAgent) : new Set();
+        if (format === 'audit-jsonl') {
+          const allMessages = db.filterMessagesForViewer(
+            db.readMessages({ channel, workspace_id: workspaceId, limit }).filter((m) => !exportExcluded.has(m.channel)),
+            boundAgent,
+          );
+          const jsonl = buildAuditChainJsonl(allMessages, {
+            hubName: config.hubName,
+            workspaceId: workspaceId || 'all',
+            exportedAt: nowIso(),
+            redact: true,
+          });
+          return sendText(res, 200, jsonl, 'application/x-ndjson; charset=utf-8', {
+            'Content-Disposition': 'attachment; filename="agent-hub-audit.jsonl"',
+          });
+        }
         if (format === 'replay' || format === 'html') {
           if (boundAgent && db.getActiveBlindRounds(channel).length > 0) {
             throw new HttpError(403, `Scoped token for @${boundAgent} cannot export HTML replay while a blind compare round is sealed`);

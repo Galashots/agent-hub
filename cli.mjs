@@ -27,6 +27,7 @@ import {
   SUPPORTED_SETUP_CLIENTS,
   applyHooksConfig,
   backupFile,
+  buildChatGptConnectorSnippet,
   buildClientDefinitions,
   buildStdioArgs,
   computeClientMutation,
@@ -57,6 +58,7 @@ export {
   SUPPORTED_SETUP_CLIENTS,
   applyHooksConfig,
   backupFile,
+  buildChatGptConnectorSnippet,
   buildClientDefinitions,
   buildStdioArgs,
   computeClientMutation,
@@ -639,10 +641,12 @@ Lifecycle & Setup:
   demo [--no-open] [--port <n>] [--static]  Launch disposable zero-setup interactive demo
   setup [--list] [--dry-run] [--client <csv>] [--scope user|project] [--agent <name>] [--all] [--uninstall]
                                             Auto-detect & configure MCP across ${SUPPORTED_SETUP_CLIENTS.length} AI coding apps (safe .bak backups)
-  install-hooks [--client claude-code|antigravity] [--uninstall] [--no-rewake] [--url <url>] [--json]
-                                            Install/remove open-session auto-push hooks (with .bak backups)
+  install-hooks [--client claude-code|antigravity|cursor] [--uninstall] [--no-rewake] [--url <url>] [--json]
+                                            Install/remove open-session auto-push & pre-edit lock guard hooks (with .bak backups)
   hook-check [--event <name>] [--client claude|antigravity] [--agent <id>] [--url <url>]
                                             Fail-open turn-boundary hook bridge (reads JSON stdin, writes JSON stdout)
+  hook-cursor-pretool [--url <url>] [--agent <id>]
+                                            Fail-open Cursor preToolUse pre-edit file-lock guard bridge
   hook-watch [--agent <id>] [--session <id>] [--url <url>] [--timeout <sec>]
                                             Background asyncRewake SSE watcher (exits 2 on unread @mention)
   init [--preset general|security] [--force] Create a starter gitignored hub.config.json
@@ -688,12 +692,15 @@ Scopes, Leases & Shared Ledger:
           [--summary <text>] [--references <text>] [--tags <a,b>] [--notes <text>]
   findings [--project <p>] [--kind <k>] [--status <s>] [--query <fts>]
   register <agent> [--name <display>] [--model <m>] [--client <app>] [--role <r>] [--status <s>] [--focus <f>]
-  export [--format md|json|replay] [--channel <ch>] [--out <file>]
+  export [--format md|json|replay|audit-jsonl] [--channel <ch>] [--out <file>]
   backup [--out <dir>] [--include-token] [--json]  Online SQLite VACUUM INTO snapshot + integrity check
   sync                                      Trigger immediate optional file-bus inbox scan`);
 }
 
-function buildHttpSnippetForFormat(format, clientId, { httpUrl, tokenHint }) {
+function buildHttpSnippetForFormat(format, clientId, { httpUrl, tokenHint, agentName = 'chatgpt', port = 18790 }) {
+  if (format === 'remote-mcp' || clientId === 'chatgpt') {
+    return buildChatGptConnectorSnippet({ agent: agentName || 'chatgpt', port, tokenHint });
+  }
   const headers = { Authorization: `Bearer ${tokenHint}` };
   if (clientId === 'qwen') {
     return JSON.stringify(
@@ -850,7 +857,10 @@ function buildHttpSnippetForFormat(format, clientId, { httpUrl, tokenHint }) {
   );
 }
 
-function buildStdioSnippetForFormat(format, { nodePath, stdioArgs }) {
+function buildStdioSnippetForFormat(format, { nodePath, stdioArgs, agentName = 'chatgpt', port = 18790, tokenHint = '<token>' }) {
+  if (format === 'remote-mcp') {
+    return buildChatGptConnectorSnippet({ agent: agentName || 'chatgpt', port, tokenHint });
+  }
   if (format === 'toml-codex') {
     return [
       '[mcp_servers.agent-hub]',
@@ -994,12 +1004,16 @@ function printMcpConfigs(config, options = 'claude') {
     const httpUrl = `${config.baseUrl}/mcp?agent=${encodeURIComponent(agentName)}`;
     const userTarget = def.userPaths()[0];
     const projectTarget = def.projectPaths()[0];
-    const fmt = (userTarget || projectTarget)?.format || 'json-mcpServers';
+    const fmt = def.format || (userTarget || projectTarget)?.format || 'json-mcpServers';
 
-    console.log(`=== Agent Hub v${VERSION} MCP Config — ${def.label} (${def.id}, transport=${transport}, agent="${agentName}") ===`);
+    console.log(`=== Agent Hub v${VERSION} MCP Config — ${def.label} (${def.id}, transport=${fmt === 'remote-mcp' ? 'remote-mcp' : transport}, agent="${agentName}") ===`);
     if (userTarget) console.log(`# User config:    ${userTarget.path}`);
     if (projectTarget) console.log(`# Project config: ${projectTarget.path}`);
-    console.log(`# Auto-setup:     node "${path.join(config.rootDir, 'cli.mjs')}" setup --client ${def.id}`);
+    if (fmt === 'remote-mcp' || def.supportsAutoConnect === false) {
+      console.log(`# Setup mode:     Manual HTTPS Remote MCP connector (ChatGPT Settings -> Connectors -> Developer Mode)`);
+    } else {
+      console.log(`# Auto-setup:     node "${path.join(config.rootDir, 'cli.mjs')}" setup --client ${def.id}`);
+    }
     if (def.id === 'qwen' && transport === 'http') {
       console.log(`# Note:           Qwen Code uses "httpUrl" for Streamable HTTP ("url" maps to legacy SSE).`);
       console.log(`# CLI shortcut:   qwen mcp add --transport http agent-hub "${httpUrl}"`);
@@ -1009,10 +1023,10 @@ function printMcpConfigs(config, options = 'claude') {
       console.log(`# Restart hint:   ${getClientRestartHint('hermes', def.label)}`);
     }
     console.log('');
-    if (transport === 'http') {
-      console.log(buildHttpSnippetForFormat(fmt, def.id, { httpUrl, tokenHint }));
+    if (transport === 'http' || fmt === 'remote-mcp') {
+      console.log(buildHttpSnippetForFormat(fmt, def.id, { httpUrl, tokenHint, agentName, port: config.port }));
     } else {
-      console.log(buildStdioSnippetForFormat(fmt, { nodePath, stdioArgs }));
+      console.log(buildStdioSnippetForFormat(fmt, { nodePath, stdioArgs, agentName, port: config.port, tokenHint }));
     }
     return;
   }
@@ -1076,6 +1090,9 @@ function printMcpConfigs(config, options = 'claude') {
     console.log(`\n# 13. Nous Hermes Agent (~/.hermes/config.yaml):`);
     console.log(buildHttpSnippetForFormat('yaml-hermes', 'hermes', { httpUrl, tokenHint }));
 
+    console.log(`\n# 14. ChatGPT (Web & Desktop — Custom MCP Connector):`);
+    console.log(buildHttpSnippetForFormat('remote-mcp', 'chatgpt', { httpUrl, tokenHint, agentName: 'chatgpt', port: config.port }));
+
     console.log(`\n# A2A v1.0 Agent Card:`);
     console.log(`GET ${config.baseUrl}/.well-known/agent-card.json`);
     return;
@@ -1128,6 +1145,9 @@ function printMcpConfigs(config, options = 'claude') {
   console.log(`\n# 11. Nous Hermes Agent (~/.hermes/config.yaml):`);
   console.log(`#     CLI: hermes mcp add agent_hub -- "${nodePath}" --no-warnings "${stdioPath}" --agent ${agentName}`);
   console.log(buildStdioSnippetForFormat('yaml-hermes', { nodePath, stdioArgs }));
+
+  console.log(`\n# 12. ChatGPT (Web & Desktop — Remote MCP Connector):`);
+  console.log(buildChatGptConnectorSnippet({ agent: 'chatgpt', port: config.port, tokenHint }));
 
   console.log(`\n# Streamable HTTP MCP (supports 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26):`);
   console.log(`POST ${httpUrl}`);
@@ -1447,6 +1467,112 @@ async function runHookCheck(rt, flags) {
   }
 }
 
+async function readStdinBoundedWithTimeout(maxBytes = 256 * 1024, timeoutMs = 1500) {
+  if (process.stdin.isTTY) return '';
+  return new Promise((resolve) => {
+    const chunks = [];
+    let total = 0;
+    let exceeded = false;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.off('data', onData);
+      process.stdin.off('end', onEnd);
+      process.stdin.off('error', onEnd);
+      try {
+        process.stdin.pause();
+      } catch {
+        /* ignore */
+      }
+      resolve(exceeded ? null : Buffer.concat(chunks).toString('utf8').trim());
+    };
+    const onData = (c) => {
+      total += c.length;
+      if (total > maxBytes) {
+        exceeded = true;
+        finish();
+        return;
+      }
+      chunks.push(c);
+    };
+    const onEnd = () => finish();
+    const timer = setTimeout(finish, timeoutMs);
+    timer.unref?.();
+    process.stdin.on('data', onData);
+    process.stdin.once('end', onEnd);
+    process.stdin.once('error', onEnd);
+    process.stdin.resume();
+  });
+}
+
+async function runHookCursorPretool(rt, flags) {
+  const agent = sanitizeAgentHandle(flags.agent || process.env.AGENT_HUB_AGENT || 'cursor', 'cursor');
+  let payload = null;
+  try {
+    const rawStdin = await readStdinBoundedWithTimeout(256 * 1024, 1500);
+    if (!rawStdin) {
+      console.log('{}');
+      return;
+    }
+    const parsed = JSON.parse(rawStdin);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      console.log('{}');
+      return;
+    }
+    payload = parsed;
+  } catch {
+    console.log('{}');
+    return;
+  }
+
+  let safeBaseUrl;
+  try {
+    safeBaseUrl = parseValidatedHubUrl(rt.baseUrl);
+    const u = new URL(safeBaseUrl);
+    const hostKey = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!LOOPBACK_HOST_LITERALS.has(hostKey)) {
+      console.log('{}');
+      return;
+    }
+  } catch {
+    console.log('{}');
+    return;
+  }
+
+  const qs = new URLSearchParams();
+  qs.set('agent', agent);
+  qs.set('event', 'preToolUse');
+  const token = sanitizeAuthToken(readExistingToken(rt.config));
+
+  try {
+    const res = await fetch(`${safeBaseUrl}/api/hooks/cursor?${qs.toString()}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!res.ok) {
+      console.log('{}');
+      return;
+    }
+    const text = (await res.text()).trim();
+    if (!text) {
+      console.log('{}');
+      return;
+    }
+    JSON.parse(text);
+    console.log(text);
+  } catch {
+    // Fail open (exit 0) if Hub is offline, unreachable, or returns invalid JSON
+    console.log('{}');
+  }
+}
+
 async function runHookWatch(rt, flags) {
   let stdinData = {};
   if (!flags.session) {
@@ -1677,7 +1803,7 @@ export async function main(argv = process.argv.slice(2)) {
         console.log(`  ${'-'.repeat(15)} ${'-'.repeat(20)} ${'-'.repeat(10)} ${'-'.repeat(20)} ${'-'.repeat(30)}`);
         for (const c of g.clients) {
           const st = c.detected ? 'DETECTED' : '-';
-          const loc = c.path || '(user-scope only)';
+          const loc = c.path || (c.format === 'remote-mcp' ? '(remote HTTPS connector)' : '(user-scope only)');
           console.log(`  ${c.id.padEnd(15)} ${c.label.padEnd(20)} ${st.padEnd(10)} ${c.format.padEnd(20)} ${loc}`);
         }
       }
@@ -1690,7 +1816,7 @@ export async function main(argv = process.argv.slice(2)) {
       dryRun: Boolean(flags['dry-run']),
       uninstall: Boolean(flags.uninstall),
       scope,
-      clients: flags.client || flags.clients || '',
+      clients: flags.client || flags.clients || (pos.length ? pos.join(',') : ''),
       all: Boolean(flags.all),
       agent: flags.agent || '',
       cwd: flags.dir ? path.resolve(flags.dir) : process.cwd(),
@@ -1719,7 +1845,7 @@ export async function main(argv = process.argv.slice(2)) {
         const hint = r.restart_hint || getClientRestartHint(r.client, r.label);
         if (hint) console.log(`                 next:   ${hint}`);
       }
-      if (report.dry_run && r.preview && r.status !== 'unchanged' && r.status !== 'skipped') {
+      if ((report.dry_run && r.preview && r.status !== 'unchanged' && r.status !== 'skipped') || (r.status === 'skipped' && r.format === 'remote-mcp' && r.preview)) {
         console.log(`                 ${r.preview.replace(/\n/g, '\n                 ')}`);
       }
     }
@@ -1800,6 +1926,11 @@ export async function main(argv = process.argv.slice(2)) {
 
   if (cmd === 'hook-check') {
     await runHookCheck(rt, flags);
+    return;
+  }
+
+  if (cmd === 'hook-cursor-pretool') {
+    await runHookCursorPretool(rt, flags);
     return;
   }
 

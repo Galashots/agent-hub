@@ -8,6 +8,7 @@ import {
   getGitHubPrs,
   getNeedsYou,
   getPendingRelays,
+  getRemoteAccess,
   listInvites,
   resumeHopCeiling,
   revokeInvite,
@@ -17,6 +18,7 @@ import {
   setUnauthorizedHandler,
   showToast,
   startIssueWorktree,
+  updateRemoteOrigins,
 } from './api.js';
 import {
   USER_PROFILE_LIMIT,
@@ -354,6 +356,9 @@ const state = {
   createdInvite: null,
   creatingInvite: false,
   inviteError: '',
+  // v3.6.0 Remote Access, ChatGPT Connector & Audit Trail
+  remoteAccess: null,
+  remoteOriginsBusy: false,
 };
 
 const recentlyRevealedBlindIds = new Set();
@@ -2400,8 +2405,8 @@ async function loadReachability({ refreshConfig = false } = {}) {
   return null;
 }
 
-async function updateAutoWakeConfig(patch) {
-  if (state.autoWakeBusy) return;
+async function updateAutoWakeConfig(patch, { silentToast = false } = {}) {
+  if (state.autoWakeBusy) return false;
   const prevReach = state.reachability;
   const prevPer = { ...(state.autoWakePerAgent || {}) };
   state.autoWakeBusy = true;
@@ -2412,6 +2417,7 @@ async function updateAutoWakeConfig(patch) {
     state.autoWakePerAgent = { ...prevPer, ...patch.per_agent };
   }
   syncAutoWakeRailControls();
+  let ok = false;
   try {
     const res = await api('/api/auto-wake', {
       method: 'PUT',
@@ -2421,9 +2427,10 @@ async function updateAutoWakeConfig(patch) {
     if (res && typeof res.per_agent === 'object' && res.per_agent) {
       state.autoWakePerAgent = { ...res.per_agent };
     }
-    if (typeof patch.enabled === 'boolean') {
+    if (!silentToast && typeof patch.enabled === 'boolean') {
       showToast(patch.enabled ? 'Auto-Wake enabled for idle AIs' : 'Auto-Wake paused', 'info', 2200);
     }
+    ok = true;
     await loadReachability({ refreshConfig: true });
   } catch (err) {
     state.reachability = prevReach;
@@ -2436,6 +2443,7 @@ async function updateAutoWakeConfig(patch) {
     renderRoster();
     updateNotifyBar();
   }
+  return ok;
 }
 
 function syncMessageWakeBar(seq) {
@@ -2587,7 +2595,7 @@ function handleAutoWakeStatus(payload, { deferPaint = false } = {}) {
   }
 }
 
-async function wakeAgentNow(agentId, { channel = '', seq = 0, text = '', triggerBtn = null } = {}) {
+async function wakeAgentNow(agentId, { channel = '', seq = 0, text = '', triggerBtn = null, silentToast = false } = {}) {
   const cleanId = String(agentId || '').trim();
   if (!cleanId) return;
   const targetChannel = channel || composerChannel();
@@ -2632,7 +2640,7 @@ async function wakeAgentNow(agentId, { channel = '', seq = 0, text = '', trigger
         ...(targetText ? { text: targetText } : {}),
       }),
     });
-    showToast(`Waking @${cleanId}…`, 'info', 2200);
+    if (!silentToast) showToast(`Waking @${cleanId}…`, 'info', 2200);
     loadReachability().catch(() => {});
   } catch (err) {
     const reason = err?.message || 'Wake request failed';
@@ -2640,6 +2648,37 @@ async function wakeAgentNow(agentId, { channel = '', seq = 0, text = '', trigger
       handleAutoWakeStatus({ agent: cleanId, channel: targetChannel, seq: targetSeq, phase: 'failed', reason });
     }
     showToast(reason, 'error', 4000);
+  } finally {
+    if (triggerBtn && triggerBtn.isConnected) {
+      triggerBtn.disabled = false;
+      if (prevLabel != null) triggerBtn.innerHTML = prevLabel;
+    }
+  }
+}
+
+async function enableAutoWakeForAgent(agentId, { channel = '', seq = 0, triggerBtn = null } = {}) {
+  const cleanId = String(agentId || '').trim().replace(/^@/, '');
+  if (!cleanId) return;
+  const targetChannel = channel || composerChannel();
+  const targetSeq = Number(seq) || 0;
+  const prevLabel = triggerBtn ? triggerBtn.innerHTML : null;
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = 'Enabling…';
+  }
+  try {
+    let basePerAgent = { ...(state.autoWakePerAgent || {}) };
+    if (!state.autoWakeConfigLoaded) {
+      const cfg = await api('/api/auto-wake').catch(() => null);
+      if (cfg && typeof cfg.per_agent === 'object' && cfg.per_agent) {
+        basePerAgent = { ...basePerAgent, ...cfg.per_agent };
+      }
+    }
+    const nextPerAgent = { ...basePerAgent, [cleanId]: true };
+    const updated = await updateAutoWakeConfig({ enabled: true, per_agent: nextPerAgent }, { silentToast: true });
+    if (!updated) return;
+    showToast(`Auto-Wake enabled for @${cleanId}`, 'success', 2800);
+    await wakeAgentNow(cleanId, { channel: targetChannel, seq: targetSeq, silentToast: true });
   } finally {
     if (triggerBtn && triggerBtn.isConnected) {
       triggerBtn.disabled = false;
@@ -7897,7 +7936,7 @@ function renderConnectSnippet() {
   const btn = $('mintTokenBtn');
   if (btn) btn.textContent = `Generate token for @${agent}`;
   const activeTok = state.mintedToken && state.mintedToken.agent_id === agent ? state.mintedToken.token : '';
-  const snippet = buildConnectSnippet(state.connectClient, agent, state.publicConfig, activeTok);
+  const snippet = buildConnectSnippet(state.connectClient, agent, { ...state.publicConfig, remoteAccess: state.remoteAccess }, activeTok);
   const detailEl = $('connectDetailCard');
   if (!detailEl) return;
 
@@ -7920,6 +7959,8 @@ function renderConnectSnippet() {
     hooksBusy: state.setupHooksBusy,
     hooksResult: state.setupHooksResult,
     includeAsyncRewake: state.hooksIncludeAsyncRewake,
+    remoteAccess: state.remoteAccess,
+    remoteOriginsBusy: Boolean(state.remoteOriginsBusy),
   });
 
   if (activeInput) {
@@ -7944,7 +7985,7 @@ function updateConnectAgentInPlace(rawValue) {
   const btn = $('mintTokenBtn');
   if (btn) btn.textContent = `Generate token for @${agent}`;
   const activeTok = state.mintedToken && state.mintedToken.agent_id === agent ? state.mintedToken.token : '';
-  const snippet = buildConnectSnippet(state.connectClient, agent, state.publicConfig, activeTok);
+  const snippet = buildConnectSnippet(state.connectClient, agent, { ...state.publicConfig, remoteAccess: state.remoteAccess }, activeTok);
   if ($('connectSnippetMeta')) $('connectSnippetMeta').textContent = snippet.meta || '';
   if ($('connectSnippetCode')) $('connectSnippetCode').textContent = snippet.code || '';
   const detailEl = $('connectDetailCard');
@@ -8121,7 +8162,7 @@ function testConnectedAgentInChat(handle) {
 async function loadSetupHooks() {
   try {
     const data = await api('/api/setup/hooks');
-    if (data && data.ok !== false && (data.clients || data.claude || data['claude-code'])) {
+    if (data && data.ok !== false && (data.clients || data.claude || data['claude-code'] || data.cursor)) {
       state.setupHooksData = data;
       state.setupHooksAvailable = true;
       const cc = data.clients?.['claude-code'] || data.clients?.claude || data['claude-code'] || data.claude;
@@ -8155,20 +8196,24 @@ async function applySetupHooks(clientKey, action = 'install') {
         ...(includeAsyncRewake !== undefined ? { includeAsyncRewake } : {}),
       }),
     });
-    const label = clientKey === 'claude-code' ? 'Claude Code' : 'Antigravity';
+    const label = clientKey === 'claude-code' ? 'Claude Code' : clientKey === 'cursor' ? 'Cursor' : 'Antigravity';
     state.setupHooksResult = {
       ok: true,
       client: clientKey,
       action,
       backup: res?.backup || res?.backupPath || '',
-      path: res?.path || '',
+      path: res?.configPath || res?.path || '',
     };
     showToast(
-      action === 'uninstall'
-        ? `Removed ${label} auto-push hooks`
-        : clientKey === 'claude-code'
-          ? `Enabled ${label} auto-push hooks + Pre-Edit Lock Guard (backup saved)`
-          : `Enabled ${label} auto-push hooks (backup saved)`,
+      clientKey === 'cursor'
+        ? action === 'uninstall'
+          ? 'Removed Cursor Pre-Edit Lock Guard'
+          : 'Enabled Cursor Pre-Edit Lock Guard (backup saved)'
+        : action === 'uninstall'
+          ? `Removed ${label} auto-push hooks`
+          : clientKey === 'claude-code'
+            ? `Enabled ${label} auto-push hooks + Pre-Edit Lock Guard (backup saved)`
+            : `Enabled ${label} auto-push hooks (backup saved)`,
       action === 'uninstall' ? 'info' : 'success',
       3200,
     );
@@ -8186,6 +8231,63 @@ async function applySetupHooks(clientKey, action = 'install') {
   } finally {
     state.setupHooksBusy = false;
     renderConnectSnippet();
+  }
+}
+
+async function loadRemoteAccess() {
+  if (isTeammateSession()) return null;
+  try {
+    const data = await getRemoteAccess();
+    if (data && data.ok !== false) {
+      state.remoteAccess = data;
+      if (state.settingsData?.effective && Array.isArray(data.allowedOrigins)) {
+        state.settingsData.effective = { ...state.settingsData.effective, allowedOrigins: data.allowedOrigins };
+      }
+      if ($('settingsDialog')?.open && state.settingsTab === 'connections') renderSettingsModal();
+      if ($('connectDialog')?.open && state.connectClient === 'chatgpt') renderConnectSnippet();
+      return data;
+    }
+  } catch {
+    /* endpoint optional or restricted to owner */
+  }
+  return null;
+}
+
+async function toggleChatGPTOrigins() {
+  if (isTeammateSession() || state.remoteOriginsBusy) return;
+  const currentlyEnabled = Boolean(state.remoteAccess?.chatgptOriginsEnabled);
+  const nextEnable = !currentlyEnabled;
+  state.remoteOriginsBusy = true;
+  if ($('settingsDialog')?.open && state.settingsTab === 'connections') renderSettingsModal();
+  if ($('connectDialog')?.open && state.connectClient === 'chatgpt') renderConnectSnippet();
+  try {
+    const res = await updateRemoteOrigins({ enableChatGPT: nextEnable });
+    const nextOrigins = Array.isArray(res?.allowedOrigins)
+      ? res.allowedOrigins
+      : Array.isArray(state.remoteAccess?.allowedOrigins)
+        ? state.remoteAccess.allowedOrigins
+        : [];
+    const nextEnabled = typeof res?.chatgptOriginsEnabled === 'boolean' ? res.chatgptOriginsEnabled : nextEnable;
+    state.remoteAccess = {
+      ...(state.remoteAccess || {}),
+      allowedOrigins: nextOrigins,
+      chatgptOriginsEnabled: nextEnabled,
+    };
+    if (state.settingsData?.effective) {
+      state.settingsData.effective = { ...state.settingsData.effective, allowedOrigins: nextOrigins };
+    }
+    showToast(
+      nextEnabled ? 'Allowed ChatGPT origins (chatgpt.com)' : 'Disabled ChatGPT origins (chatgpt.com)',
+      nextEnabled ? 'success' : 'info',
+      2800,
+    );
+    await loadRemoteAccess();
+  } catch (err) {
+    showToast(err?.message || 'Could not update ChatGPT origins', 'error', 4000);
+  } finally {
+    state.remoteOriginsBusy = false;
+    if ($('settingsDialog')?.open) renderSettingsModal();
+    if ($('connectDialog')?.open) renderConnectSnippet();
   }
 }
 
@@ -8210,6 +8312,7 @@ function selectConnectClient(clientId, { ensureVisible = false } = {}) {
   renderConnectBrowser();
   renderConnectSnippet();
   loadConnectPreview();
+  if (clientId === 'chatgpt' && !state.remoteAccess) loadRemoteAccess();
 }
 
 function renderScopedTokensUI() {
@@ -8251,11 +8354,23 @@ function openConnectDialog() {
   loadSetupClients().then(() => loadConnectPreview());
   loadSetupHooks();
   loadScopedTokens();
+  loadRemoteAccess();
 }
 
 // ---------------- Command Palette (Ctrl+K) ----------------
 
-const PALETTE_GROUPS = ['Jump', 'Navigation', 'Channels', 'Playbooks', 'Agents', 'Tools', 'Settings'];
+const PALETTE_GROUPS = [
+  'Jump',
+  'Navigation',
+  'Channels',
+  'Worktrees',
+  'Scopes',
+  'Findings',
+  'Playbooks',
+  'Agents',
+  'Tools',
+  'Settings',
+];
 
 function fuzzyMatch(text, query) {
   const src = String(text || '');
@@ -8309,17 +8424,32 @@ function highlightFuzzy(text, indices) {
 function buildPaletteItems(query) {
   const q = query.trim();
   const isSimple = state.uiMode === 'simple';
+  const isTeammate = isTeammateSession();
   const seqJump = parseSeqJumpQuery(query);
+  const activeWorktrees = !isTeammate
+    ? (state.worktrees || []).filter((wt) => wt && !wt.is_main).slice(0, 12)
+    : [];
+  const scopeSource = state.claims.length ? state.claims : state.boardClaims || [];
+  const activeScopes = scopeSource
+    .filter((c) => c && String(c.status || 'active').toLowerCase() === 'active')
+    .slice(0, 12);
+  const findingSource = state.findings.length ? state.findings : state.boardFindings || [];
+  const recentFindings = findingSource.filter((f) => f && f.title).slice(0, 12);
+
   const rawItems = [
     ...(seqJump != null
       ? [{ group: 'Jump', icon: 'arrowDown', label: `Jump to message #${seqJump}`, meta: 'seq', run: () => { switchView('chat'); jumpToMessage(seqJump); } }]
       : []),
     // Navigation
-    { group: 'Navigation', icon: 'bell', label: 'Needs You Inbox (Relays, Approvals, Paused, Leases, Worktrees)', keywords: 'needs you inbox relays approvals paused hop ceiling leases blind worktrees', run: () => openNeedsYouDrawer() },
+    ...(!isTeammate
+      ? [{ group: 'Navigation', icon: 'bell', label: 'Needs You Inbox (Relays, Approvals, Paused, Leases, Worktrees)', keywords: 'needs you inbox relays approvals paused hop ceiling leases blind worktrees', run: () => openNeedsYouDrawer() }]
+      : []),
     { group: 'Navigation', icon: 'chat', label: 'Rooms (All channels)', shortcut: isSimple ? '' : formatKeyCombo('mod+1'), keywords: 'view rooms chat stream', run: () => selectChannel('all') },
     ...(!isSimple
       ? [
-          { group: 'Navigation', icon: 'gitBranch', label: 'GitHub Issues & PRs (Diff Drawer)', keywords: 'github issues pull requests pr ci feedback worktree blind compare', run: () => openDiffDrawer({ scope: 'github' }) },
+          ...(!isTeammate
+            ? [{ group: 'Navigation', icon: 'gitBranch', label: 'GitHub Issues & PRs (Diff Drawer)', keywords: 'github issues pull requests pr ci feedback worktree blind compare', run: () => openDiffDrawer({ scope: 'github' }) }]
+            : []),
           { group: 'Navigation', icon: 'grid', label: 'Command Board (Active Runners & Approvals)', shortcut: formatKeyCombo('mod+2'), keywords: 'view board approvals runners kitchen', run: () => switchView('board') },
           { group: 'Navigation', icon: 'lock', label: 'Work Scopes & Claims', shortcut: formatKeyCombo('mod+3'), keywords: 'view scopes claims kanban leases', run: () => switchView('claims') },
         ]
@@ -8344,6 +8474,66 @@ function buildPaletteItems(query) {
     ...(state.channel !== 'all'
       ? [{ group: 'Channels', icon: 'sliders', label: `Manage #${channelLabel(state.channel)} (rename / archive / delete)`, keywords: 'channel settings rename archive', run: () => openChannelDialog(state.channel) }]
       : []),
+    // Worktrees (owner-only)
+    ...activeWorktrees.map((wt) => {
+      const wtId = String(wt.id || wt.slug || wt.name || wt.branch || wt.path || '');
+      const ahead = Number(wt.ahead || 0);
+      return {
+        group: 'Worktrees',
+        icon: 'gitBranch',
+        label: wt.branch || wtId,
+        meta: ahead > 0 ? `+${ahead} ahead` : wtId,
+        keywords: `worktree diff branch git ${wt.agent || ''} ${wtId} ${wt.path || ''}`,
+        run: () => handleOpenWorktreeDiffFromNeedsYou(wtId),
+      };
+    }),
+    // Scopes (active claims)
+    ...activeScopes.map((c) => ({
+      group: 'Scopes',
+      icon: 'lock',
+      label: c.target || c.scope_key || 'Scope',
+      meta: c.owner ? `@${c.owner}` : 'scope',
+      keywords: `scope claim lease ${c.scope_key || ''} ${c.project || ''} ${c.owner || ''} ${Array.isArray(c.paths) ? c.paths.join(' ') : ''}`,
+      run: () => {
+        if (state.uiMode === 'simple') applyWorkspaceMode('full', { persist: true, silent: true });
+        if (state.claimsViewMode === 'worktrees') state.claimsViewMode = 'list';
+        switchView('claims');
+        const key = c.scope_key;
+        if (key) {
+          setTimeout(() => {
+            const card = $('claimsList')?.querySelector(`[data-scope-key="${CSS.escape(key)}"]`);
+            if (card) {
+              card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              card.classList.add('highlight-flash');
+              setTimeout(() => card.classList.remove('highlight-flash'), 1600);
+            }
+          }, 180);
+        }
+      },
+    })),
+    // Findings (recent ledger entries)
+    ...recentFindings.map((f) => ({
+      group: 'Findings',
+      icon: 'book',
+      label: f.title,
+      meta: f.severity || f.kind || 'finding',
+      keywords: `finding ledger note ${f.project || ''} ${f.owner || ''} ${f.severity || ''} ${f.status || ''} ${f.ext_id || ''} ${Array.isArray(f.tags) ? f.tags.join(' ') : ''}`,
+      run: () => {
+        state.ledgerTab = 'findings';
+        switchView('findings');
+        const fid = f.id;
+        if (fid != null) {
+          setTimeout(() => {
+            const card = $('findingsList')?.querySelector(`[data-finding-id="${CSS.escape(String(fid))}"]`);
+            if (card) {
+              card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              card.classList.add('highlight-flash');
+              setTimeout(() => card.classList.remove('highlight-flash'), 1600);
+            }
+          }, 180);
+        }
+      },
+    })),
     // Playbooks
     { group: 'Playbooks', icon: 'sparkles', label: isSimple ? 'Open Starter Prompts' : 'Open Starter Prompts & Playbooks Launcher', meta: isSimple ? '4 starters' : '8 templates', keywords: 'playbooks starters prompts templates workflow', run: () => openPlaybooksDialog() },
     ...(isSimple ? EVERYDAY_STARTERS : [...EVERYDAY_STARTERS, ...PLAYBOOK_TEMPLATES]).map((pb) => ({
@@ -8355,10 +8545,12 @@ function buildPaletteItems(query) {
       run: () => launchPlaybook(pb.id),
     })),
     // Agents
-    ...(state.publicConfig.runnersEnabled
+    ...(!isTeammate && state.publicConfig.runnersEnabled
       ? [{ group: 'Agents', icon: 'bot', label: isSimple ? 'Add / Configure Built-in AIs' : 'Add / Configure Built-in Agents', meta: 'runners', keywords: 'agents runners cli acp models', run: () => openAgentsModal() }]
       : []),
-    { group: 'Agents', icon: 'plug', label: 'Connect AI Apps (35 MCP / CLI apps)', meta: 'setup', keywords: 'connect apps mcp claude codex cursor hermes antigravity', run: () => openConnectDialog() },
+    ...(!isTeammate
+      ? [{ group: 'Agents', icon: 'plug', label: 'Connect AI Apps (36 MCP / CLI apps)', meta: 'setup', keywords: 'connect apps mcp claude codex cursor chatgpt hermes antigravity', run: () => openConnectDialog() }]
+      : []),
     ...(!isSimple
       ? state.agents
           .filter((a) => a && a.id && a.id !== 'system' && a.id !== state.publicConfig.defaultHuman && !a.metadata?.removed_at && !a.metadata?.retired_at)
@@ -8375,32 +8567,40 @@ function buildPaletteItems(query) {
     // Tools
     ...(!isSimple
       ? [
-          { group: 'Tools', icon: 'gitDiff', label: 'Toggle Git Diff, Inline Review & PR Drawer', shortcut: formatKeyCombo('mod+shift+d'), keywords: 'git diff review commit push pr ci', run: () => (state.diffOpen ? closeDiffDrawer() : openDiffDrawer()) },
-          { group: 'Tools', icon: 'terminal', label: 'Toggle Worktree Terminal Drawer', shortcut: formatKeyCombo('mod+j'), keywords: 'terminal shell command test lint', run: () => toggleTerminalDrawer() },
+          ...(!isTeammate
+            ? [
+                { group: 'Tools', icon: 'gitDiff', label: 'Toggle Git Diff, Inline Review & PR Drawer', shortcut: formatKeyCombo('mod+shift+d'), keywords: 'git diff review commit push pr ci', run: () => (state.diffOpen ? closeDiffDrawer() : openDiffDrawer()) },
+                { group: 'Tools', icon: 'terminal', label: 'Toggle Worktree Terminal Drawer', shortcut: formatKeyCombo('mod+j'), keywords: 'terminal shell command test lint', run: () => toggleTerminalDrawer() },
+              ]
+            : []),
           { group: 'Tools', icon: 'columns', label: 'Toggle 2-Pane Split View', shortcut: formatKeyCombo('mod+\\'), keywords: 'split view dual pane diff terminal room', run: () => toggleSplitView() },
           { group: 'Tools', icon: 'shield', label: 'Jump to Next Blocked / Waiting Agent', shortcut: formatKeyCombo('mod+shift+u'), keywords: 'next blocked approval waiting attention', run: () => jumpToNextBlocked() },
-          {
-            group: 'Tools',
-            icon: 'key',
-            label: 'Open Secrets Vault',
-            meta: 'keychain',
-            keywords: 'secrets vault api keys keychain credentials acl',
-            run: () => {
-              switchView('findings');
-              setLedgerTab('secrets');
-            },
-          },
-          {
-            group: 'Tools',
-            icon: 'gitBranch',
-            label: 'Open Git Worktrees',
-            meta: 'git',
-            keywords: 'git worktrees branch diff merge isolation',
-            run: () => {
-              switchView('claims');
-              setClaimsViewMode('worktrees');
-            },
-          },
+          ...(!isTeammate
+            ? [
+                {
+                  group: 'Tools',
+                  icon: 'key',
+                  label: 'Open Secrets Vault',
+                  meta: 'keychain',
+                  keywords: 'secrets vault api keys keychain credentials acl',
+                  run: () => {
+                    switchView('findings');
+                    setLedgerTab('secrets');
+                  },
+                },
+                {
+                  group: 'Tools',
+                  icon: 'gitBranch',
+                  label: 'Open Git Worktrees',
+                  meta: 'git',
+                  keywords: 'git worktrees branch diff merge isolation',
+                  run: () => {
+                    switchView('claims');
+                    setClaimsViewMode('worktrees');
+                  },
+                },
+              ]
+            : []),
           {
             group: 'Tools',
             icon: 'dollar',
@@ -8409,17 +8609,21 @@ function buildPaletteItems(query) {
             keywords: 'usage spend tokens budget cost dollar telemetry',
             run: () => openUsageDialog(),
           },
-          {
-            group: 'Tools',
-            icon: 'download',
-            label: 'Create Workspace Backup',
-            meta: 'snapshot',
-            keywords: 'backup snapshot sqlite vacuum download',
-            run: () => {
-              openSettingsDialog('data').then(() => createWorkspaceSnapshot());
-            },
-          },
-          { group: 'Tools', icon: 'activity', label: 'MCP Protocol Trace Inspector', shortcut: formatKeyCombo('mod+shift+l'), keywords: 'tool mcp trace inspector latency', run: () => openInspectorDialog() },
+          ...(!isTeammate
+            ? [
+                {
+                  group: 'Tools',
+                  icon: 'download',
+                  label: 'Create Workspace Backup',
+                  meta: 'snapshot',
+                  keywords: 'backup snapshot sqlite vacuum download',
+                  run: () => {
+                    openSettingsDialog('data').then(() => createWorkspaceSnapshot());
+                  },
+                },
+                { group: 'Tools', icon: 'activity', label: 'MCP Protocol Trace Inspector', shortcut: formatKeyCombo('mod+shift+l'), keywords: 'tool mcp trace inspector latency', run: () => openInspectorDialog() },
+              ]
+            : []),
           {
             group: 'Tools',
             icon: isSoundEnabled() ? 'volumeOff' : 'volume',
@@ -8429,6 +8633,18 @@ function buildPaletteItems(query) {
             run: () => toggleSoundCues(),
           },
           { group: 'Tools', icon: 'play', label: 'Export Interactive Replay (.html)', meta: 'replay', keywords: 'export html replay share', run: () => triggerExport('replay') },
+        ]
+      : []),
+    ...(!isTeammate
+      ? [
+          {
+            group: 'Tools',
+            icon: 'shield',
+            label: 'Export Signed Audit Log (SHA-256 JSONL)',
+            meta: 'audit-jsonl',
+            keywords: 'export audit log signed sha256 jsonl compliance hash chain',
+            run: () => exportAuditLogJsonl(),
+          },
         ]
       : []),
     { group: 'Tools', icon: 'book', label: 'Edit About Me Profile (USER.md)', meta: 'profile', keywords: 'memory user profile preferences about me', run: () => openMemoryDialog(null, 'user') },
@@ -8459,13 +8675,19 @@ function buildPaletteItems(query) {
         keywords: 'workspace session switch',
         run: () => selectWorkspace(w.id),
       })),
-    { group: 'Tools', icon: 'folder', label: 'New Project Session', meta: 'session', keywords: 'workspace create session', run: () => openWorkspaceDialog('create') },
+    ...(!isTeammate
+      ? [{ group: 'Tools', icon: 'folder', label: 'New Project Session', meta: 'session', keywords: 'workspace create session', run: () => openWorkspaceDialog('create') }]
+      : []),
     // Settings
-    { group: 'Settings', icon: 'settings', label: 'Open Agent Hub Settings', shortcut: formatKeyCombo('mod+,'), keywords: 'settings preferences tools updates backups', run: () => openSettingsDialog('general') },
-    ...(!isSimple
+    ...(!isTeammate
       ? [
-          { group: 'Settings', icon: 'sliders', label: 'AI Tools, Live Models & CLI Auto-Updates', meta: 'tools', keywords: 'settings cli update models', run: () => openSettingsDialog('tools') },
-          { group: 'Settings', icon: 'shield', label: 'Create Online SQLite Backup', meta: 'backup', keywords: 'settings data backup sqlite', run: () => openSettingsDialog('data') },
+          { group: 'Settings', icon: 'settings', label: 'Open Agent Hub Settings', shortcut: formatKeyCombo('mod+,'), keywords: 'settings preferences tools updates backups remote access chatgpt', run: () => openSettingsDialog('general') },
+          ...(!isSimple
+            ? [
+                { group: 'Settings', icon: 'sliders', label: 'AI Tools, Live Models & CLI Auto-Updates', meta: 'tools', keywords: 'settings cli update models', run: () => openSettingsDialog('tools') },
+                { group: 'Settings', icon: 'shield', label: 'Create Online SQLite Backup', meta: 'backup', keywords: 'settings data backup sqlite', run: () => openSettingsDialog('data') },
+              ]
+            : []),
         ]
       : []),
     {
@@ -8581,6 +8803,60 @@ function openPalette() {
   renderPalette();
   $('paletteDialog').showModal();
   $('paletteInput').focus();
+  // Silently warm Worktrees, Scopes & Findings in the background so Jump Anywhere works even before visiting those tabs
+  const wsQs = encodeURIComponent(state.workspaceId || 'default');
+  const jobs = [];
+  if (!isTeammateSession() && !state.worktrees.length) {
+    jobs.push(
+      api(`/api/worktrees?workspace_id=${wsQs}`)
+        .then((res) => {
+          if (Array.isArray(res?.worktrees) && res.worktrees.length) {
+            state.worktreesIsGit = res.is_git !== false;
+            state.worktreesRepoRoot = String(res.repo_root || '');
+            state.worktrees = res.worktrees;
+            return true;
+          }
+          return false;
+        })
+        .catch(() => false),
+    );
+  }
+  if (!state.claims.length && !state.boardClaims.length) {
+    jobs.push(
+      api(`/api/claims?status=active&workspace_id=${wsQs}`)
+        .then((res) => {
+          if (Array.isArray(res?.claims) && res.claims.length) {
+            state.claims = res.claims;
+            return true;
+          }
+          return false;
+        })
+        .catch(() => false),
+    );
+  }
+  if (!state.findings.length && !state.boardFindings.length) {
+    jobs.push(
+      api(`/api/findings?limit=20&workspace_id=${wsQs}`)
+        .then((res) => {
+          if (Array.isArray(res?.findings) && res.findings.length) {
+            state.findings = res.findings;
+            return true;
+          }
+          return false;
+        })
+        .catch(() => false),
+    );
+  }
+  if (jobs.length) {
+    Promise.all(jobs).then((flags) => {
+      if (flags.some(Boolean) && $('paletteDialog')?.open) renderPalette();
+    });
+  }
+}
+
+function exportAuditLogJsonl() {
+  if (isTeammateSession()) return;
+  downloadAuthenticatedFile('/api/export?format=audit-jsonl', 'agent-hub-audit.jsonl');
 }
 
 async function downloadAuthenticatedFile(url, fallbackName) {
@@ -8611,10 +8887,14 @@ async function downloadAuthenticatedFile(url, fallbackName) {
 }
 
 function triggerExport(format = 'md') {
+  if (format === 'audit-jsonl') {
+    exportAuditLogJsonl();
+    return;
+  }
   const qs = new URLSearchParams({ format, workspace_id: state.workspaceId || 'default' });
   if (state.view === 'chat' && state.channel !== 'all') qs.set('channel', state.channel);
   const chPart = state.view === 'chat' && state.channel !== 'all' ? `-${state.channel}` : '';
-  const ext = format === 'json' ? 'json' : 'md';
+  const ext = format === 'json' ? 'json' : format === 'replay' ? 'html' : 'md';
   downloadAuthenticatedFile(`/api/export?${qs.toString()}`, `agent-hub-export${chPart}.${ext}`);
 }
 
@@ -8681,6 +8961,8 @@ function renderSettingsModal() {
       creatingInvite: Boolean(state.creatingInvite),
       inviteError: state.inviteError || '',
       isOwner: !isTeammateSession(),
+      remoteAccess: state.remoteAccess || null,
+      togglingChatGPT: Boolean(state.remoteOriginsBusy),
     });
   } else if (tab === 'webhooks') {
     dynPane.innerHTML = renderWebhooksSettingsTab({
@@ -8708,7 +8990,7 @@ function renderSettingsModal() {
 async function loadSettingsData({ refreshProviders = false } = {}) {
   if (isTeammateSession()) return;
   const runnersOn = Boolean(state.publicConfig.runnersEnabled);
-  const [settingsRes, provRes, rulesRes, sysRes, webhooksRes, backupsRes, tgRes, invitesRes] = await Promise.all([
+  const [settingsRes, provRes, rulesRes, sysRes, webhooksRes, backupsRes, tgRes, invitesRes, remoteRes] = await Promise.all([
     api('/api/settings').catch(() => null),
     runnersOn ? api(`/api/runner/providers${refreshProviders ? '?refresh=true' : ''}`).catch(() => null) : Promise.resolve(null),
     runnersOn ? api('/api/runner/rules').catch(() => null) : Promise.resolve(null),
@@ -8717,6 +8999,7 @@ async function loadSettingsData({ refreshProviders = false } = {}) {
     api('/api/backups').catch(() => null),
     api('/api/bridges/telegram').catch(() => null),
     listInvites().catch(() => null),
+    getRemoteAccess().catch(() => null),
   ]);
   if (settingsRes) state.settingsData = settingsRes;
   if (provRes?.providers) state.settingsProviders = provRes.providers;
@@ -8726,6 +9009,7 @@ async function loadSettingsData({ refreshProviders = false } = {}) {
   if (backupsRes && Array.isArray(backupsRes.backups)) state.settingsBackups = backupsRes.backups;
   if (tgRes) state.settingsTelegramBridge = tgRes.bridge || tgRes.config || tgRes;
   if (invitesRes && Array.isArray(invitesRes.invites)) state.settingsInvites = invitesRes.invites;
+  if (remoteRes && remoteRes.ok !== false) state.remoteAccess = remoteRes;
   if ($('settingsDialog')?.open) renderSettingsModal();
 }
 
@@ -9093,6 +9377,19 @@ function bindSettingsDialog() {
     const expBtn = e.target.closest('[data-settings-export]');
     if (expBtn) {
       triggerExport(expBtn.dataset.settingsExport);
+      return;
+    }
+    if (e.target.closest('[data-export-audit-jsonl]')) {
+      exportAuditLogJsonl();
+      return;
+    }
+    if (e.target.closest('[data-toggle-chatgpt-origins]')) {
+      await toggleChatGPTOrigins();
+      return;
+    }
+    const copyRemoteBtn = e.target.closest('[data-copy-remote-text]');
+    if (copyRemoteBtn) {
+      await copyToClipboard(copyRemoteBtn.dataset.copyRemoteText, copyRemoteBtn.dataset.copyLabel || 'Copied');
       return;
     }
     const copyInvBtn = e.target.closest('[data-copy-invite-link]');
@@ -9588,6 +9885,16 @@ function bindEvents() {
   });
 
   $('messageList').addEventListener('click', async (e) => {
+    const enableAutoWakeBtn = e.target.closest('[data-enable-auto-wake-agent]');
+    if (enableAutoWakeBtn) {
+      await enableAutoWakeForAgent(enableAutoWakeBtn.dataset.enableAutoWakeAgent, {
+        channel: enableAutoWakeBtn.dataset.wakeChannel || composerChannel(),
+        seq: Number(enableAutoWakeBtn.dataset.wakeSeq || 0),
+        triggerBtn: enableAutoWakeBtn,
+      });
+      return;
+    }
+
     const wakeBtn = e.target.closest('[data-wake-agent]');
     if (wakeBtn) {
       await wakeAgentNow(wakeBtn.dataset.wakeAgent, {
@@ -9854,6 +10161,24 @@ function bindEvents() {
 
   // Thread drawer interactions & reply form (copy code, copy text/msg, reactions, #seq jump, compare view)
   $('threadMessages').addEventListener('click', async (e) => {
+    const enableAutoWakeBtn = e.target.closest('[data-enable-auto-wake-agent]');
+    if (enableAutoWakeBtn) {
+      await enableAutoWakeForAgent(enableAutoWakeBtn.dataset.enableAutoWakeAgent, {
+        channel: enableAutoWakeBtn.dataset.wakeChannel || state.threadData?.root?.channel || composerChannel(),
+        seq: Number(enableAutoWakeBtn.dataset.wakeSeq || 0),
+        triggerBtn: enableAutoWakeBtn,
+      });
+      return;
+    }
+    const wakeBtn = e.target.closest('[data-wake-agent]');
+    if (wakeBtn) {
+      await wakeAgentNow(wakeBtn.dataset.wakeAgent, {
+        channel: wakeBtn.dataset.wakeChannel || state.threadData?.root?.channel || composerChannel(),
+        seq: Number(wakeBtn.dataset.wakeSeq || 0),
+        triggerBtn: wakeBtn,
+      });
+      return;
+    }
     const modeBtn = e.target.closest('[data-compare-mode]');
     if (modeBtn) {
       state.threadCompareMode = modeBtn.dataset.compareMode;
@@ -11707,6 +12032,10 @@ function bindEvents() {
     }
   });
   $('connectDetailCard')?.addEventListener('click', (e) => {
+    if (e.target.closest('[data-toggle-chatgpt-origins]')) {
+      toggleChatGPTOrigins();
+      return;
+    }
     const hookBtn = e.target.closest('[data-setup-hooks-action]');
     if (hookBtn) {
       applySetupHooks(hookBtn.dataset.hooksClient || '', hookBtn.dataset.setupHooksAction || 'install');
@@ -11728,7 +12057,7 @@ function bindEvents() {
     }
     const copyBtn = e.target.closest('[data-copy-text]');
     if (copyBtn) {
-      copyToClipboard(copyBtn.dataset.copyText, 'Setup command copied');
+      copyToClipboard(copyBtn.dataset.copyText, copyBtn.dataset.copyLabel || 'Setup command copied');
       return;
     }
     if (e.target.closest('[data-open-byo-models]')) {

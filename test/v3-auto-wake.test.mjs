@@ -289,8 +289,17 @@ test('v3.0.1 CLI alias mapping & GET /api/agents/reachability truth states', asy
   assert.equal(resolveCliSpec('kimi-cli')?.id, 'kimi');
   assert.equal(resolveCliSpec('copilot')?.id, 'copilot');
   assert.equal(resolveCliSpec('github-copilot')?.id, 'copilot');
+  assert.equal(resolveCliSpec('grok')?.id, 'grok');
+  assert.equal(resolveCliSpec('grok-cli')?.id, 'grok');
+  assert.equal(resolveCliSpec('xai')?.id, 'grok');
+  assert.equal(resolveCliSpec('grok')?.provider, 'acp');
+  assert.equal(resolveCliSpec('grok')?.preset, 'grok');
+  assert.equal(resolveCliSpec('grok')?.command, 'grok');
+  assert.deepEqual(resolveCliSpec('grok')?.acpCommand, ['grok', 'agent', 'stdio']);
+  assert.equal(resolveCliSpec('grok')?.label, 'xAI Grok CLI');
+  assert.equal(resolveCliSpec('grok')?.defaultRole, 'grok');
 
-  const ctx = await startWakeTestHub({ detectedClis: ['claude', 'codex', 'gemini', 'agy', 'opencode', 'qwen', 'kimi', 'copilot'] });
+  const ctx = await startWakeTestHub({ detectedClis: ['claude', 'codex', 'gemini', 'agy', 'opencode', 'qwen', 'kimi', 'copilot', 'grok'] });
   let pushSse = null;
   let waitAc = null;
   try {
@@ -347,6 +356,9 @@ test('v3.0.1 CLI alias mapping & GET /api/agents/reachability truth states', asy
     assert.equal(byId.get('qwen')?.state, 'auto_wake');
     assert.equal(byId.get('kimi')?.state, 'auto_wake');
     assert.equal(byId.get('copilot')?.state, 'auto_wake');
+    assert.equal(byId.get('grok')?.state, 'auto_wake');
+    assert.equal(byId.get('grok')?.cli_id, 'grok');
+    assert.equal(byId.get('grok')?.label, 'xAI Grok CLI');
     assert.equal(byId.get('reviewer')?.state, 'listening', 'online external app must NOT report auto_wake unless opted in');
     assert.equal(byId.get('reviewer')?.external_app, true);
     assert.equal(byId.get('reviewer')?.status, 'online');
@@ -1109,7 +1121,7 @@ test('v3.0.1 CLI hook-check, hook-watch (asyncRewake exit 2 + lockfile), install
   // Zero-stderr --version check
   const ver = spawnSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), 'agent-hub v3.5.0');
+  assert.equal(ver.stdout.trim(), 'agent-hub v3.6.0');
   assert.equal(ver.stderr, '', '--version must produce empty stderr');
 
   // hook-check fails open (exit 0) when Hub is offline

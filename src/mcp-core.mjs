@@ -10,6 +10,12 @@ export const MCP_APP_RESOURCE_URI = 'ui://agent-hub/live-room';
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
 const MAX_MCP_TRACES = 500;
+const MCP_SERVER_INFO_META = {
+  'io.modelcontextprotocol/serverInfo': {
+    name: 'agent-hub',
+    version: VERSION,
+  },
+};
 
 export function createMcpTraceBuffer(maxSize = MAX_MCP_TRACES) {
   const cap = Math.max(10, Math.min(Number(maxSize) || MAX_MCP_TRACES, 2000));
@@ -2898,7 +2904,13 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
       return {
         jsonrpc: '2.0',
         id,
-        result: { tools: MCP_TOOLS },
+        result: {
+          resultType: 'complete',
+          tools: MCP_TOOLS,
+          ttlMs: 3600000,
+          cacheScope: 'private',
+          _meta: MCP_SERVER_INFO_META,
+        },
       };
     }
 
@@ -2916,9 +2928,11 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
         jsonrpc: '2.0',
         id,
         result: {
+          resultType: 'complete',
           content,
           structuredContent: data,
           isError: false,
+          _meta: MCP_SERVER_INFO_META,
         },
       };
     }
@@ -2928,6 +2942,7 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
         jsonrpc: '2.0',
         id,
         result: {
+          resultType: 'complete',
           resources: [
             {
               uri: 'hub://overview',
@@ -2967,6 +2982,9 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
               _meta: MCP_APP_UI_META,
             },
           ],
+          ttlMs: 300000,
+          cacheScope: 'private',
+          _meta: MCP_SERVER_INFO_META,
         },
       };
     }
@@ -2976,7 +2994,11 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
         jsonrpc: '2.0',
         id,
         result: {
+          resultType: 'complete',
           resourceTemplates: MCP_RESOURCE_TEMPLATES,
+          ttlMs: 3600000,
+          cacheScope: 'private',
+          _meta: MCP_SERVER_INFO_META,
         },
       };
     }
@@ -2995,7 +3017,11 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
         jsonrpc: '2.0',
         id,
         result: {
+          resultType: 'complete',
           contents: [resolved],
+          ttlMs: uri === MCP_APP_RESOURCE_URI ? 3600000 : 0,
+          cacheScope: 'private',
+          _meta: MCP_SERVER_INFO_META,
         },
       };
     }
@@ -3047,11 +3073,13 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
         jsonrpc: '2.0',
         id,
         result: {
+          resultType: 'complete',
           completion: {
             values,
             total: matched.length,
             hasMore: matched.length > values.length,
           },
+          _meta: MCP_SERVER_INFO_META,
         },
       };
     }
@@ -3060,7 +3088,13 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
       return {
         jsonrpc: '2.0',
         id,
-        result: { prompts: MCP_PROMPTS },
+        result: {
+          resultType: 'complete',
+          prompts: MCP_PROMPTS,
+          ttlMs: 3600000,
+          cacheScope: 'private',
+          _meta: MCP_SERVER_INFO_META,
+        },
       };
     }
 
@@ -3072,6 +3106,7 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
           jsonrpc: '2.0',
           id,
           result: {
+            resultType: 'complete',
             description: 'Sync with connected peers in Agent Hub before starting a task.',
             messages: [
               {
@@ -3082,6 +3117,7 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
                 },
               },
             ],
+            _meta: MCP_SERVER_INFO_META,
           },
         };
       }
@@ -3092,6 +3128,7 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
           jsonrpc: '2.0',
           id,
           result: {
+            resultType: 'complete',
             description: 'Structured handoff to a peer agent.',
             messages: [
               {
@@ -3102,6 +3139,7 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
                 },
               },
             ],
+            _meta: MCP_SERVER_INFO_META,
           },
         };
       }
@@ -3118,20 +3156,22 @@ export async function handleMcpRpc(runtime, rpc, defaultAgent = '', signal = nul
       error: { code: -32601, message: `Method not found: ${method}` },
     };
   } catch (err) {
+    if (method === 'tools/call') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          resultType: 'complete',
+          content: [{ type: 'text', text: `Error: ${err.message}` }],
+          isError: true,
+          _meta: MCP_SERVER_INFO_META,
+        },
+      };
+    }
     return {
       jsonrpc: '2.0',
       id,
-      result:
-        method === 'tools/call'
-          ? {
-              content: [{ type: 'text', text: `Error: ${err.message}` }],
-              isError: true,
-            }
-          : undefined,
-      error:
-        method === 'tools/call'
-          ? undefined
-          : { code: err?.status === 403 ? -32003 : -32000, message: err.message || 'Internal server error' },
+      error: { code: err?.status === 403 ? -32003 : -32000, message: err.message || 'Internal server error' },
     };
   }
 }

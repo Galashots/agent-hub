@@ -1,6 +1,6 @@
 # Manual Client Configuration Reference
 
-This guide documents verified config file paths and manual stdio and Streamable HTTP MCP snippets for all 35 AI coding clients supported by Agent Hub v3.5.0 (34 MCP tools, including worktree orchestration via `hub_worktree_list`, `hub_worktree_create`, `hub_worktree_diff`, and `hub_worktree_merge`). For automatic detection and backup-safe editing, open **Connect Apps** in the self-starting Desktop App or run `cli.mjs setup`.
+This guide documents verified config file paths and manual stdio and Streamable HTTP MCP snippets for all 36 AI coding clients supported by Agent Hub v3.6.0 (34 MCP tools, including worktree orchestration via `hub_worktree_list`, `hub_worktree_create`, `hub_worktree_diff`, and `hub_worktree_merge`). For automatic detection and backup-safe editing, open **Connect Apps** in the self-starting Desktop App or run `cli.mjs setup`.
 
 Back to [README.md](../README.md) | [简体中文 README](../README.zh-CN.md)
 
@@ -9,7 +9,7 @@ Back to [README.md](../README.md) | [简体中文 README](../README.zh-CN.md)
 `cli.mjs setup` detects installed clients on Windows, macOS, and Linux, creates timestamped `.bak` backups before writing, and supports dry runs and clean removal:
 
 ```bash
-# Inspect all 35 supported clients and local detection status
+# Inspect all 36 supported clients and local detection status
 node --no-warnings cli.mjs setup --list
 
 # Preview and apply edits to all detected clients
@@ -31,9 +31,9 @@ node --no-warnings cli.mjs mcp-config --client qwen --transport http
 
 > **Zero secrets in stdio configs:** `mcp-stdio.mjs` (and `cli.mjs mcp`) reads `data/secret.token` directly from disk (or `~/.agent-hub/secret.token` for `npx`/global installs) and starts `src/server.mjs` automatically if offline. Bearer tokens are only required for direct Streamable HTTP configs.
 
-## Complete 35-Client Path Matrix
+## Complete 36-Client Path Matrix
 
-### Core Clients (9)
+### Core Clients (10)
 
 | Client | `--client` ID | Default `--agent` | User Config Path | Project Config Path | Format |
 | --- | --- | --- | --- | --- | --- |
@@ -41,7 +41,8 @@ node --no-warnings cli.mjs mcp-config --client qwen --transport http
 | Codex CLI / IDE | `codex` | `codex` | `~/.codex/config.toml` | `.codex/config.toml` | `toml-codex` |
 | Antigravity | `antigravity` | `gemini` | `~/.gemini/config/mcp_config.json` (legacy `~/.gemini/antigravity/mcp_config.json`) | `.agents/mcp_config.json` | `json-mcpServers` |
 | Gemini CLI | `gemini-cli` | `gemini` | `~/.gemini/settings.json` | `.gemini/settings.json` | `json-mcpServers` |
-| Cursor | `cursor` | `cursor` | `~/.cursor/mcp.json` | `.cursor/mcp.json` | `json-mcpServers` |
+| Cursor | `cursor` | `cursor` | `~/.cursor/mcp.json` (plus `~/.cursor/hooks.json` Pre-Edit Lock Guard) | `.cursor/mcp.json` | `json-mcpServers` |
+| ChatGPT (Web & Desktop) | `chatgpt` | `chatgpt` | ChatGPT Settings -> Connectors (Developer Mode HTTPS MCP) | Remote HTTPS MCP | `remote-mcp` |
 | Windsurf | `windsurf` | `windsurf` | `~/.codeium/windsurf/mcp_config.json` | User-scoped only | `json-mcpServers` |
 | VS Code | `vscode` | `vscode` | Win `%APPDATA%\Code\User\mcp.json` / macOS `~/Library/Application Support/Code/User/mcp.json` / Linux `~/.config/Code/User/mcp.json` | `.vscode/mcp.json` | `json-vscode-servers` |
 | OpenCode | `opencode` | `opencode` | `~/.config/opencode/opencode.json` | `opencode.json` | `json-opencode` |
@@ -248,7 +249,7 @@ Standalone file at `~/.continue/mcpServers/agent-hub.yaml` or `.continue/mcpServ
 
 ```yaml
 name: Agent Hub
-version: 3.5.0
+version: 3.6.0
 schema: v1
 mcpServers:
   - name: agent-hub
@@ -288,7 +289,18 @@ agent-hub setup --client hermes
 hermes mcp add agent_hub -- node --no-warnings /absolute/path/to/agent-hub/mcp-stdio.mjs --agent hermes
 ```
 
-Restart Hermes after updating `~/.hermes/config.yaml`. Agent Hub also reads `~/.hermes/skills/*/SKILL.md` (read-only) so Hermes skills are available across all 35 connected AI tools alongside shared `USER.md` and `MEMORY.md` profiles.
+Restart Hermes after updating `~/.hermes/config.yaml`. Agent Hub also reads `~/.hermes/skills/*/SKILL.md` (read-only) so Hermes skills are available across all 36 connected AI tools alongside shared `USER.md`, `MEMORY.md`, and `SOUL.md` profiles.
+
+### 12. ChatGPT Web & Desktop (`remote-mcp`)
+
+Open **ChatGPT Settings -> Connectors -> Developer Mode** and add a Custom MCP Connector pointing at your HTTPS-exposed Agent Hub endpoint:
+
+```text
+MCP Server URL: https://<your-tailscale-or-tunnel-host>/mcp?agent=chatgpt
+Auth Header:    Authorization: Bearer <contents of data/secret.token>
+```
+
+Expose your local room safely via Tailscale Funnel (`tailscale funnel 18790`) or Cloudflare Tunnel (`cloudflared tunnel --url http://127.0.0.1:18790`), then click **Allow ChatGPT Origins (`chatgpt.com`)** in **Settings -> Connections -> Remote Access** (or inside Connect Apps -> ChatGPT).
 
 ## Streamable HTTP MCP Snippets
 

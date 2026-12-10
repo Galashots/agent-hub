@@ -1,5 +1,5 @@
 /**
- * Shared 35-client MCP Auto-Setup Engine for Agent Hub.
+ * Shared 36-client MCP Auto-Setup Engine for Agent Hub.
  *
  * Used by both `cli.mjs setup` and the loopback-only, owner-authenticated
  * `/api/setup/*` HTTP endpoints in `src/server.mjs`.
@@ -10,10 +10,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { SUPPORTED_SETUP_CLIENTS, VERSION, loadConfig } from './config.mjs';
+import { SUPPORTED_SETUP_CLIENTS as BASE_SETUP_CLIENTS, VERSION, loadConfig } from './config.mjs';
 import { resolveCommand } from './runners/env.mjs';
 
-export { SUPPORTED_SETUP_CLIENTS };
+export const SUPPORTED_SETUP_CLIENTS = BASE_SETUP_CLIENTS.includes('chatgpt')
+  ? BASE_SETUP_CLIENTS
+  : [...BASE_SETUP_CLIENTS, 'chatgpt'];
 
 // ---------------------------------------------------------------------------
 // TOML-safe section upsert/remove helpers (used for Codex ~/.codex/config.toml)
@@ -577,7 +579,7 @@ export function removeHermesMcpServer(content, serverKey = 'agent_hub') {
 }
 
 // ---------------------------------------------------------------------------
-// Auto-Setup Wizard for 35 AI Coding Apps (`agent-hub setup` & `/api/setup/*`)
+// Auto-Setup Wizard for 36 AI Coding Apps (`agent-hub setup` & `/api/setup/*`)
 // ---------------------------------------------------------------------------
 
 export const CLIENT_GROUPS = [
@@ -587,7 +589,7 @@ export const CLIENT_GROUPS = [
 ];
 
 export const CLIENT_ALIASES = {
-  // Popular / Core (9)
+  // Popular / Core (10)
   claude: 'claude',
   'claude-code': 'claude',
   claudecode: 'claude',
@@ -605,6 +607,10 @@ export const CLIENT_ALIASES = {
   opencode: 'opencode',
   'claude-desktop': 'claude-desktop',
   desktop: 'claude-desktop',
+  chatgpt: 'chatgpt',
+  'openai-chatgpt': 'chatgpt',
+  'chatgpt-desktop': 'chatgpt',
+  'chatgpt-web': 'chatgpt',
 
   // Chinese Ecosystem (7)
   qwen: 'qwen',
@@ -688,6 +694,7 @@ export const EVERYDAY_CLIENT_ORDER = [
   'vscode',
   'windsurf',
   'lmstudio',
+  'chatgpt',
 ];
 
 export const CLIENT_RESTART_HINTS = {
@@ -701,6 +708,7 @@ export const CLIENT_RESTART_HINTS = {
   windsurf: 'Reload Windsurf',
   opencode: 'Open a new terminal for OpenCode',
   lmstudio: 'Restart LM Studio',
+  chatgpt: 'Add the HTTPS connector in ChatGPT Settings -> Connectors -> Developer Mode (enable ChatGPT origins in Settings -> Remote Access)',
   qwen: 'Open a new terminal for Qwen Code',
   kimi: 'Open a new terminal for Kimi Code CLI',
   trae: 'Restart Trae IDE',
@@ -899,6 +907,24 @@ function resolveEffectiveAppDataDir(options, homeDir) {
   return undefined;
 }
 
+export function buildChatGptConnectorSnippet({ agent = 'chatgpt', port = 18790, tokenHint = '<token>' } = {}) {
+  const portNum = Number(port);
+  const safePort = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? portNum : 18790;
+  const cleanAgent = String(agent || 'chatgpt').trim().toLowerCase().replace(/^@/, '') || 'chatgpt';
+  return [
+    '# ChatGPT (Web & Desktop) — Custom MCP Connector (Developer Mode)',
+    '# 1. Expose Agent Hub over HTTPS with a quick tunnel:',
+    `#      tailscale funnel ${safePort}`,
+    '#    OR:',
+    `#      cloudflared tunnel --url http://127.0.0.1:${safePort}`,
+    '# 2. In Agent Hub -> Settings -> Remote Access, enable the 1-click toggle for',
+    '#    https://chatgpt.com & https://chat.openai.com.',
+    '# 3. In ChatGPT -> Settings -> Connectors -> Developer Mode, configure:',
+    `MCP Server URL: https://<your-tailscale-or-tunnel-host>/mcp?agent=${encodeURIComponent(cleanAgent)}`,
+    `Auth Header:    Authorization: Bearer ${tokenHint}`,
+  ].join('\n');
+}
+
 export function buildClientDefinitions({ homeDir, cwd, platform, appDataDir, env = process.env }) {
   const appSupport = appSupportDir(homeDir, platform, appDataDir, env);
   const xdgWin = xdgOrWinAppDataDir(homeDir, platform, appDataDir, env);
@@ -1028,6 +1054,18 @@ export function buildClientDefinitions({ homeDir, cwd, platform, appDataDir, env
       userPaths: () => [{ path: claudeDesktopPath, format: 'json-mcpServers' }],
       projectPaths: () => [],
       detectPaths: () => [claudeDesktopPath, path.dirname(claudeDesktopPath)],
+    },
+    {
+      id: 'chatgpt',
+      group: 'core',
+      label: 'ChatGPT (Web & Desktop)',
+      defaultAgent: 'chatgpt',
+      cliBin: null,
+      format: 'remote-mcp',
+      supportsAutoConnect: false,
+      userPaths: () => [],
+      projectPaths: () => [],
+      detectPaths: () => [],
     },
 
     // --- Chinese Ecosystem (7) ---
@@ -1577,6 +1615,15 @@ export function listSetupClients(options = {}) {
     const configured = configuredPaths.length > 0;
     const restartHint = getClientRestartHint(def.id, def.label);
     const everydayRank = getEverydayRank(def.id, idx);
+    const format = def.format || (activeTargets[0] || userTargets[0])?.format || 'json-mcpServers';
+    const supportsAutoConnect = def.supportsAutoConnect !== false && userTargets.length > 0;
+    const snippet =
+      format === 'remote-mcp'
+        ? buildChatGptConnectorSnippet({
+            agent: def.defaultAgent,
+            port: options.port || options.config?.port || 18790,
+          })
+        : undefined;
 
     return {
       id: def.id,
@@ -1584,9 +1631,11 @@ export function listSetupClients(options = {}) {
       group: def.group,
       defaultAgent: def.defaultAgent,
       cliBin: def.cliBin,
-      format: (activeTargets[0] || userTargets[0])?.format || 'json-mcpServers',
+      format,
       path: activeTargets[0]?.path || null,
       supportsProject: projectTargets.length > 0,
+      supportsAutoConnect,
+      ...(snippet ? { snippet } : {}),
       detected,
       detectedBy,
       configured,
@@ -1661,6 +1710,25 @@ export function setupClients(options = {}) {
 
     if (selectedIds) {
       if (!selectedIds.has(def.id)) continue;
+      if (def.format === 'remote-mcp' || def.supportsAutoConnect === false) {
+        const agentName = explicitAgent || def.defaultAgent;
+        results.push({
+          client: def.id,
+          label: def.label,
+          agent: agentName,
+          path: null,
+          format: def.format || 'remote-mcp',
+          supportsAutoConnect: false,
+          status: 'skipped',
+          reason: `${def.label} requires a manual HTTPS Remote MCP connector (ChatGPT Settings -> Connectors -> Developer Mode). Run \`agent-hub mcp-config --client ${def.id}\` or open Settings -> Remote Access.`,
+          backup: null,
+          preview: buildChatGptConnectorSnippet({
+            agent: agentName,
+            port: options.port || config?.port || 18790,
+          }),
+        });
+        continue;
+      }
       if (targets.length === 0) {
         results.push({
           client: def.id,
@@ -1760,10 +1828,10 @@ export function setupClients(options = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Auto-Push Open-Session Hooks Installer (Claude Code & Antigravity)
+// Auto-Push Open-Session Hooks Installer (Claude Code, Antigravity & Cursor)
 // ---------------------------------------------------------------------------
 
-export const SUPPORTED_HOOK_CLIENTS = Object.freeze(['claude-code', 'antigravity']);
+export const SUPPORTED_HOOK_CLIENTS = Object.freeze(['claude-code', 'antigravity', 'cursor']);
 
 const HOOK_CLIENT_ALIASES = Object.freeze({
   claude: 'claude-code',
@@ -1771,6 +1839,8 @@ const HOOK_CLIENT_ALIASES = Object.freeze({
   claudecode: 'claude-code',
   antigravity: 'antigravity',
   agy: 'antigravity',
+  cursor: 'cursor',
+  'cursor-ide': 'cursor',
 });
 
 export function resolveHooksClientId(raw) {
@@ -1820,6 +1890,19 @@ function isAgentHubAntigravityHookEntry(entry) {
   return false;
 }
 
+function isAgentHubCursorHookEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  const args = Array.isArray(entry.args) ? entry.args.map(String) : [];
+  const cmdStr = `${String(entry.command || '')} ${args.join(' ')}`;
+  if (
+    (args.includes('hook-cursor-pretool') || /\bhook-cursor-pretool\b/.test(cmdStr)) &&
+    (/cli\.mjs/i.test(cmdStr) || /agent-hub/i.test(cmdStr))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function filterEventRules(rules, predicate) {
   if (!Array.isArray(rules)) return { kept: [], matched: [] };
   const kept = [];
@@ -1852,6 +1935,7 @@ function resolveHooksPaths({ homeDir = os.homedir() } = {}) {
   return {
     'claude-code': path.join(home, '.claude', 'settings.json'),
     antigravity: path.join(home, '.gemini', 'config', 'hooks.json'),
+    cursor: path.join(home, '.cursor', 'hooks.json'),
   };
 }
 
@@ -1900,6 +1984,25 @@ export function getHooksStatus({ hubUrl = '', cliPath = '', homeDir = os.homedir
     agyInstalled = false;
   }
 
+  // Inspect Cursor (~/.cursor/hooks.json)
+  const cursorPath = paths.cursor;
+  const cursorExists = fs.existsSync(cursorPath);
+  let cursorInstalled = false;
+  const cursorEvents = [];
+  try {
+    const data = readJsonObject(cursorPath);
+    const hooks = data?.hooks && typeof data.hooks === 'object' ? data.hooks : {};
+    for (const ev of ['preToolUse', 'PreToolUse']) {
+      const { matched } = filterEventRules(hooks[ev], isAgentHubCursorHookEntry);
+      if (matched.length > 0 && !cursorEvents.includes('preToolUse')) {
+        cursorEvents.push('preToolUse');
+      }
+    }
+    cursorInstalled = cursorEvents.includes('preToolUse');
+  } catch {
+    cursorInstalled = false;
+  }
+
   return {
     ok: true,
     hub_url: hubUrl || undefined,
@@ -1916,6 +2019,16 @@ export function getHooksStatus({ hubUrl = '', cliPath = '', homeDir = os.homedir
         installed: agyInstalled,
         path: agyPath,
         events: agyEvents,
+      },
+      cursor: {
+        id: 'cursor',
+        name: 'Cursor',
+        configPath: cursorPath,
+        path: cursorPath,
+        installed: cursorInstalled,
+        leaseGuardInstalled: cursorInstalled,
+        exists: cursorExists,
+        events: cursorEvents,
       },
     },
   };
@@ -2045,6 +2158,28 @@ export function applyHooksConfig({
         ];
       }
     }
+  } else if (canonicalClient === 'cursor') {
+    if (data.version === undefined) {
+      data.version = 1;
+    }
+    for (const ev of ['preToolUse', 'PreToolUse']) {
+      const { kept } = filterEventRules(data.hooks[ev], isAgentHubCursorHookEntry);
+      if (kept.length > 0) data.hooks[ev] = kept;
+      else delete data.hooks[ev];
+    }
+
+    if (!isUninstall) {
+      const cleanAgent = agent ? String(agent).trim().toLowerCase().replace(/^@/, '') : '';
+      const targetAgent = cleanAgent || 'cursor';
+      data.hooks.preToolUse = [
+        ...(data.hooks.preToolUse || []),
+        {
+          command: `node "${resolvedCliPath}" hook-cursor-pretool --url ${baseUrl} --agent ${targetAgent}`,
+          matcher: 'Write|Edit|StrReplace|MultiEdit|Delete|NotebookEdit',
+          timeout: 5,
+        },
+      ];
+    }
   }
 
   if (isUninstall && Object.keys(data.hooks).length === 0) {
@@ -2067,7 +2202,7 @@ export function applyHooksConfig({
     client: canonicalClient,
     action: isUninstall ? 'uninstall' : 'install',
     installed: !isUninstall,
-    leaseGuardInstalled: canonicalClient === 'claude-code' ? !isUninstall : false,
+    leaseGuardInstalled: canonicalClient === 'claude-code' || canonicalClient === 'cursor' ? !isUninstall : false,
     includeAsyncRewake: canonicalClient === 'claude-code' ? !isUninstall && includeAsyncRewake !== false : false,
     path: targetPath,
     backup,

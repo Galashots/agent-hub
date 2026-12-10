@@ -282,3 +282,31 @@ export function runClaimInWorktree(id, payload = {}) {
     body: JSON.stringify(body),
   });
 }
+
+/**
+ * Fetch local/LAN URLs, Tailscale MagicDNS status, allowed remote origins, and tunnel commands (owner only).
+ * @returns {Promise<{ ok: boolean, port?: number, localUrl?: string, lanUrls?: string[], tailscale?: { installed?: boolean, running?: boolean, dnsName?: string, httpsUrl?: string, ip?: string }, allowedOrigins?: string[], chatgptOriginsEnabled?: boolean, tunnelCommands?: { tailscaleFunnel?: string, cloudflared?: string } }>}
+ */
+export function getRemoteAccess() {
+  return api('/api/remote-access');
+}
+
+/**
+ * Update remote CORS/Origin allowlist or toggle ChatGPT Web & Desktop origins (owner only).
+ * @param {{ enableChatGPT?: boolean, addOrigin?: string, removeOrigin?: string }} [payload]
+ * @returns {Promise<{ ok: boolean, allowedOrigins: string[], chatgptOriginsEnabled: boolean }>}
+ */
+export function updateRemoteOrigins(payload = {}) {
+  const body = {};
+  if (typeof payload?.enableChatGPT === 'boolean') body.enableChatGPT = payload.enableChatGPT;
+  if (payload?.addOrigin !== undefined && String(payload.addOrigin).trim() !== '') {
+    body.addOrigin = String(payload.addOrigin).trim();
+  }
+  if (payload?.removeOrigin !== undefined && String(payload.removeOrigin).trim() !== '') {
+    body.removeOrigin = String(payload.removeOrigin).trim();
+  }
+  return api('/api/remote-access/origins', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}

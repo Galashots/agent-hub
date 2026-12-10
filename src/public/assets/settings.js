@@ -496,6 +496,146 @@ export function renderTeammateInvitesSection({
   `;
 }
 
+export function renderRemoteAccessSection(remoteAccess = null, opts = {}) {
+  const isOwner = opts?.isOwner !== false;
+  if (!isOwner) return '';
+  const ra = remoteAccess && typeof remoteAccess === 'object' ? remoteAccess : null;
+  const busy = Boolean(opts?.busy ?? opts?.togglingChatGPT);
+
+  let port = Number(ra?.port || 0);
+  if (!Number.isFinite(port) || port <= 0) {
+    try {
+      const parsed = new URL(String(ra?.localUrl || opts?.fallbackBaseUrl || 'http://127.0.0.1:18790'));
+      port = Number(parsed.port) || 18790;
+    } catch {
+      port = 18790;
+    }
+  }
+  const localUrl = String(ra?.localUrl || opts?.fallbackBaseUrl || `http://127.0.0.1:${port}`).trim();
+  const lanUrls = Array.isArray(ra?.lanUrls)
+    ? ra.lanUrls.map((u) => String(u || '').trim()).filter(Boolean)
+    : [];
+  const ts = ra?.tailscale && typeof ra.tailscale === 'object' ? ra.tailscale : null;
+  const tsHttpsUrl = ts?.running && ts?.httpsUrl ? String(ts.httpsUrl).trim() : '';
+  const tsDnsName = String(ts?.dnsName || '').trim();
+  const tsIp = String(ts?.ip || '').trim();
+  const allowedOrigins = Array.isArray(ra?.allowedOrigins)
+    ? ra.allowedOrigins
+    : Array.isArray(opts?.fallbackOrigins)
+      ? opts.fallbackOrigins
+      : [];
+  const chatgptEnabled =
+    typeof ra?.chatgptOriginsEnabled === 'boolean'
+      ? ra.chatgptOriginsEnabled
+      : allowedOrigins.some((o) => /chatgpt\.com/i.test(String(o || '')));
+  const tsFunnelCmd = String(ra?.tunnelCommands?.tailscaleFunnel || `tailscale funnel ${port}`).trim();
+  const cfCmd = String(ra?.tunnelCommands?.cloudflared || `cloudflared tunnel --url http://127.0.0.1:${port}`).trim();
+
+  const tailscaleMeta = [tsDnsName && !tsHttpsUrl.includes(tsDnsName) ? tsDnsName : '', tsIp].filter(Boolean).join(' · ');
+  const tailscaleRowHtml = tsHttpsUrl
+    ? `<li class="remote-url-row is-tailscale">
+         <div class="remote-url-main">
+           <span class="tag-pill st-active remote-url-badge">Tailscale HTTPS</span>
+           <code class="remote-url-code">${escHtml(tsHttpsUrl)}</code>
+           ${tailscaleMeta ? `<span class="mono-meta">${escHtml(tailscaleMeta)}</span>` : ''}
+         </div>
+         <button type="button" class="btn-secondary btn-xs remote-copy-btn" data-copy-remote-text="${escHtml(tsHttpsUrl)}" data-copy-label="Tailscale HTTPS URL copied">${iconSvg('copy')}<span>Copy</span></button>
+       </li>`
+    : '';
+  const lanRowsHtml = lanUrls
+    .map(
+      (url) => `<li class="remote-url-row">
+         <div class="remote-url-main">
+           <span class="tag-pill remote-url-badge">LAN</span>
+           <code class="remote-url-code">${escHtml(url)}</code>
+         </div>
+         <button type="button" class="btn-secondary btn-xs remote-copy-btn" data-copy-remote-text="${escHtml(url)}" data-copy-label="LAN URL copied">${iconSvg('copy')}<span>Copy</span></button>
+       </li>`,
+    )
+    .join('');
+
+  const urlsListHtml =
+    tailscaleRowHtml || lanRowsHtml
+      ? `<ul class="remote-url-list">${tailscaleRowHtml}${lanRowsHtml}</ul>`
+      : '';
+
+  const tailscaleHintHtml = !tsHttpsUrl
+    ? `<p class="remote-hint-text">${
+        ts?.installed
+          ? 'Tailscale is installed but not running. Start Tailscale to get an automatic MagicDNS HTTPS URL for phones and remote teammates.'
+          : 'Tailscale not detected. Install Tailscale for an automatic MagicDNS HTTPS URL across your devices.'
+      }</p>`
+    : '';
+
+  const noLanHintHtml = !lanUrls.length
+    ? `<p class="remote-hint-text mono-meta">No LAN interfaces detected right now (loopback: <code>${escHtml(localUrl)}</code>).</p>`
+    : '';
+
+  return `
+    <section class="settings-card remote-access-card" aria-label="Remote Access, ChatGPT Connector and Audit Log">
+      <div class="settings-card-head">
+        <div>
+          <h3>Remote Access, ChatGPT Connector &amp; Audit Trail</h3>
+          <p class="mono-meta">Open Agent Hub from your phone over LAN or Tailscale, connect ChatGPT Web &amp; Desktop via HTTPS tunnel, or export a tamper-evident audit log.</p>
+        </div>
+      </div>
+
+      <div class="remote-access-block">
+        <div class="remote-block-head">
+          <h4 class="remote-block-title">Phone &amp; LAN URLs</h4>
+          ${tsHttpsUrl ? '<span class="tag-pill st-active remote-origin-pill">Tailscale MagicDNS Ready</span>' : ''}
+        </div>
+        ${urlsListHtml}
+        ${tailscaleHintHtml}
+        ${noLanHintHtml}
+      </div>
+
+      <div class="remote-access-block">
+        <div class="remote-block-head">
+          <h4 class="remote-block-title">ChatGPT Web &amp; Desktop MCP Connector</h4>
+          <span class="tag-pill ${chatgptEnabled ? 'st-active' : ''} remote-origin-pill">${chatgptEnabled ? 'chatgpt.com Allowed' : 'Loopback Only'}</span>
+        </div>
+        <p class="remote-hint-text">Expose your local Hub over HTTPS, point ChatGPT Connectors to <code>/mcp?agent=chatgpt</code>, and allow ChatGPT web origins below.</p>
+        <ul class="remote-cmd-list">
+          <li class="remote-cmd-row">
+            <div class="remote-cmd-main">
+              <span class="remote-cmd-label">Tailscale Funnel</span>
+              <code class="remote-cmd-code">${escHtml(tsFunnelCmd)}</code>
+            </div>
+            <button type="button" class="btn-secondary btn-xs remote-copy-btn" data-copy-remote-text="${escHtml(tsFunnelCmd)}" data-copy-label="Tailscale Funnel command copied">${iconSvg('copy')}<span>Copy</span></button>
+          </li>
+          <li class="remote-cmd-row">
+            <div class="remote-cmd-main">
+              <span class="remote-cmd-label">Cloudflare Tunnel</span>
+              <code class="remote-cmd-code">${escHtml(cfCmd)}</code>
+            </div>
+            <button type="button" class="btn-secondary btn-xs remote-copy-btn" data-copy-remote-text="${escHtml(cfCmd)}" data-copy-label="Cloudflare tunnel command copied">${iconSvg('copy')}<span>Copy</span></button>
+          </li>
+        </ul>
+        <div class="remote-action-row">
+          <button type="button" class="${chatgptEnabled ? 'btn-secondary' : 'btn-primary'} btn-xs remote-chatgpt-toggle" data-toggle-chatgpt-origins="${chatgptEnabled ? 'disable' : 'enable'}" aria-pressed="${chatgptEnabled ? 'true' : 'false'}"${busy ? ' disabled' : ''}>
+            ${iconSvg('shield')}
+            <span>${busy ? 'Updating…' : chatgptEnabled ? 'Disable ChatGPT Origins (chatgpt.com)' : 'Allow ChatGPT Origins (chatgpt.com)'}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="remote-access-block remote-audit-block">
+        <div class="remote-audit-row">
+          <div class="remote-audit-copy">
+            <h4 class="remote-block-title">Signed Audit Trail Export</h4>
+            <p class="remote-hint-text">Download a SHA-256 hash-chained JSONL audit log of room events, tool approvals, file leases, and admin actions.</p>
+          </div>
+          <button type="button" class="btn-secondary btn-xs remote-audit-btn" data-export-audit-jsonl="1">
+            ${iconSvg('download')}
+            <span>Export Audit Log (SHA-256 JSONL)</span>
+          </button>
+        </div>
+      </div>
+    </section>
+  `;
+}
+
 export function renderConnectionsSettingsTab({
   effective = {},
   activeWorkspace = null,
@@ -505,8 +645,14 @@ export function renderConnectionsSettingsTab({
   inviteError = '',
   isOwner = true,
   nowMs = Date.now(),
+  remoteAccess = null,
+  togglingChatGPT = false,
 } = {}) {
-  const origins = Array.isArray(effective.allowedOrigins) ? effective.allowedOrigins : [];
+  const origins = Array.isArray(remoteAccess?.allowedOrigins)
+    ? remoteAccess.allowedOrigins
+    : Array.isArray(effective.allowedOrigins)
+      ? effective.allowedOrigins
+      : [];
   const invitesHtml = renderTeammateInvitesSection({
     invites,
     createdInvite,
@@ -515,6 +661,12 @@ export function renderConnectionsSettingsTab({
     isOwner,
     baseUrl: effective.baseUrl || '',
     nowMs,
+  });
+  const remoteAccessHtml = renderRemoteAccessSection(remoteAccess, {
+    isOwner,
+    busy: togglingChatGPT,
+    fallbackBaseUrl: effective.baseUrl || '',
+    fallbackOrigins: origins,
   });
   return `
     <section class="settings-card">
@@ -533,6 +685,7 @@ export function renderConnectionsSettingsTab({
       </div>
     </section>
     ${invitesHtml}
+    ${remoteAccessHtml}
   `;
 }
 

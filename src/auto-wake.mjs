@@ -39,6 +39,8 @@ const CLI_DETECT_CACHE_TTL_MS = 30_000;
 const MAX_STOP_CONTINUATIONS = 2;
 const MAX_HOOK_CONTEXT_CHARS = 6000;
 const PRE_TOOL_EDIT_RE = /^(Edit|Write|MultiEdit|NotebookEdit)$/i;
+const CURSOR_PRE_TOOL_EDIT_RE = /^(Write|Edit|StrReplace|MultiEdit|Delete|NotebookEdit|edit_file|write_file|delete_file)$/i;
+const PRE_TOOL_PATH_KEYS = ['file_path', 'path', 'target_file', 'file', 'notebook_path'];
 
 function normalizePurePath(raw) {
   const s = String(raw || '').trim().replace(/\\/g, '/');
@@ -115,33 +117,41 @@ function normalizeWorktreeKey(raw) {
 }
 
 function extractPreToolEditPaths(toolInput) {
-  if (!toolInput || typeof toolInput !== 'object' || Array.isArray(toolInput)) return [];
+  let inputObj = toolInput;
+  if (typeof inputObj === 'string') {
+    try {
+      inputObj = JSON.parse(inputObj);
+    } catch {
+      return [];
+    }
+  }
+  if (!inputObj || typeof inputObj !== 'object' || Array.isArray(inputObj)) return [];
   const out = [];
   const pushPath = (val) => {
     if (out.length >= 50 || typeof val !== 'string') return;
     const trimmed = val.trim();
     if (trimmed && !out.includes(trimmed)) out.push(trimmed);
   };
-  for (const key of ['file_path', 'path', 'notebook_path', 'target_file']) {
-    pushPath(toolInput[key]);
+  for (const key of PRE_TOOL_PATH_KEYS) {
+    pushPath(inputObj[key]);
   }
-  if (Array.isArray(toolInput.paths)) {
-    for (const item of toolInput.paths) {
+  if (Array.isArray(inputObj.paths)) {
+    for (const item of inputObj.paths) {
       if (typeof item === 'string') {
         pushPath(item);
       } else if (item && typeof item === 'object') {
-        for (const key of ['file_path', 'path', 'notebook_path', 'target_file']) {
+        for (const key of PRE_TOOL_PATH_KEYS) {
           pushPath(item[key]);
         }
       }
     }
   }
-  if (Array.isArray(toolInput.edits)) {
-    for (const edit of toolInput.edits) {
+  if (Array.isArray(inputObj.edits)) {
+    for (const edit of inputObj.edits) {
       if (typeof edit === 'string') {
         pushPath(edit);
       } else if (edit && typeof edit === 'object') {
-        for (const key of ['file_path', 'path', 'notebook_path', 'target_file']) {
+        for (const key of PRE_TOOL_PATH_KEYS) {
           pushPath(edit[key]);
         }
       }
@@ -230,6 +240,16 @@ export const LOCAL_CLI_CATALOG = Object.freeze([
     acpCommand: Object.freeze(['copilot', '--acp', '--stdio']),
     label: 'GitHub Copilot CLI',
     defaultRole: 'copilot',
+  }),
+  Object.freeze({
+    id: 'grok',
+    aliases: Object.freeze(['grok', 'grok-cli', 'xai']),
+    provider: 'acp',
+    preset: 'grok',
+    command: 'grok',
+    acpCommand: Object.freeze(['grok', 'agent', 'stdio']),
+    label: 'xAI Grok CLI',
+    defaultRole: 'grok',
   }),
 ]);
 
@@ -2209,25 +2229,34 @@ export class AutoWakeEngine {
     return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
   }
 
-  #handleClaudePreToolUse(p, agentId) {
+  #handlePreToolUse(p, agentId, { client = 'claude-code', cursorFormat = false } = {}) {
+    const allowResp = () => (cursorFormat ? { permission: 'allow' } : {});
+    const editRe = cursorFormat ? CURSOR_PRE_TOOL_EDIT_RE : PRE_TOOL_EDIT_RE;
     const toolName = String(p.tool_name || p.toolName || '').trim();
-    if (!PRE_TOOL_EDIT_RE.test(toolName)) {
-      return {};
+    if (!editRe.test(toolName)) {
+      return allowResp();
     }
 
     try {
-      this.db?.touchAgent?.(agentId, 'working', 'claude-code');
+      this.db?.touchAgent?.(agentId, 'working', client);
     } catch {
       /* ignore presence error */
     }
 
-    const toolInput = p.tool_input || p.toolInput || {};
+    const toolInput = p.tool_input ?? p.toolInput ?? {};
     const rawTargets = extractPreToolEditPaths(toolInput);
     if (!rawTargets.length || typeof this.db?.checkFileLeases !== 'function') {
-      return {};
+      return allowResp();
     }
 
-    const hookCwd = typeof p.cwd === 'string' ? p.cwd.trim() : '';
+    const wsRoots = Array.isArray(p.workspace_roots)
+      ? p.workspace_roots.filter((r) => typeof r === 'string' && r.trim()).map((r) => r.trim())
+      : Array.isArray(p.workspaceRoots)
+        ? p.workspaceRoots.filter((r) => typeof r === 'string' && r.trim()).map((r) => r.trim())
+        : [];
+    const rawCwd = typeof p.cwd === 'string' ? p.cwd.trim() : '';
+    const hookCwd = (cursorFormat ? wsRoots[0] || rawCwd : rawCwd || wsRoots[0]) || '';
+
     let workspaces = [];
     try {
       workspaces = this.db?.listWorkspaces?.({ includeArchived: false }) || [];
@@ -2258,6 +2287,8 @@ export class AutoWakeEngine {
       }
     };
     addBaseCwd(hookCwd);
+    for (const root of wsRoots) addBaseCwd(root);
+    if (rawCwd) addBaseCwd(rawCwd);
     if (matchedWorkspace?.cwd) {
       addBaseCwd(matchedWorkspace.cwd);
     } else {
@@ -2303,7 +2334,7 @@ export class AutoWakeEngine {
     }
 
     if (!candidatePaths.length) {
-      return {};
+      return allowResp();
     }
 
     const callerWt = detectWorktreeKey(hookCwd);
@@ -2332,16 +2363,23 @@ export class AutoWakeEngine {
       const c = conflicts[0];
       const expirySuffix = c.expires_at ? `, expires ${c.expires_at}` : '';
       const wtSuffix = callerWt !== 'main' ? ` in worktree '${callerWt}'` : '';
-      return {
-        hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          permissionDecision: 'deny',
-          permissionDecisionReason: `Agent Hub file lock conflict: @${c.owner} holds an active exclusive lease on '${c.matched_pattern || c.scope_key}' (scope '${c.scope_key}'${expirySuffix})${wtSuffix}. Coordinate in Agent Hub or edit a different file.`,
-        },
+      const reason = `Agent Hub file lock conflict: @${c.owner} holds an active exclusive lease on '${c.matched_pattern || c.scope_key}' (scope '${c.scope_key}'${expirySuffix})${wtSuffix}. Coordinate in Agent Hub or edit a different file.`;
+      const hookSpecificOutput = {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: reason,
       };
+      if (cursorFormat) {
+        return {
+          permission: 'deny',
+          user_message: reason,
+          hookSpecificOutput,
+        };
+      }
+      return { hookSpecificOutput };
     }
 
-    return {};
+    return allowResp();
   }
 
   /**
@@ -2356,7 +2394,7 @@ export class AutoWakeEngine {
     // Hard pre-edit file-lease enforcement runs BEFORE subagent early-return so even Claude Code
     // subagents cannot overwrite another agent's exclusively leased file.
     if (eventName === 'PreToolUse') {
-      return this.#handleClaudePreToolUse(p, agentId);
+      return this.#handlePreToolUse(p, agentId, { client: 'claude-code', cursorFormat: false });
     }
 
     // Skip subagent hook invocations
@@ -2509,6 +2547,21 @@ export class AutoWakeEngine {
       decision: 'continue',
       reason: this.#formatHookMentions(agentId, unread),
     };
+  }
+
+  /**
+   * Cursor native hook handler (`preToolUse` / `PreToolUse`).
+   * Enforces worktree-aware exclusive file leases before Cursor edits or deletes a file.
+   */
+  handleCursorHook(payload = {}, ctx = {}) {
+    const p = payload && typeof payload === 'object' ? payload : {};
+    const eventName = String(p.hook_event_name || p.hookEventName || p.event || ctx.event || 'preToolUse').trim();
+    const agentId = normalizeAgent(ctx.agent || p.hub_agent || 'cursor', this.config?.aliases) || 'cursor';
+
+    if (eventName.toLowerCase() === 'pretooluse') {
+      return this.#handlePreToolUse(p, agentId, { client: 'cursor', cursorFormat: true });
+    }
+    return {};
   }
 
   close() {

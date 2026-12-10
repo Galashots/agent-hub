@@ -1091,12 +1091,34 @@ export function renderMessageWakeStrip(m, state) {
         </div>`,
       );
     } else if (phase === 'blocked') {
-      chips.push(
-        `<div class="msg-wake-chip is-blocked" data-wake-phase="blocked" data-wake-chip-agent="${escHtml(agentId)}">
-          <span class="reach-dot reach-dot-blocked" aria-hidden="true"></span>
-          <span class="msg-wake-text"><strong>@${escHtml(agentId)}</strong> blocked${entry.reason ? ` · ${escHtml(entry.reason)}` : ''}</span>
-        </div>`,
-      );
+      const rawReason = String(entry.reason || '').trim();
+      if (rawReason === 'external_app_protected') {
+        chips.push(
+          `<div class="msg-wake-chip is-blocked is-external-protected" data-wake-phase="blocked" data-wake-reason="external_app_protected" data-wake-chip-agent="${escHtml(agentId)}">
+            <span class="reach-dot reach-dot-blocked" aria-hidden="true"></span>
+            <span class="msg-wake-text"><strong>@${escHtml(agentId)}</strong> external MCP app · enable Auto-Wake in Settings or wake CLI</span>
+            <button type="button" class="btn-secondary btn-xs msg-wake-btn" data-enable-auto-wake-agent="${escHtml(agentId)}" data-wake-seq="${Number(m.seq)}" data-wake-channel="${escHtml(targetCh)}">Enable Auto-Wake</button>
+            <button type="button" class="btn-secondary btn-xs msg-wake-btn" data-wake-agent="${escHtml(agentId)}" data-wake-seq="${Number(m.seq)}" data-wake-channel="${escHtml(targetCh)}">Wake CLI</button>
+          </div>`,
+        );
+      } else {
+        const prettyReasonMap = {
+          auto_wake_disabled: 'Auto-Wake disabled',
+          circuit_open: 'paused after repeated errors',
+          auth_paused: 'Auth paused · run /login',
+          hop_ceiling: 'paused at 4-hop ceiling',
+          kicked: 'removed from this channel',
+          not_in_channel: 'not in this channel',
+          budget_paused: 'paused at budget cap',
+        };
+        const reasonLabel = prettyReasonMap[rawReason] || rawReason;
+        chips.push(
+          `<div class="msg-wake-chip is-blocked" data-wake-phase="blocked" data-wake-chip-agent="${escHtml(agentId)}">
+            <span class="reach-dot reach-dot-blocked" aria-hidden="true"></span>
+            <span class="msg-wake-text"><strong>@${escHtml(agentId)}</strong> blocked${reasonLabel ? ` · ${escHtml(reasonLabel)}` : ''}</span>
+          </div>`,
+        );
+      }
     } else if (phase === 'failed') {
       chips.push(
         `<div class="msg-wake-chip is-failed" data-wake-phase="failed" data-wake-chip-agent="${escHtml(agentId)}">
@@ -1113,12 +1135,23 @@ export function renderMessageWakeStrip(m, state) {
       if (!aid || shownAgents.has(aid.toLowerCase())) continue;
       shownAgents.add(aid.toLowerCase());
       const reason = String(u?.reason || '').trim();
-      chips.push(
-        `<div class="msg-wake-chip msg-delivery-chip is-warn" data-delivery-agent="${escHtml(aid)}">
-          <span class="reach-dot reach-dot-blocked" aria-hidden="true"></span>
-          <span class="msg-wake-text"><strong>@${escHtml(aid)}</strong> not woken${reason ? ` · ${escHtml(reason)}` : ''}</span>
-        </div>`,
-      );
+      if (reason === 'external_app_protected') {
+        chips.push(
+          `<div class="msg-wake-chip msg-delivery-chip is-warn is-external-protected" data-delivery-agent="${escHtml(aid)}" data-wake-reason="external_app_protected">
+            <span class="reach-dot reach-dot-blocked" aria-hidden="true"></span>
+            <span class="msg-wake-text"><strong>@${escHtml(aid)}</strong> external MCP app · enable Auto-Wake in Settings or wake CLI</span>
+            <button type="button" class="btn-secondary btn-xs msg-wake-btn" data-enable-auto-wake-agent="${escHtml(aid)}" data-wake-seq="${Number(m.seq)}" data-wake-channel="${escHtml(ch)}">Enable Auto-Wake</button>
+            <button type="button" class="btn-secondary btn-xs msg-wake-btn" data-wake-agent="${escHtml(aid)}" data-wake-seq="${Number(m.seq)}" data-wake-channel="${escHtml(ch)}">Wake CLI</button>
+          </div>`,
+        );
+      } else {
+        chips.push(
+          `<div class="msg-wake-chip msg-delivery-chip is-warn" data-delivery-agent="${escHtml(aid)}">
+            <span class="reach-dot reach-dot-blocked" aria-hidden="true"></span>
+            <span class="msg-wake-text"><strong>@${escHtml(aid)}</strong> not woken${reason ? ` · ${escHtml(reason)}` : ''}</span>
+          </div>`,
+        );
+      }
     }
     const freshDelivered = delivery.delivered.filter((d) => d?.agent && !shownAgents.has(String(d.agent).toLowerCase()));
     if (freshDelivered.length) {
@@ -2389,7 +2422,7 @@ export function renderMissionCard({ runnersEnabled = true, playbooksOpen = false
         <span class="mission-action-icon">${iconSvg('plug')}</span>
         <span class="mission-action-copy">
           <strong>Connect an AI app</strong>
-          <span>Link Claude Desktop, Claude Code, Cursor, Hermes, Gemini, or 35 local AI apps in one click</span>
+          <span>Link Claude Desktop, Claude Code, Cursor, ChatGPT, Hermes, Gemini, or 36 AI apps in one click</span>
         </span>
         <span class="mission-action-cue mono-meta">Connect →</span>
       </button>
@@ -3027,6 +3060,7 @@ export const CONNECT_APPS = [
   { id: 'cursor', label: 'Cursor', shortLabel: 'Cursor', vendor: 'Cursor', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'cursor ide editor vscode fork' },
   { id: 'antigravity', label: 'Antigravity', shortLabel: 'Antigravity', vendor: 'Google', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'google agy gemini antigravity ide' },
   { id: 'codex', label: 'Codex CLI', shortLabel: 'Codex', vendor: 'OpenAI', categories: ['popular', 'cli'], format: 'TOML', cliClient: true, keywords: 'openai codex gpt cli toml' },
+  { id: 'chatgpt', label: 'ChatGPT (Web & Desktop)', shortLabel: 'ChatGPT', vendor: 'OpenAI', categories: ['popular', 'protocol'], format: 'Remote MCP', cliClient: false, keywords: 'openai chatgpt web desktop connector remote mcp https tunnel tailscale cloudflared' },
   { id: 'gemini-cli', label: 'Gemini CLI', shortLabel: 'Gemini CLI', vendor: 'Google', categories: ['popular', 'cli'], format: 'JSON', cliClient: true, keywords: 'google gemini cli extension acp' },
   { id: 'vscode', label: 'VS Code / Copilot', shortLabel: 'VS Code', vendor: 'Microsoft', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'microsoft vs code github copilot servers' },
   { id: 'windsurf', label: 'Windsurf', shortLabel: 'Windsurf', vendor: 'Codeium', categories: ['popular', 'ide'], format: 'JSON', cliClient: true, keywords: 'codeium windsurf cascade ide' },
@@ -3070,6 +3104,7 @@ export const CONNECT_APPS = [
 const DEFAULT_HANDLE_BY_CLIENT = {
   'claude-desktop': 'claude',
   claude: 'claude',
+  chatgpt: 'chatgpt',
   'gemini-cli': 'gemini',
   'copilot-cli': 'copilot',
   'roo-code': 'roo',
@@ -3192,6 +3227,8 @@ export function renderConnectDetails(
     hooksBusy = false,
     hooksResult = null,
     includeAsyncRewake = true,
+    remoteAccess = null,
+    remoteOriginsBusy = false,
   } = {},
 ) {
   if (!snippet) return '';
@@ -3335,10 +3372,12 @@ export function renderConnectDetails(
     }
 
     let hooksSectionHtml = '';
-    const isHooksClient = snippet.id === 'claude' || snippet.id === 'antigravity';
+    const isHooksClient = snippet.id === 'claude' || snippet.id === 'antigravity' || snippet.id === 'cursor';
     if (isHooksClient && localSetupAvailable && hooksAvailable !== false) {
-      const hookKey = snippet.id === 'claude' ? 'claude-code' : 'antigravity';
-      const hookAppLabel = snippet.id === 'claude' ? 'Claude Code' : 'Antigravity';
+      const isCursor = snippet.id === 'cursor';
+      const isClaude = snippet.id === 'claude';
+      const hookKey = isClaude ? 'claude-code' : isCursor ? 'cursor' : 'antigravity';
+      const hookAppLabel = isClaude ? 'Claude Code' : isCursor ? 'Cursor' : 'Antigravity';
       const hookInfo =
         hooksStatus?.clients?.[hookKey] ||
         hooksStatus?.clients?.[snippet.id] ||
@@ -3346,51 +3385,71 @@ export function renderConnectDetails(
         hooksStatus?.[snippet.id] ||
         null;
       const hooksInstalled = Boolean(hookInfo?.installed);
-      const leaseGuardInstalled =
-        snippet.id === 'claude' &&
-        Boolean(
-          hookInfo?.leaseGuardInstalled === true ||
-            (hookInfo?.leaseGuardInstalled !== false &&
-              Array.isArray(hookInfo?.events) &&
-              hookInfo.events.includes('PreToolUse')),
-        );
+      const hookConfigPath = String(hookInfo?.configPath || hookInfo?.path || '').trim();
+      const leaseGuardInstalled = isCursor
+        ? Boolean(hooksInstalled && hookInfo?.leaseGuardInstalled !== false)
+        : isClaude &&
+          Boolean(
+            hookInfo?.leaseGuardInstalled === true ||
+              (hookInfo?.leaseGuardInstalled !== false &&
+                Array.isArray(hookInfo?.events) &&
+                hookInfo.events.includes('PreToolUse')),
+          );
       const rewakeChecked = includeAsyncRewake !== false;
-      const rewakeHtml =
-        snippet.id === 'claude'
-          ? `<label class="connect-hooks-check" for="connectHooksAsyncRewake">
-               <input id="connectHooksAsyncRewake" type="checkbox" data-hooks-rewake="1"${rewakeChecked ? ' checked' : ''}${hooksBusy ? ' disabled' : ''} />
-               <span>Wake completely idle sessions (<code>asyncRewake</code>)</span>
-             </label>`
-          : '';
+      const rewakeHtml = isClaude
+        ? `<label class="connect-hooks-check" for="connectHooksAsyncRewake">
+             <input id="connectHooksAsyncRewake" type="checkbox" data-hooks-rewake="1"${rewakeChecked ? ' checked' : ''}${hooksBusy ? ' disabled' : ''} />
+             <span>Wake completely idle sessions (<code>asyncRewake</code>)</span>
+           </label>`
+        : '';
       const upgradeGuardBtnHtml =
-        snippet.id === 'claude' && hooksInstalled && !leaseGuardInstalled
+        isClaude && hooksInstalled && !leaseGuardInstalled
           ? `<button type="button" class="btn-secondary btn-sm" data-setup-hooks-action="install" data-hooks-client="${escHtml(hookKey)}"${hooksBusy ? ' disabled' : ''}>
                ${iconSvg('shield')}<span>${hooksBusy ? 'Updating…' : 'Enable Pre-Edit Lock Guard'}</span>
              </button>`
           : '';
-      const hookBtnHtml = hooksInstalled
-        ? `${upgradeGuardBtnHtml}<button type="button" class="btn-secondary btn-sm connect-hooks-active-btn" data-setup-hooks-action="uninstall" data-hooks-client="${escHtml(hookKey)}"${hooksBusy ? ' disabled' : ''}>
-             <span class="status-dot status-dot-green" aria-hidden="true"></span><span>${hooksBusy ? 'Removing…' : 'Hooks Active · Remove'}</span>
-           </button>`
-        : `<button type="button" class="btn-secondary btn-sm" data-setup-hooks-action="install" data-hooks-client="${escHtml(hookKey)}"${hooksBusy ? ' disabled' : ''}>
-             ${iconSvg('zap')}<span>${hooksBusy ? 'Enabling…' : 'Enable Auto-Push Hooks'}</span>
-           </button>`;
-      const hookStatusPillHtml = leaseGuardInstalled
-        ? `<span class="connect-hooks-pill is-lease-guard" title="Auto-Push live @mentions and PreToolUse file lock guard are active"><span class="status-dot status-dot-green" aria-hidden="true"></span>${iconSvg('shield')}<span>Live @mentions + Pre-Edit Lock Guard</span></span>`
+      const hookBtnHtml = isCursor
+        ? hooksInstalled
+          ? `<button type="button" class="btn-secondary btn-sm connect-hooks-active-btn" data-setup-hooks-action="uninstall" data-hooks-client="cursor"${hooksBusy ? ' disabled' : ''}>
+               <span class="status-dot status-dot-green" aria-hidden="true"></span><span>${hooksBusy ? 'Removing…' : 'Remove Lock Guard'}</span>
+             </button>`
+          : `<button type="button" class="btn-secondary btn-sm" data-setup-hooks-action="install" data-hooks-client="cursor"${hooksBusy ? ' disabled' : ''}>
+               ${iconSvg('shield')}<span>${hooksBusy ? 'Enabling…' : 'Enable Cursor Lock Guard'}</span>
+             </button>`
         : hooksInstalled
-          ? '<span class="connect-hooks-pill"><span class="status-dot status-dot-green" aria-hidden="true"></span>Active</span>'
-          : '';
-      const hookDescHtml =
-        snippet.id === 'claude'
+          ? `${upgradeGuardBtnHtml}<button type="button" class="btn-secondary btn-sm connect-hooks-active-btn" data-setup-hooks-action="uninstall" data-hooks-client="${escHtml(hookKey)}"${hooksBusy ? ' disabled' : ''}>
+               <span class="status-dot status-dot-green" aria-hidden="true"></span><span>${hooksBusy ? 'Removing…' : 'Hooks Active · Remove'}</span>
+             </button>`
+          : `<button type="button" class="btn-secondary btn-sm" data-setup-hooks-action="install" data-hooks-client="${escHtml(hookKey)}"${hooksBusy ? ' disabled' : ''}>
+               ${iconSvg('zap')}<span>${hooksBusy ? 'Enabling…' : 'Enable Auto-Push Hooks'}</span>
+             </button>`;
+      const hookStatusPillHtml = isCursor
+        ? leaseGuardInstalled
+          ? `<span class="connect-hooks-pill is-lease-guard" title="Cursor preToolUse file lock guard is active"><span class="status-dot status-dot-green" aria-hidden="true"></span>${iconSvg('shield')}<span>Pre-Edit Lock Guard</span></span>`
+          : ''
+        : leaseGuardInstalled
+          ? `<span class="connect-hooks-pill is-lease-guard" title="Auto-Push live @mentions and PreToolUse file lock guard are active"><span class="status-dot status-dot-green" aria-hidden="true"></span>${iconSvg('shield')}<span>Live @mentions + Pre-Edit Lock Guard</span></span>`
+          : hooksInstalled
+            ? '<span class="connect-hooks-pill"><span class="status-dot status-dot-green" aria-hidden="true"></span>Active</span>'
+            : '';
+      const hookHeadTitleHtml = isCursor
+        ? 'Cursor Pre-Edit Lock Guard (<code>~/.cursor/hooks.json</code>)'
+        : 'Keep open sessions listening (Hooks)';
+      const hookDescHtml = isCursor
+        ? `<p class="connect-hooks-desc">Installs Cursor's <code>preToolUse</code> hook so edits on files exclusively leased by Claude Code, Codex, or other agents in the same worktree are hard-blocked before touching disk. Saves a <code>.bak</code> backup first.</p>`
+        : isClaude
           ? `<p class="connect-hooks-desc">Pushes new <code>@mentions</code> straight into your open Claude Code window and uses <code>PreToolUse</code> to block edits to other AIs' leased files before they touch disk. Saves a <code>.bak</code> backup first.</p>`
           : `<p class="connect-hooks-desc">Pushes new <code>@mentions</code> straight into your open ${escHtml(hookAppLabel)} window so you don't have to ask it to check Agent Hub. Saves a <code>.bak</code> backup first.</p>`;
       let hookFeedbackHtml = '';
       if (hooksResult && hooksResult.client === hookKey) {
         if (hooksResult.ok) {
-          const msg =
-            hooksResult.action === 'uninstall'
+          const msg = isCursor
+            ? hooksResult.action === 'uninstall'
+              ? 'Removed Cursor Pre-Edit Lock Guard.'
+              : 'Enabled Cursor Pre-Edit Lock Guard (preToolUse).'
+            : hooksResult.action === 'uninstall'
               ? `Removed ${hookAppLabel} auto-push hooks.`
-              : snippet.id === 'claude'
+              : isClaude
                 ? `Enabled ${hookAppLabel} auto-push hooks (Live @mentions + Pre-Edit Lock Guard).`
                 : `Enabled ${hookAppLabel} auto-push hooks.`;
           hookFeedbackHtml = `<div class="connect-hooks-feedback is-ok" role="status" aria-live="polite">
@@ -3399,18 +3458,19 @@ export function renderConnectDetails(
         } else {
           hookFeedbackHtml = `<div class="connect-hooks-feedback is-err" role="alert">${escHtml(hooksResult.error || 'Could not update hooks.')}</div>`;
         }
-      } else if (hooksInstalled && hookInfo?.path) {
-        const guardSuffix =
-          snippet.id === 'claude' && leaseGuardInstalled
+      } else if (hooksInstalled && hookConfigPath) {
+        const guardSuffix = isCursor
+          ? ' · preToolUse lock guard active'
+          : isClaude && leaseGuardInstalled
             ? ' · PreToolUse lock guard active'
-            : snippet.id === 'claude'
+            : isClaude
               ? ' · Re-enable to add PreToolUse lock guard'
               : '';
-        hookFeedbackHtml = `<div class="connect-hooks-feedback mono-meta">Installed in <code>${escHtml(hookInfo.path)}</code>${escHtml(guardSuffix)}</div>`;
+        hookFeedbackHtml = `<div class="connect-hooks-feedback mono-meta">Installed in <code>${escHtml(hookConfigPath)}</code>${escHtml(guardSuffix)}</div>`;
       }
-      hooksSectionHtml = `<section class="connect-hooks-box" aria-label="Keep open sessions listening">
+      hooksSectionHtml = `<section class="connect-hooks-box" aria-label="${isCursor ? 'Cursor Pre-Edit Lock Guard' : 'Keep open sessions listening'}">
         <div class="connect-hooks-head">
-          <strong>Keep open sessions listening (Hooks)</strong>
+          <strong>${hookHeadTitleHtml}</strong>
           ${hookStatusPillHtml}
         </div>
         ${hookDescHtml}
@@ -3423,6 +3483,53 @@ export function renderConnectDetails(
     }
 
     autoSectionHtml = `${stepsHtml}${actionBarHtml}${previewOrResultHtml}${hooksSectionHtml}`;
+  }
+
+  let chatgptConnectorHtml = '';
+  if (snippet.id === 'chatgpt') {
+    const ra = remoteAccess && typeof remoteAccess === 'object' ? remoteAccess : null;
+    const chatgptEnabled = Boolean(ra?.chatgptOriginsEnabled);
+    const port = Number(ra?.port || 18790) || 18790;
+    const tsFunnelCmd = String(ra?.tunnelCommands?.tailscaleFunnel || `tailscale funnel ${port}`).trim();
+    const cfCmd = String(ra?.tunnelCommands?.cloudflared || `cloudflared tunnel --url http://127.0.0.1:${port}`).trim();
+    const tsHttps = ra?.tailscale?.running && ra?.tailscale?.httpsUrl
+      ? String(ra.tailscale.httpsUrl).replace(/\/+$/, '')
+      : '';
+    const mcpEndpointUrl = tsHttps ? `${tsHttps}/mcp?agent=${cleanAgent}` : '';
+    chatgptConnectorHtml = `<section class="connect-chatgpt-box" aria-label="ChatGPT Custom MCP Connector">
+      <div class="connect-chatgpt-head">
+        <strong>ChatGPT Custom MCP Connector (Remote HTTPS)</strong>
+        <span class="tag-pill ${chatgptEnabled ? 'st-active' : ''} remote-origin-pill">${chatgptEnabled ? 'chatgpt.com Allowed' : 'Origins Not Allowed'}</span>
+      </div>
+      <p class="connect-chatgpt-desc">ChatGPT Web &amp; Desktop connect over a public HTTPS tunnel to <code>/mcp?agent=${escHtml(cleanAgent)}</code> with your Bearer token. Allow ChatGPT origins in 1 click below.</p>
+      ${
+        mcpEndpointUrl
+          ? `<div class="connect-setup-bar">
+               <span class="connect-setup-label">Tailscale URL</span>
+               <code class="connect-setup-cmd">${escHtml(mcpEndpointUrl)}</code>
+               <button type="button" class="btn-secondary btn-xs" data-copy-text="${escHtml(mcpEndpointUrl)}" data-copy-label="ChatGPT MCP URL copied">${iconSvg('copy')}<span>Copy URL</span></button>
+             </div>`
+          : ''
+      }
+      <div class="connect-chatgpt-cmds">
+        <div class="connect-setup-bar">
+          <span class="connect-setup-label">Tailscale Funnel</span>
+          <code class="connect-setup-cmd">${escHtml(tsFunnelCmd)}</code>
+          <button type="button" class="btn-secondary btn-xs" data-copy-text="${escHtml(tsFunnelCmd)}" data-copy-label="Tunnel command copied">${iconSvg('copy')}<span>Copy</span></button>
+        </div>
+        <div class="connect-setup-bar">
+          <span class="connect-setup-label">Cloudflare Tunnel</span>
+          <code class="connect-setup-cmd">${escHtml(cfCmd)}</code>
+          <button type="button" class="btn-secondary btn-xs" data-copy-text="${escHtml(cfCmd)}" data-copy-label="Tunnel command copied">${iconSvg('copy')}<span>Copy</span></button>
+        </div>
+      </div>
+      <div class="connect-chatgpt-controls">
+        <button type="button" class="${chatgptEnabled ? 'btn-secondary' : 'btn-primary'} btn-sm remote-chatgpt-toggle" data-toggle-chatgpt-origins="${chatgptEnabled ? 'disable' : 'enable'}" aria-pressed="${chatgptEnabled ? 'true' : 'false'}"${remoteOriginsBusy ? ' disabled' : ''}>
+          ${iconSvg('shield')}
+          <span>${remoteOriginsBusy ? 'Updating…' : chatgptEnabled ? 'Disable ChatGPT Origins (chatgpt.com)' : 'Allow ChatGPT Origins (chatgpt.com)'}</span>
+        </button>
+      </div>
+    </section>`;
   }
 
   const manualDetailsHtml = `<details id="connectManualDetails" class="connect-advanced-details"${shouldOpenManual ? ' open' : ''}>
@@ -3463,6 +3570,7 @@ export function renderConnectDetails(
       }
     </div>
     ${autoSectionHtml}
+    ${chatgptConnectorHtml}
     ${byoCtaHtml}
     ${manualDetailsHtml}
   </div>`;
@@ -3924,6 +4032,38 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
       code: stdMcpServersJson(),
     });
   }
+  if (client === 'chatgpt') {
+    const headerTok = tok || '<contents of data/secret.token>';
+    let port = Number(publicConfig?.remoteAccess?.port || 0);
+    if (!Number.isFinite(port) || port <= 0) {
+      try {
+        const parsed = new URL(baseUrl);
+        port = Number(parsed.port) || 18790;
+      } catch {
+        port = 18790;
+      }
+    }
+    const tsHttps =
+      publicConfig?.remoteAccess?.tailscale?.running && publicConfig?.remoteAccess?.tailscale?.httpsUrl
+        ? String(publicConfig.remoteAccess.tailscale.httpsUrl).replace(/\/+$/, '')
+        : 'https://<your-https-tunnel>';
+    const tsCmd = publicConfig?.remoteAccess?.tunnelCommands?.tailscaleFunnel || `tailscale funnel ${port}`;
+    const cfCmd = publicConfig?.remoteAccess?.tunnelCommands?.cloudflared || `cloudflared tunnel --url http://127.0.0.1:${port}`;
+    return buildResult({
+      meta: 'ChatGPT Settings -> Apps & Connectors -> Create Custom MCP Connector',
+      specialNote: 'ChatGPT requires a public HTTPS URL (Tailscale Funnel or Cloudflare Tunnel) and chatgpt.com enabled in Agent Hub allowed origins.',
+      code: [
+        '# 1. Start a public HTTPS tunnel to your local Hub (pick one):',
+        `#    Tailscale Funnel:  ${tsCmd}`,
+        `#    Cloudflare Tunnel: ${cfCmd}`,
+        '',
+        '# 2. In ChatGPT (Web or Desktop) -> Settings -> Connectors -> Create:',
+        'Connector Name:  Agent Hub',
+        `MCP Server URL:  ${tsHttps}/mcp?agent=${cleanAgent}`,
+        `Auth Header:     Authorization: Bearer ${headerTok}`,
+      ].join('\n'),
+    });
+  }
   if (client === 'http') {
     const headerTok = tok || '<contents of data/secret.token>';
     const curlTok = tok || '$AGENT_HUB_TOKEN';
@@ -3962,9 +4102,9 @@ export function buildConnectSnippet(client, agentName, publicConfig = {}, scoped
     vendor: 'Agent Hub',
     format: 'CLI',
     setupCmd: '',
-    meta: 'Zero-dependency CLI & 35 app auto-setup wizard',
-    specialNote: 'Use `--list` to inspect all 35 supported apps and `--dry-run` before writing configs (automatic .bak backups included).',
-    code: `# List all 35 supported apps & detected install status:\nnode "${cliPath}" setup --list\n\n# Auto-detect and configure installed AI clients (with .bak backups):\nnode "${cliPath}" setup --dry-run\n\n# Post to #general and wake @codex:\n${envPrefix}node "${cliPath}" post general --from ${cleanAgent} "@codex ready for review"\n\n# Block until mentioned (zero polling):\n${envPrefix}node "${cliPath}" wait ${cleanAgent} --timeout 60\n\n# Claim a glob-leased scope:\n${envPrefix}node "${cliPath}" claim auth-rotation --paths "src/auth/**" --owner ${cleanAgent} --project app\n\n# Export an interactive shareable HTML replay:\n${envPrefix}node "${cliPath}" export --format replay --out replay.html`,
+    meta: 'Zero-dependency CLI & 36 app auto-setup wizard',
+    specialNote: 'Use `--list` to inspect all 36 supported apps and `--dry-run` before writing configs (automatic .bak backups included).',
+    code: `# List all 36 supported apps & detected install status:\nnode "${cliPath}" setup --list\n\n# Auto-detect and configure installed AI clients (with .bak backups):\nnode "${cliPath}" setup --dry-run\n\n# Post to #general and wake @codex:\n${envPrefix}node "${cliPath}" post general --from ${cleanAgent} "@codex ready for review"\n\n# Block until mentioned (zero polling):\n${envPrefix}node "${cliPath}" wait ${cleanAgent} --timeout 60\n\n# Claim a glob-leased scope:\n${envPrefix}node "${cliPath}" claim auth-rotation --paths "src/auth/**" --owner ${cleanAgent} --project app\n\n# Export an interactive shareable HTML replay:\n${envPrefix}node "${cliPath}" export --format replay --out replay.html`,
   });
 }
 

@@ -501,8 +501,13 @@ async function forwardRpc(rpc) {
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
   };
   if (mcpSessionId) headers['Mcp-Session-Id'] = mcpSessionId;
-  if (mcpProtocolVersion && rpc?.method !== 'initialize' && rpc?.method !== 'server/discover') {
-    headers['MCP-Protocol-Version'] = mcpProtocolVersion;
+  const reqMetaVersion =
+    typeof rpc?.params?._meta?.['io.modelcontextprotocol/protocolVersion'] === 'string'
+      ? rpc.params._meta['io.modelcontextprotocol/protocolVersion'].trim()
+      : '';
+  const effectiveProtocolVersion = claudeChannel ? mcpProtocolVersion : reqMetaVersion || mcpProtocolVersion;
+  if (effectiveProtocolVersion && rpc?.method !== 'initialize' && rpc?.method !== 'server/discover') {
+    headers['MCP-Protocol-Version'] = effectiveProtocolVersion;
   }
 
   const outboundRpc =

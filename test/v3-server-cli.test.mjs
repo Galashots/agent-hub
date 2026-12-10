@@ -23,11 +23,12 @@ import { fileURLToPath } from 'node:url';
 
 import { buildAgentCard } from '../src/a2a.mjs';
 import { AgentBusBridge } from '../src/bridge.mjs';
-import { SUPPORTED_SETUP_CLIENTS, VERSION } from '../src/config.mjs';
+import { VERSION } from '../src/config.mjs';
 import { HubDB, USER_PROFILE_CHAR_CAP, WORKSPACE_MEMORY_CHAR_CAP } from '../src/db.mjs';
 import { MCP_TOOLS } from '../src/mcp-core.mjs';
 import { createHubServer } from '../src/server.mjs';
 import {
+  SUPPORTED_SETUP_CLIENTS,
   getClientRestartHint,
   isClientConfigured,
   setupClients,
@@ -169,7 +170,7 @@ test('v3.0 Desktop 5ms HMAC proof, synchronous hub.pid write, and EADDRINUSE exi
     assert.equal(healthRes.status, 200);
     const health = await healthRes.json();
     assert.equal(health.ok, true);
-    assert.equal(health.version, '3.5.0');
+    assert.equal(health.version, '3.6.0');
     assert.equal(health.pid, process.pid);
     assert.ok(typeof health.instance_id === 'string' && health.instance_id.length >= 16);
     assert.equal(health.proof, expectedProof);
@@ -881,8 +882,9 @@ test('v3.0 Automations: cron validation, No-Agent zero-LLM script routine, webho
 // ---------------------------------------------------------------------------
 
 test('v3.0 Hermes client setup: 35th app, zero-dep YAML upsert/idempotency/uninstall & sibling preservation', () => {
-  assert.equal(SUPPORTED_SETUP_CLIENTS.length, 35);
+  assert.equal(SUPPORTED_SETUP_CLIENTS.length, 36);
   assert.ok(SUPPORTED_SETUP_CLIENTS.includes('hermes'));
+  assert.ok(SUPPORTED_SETUP_CLIENTS.includes('chatgpt'));
   assert.match(getClientRestartHint('hermes'), /hermes/i);
 
   const fakeHome = makeTempDir('ahub-v3-hermes-');
@@ -1282,7 +1284,7 @@ test('v3.0 CLI: --version zero stderr, setup hermes, mcp-config hermes, doctor &
     assert.equal(doc.status, 0, doc.stderr);
     assert.match(doc.stdout, /Git CLI:/);
     assert.match(doc.stdout, /GitHub CLI \(gh\):/);
-    assert.match(doc.stdout, /Connected MCP clients \(35 supported\)/);
+    assert.match(doc.stdout, /Connected MCP clients \(36 supported\)/);
 
     // worktree create -> list -> diff -> remove -> prune
     const wtCreate = spawnSync(

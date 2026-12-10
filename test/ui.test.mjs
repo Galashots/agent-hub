@@ -24,6 +24,7 @@ import {
   renderInlineRelayCards,
   renderMessageFeed,
   renderMessageHtml,
+  renderMessageWakeStrip,
   renderMissionCard,
   renderNeedsYouDrawer,
   renderPlaybookCards,
@@ -43,6 +44,7 @@ import {
   getNeedsYou,
   getPendingRelays,
   getPrFeedback,
+  getRemoteAccess,
   listInvites,
   resumeHopCeiling,
   revokeInvite,
@@ -50,6 +52,7 @@ import {
   sendPrFeedback,
   setChannelRelayMode,
   startIssueWorktree,
+  updateRemoteOrigins,
 } from '../src/public/assets/api.js';
 import { buildChannelMenuItems } from '../src/public/assets/channel-menu.js';
 import { matchSlashCommands, parseSlashCommand } from '../src/public/assets/slash.js';
@@ -92,6 +95,7 @@ import {
   formatBytes,
   renderConnectionsSettingsTab,
   renderDataSettingsTab,
+  renderRemoteAccessSection,
   renderSafetySettingsTab,
   renderSettingsNav,
   renderTeammateInvitesSection,
@@ -2870,5 +2874,356 @@ test('v3.5.0 API helpers, index.html markup, app.js wiring, strict CSP, CSS vars
   assert.match(v350Section, /\.soul-char-count\b/);
   for (const fm of v350Section.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
     assert.ok(Number(fm[1]) >= 11, `v3.5.0 CSS font-size ${fm[1]}px must be >= 11px`);
+  }
+});
+
+test('v3.6.0 Connect Apps: Cursor Pre-Edit Lock Guard 1-click box (installed vs uninstalled, XSS & strict CSP)', () => {
+  const pubCfg = { rootDir: '/path/to/agent-hub', baseUrl: 'http://127.0.0.1:18790' };
+  const cursorSnip = buildConnectSnippet('cursor', 'cursor', pubCfg);
+
+  // 1. Uninstalled Cursor lock guard offers 1-click Enable Cursor Lock Guard
+  const uninstalledHtml = renderConnectDetails(cursorSnip, {
+    agentName: 'cursor',
+    localSetupAvailable: true,
+    setupClient: { id: 'cursor', configured: true },
+    hooksStatus: {
+      ok: true,
+      clients: {
+        cursor: {
+          id: 'cursor',
+          name: 'Cursor',
+          configPath: '/home/dev/.cursor/hooks.json',
+          installed: false,
+          leaseGuardInstalled: false,
+          exists: false,
+        },
+      },
+    },
+  });
+  assert.match(uninstalledHtml, /Cursor Pre-Edit Lock Guard/);
+  assert.match(uninstalledHtml, /~\/\.cursor\/hooks\.json/);
+  assert.match(uninstalledHtml, /<code>preToolUse<\/code>/);
+  assert.match(uninstalledHtml, /hard-blocked before touching disk/);
+  assert.match(uninstalledHtml, /data-setup-hooks-action="install" data-hooks-client="cursor"[^>]*>[\s\S]*?Enable Cursor Lock Guard/);
+  assert.doesNotMatch(uninstalledHtml, /connect-hooks-pill is-lease-guard/);
+  assert.doesNotMatch(uninstalledHtml, /\sstyle=/i);
+  assert.doesNotMatch(uninstalledHtml, /\son[a-z]+=/i);
+
+  // 2. Installed Cursor lock guard renders .connect-hooks-pill.is-lease-guard, Remove button & escaped configPath
+  const installedHtml = renderConnectDetails(cursorSnip, {
+    agentName: 'cursor',
+    localSetupAvailable: true,
+    setupClient: { id: 'cursor', configured: true },
+    hooksStatus: {
+      ok: true,
+      clients: {
+        cursor: {
+          id: 'cursor',
+          name: 'Cursor',
+          configPath: '/home/<script>dev</script>/.cursor/hooks.json',
+          installed: true,
+          leaseGuardInstalled: true,
+          exists: true,
+        },
+      },
+    },
+  });
+  assert.match(installedHtml, /class="connect-hooks-pill is-lease-guard"[\s\S]*?Pre-Edit Lock Guard/);
+  assert.match(installedHtml, /data-setup-hooks-action="uninstall" data-hooks-client="cursor"[^>]*>[\s\S]*?Remove Lock Guard/);
+  assert.match(installedHtml, /\/home\/&lt;script&gt;dev&lt;\/script&gt;\/\.cursor\/hooks\.json/);
+  assert.match(installedHtml, /preToolUse lock guard active/);
+  assert.equal(installedHtml.toLowerCase().includes('<script'), false);
+  assert.doesNotMatch(installedHtml, /\sstyle=/i);
+  assert.doesNotMatch(installedHtml, /\son[a-z]+=/i);
+
+  // 3. Apply result feedback renders backup path cleanly
+  const appliedHtml = renderConnectDetails(cursorSnip, {
+    agentName: 'cursor',
+    localSetupAvailable: true,
+    hooksStatus: { clients: { cursor: { installed: true, leaseGuardInstalled: true } } },
+    hooksResult: { ok: true, client: 'cursor', action: 'install', backup: '/home/dev/.cursor/hooks.json.bak-1' },
+  });
+  assert.match(appliedHtml, /Enabled Cursor Pre-Edit Lock Guard \(preToolUse\)\./);
+  assert.match(appliedHtml, /hooks\.json\.bak-1/);
+  assert.doesNotMatch(appliedHtml, /\sstyle=/i);
+});
+
+test('v3.6.0 Connect Apps: ChatGPT (Web & Desktop) connector card, snippet, origin toggle, XSS & strict CSP', () => {
+  // 1. chatgpt is in CONNECT_APPS catalog & popular filter while Claude Desktop remains first
+  assert.equal(CONNECT_APPS[0].id, 'claude-desktop');
+  const chatgptEntry = CONNECT_APPS.find((a) => a.id === 'chatgpt');
+  assert.ok(chatgptEntry, 'chatgpt client exists in CONNECT_APPS');
+  assert.equal(chatgptEntry.label, 'ChatGPT (Web & Desktop)');
+  assert.equal(chatgptEntry.cliClient, false);
+  assert.ok(filterConnectApps('popular').some((a) => a.id === 'chatgpt'));
+
+  // 2. Snippet includes /mcp?agent=chatgpt, Bearer token, tunnel commands & detected Tailscale URL
+  const remoteAccess = {
+    ok: true,
+    port: 18790,
+    localUrl: 'http://127.0.0.1:18790',
+    lanUrls: ['http://192.168.1.44:18790'],
+    tailscale: {
+      installed: true,
+      running: true,
+      dnsName: 'devbox.tail99.ts.net',
+      httpsUrl: 'https://devbox.tail99.ts.net',
+      ip: '100.64.0.9',
+    },
+    allowedOrigins: [],
+    chatgptOriginsEnabled: false,
+    tunnelCommands: {
+      tailscaleFunnel: 'tailscale funnel 18790',
+      cloudflared: 'cloudflared tunnel --url http://127.0.0.1:18790',
+    },
+  };
+  const snip = buildConnectSnippet('chatgpt', 'chatgpt', { baseUrl: 'http://127.0.0.1:18790', remoteAccess }, 'ahub_ag_chat123');
+  assert.match(snip.code, /https:\/\/devbox\.tail99\.ts\.net\/mcp\?agent=chatgpt/);
+  assert.match(snip.code, /Authorization: Bearer ahub_ag_chat123/);
+  assert.match(snip.code, /tailscale funnel 18790/);
+  assert.match(snip.code, /cloudflared tunnel --url http:\/\/127\.0\.0\.1:18790/);
+
+  // 3. renderConnectDetails renders ChatGPT connector box + 1-click Allow ChatGPT Origins shortcut & escapes XSS
+  const disabledHtml = renderConnectDetails(snip, {
+    agentName: 'chatgpt',
+    localSetupAvailable: true,
+    remoteAccess: {
+      ...remoteAccess,
+      tunnelCommands: {
+        tailscaleFunnel: 'tailscale funnel 18790 #<script>bad()</script>',
+        cloudflared: 'cloudflared tunnel --url http://127.0.0.1:18790',
+      },
+    },
+  });
+  assert.match(disabledHtml, /connect-chatgpt-box/);
+  assert.match(disabledHtml, /data-toggle-chatgpt-origins="enable"[^>]*aria-pressed="false"/);
+  assert.match(disabledHtml, /Allow ChatGPT Origins \(chatgpt\.com\)/);
+  assert.match(disabledHtml, /https:\/\/devbox\.tail99\.ts\.net\/mcp\?agent=chatgpt/);
+  assert.doesNotMatch(disabledHtml, /data-setup-apply="connect"/, 'remote ChatGPT connector has no local auto-connect button');
+  assert.equal(disabledHtml.toLowerCase().includes('<script'), false);
+  assert.doesNotMatch(disabledHtml, /\sstyle=/i);
+  assert.doesNotMatch(disabledHtml, /\son[a-z]+=/i);
+
+  const enabledHtml = renderConnectDetails(snip, {
+    agentName: 'chatgpt',
+    localSetupAvailable: true,
+    remoteAccess: { ...remoteAccess, chatgptOriginsEnabled: true, allowedOrigins: ['https://chatgpt.com'] },
+  });
+  assert.match(enabledHtml, /chatgpt\.com Allowed/);
+  assert.match(enabledHtml, /data-toggle-chatgpt-origins="disable"[^>]*aria-pressed="true"/);
+  assert.match(enabledHtml, /Disable ChatGPT Origins \(chatgpt\.com\)/);
+  assert.doesNotMatch(enabledHtml, /\sstyle=/i);
+});
+
+test('v3.6.0 Settings Remote Access, Tailscale, ChatGPT Origins & Audit Log section renders cleanly with owner gating, XSS escaping & strict CSP', () => {
+  // 1. Hidden for teammates (owner-only)
+  assert.equal(renderRemoteAccessSection({ ok: true, lanUrls: ['http://10.0.0.2:18790'] }, { isOwner: false }), '');
+  const teammateTab = renderConnectionsSettingsTab({
+    effective: { baseUrl: 'http://127.0.0.1:18790' },
+    isOwner: false,
+    remoteAccess: { ok: true, lanUrls: ['http://10.0.0.2:18790'], chatgptOriginsEnabled: true },
+  });
+  assert.doesNotMatch(teammateTab, /data-toggle-chatgpt-origins/);
+  assert.doesNotMatch(teammateTab, /data-export-audit-jsonl/);
+  assert.doesNotMatch(teammateTab, /Signed Audit Trail Export/);
+
+  // 2. Owner view with Tailscale running, LAN URLs, ChatGPT enabled, and malicious payloads
+  const runningHtml = renderConnectionsSettingsTab({
+    effective: { baseUrl: 'http://127.0.0.1:18790', preset: 'general', runnersEnabled: true },
+    activeWorkspace: { id: 'default', name: 'Default Workspace' },
+    isOwner: true,
+    remoteAccess: {
+      ok: true,
+      port: 18790,
+      localUrl: 'http://127.0.0.1:18790',
+      lanUrls: ['http://192.168.1.50:18790', 'http://10.0.0.7:18790/<xss>'],
+      tailscale: {
+        installed: true,
+        running: true,
+        dnsName: 'hub.tail42.ts.net',
+        httpsUrl: 'https://hub.tail42.ts.net',
+        ip: '100.64.1.2',
+      },
+      allowedOrigins: ['https://chatgpt.com', 'https://chat.openai.com'],
+      chatgptOriginsEnabled: true,
+      tunnelCommands: {
+        tailscaleFunnel: 'tailscale funnel 18790',
+        cloudflared: 'cloudflared tunnel --url http://127.0.0.1:18790',
+      },
+    },
+  });
+  assert.match(runningHtml, /Phone &amp; LAN URLs/);
+  assert.match(runningHtml, /Tailscale HTTPS/);
+  assert.match(runningHtml, /https:\/\/hub\.tail42\.ts\.net/);
+  assert.match(runningHtml, /http:\/\/192\.168\.1\.50:18790/);
+  assert.match(runningHtml, /http:\/\/10\.0\.0\.7:18790\/&lt;xss&gt;/);
+  assert.match(runningHtml, /chatgpt\.com Allowed/);
+  assert.match(runningHtml, /tailscale funnel 18790/);
+  assert.match(runningHtml, /cloudflared tunnel --url http:\/\/127\.0\.0\.1:18790/);
+  assert.match(runningHtml, /data-toggle-chatgpt-origins="disable"[^>]*aria-pressed="true"/);
+  assert.match(runningHtml, /data-export-audit-jsonl="1"[^>]*>[\s\S]*?Export Audit Log \(SHA-256 JSONL\)/);
+  assert.equal(runningHtml.toLowerCase().includes('<script'), false);
+  assert.doesNotMatch(runningHtml, /\sstyle=/i);
+  assert.doesNotMatch(runningHtml, /\son[a-z]+=/i);
+
+  // 3. Tailscale absent + no LAN URLs + ChatGPT disabled
+  const absentHtml = renderRemoteAccessSection({
+    ok: true,
+    port: 18790,
+    localUrl: 'http://127.0.0.1:18790',
+    lanUrls: [],
+    tailscale: { installed: false, running: false, dnsName: null, httpsUrl: null, ip: null },
+    allowedOrigins: [],
+    chatgptOriginsEnabled: false,
+    tunnelCommands: {
+      tailscaleFunnel: 'tailscale funnel 18790',
+      cloudflared: 'cloudflared tunnel --url http://127.0.0.1:18790',
+    },
+  });
+  assert.match(absentHtml, /Tailscale not detected/);
+  assert.match(absentHtml, /No LAN interfaces detected/);
+  assert.match(absentHtml, /Loopback Only/);
+  assert.match(absentHtml, /data-toggle-chatgpt-origins="enable"[^>]*aria-pressed="false"/);
+  assert.match(absentHtml, /Allow ChatGPT Origins \(chatgpt\.com\)/);
+  assert.match(absentHtml, /data-export-audit-jsonl="1"/);
+  assert.doesNotMatch(absentHtml, /\sstyle=/i);
+  assert.doesNotMatch(absentHtml, /\son[a-z]+=/i);
+});
+
+test('v3.6.0 Blocked wake chip for external_app_protected renders human-readable copy with 1-click Enable Auto-Wake & Wake CLI buttons', () => {
+  const msg = {
+    seq: 412,
+    channel: 'general',
+    sender: 'human',
+    kind: 'chat',
+    body: '@grok check the tests',
+    mentions: ['grok'],
+    created_at: '2026-12-10T10:00:00Z',
+  };
+
+  // 1. phase === 'blocked' with external_app_protected shows readable copy + Enable Auto-Wake + Wake CLI
+  const blockedState = {
+    channel: 'general',
+    agents: [agent('human'), agent('grok')],
+    publicConfig: { defaultHuman: 'human' },
+    messages: [msg],
+    wakeStatusBySeq: new Map([
+      [412, new Map([['grok', { agent: 'grok', channel: 'general', seq: 412, phase: 'blocked', reason: 'external_app_protected' }]])],
+    ]),
+  };
+  const chipHtml = renderMessageWakeStrip(msg, blockedState);
+  assert.match(chipHtml, /<strong>@grok<\/strong> external MCP app · enable Auto-Wake in Settings or wake CLI/);
+  assert.doesNotMatch(chipHtml, /@grok<\/strong> blocked · external_app_protected/, 'raw machine code must not be shown as label');
+  assert.match(chipHtml, /class="btn-secondary btn-xs msg-wake-btn" data-enable-auto-wake-agent="grok" data-wake-seq="412" data-wake-channel="general">Enable Auto-Wake<\/button>/);
+  assert.match(chipHtml, /class="btn-secondary btn-xs msg-wake-btn" data-wake-agent="grok" data-wake-seq="412" data-wake-channel="general">Wake CLI<\/button>/);
+  assert.doesNotMatch(chipHtml, /\sstyle=/i);
+  assert.doesNotMatch(chipHtml, /\son[a-z]+=/i);
+
+  // 2. Other blocked reasons remain cleanly formatted and escaped
+  const otherState = {
+    ...blockedState,
+    wakeStatusBySeq: new Map([
+      [
+        412,
+        new Map([
+          ['codex', { agent: 'codex', channel: 'general', seq: 412, phase: 'blocked', reason: 'hop_ceiling' }],
+          ['bot<x>', { agent: 'bot<x>', channel: 'ch<1>', seq: 412, phase: 'blocked', reason: '<script>bad</script>' }],
+        ]),
+      ],
+    ]),
+  };
+  const otherHtml = renderMessageWakeStrip(msg, otherState);
+  assert.match(otherHtml, /<strong>@codex<\/strong> blocked · paused at 4-hop ceiling/);
+  assert.match(otherHtml, /&lt;script&gt;bad&lt;\/script&gt;/);
+  assert.equal(otherHtml.toLowerCase().includes('<script'), false);
+  assert.doesNotMatch(otherHtml, /\sstyle=/i);
+
+  // 3. delivery.undelivered with external_app_protected also surfaces human-readable copy + both buttons
+  const deliveryState = {
+    channel: 'general',
+    agents: [agent('human'), agent('grok')],
+    publicConfig: { defaultHuman: 'human' },
+    messages: [msg],
+    deliveryBySeq: new Map([
+      [412, { delivered: [], undelivered: [{ agent: 'grok', reason: 'external_app_protected' }], warnings: [] }],
+    ]),
+  };
+  const delivHtml = renderMessageWakeStrip(msg, deliveryState);
+  assert.match(delivHtml, /external MCP app · enable Auto-Wake in Settings or wake CLI/);
+  assert.match(delivHtml, /data-enable-auto-wake-agent="grok"/);
+  assert.match(delivHtml, /data-wake-agent="grok"/);
+  assert.doesNotMatch(delivHtml, /\sstyle=/i);
+});
+
+test('v3.6.0 API helpers, app.js Ctrl+K Jump Anywhere + teammate gating + audit export + auto-wake wiring, & CSS integrity', async () => {
+  // 1. Verify getRemoteAccess & updateRemoteOrigins API helpers
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null });
+    return new Response(JSON.stringify({ ok: true, allowedOrigins: ['https://chatgpt.com'], chatgptOriginsEnabled: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  try {
+    await getRemoteAccess();
+    await updateRemoteOrigins({ enableChatGPT: true });
+    await updateRemoteOrigins({ enableChatGPT: false, addOrigin: 'https://demo.ts.net', removeOrigin: 'https://old.ts.net' });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  assert.equal(calls[0].method, 'GET');
+  assert.equal(calls[0].url, '/api/remote-access');
+  assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[1].url, '/api/remote-access/origins');
+  assert.deepEqual(calls[1].body, { enableChatGPT: true });
+  assert.equal(calls[2].method, 'POST');
+  assert.equal(calls[2].url, '/api/remote-access/origins');
+  assert.deepEqual(calls[2].body, {
+    enableChatGPT: false,
+    addOrigin: 'https://demo.ts.net',
+    removeOrigin: 'https://old.ts.net',
+  });
+
+  // 2. Verify app.js v3.6.0 wiring (Ctrl+K Jump Anywhere, teammate gating, audit-jsonl, ChatGPT toggle, Cursor hooks, Enable Auto-Wake)
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(import.meta.dirname, '..');
+  const appJs = fs.readFileSync(path.join(root, 'src/public/assets/app.js'), 'utf8');
+
+  assert.match(appJs, /const PALETTE_GROUPS\s*=\s*\[[\s\S]*?'Worktrees'[\s\S]*?'Scopes'[\s\S]*?'Findings'/);
+  assert.match(appJs, /const isTeammate\s*=\s*isTeammateSession\(\)/);
+  assert.match(appJs, /group:\s*'Worktrees'/);
+  assert.match(appJs, /group:\s*'Scopes'/);
+  assert.match(appJs, /group:\s*'Findings'/);
+  assert.match(appJs, /Export Signed Audit Log \(SHA-256 JSONL\)/);
+  assert.match(appJs, /\/api\/export\?format=audit-jsonl/);
+  assert.match(appJs, /agent-hub-audit\.jsonl/);
+  assert.match(appJs, /\[data-toggle-chatgpt-origins\]/);
+  assert.match(appJs, /\[data-export-audit-jsonl\]/);
+  assert.match(appJs, /\[data-enable-auto-wake-agent\]/);
+  assert.match(appJs, /enableAutoWakeForAgent\(/);
+  assert.match(appJs, /Auto-Wake enabled for @\$\{cleanId\}/);
+  assert.match(appJs, /updateRemoteOrigins\(\{\s*enableChatGPT:/);
+  assert.match(appJs, /clientKey === 'cursor'/);
+  assert.match(appJs, /Enabled Cursor Pre-Edit Lock Guard/);
+
+  // 3. Verify app.css zero undefined CSS custom properties & all v3.6.0 font-sizes >= 11px
+  const css = fs.readFileSync(path.join(root, 'src/public/assets/app.css'), 'utf8');
+  const defs = new Set([...css.matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((m) => m[1]));
+  for (const m of css.matchAll(/var\((--[a-z0-9-]+)(?:,[^)]+)?\)/gi)) {
+    assert.ok(defs.has(m[1]), `app.css undefined CSS var ${m[1]}`);
+  }
+  const v360Idx = css.indexOf('v3.6.0: Cursor Lock Guard');
+  assert.ok(v360Idx > 0, 'v3.6.0 CSS section exists');
+  const v360Section = css.slice(v360Idx);
+  assert.match(v360Section, /\.connect-chatgpt-box\b/);
+  assert.match(v360Section, /\.remote-access-card\b/);
+  assert.match(v360Section, /\.remote-url-row\.is-tailscale\b/);
+  assert.match(v360Section, /\.remote-audit-btn\b/);
+  assert.match(v360Section, /\.msg-wake-chip\.is-external-protected\b/);
+  for (const fm of v360Section.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
+    assert.ok(Number(fm[1]) >= 11, `v3.6.0 CSS font-size ${fm[1]}px must be >= 11px`);
   }
 });

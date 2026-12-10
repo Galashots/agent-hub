@@ -4,6 +4,30 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [3.6.0] - 2026-12-10
+
+### Added
+- **Cursor Native `preToolUse` Hard Pre-Edit File-Lock Guard (`src/auto-wake.mjs`, `src/server.mjs`, `cli.mjs`, `src/setup-clients.mjs`, `src/public/*`, `test/v3-cursor-chatgpt.test.mjs`)**:
+  - Generalized pre-edit file-lease enforcement into a shared pure-path helper covering both Claude Code (`Edit|Write|MultiEdit|NotebookEdit`) and Cursor (`Write|Edit|StrReplace|MultiEdit|Delete|NotebookEdit|edit_file|write_file|delete_file`), blocking conflicting same-worktree edits while allowing separate isolated worktrees.
+  - Added loopback-only `POST /api/hooks/cursor`, `cli.mjs hook-cursor-pretool` (bounded 256 KiB stdin, 2.5s timeout, fail-open `{}` when Agent Hub is offline), `~/.cursor/hooks.json` backup-safe install/uninstall in `applyHooksConfig()` / `getHooksStatus()`, and a 1-click **Cursor Pre-Edit Lock Guard** card inside Connect Apps.
+- **ChatGPT Web & Desktop (36th External MCP App) & Remote/Tailscale Pairing (`src/setup-clients.mjs`, `src/server.mjs`, `src/public/*`)**:
+  - Added `chatgpt` (`ChatGPT (Web & Desktop)`, `format: 'remote-mcp'`) with Custom MCP Connector URL (`/mcp?agent=chatgpt`), Bearer header, `tailscale funnel` / `cloudflared` tunnel commands, and graceful CLI setup handling.
+  - Added owner-only `GET /api/remote-access` (LAN IPv4 addresses, best-effort `tailscale status --json` MagicDNS HTTPS discovery, tunnel commands, and allowed origins) and `POST /api/remote-access/origins` (strict exact `https://` origin validation, 1-click ChatGPT origin toggle, SQLite persistence, and `403` enforcement for teammates and scoped tokens).
+  - Added the **Remote Access & Signed Audit** section in Settings -> Connections and a 1-click **Allow ChatGPT Origins** shortcut inside Connect Apps.
+- **Tamper-Evident SHA-256 Hash-Chained Audit Log & `Ctrl+K` Jump Anywhere (`src/server.mjs`, `src/public/assets/app.js`, `test/v3-cursor-chatgpt.test.mjs`)**:
+  - Added `buildAuditChainJsonl()` and `verifyAuditChainJsonl()` with secret redaction and genesis-to-manifest SHA-256 hash chaining, wired to `GET /api/export?format=audit-jsonl` (`application/x-ndjson`, `agent-hub-audit.jsonl`).
+  - Extended `Ctrl+K` Command Palette with `Worktrees`, `Scopes`, `Findings`, and `Export Signed Audit Log (SHA-256 JSONL)` (owner-gated so teammate sessions never see owner-only entries).
+- **Native Grok CLI Auto-Wake & Actionable Blocked Wake Chips (`src/auto-wake.mjs`, `src/public/assets/{views,app}.js`, `test/v3-auto-wake.test.mjs`, `test/ui.test.mjs`)**:
+  - Added `grok` (`grok agent stdio` ACP, aliases `grok-cli`, `xai`) to `LOCAL_CLI_CATALOG` so Auto-Wake supports 9 local CLIs.
+  - Replaced raw `blocked · external_app_protected` chips with plain-English copy plus 1-click **Enable Auto-Wake** and **Wake CLI** actions directly on the message chip.
+- **v3.6.0 Test Suite (`test/v3-cursor-chatgpt.test.mjs`, `package.json`)**:
+  - Added `test/v3-cursor-chatgpt.test.mjs` and wired it into `npm test`, expanding verification to **16** zero-dependency test suites.
+
+### Fixed
+- **Full MCP `2026-07-28` Result Envelope Compliance (`src/mcp-core.mjs`, `mcp-stdio.mjs`, `test/v2.test.mjs`)**:
+  - Added required `resultType: 'complete'` and `_meta['io.modelcontextprotocol/serverInfo']` across `tools/list`, `tools/call` (success and `isError: true` error responses), `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, `prompts/get`, and `completion/complete`, plus required `CacheableResult` fields (`ttlMs`, `cacheScope: 'private'`) on all cacheable endpoints. Fixes strict MCP `2026-07-28` clients such as OpenCode 2.5+.
+  - Updated `mcp-stdio.mjs` to prefer per-request `params._meta['io.modelcontextprotocol/protocolVersion']` when setting the `MCP-Protocol-Version` header on non-`claudeChannel` requests.
+
 ## [3.5.0] - 2026-12-08
 
 ### Added
