@@ -1969,14 +1969,20 @@ export function getHooksStatus({ hubUrl = '', cliPath = '', homeDir = os.homedir
   }
 
   // Inspect Antigravity (~/.gemini/config/hooks.json)
+  // Antigravity uses top-level named hook groups (e.g. "agent-hub": { enabled, PreInvocation: [...], Stop: [...] })
   const agyPath = paths.antigravity;
   let agyInstalled = false;
   const agyEvents = [];
   try {
     const data = readJsonObject(agyPath);
-    const hooks = data?.hooks && typeof data.hooks === 'object' ? data.hooks : {};
+    const agyGroup =
+      data?.['agent-hub'] && typeof data['agent-hub'] === 'object' && !Array.isArray(data['agent-hub'])
+        ? data['agent-hub']
+        : data?.hooks && typeof data.hooks === 'object'
+          ? data.hooks
+          : {};
     for (const ev of ['PreInvocation', 'Stop']) {
-      const { matched } = filterEventRules(hooks[ev], isAgentHubAntigravityHookEntry);
+      const { matched } = filterEventRules(agyGroup[ev], isAgentHubAntigravityHookEntry);
       if (matched.length > 0) agyEvents.push(ev);
     }
     agyInstalled = agyEvents.includes('PreInvocation') || agyEvents.includes('Stop');
@@ -2072,8 +2078,10 @@ export function applyHooksConfig({
   }
   const data = exists ? parseJsonObjectRaw(currentRaw, targetPath) : {};
 
-  if (!data.hooks || typeof data.hooks !== 'object' || Array.isArray(data.hooks)) {
-    data.hooks = {};
+  if (canonicalClient !== 'antigravity') {
+    if (!data.hooks || typeof data.hooks !== 'object' || Array.isArray(data.hooks)) {
+      data.hooks = {};
+    }
   }
 
   if (canonicalClient === 'claude-code') {
@@ -2125,38 +2133,33 @@ export function applyHooksConfig({
     }
   } else if (canonicalClient === 'antigravity') {
     const managedEvents = ['PreInvocation', 'Stop'];
-    for (const ev of managedEvents) {
-      const { kept } = filterEventRules(data.hooks[ev], isAgentHubAntigravityHookEntry);
-      if (kept.length > 0) data.hooks[ev] = kept;
-      else delete data.hooks[ev];
+    // Clean any legacy top-level "hooks" entries if previously written
+    if (data.hooks && typeof data.hooks === 'object' && !Array.isArray(data.hooks)) {
+      for (const ev of managedEvents) {
+        const { kept } = filterEventRules(data.hooks[ev], isAgentHubAntigravityHookEntry);
+        if (kept.length > 0) data.hooks[ev] = kept;
+        else delete data.hooks[ev];
+      }
+      if (Object.keys(data.hooks).length === 0) delete data.hooks;
     }
 
-    if (!isUninstall) {
+    if (isUninstall) {
+      delete data['agent-hub'];
+    } else {
       const cleanAgent = agent ? String(agent).trim().toLowerCase().replace(/^@/, '') : '';
+      const nodeExe = normalizePosixPath(nodePath || process.execPath);
+      const group = { enabled: true };
       for (const ev of managedEvents) {
-        const args = [
-          '--no-warnings',
-          resolvedCliPath,
-          'hook-check',
-          '--client=antigravity',
-          `--event=${ev}`,
-          `--url=${baseUrl}`,
-          ...(cleanAgent ? [`--agent=${cleanAgent}`] : []),
-        ];
-        data.hooks[ev] = [
-          ...(data.hooks[ev] || []),
+        const agentPart = cleanAgent ? ` --agent=${cleanAgent}` : '';
+        group[ev] = [
           {
-            hooks: [
-              {
-                type: 'command',
-                command: nodePath || process.execPath,
-                args,
-                timeout: 5,
-              },
-            ],
+            type: 'command',
+            command: `"${nodeExe}" --no-warnings "${resolvedCliPath}" hook-check --client=antigravity --event=${ev} --url=${baseUrl}${agentPart}`,
+            timeout: 5,
           },
         ];
       }
+      data['agent-hub'] = group;
     }
   } else if (canonicalClient === 'cursor') {
     if (data.version === undefined) {
@@ -2182,7 +2185,7 @@ export function applyHooksConfig({
     }
   }
 
-  if (isUninstall && Object.keys(data.hooks).length === 0) {
+  if (isUninstall && data.hooks && typeof data.hooks === 'object' && Object.keys(data.hooks).length === 0) {
     delete data.hooks;
   }
 
