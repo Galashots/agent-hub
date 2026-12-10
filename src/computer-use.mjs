@@ -1038,7 +1038,6 @@ export function createComputerUseManager({
           audit_hash: toAudit.entry_hash,
         });
       }, timeoutMs);
-      entry.timer.unref?.();
 
       if (signal) {
         entry.onAbort = () => {

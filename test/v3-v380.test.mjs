@@ -84,10 +84,12 @@ function createMockDriver() {
 async function startTestHub(extraOpts = {}) {
   const ownDataDir = !extraOpts.dataDir;
   const dataDir = extraOpts.dataDir || createTempDir('ahub-v380-data-');
+  const testToken = extraOpts.token || 'ahub_v380_test_token_0123456789abcdef0123456789ab';
   const hub = createHubServer({
     host: '127.0.0.1',
     port: 0,
     dataDir,
+    token: testToken,
     writePidFile: false,
     automationsAutoStart: false,
     ...extraOpts,
@@ -98,7 +100,7 @@ async function startTestHub(extraOpts = {}) {
   const loginRes = await fetch(`${url}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ token: hub.token }),
+    body: JSON.stringify({ token: testToken }),
   });
   assert.equal(loginRes.status, 200);
   const rawCookie = loginRes.headers.get('set-cookie');
@@ -106,7 +108,7 @@ async function startTestHub(extraOpts = {}) {
   assert.ok(ownerCookie.length > 0, 'owner session cookie must be issued');
 
   const ownerHeaders = { Cookie: ownerCookie, 'Content-Type': 'application/json' };
-  const bearerHeaders = { Authorization: `Bearer ${hub.token}`, 'Content-Type': 'application/json' };
+  const bearerHeaders = { Authorization: `Bearer ${testToken}`, 'Content-Type': 'application/json' };
 
   const scoped = hub.db.createParticipantToken({ agent_id: 'codex', label: 'v380-scoped' });
   const scopedHeaders = { Authorization: `Bearer ${scoped.token}`, 'Content-Type': 'application/json' };
