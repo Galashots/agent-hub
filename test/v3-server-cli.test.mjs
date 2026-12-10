@@ -170,7 +170,7 @@ test('v3.0 Desktop 5ms HMAC proof, synchronous hub.pid write, and EADDRINUSE exi
     assert.equal(healthRes.status, 200);
     const health = await healthRes.json();
     assert.equal(health.ok, true);
-    assert.equal(health.version, '3.7.0');
+    assert.equal(health.version, '3.8.0');
     assert.equal(health.pid, process.pid);
     assert.ok(typeof health.instance_id === 'string' && health.instance_id.length >= 16);
     assert.equal(health.proof, expectedProof);
@@ -720,11 +720,11 @@ test('v3.0 Self-improving skills, USER.md/MEMORY.md profiles (caps + disk sync) 
     assert.equal(savedFromMsg.json.skill.id, 'audit-checklist');
     assert.ok(fs.existsSync(savedFromMsg.json.file_path));
 
-    // MCP: verify 40 tools + progressive disclosure + hub_session_start memory/skills injection
-    assert.equal(MCP_TOOLS.length, 40);
+    // MCP: verify 44 tools + progressive disclosure + hub_session_start memory/skills injection
+    assert.equal(MCP_TOOLS.length, 44);
     const mcpList = await ctx.mcpRpc('tools/list');
     assert.equal(mcpList.status, 200);
-    assert.equal(mcpList.json.result.tools.length, 40);
+    assert.equal(mcpList.json.result.tools.length, 44);
     const toolNames = new Set(mcpList.json.result.tools.map((t) => t.name));
     assert.ok(toolNames.has('hub_skill_list'));
     assert.ok(toolNames.has('hub_skill_get'));

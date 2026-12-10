@@ -5,17 +5,25 @@ import {
   closeBrowserPreview,
   copyToClipboard,
   createInvite,
+  decideComputerApproval,
+  dismissOnboarding,
   dropRelay,
   getBrowserConsole,
   getBrowserScreenshot,
   getBrowserStatus,
+  getComputerApprovals,
+  getComputerAudit,
+  getComputerUseStatus,
   getGitHubIssues,
   getGitHubPrs,
   getNeedsYou,
+  getOnboardingStatus,
   getPendingRelays,
   getRemoteAccess,
+  getUsageWindows,
   inspectBrowserAt,
   listInvites,
+  onboardingConnectAll,
   openBrowserPreview,
   resumeHopCeiling,
   revokeInvite,
@@ -26,6 +34,7 @@ import {
   setUnauthorizedHandler,
   showToast,
   startIssueWorktree,
+  toggleComputerUse,
   typeBrowserPreview,
   updateRemoteOrigins,
 } from './api.js';
@@ -106,6 +115,7 @@ import {
   renderMessageWakeStrip,
   renderMissionCard,
   renderNeedsYouDrawer,
+  renderOnboardingWizard,
   renderPlaybookCards,
   renderRosterList,
   renderScopedTokensList,
@@ -394,6 +404,22 @@ const state = {
     typeSubmit: true,
     error: '',
   },
+  // v3.8.0 First-Run Wizard, Voice Dictation, Live Usage Windows & Computer Use
+  onboarding: null,
+  onboardingConnecting: false,
+  onboardingResult: null,
+  onboardingIncludeLockGuards: true,
+  onboardingAutoChecked: false,
+  usageWindows: null,
+  computerStatus: null,
+  computerBusy: false,
+  computerExporting: false,
+  computerAuditVerified: null,
+  voice: {
+    active: false,
+    recognition: null,
+    interim: '',
+  },
 };
 
 const recentlyRevealedBlindIds = new Set();
@@ -634,6 +660,9 @@ function syncActorSession() {
   if (isTeammate) {
     $('needsYouBtn')?.classList.add('hidden');
     $('agentsBtn')?.classList.add('hidden');
+    if ($('onboardingDialog')?.open) $('onboardingDialog').close();
+    state.usageWindows = null;
+    state.computerStatus = null;
     closeBrowserDrawer();
     const bDrawer = $('browserDrawer');
     if (bDrawer) bDrawer.hidden = true;
@@ -1073,6 +1102,8 @@ function syncArchivedComposer() {
   const archived = Boolean(ch?.archived);
   $('msgInput').disabled = archived;
   $('sendBtn').disabled = archived || sendingMessage;
+  if ($('voiceDictateBtn')) $('voiceDictateBtn').disabled = archived;
+  if (archived && state.voice.active) stopVoiceDictation();
   let note = document.getElementById('archivedNote');
   if (archived && !note) {
     note = document.createElement('div');
@@ -3195,6 +3226,7 @@ function computeNeedsYouCount(data) {
     return Math.max(0, data.total_count);
   }
   return (
+    (Array.isArray(data.computer_approvals) ? data.computer_approvals.length : 0) +
     (Array.isArray(data.pending_relays) ? data.pending_relays.length : 0) +
     (Array.isArray(data.pending_approvals) ? data.pending_approvals.length : 0) +
     (Array.isArray(data.paused_agents) ? data.paused_agents.length : 0) +
@@ -3251,8 +3283,147 @@ function renderNeedsYouDrawerUI() {
     body.innerHTML = renderNeedsYouDrawer(state.needsYou || {}, {
       drafts: state.relayDrafts,
       busyIds: state.needsYouBusy,
+      usageWindows: isTeammateSession() ? null : state.usageWindows,
     });
   });
+}
+
+async function loadUsageWindows() {
+  if (isTeammateSession()) return null;
+  try {
+    const data = await getUsageWindows({ workspace_id: state.workspaceId || 'default' });
+    if (data && data.ok !== false) {
+      state.usageWindows = data;
+      renderNeedsYouDrawerUI();
+      return data;
+    }
+  } catch {
+    // Graceful no-op if endpoint unavailable
+  }
+  return null;
+}
+
+async function loadComputerUseStatus() {
+  if (isTeammateSession()) return null;
+  try {
+    const data = await getComputerUseStatus();
+    if (data && data.ok !== false) {
+      state.computerStatus = data;
+      if ($('settingsDialog')?.open && state.settingsTab === 'safety') {
+        renderSettingsModal();
+      }
+      return data;
+    }
+  } catch {
+    // Graceful no-op if endpoint unavailable
+  }
+  return null;
+}
+
+async function handleToggleComputerUse(nextEnabled, { requireApprovalForRead } = {}) {
+  if (isTeammateSession() || state.computerBusy) return;
+  const enabled = Boolean(nextEnabled);
+  const reqRead =
+    typeof requireApprovalForRead === 'boolean'
+      ? requireApprovalForRead
+      : state.computerStatus?.requireApprovalForRead !== false;
+  state.computerBusy = true;
+  if (!enabled) state.needsYouBusy.add('computer:killswitch');
+  renderNeedsYouDrawerUI();
+  if ($('settingsDialog')?.open) renderSettingsModal();
+  try {
+    const res = await toggleComputerUse({ enabled, requireApprovalForRead: reqRead });
+    if (res && res.ok !== false) {
+      state.computerStatus = res;
+    } else {
+      state.computerStatus = { ...(state.computerStatus || {}), enabled, requireApprovalForRead: reqRead };
+    }
+    showToast(
+      enabled ? 'Computer Use enabled (approval-gated)' : 'Computer Use disabled (Kill-Switch active)',
+      enabled ? 'success' : 'info',
+      3000,
+    );
+    await loadNeedsYou();
+  } catch (err) {
+    showToast(err?.message || 'Could not update Computer Use setting', 'error');
+  } finally {
+    state.computerBusy = false;
+    state.needsYouBusy.delete('computer:killswitch');
+    renderNeedsYouDrawerUI();
+    if ($('settingsDialog')?.open) renderSettingsModal();
+  }
+}
+
+async function handleDecideComputerApproval(id, decision) {
+  if (isTeammateSession()) return;
+  const apId = String(id || '').trim();
+  if (!apId) return;
+  const verb = String(decision || '').toLowerCase() === 'approve' ? 'approve' : 'deny';
+  state.needsYouBusy.add(`computer:${apId}`);
+  renderNeedsYouDrawerUI();
+  try {
+    await decideComputerApproval(apId, { decision: verb });
+    showToast(
+      verb === 'approve' ? 'Computer action approved' : 'Computer action denied',
+      verb === 'approve' ? 'success' : 'info',
+      2400,
+    );
+    await Promise.all([loadNeedsYou(), loadComputerUseStatus()]);
+  } catch (err) {
+    showToast(err?.message || 'Could not resolve computer approval', 'error');
+  } finally {
+    state.needsYouBusy.delete(`computer:${apId}`);
+    renderNeedsYouDrawerUI();
+  }
+}
+
+async function handleExportComputerAudit() {
+  if (isTeammateSession() || state.computerExporting) return;
+  state.computerExporting = true;
+  if ($('settingsDialog')?.open) renderSettingsModal();
+  try {
+    const res = await getComputerAudit();
+    const entries = Array.isArray(res?.entries) ? res.entries : [];
+    const verified = res?.verified !== false;
+    state.computerAuditVerified = verified;
+    if (state.computerStatus) {
+      state.computerStatus = {
+        ...state.computerStatus,
+        auditCount: Number(res?.count ?? entries.length),
+        auditRootHash: res?.root_hash ?? state.computerStatus.auditRootHash ?? '',
+      };
+    }
+    const payload = JSON.stringify(
+      {
+        exported_at: new Date().toISOString(),
+        verified,
+        count: Number(res?.count ?? entries.length),
+        root_hash: res?.root_hash || '',
+        entries,
+      },
+      null,
+      2,
+    );
+    const blob = new Blob([payload], { type: 'application/json' });
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = 'agent-hub-computer-audit.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+    showToast(
+      `Exported ${entries.length} computer audit ${entries.length === 1 ? 'entry' : 'entries'}${verified ? ' (SHA-256 verified)' : ''}`,
+      'success',
+      3000,
+    );
+  } catch (err) {
+    showToast(err?.message || 'Could not export Computer Use audit log', 'error');
+  } finally {
+    state.computerExporting = false;
+    if ($('settingsDialog')?.open) renderSettingsModal();
+  }
 }
 
 function renderInlineRelayBannerUI() {
@@ -3292,6 +3463,12 @@ async function loadNeedsYou() {
         const relRes = await getPendingRelays({ workspace_id: wsId }).catch(() => null);
         if (Array.isArray(relRes?.relays)) state.pendingRelays = relRes.relays;
       }
+      if (!Array.isArray(data.computer_approvals)) {
+        const compRes = await getComputerApprovals().catch(() => null);
+        if (Array.isArray(compRes?.approvals)) {
+          state.needsYou = { ...data, computer_approvals: compRes.approvals };
+        }
+      }
       renderNeedsYouPill();
       renderNeedsYouDrawerUI();
       renderInlineRelayBannerUI();
@@ -3309,6 +3486,7 @@ function openNeedsYouDrawer() {
   renderNeedsYouPill();
   renderNeedsYouDrawerUI();
   loadNeedsYou().catch(() => {});
+  loadUsageWindows().catch(() => {});
 }
 
 async function handleApproveRelay(relayId, cardEl = null) {
@@ -3490,7 +3668,10 @@ async function handlePickCompareWinner(winner, rootSeq, btn = null) {
 function bindNeedsYouAndRelayEvents() {
   $('needsYouBtn')?.addEventListener('click', openNeedsYouDrawer);
   $('closeNeedsYouBtn')?.addEventListener('click', () => $('needsYouDrawer')?.close());
-  $('refreshNeedsYouBtn')?.addEventListener('click', () => loadNeedsYou());
+  $('refreshNeedsYouBtn')?.addEventListener('click', () => {
+    loadNeedsYou();
+    loadUsageWindows();
+  });
   $('needsYouDrawer')?.addEventListener('click', (e) => {
     if (e.target === $('needsYouDrawer')) $('needsYouDrawer').close();
   });
@@ -3524,6 +3705,23 @@ function bindNeedsYouAndRelayEvents() {
 
   $('needsYouBody')?.addEventListener('click', async (e) => {
     if (await handleRelayClick(e)) return;
+
+    const compApproveBtn = e.target.closest('[data-computer-approve]');
+    if (compApproveBtn) {
+      await handleDecideComputerApproval(compApproveBtn.dataset.computerApprove, 'approve');
+      return;
+    }
+
+    const compDenyBtn = e.target.closest('[data-computer-deny]');
+    if (compDenyBtn) {
+      await handleDecideComputerApproval(compDenyBtn.dataset.computerDeny, 'deny');
+      return;
+    }
+
+    if (e.target.closest('[data-computer-killswitch]')) {
+      await handleToggleComputerUse(false);
+      return;
+    }
 
     const apToolBtn = e.target.closest('[data-ny-approve-tool], [data-ny-deny-tool]');
     if (apToolBtn) {
@@ -7154,6 +7352,7 @@ function jumpToMessage(seq) {
 
 function switchView(view) {
   if (state.view === 'findings' && view !== 'findings') clearRevealedSecrets();
+  if (state.view === 'chat' && view !== 'chat' && state.voice.active) stopVoiceDictation();
   state.view = view;
   document.querySelectorAll('.view-tab').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
   $('chatStageGrid')?.classList.toggle('hidden', view !== 'chat');
@@ -7860,6 +8059,29 @@ function connectSSE() {
 
   es.addEventListener('usage_updated', () => {
     loadUsageData().catch(() => {});
+    if ($('needsYouDrawer')?.open && !isTeammateSession()) {
+      loadUsageWindows().catch(() => {});
+    }
+  });
+
+  es.addEventListener('computer_approval_updated', (ev) => {
+    if (isTeammateSession()) return;
+    try {
+      const d = ev.data ? JSON.parse(ev.data) : null;
+      const ap = d?.approval || d;
+      if (ap?.status === 'pending' || d?.action === 'requested') {
+        playCue('proposal');
+        if (ap?.agent) {
+          showToast(`Computer use approval requested by @${ap.agent}`, 'info', 3600);
+        }
+      }
+    } catch {
+      /* ignore malformed computer_approval_updated */
+    }
+    loadNeedsYou().catch(() => {});
+    if ($('settingsDialog')?.open && state.settingsTab === 'safety') {
+      loadComputerUseStatus().catch(() => {});
+    }
   });
 
   es.addEventListener('owner_mention', (ev) => {
@@ -7912,6 +8134,9 @@ function connectSSE() {
       // Flush any pending burst frame immediately so final run_finished state is never delayed
       flushSseBurstPaintNow();
       loadUsageData().catch(() => {});
+      if ($('needsYouDrawer')?.open && !isTeammateSession()) {
+        loadUsageWindows().catch(() => {});
+      }
     } catch {
       /* ignore */
     }
@@ -9296,6 +9521,281 @@ function openConnectDialog() {
   loadRemoteAccess();
 }
 
+// ---------------- v3.8.0: 30-Second First-Run Wizard & Push-to-Talk Voice Dictation ----------------
+
+function renderOnboardingWizardUI() {
+  const body = $('onboardingBody');
+  if (!body) return;
+  body.innerHTML = renderOnboardingWizard(state.onboarding || {}, {
+    connecting: Boolean(state.onboardingConnecting),
+    connectResult: state.onboardingResult,
+    includeLockGuards: state.onboardingIncludeLockGuards !== false,
+  });
+}
+
+async function openOnboardingWizard({ refresh = true } = {}) {
+  if (isTeammateSession()) return;
+  const dlg = $('onboardingDialog');
+  if (!dlg) return;
+  closeMobileDrawers();
+  renderOnboardingWizardUI();
+  if (!dlg.open) dlg.showModal();
+  if (refresh) {
+    try {
+      const status = await getOnboardingStatus();
+      if (status && status.ok !== false) {
+        state.onboarding = status;
+        if (dlg.open) renderOnboardingWizardUI();
+      }
+    } catch {
+      /* keep fallback state */
+    }
+  }
+}
+
+async function checkOnboardingAutoOpen() {
+  if (isTeammateSession() || state.onboardingAutoChecked) return;
+  state.onboardingAutoChecked = true;
+  try {
+    const status = await getOnboardingStatus();
+    if (!status || status.ok === false) return;
+    state.onboarding = status;
+    if (status.showWizard === true && !status.dismissed && !document.querySelector('dialog[open]')) {
+      renderOnboardingWizardUI();
+      $('onboardingDialog')?.showModal();
+    }
+  } catch {
+    /* endpoint optional */
+  }
+}
+
+async function handleOnboardingConnectAll() {
+  if (isTeammateSession() || state.onboardingConnecting) return;
+  state.onboardingConnecting = true;
+  state.onboardingResult = null;
+  renderOnboardingWizardUI();
+  try {
+    const res = await onboardingConnectAll({
+      includeLockGuards: state.onboardingIncludeLockGuards !== false,
+    });
+    state.onboardingResult = res || { ok: true, connected: [], skipped: [], hooksInstalled: [], backups: [], summary: 'Setup complete.' };
+    showToast(res?.summary || 'Connected detected AI tools', 'success', 3400);
+    const [freshStatus] = await Promise.all([
+      getOnboardingStatus().catch(() => null),
+      loadOverview().catch(() => {}),
+      loadReachability().catch(() => {}),
+    ]);
+    if (freshStatus && freshStatus.ok !== false) {
+      state.onboarding = freshStatus;
+    }
+  } catch (err) {
+    state.onboardingResult = {
+      ok: false,
+      error: err?.message || 'Could not auto-connect detected tools.',
+    };
+    showToast(state.onboardingResult.error, 'error', 4000);
+  } finally {
+    state.onboardingConnecting = false;
+    renderOnboardingWizardUI();
+  }
+}
+
+async function handleOnboardingDismiss({ silent = false } = {}) {
+  if (isTeammateSession()) return;
+  try {
+    await dismissOnboarding();
+  } catch {
+    /* still close locally */
+  }
+  state.onboarding = { ...(state.onboarding || {}), dismissed: true, showWizard: false };
+  if ($('onboardingDialog')?.open) $('onboardingDialog').close();
+  if (!silent) {
+    showToast('Setup wizard skipped — reopen anytime via Ctrl+K or Settings', 'info', 2800);
+  }
+}
+
+function bindOnboardingWizardEvents() {
+  $('closeOnboardingBtn')?.addEventListener('click', () => $('onboardingDialog')?.close());
+  $('onboardingDialog')?.addEventListener('click', (e) => {
+    if (e.target === $('onboardingDialog')) $('onboardingDialog').close();
+  });
+  $('onboardingBody')?.addEventListener('change', (e) => {
+    const cb = e.target.closest('#onboardingLockGuardsCheck');
+    if (cb) {
+      state.onboardingIncludeLockGuards = Boolean(cb.checked);
+    }
+  });
+  $('onboardingBody')?.addEventListener('click', async (e) => {
+    if (e.target.closest('[data-onboarding-connect-all]')) {
+      await handleOnboardingConnectAll();
+      return;
+    }
+    if (e.target.closest('[data-onboarding-dismiss]')) {
+      await handleOnboardingDismiss();
+      return;
+    }
+    if (e.target.closest('[data-onboarding-open-connect]')) {
+      $('onboardingDialog')?.close();
+      openConnectDialog();
+      return;
+    }
+    const starterBtn = e.target.closest('[data-onboarding-starter-prompt]');
+    if (starterBtn) {
+      const prompt = String(starterBtn.dataset.onboardingStarterPrompt || '').trim();
+      const isBlind = starterBtn.dataset.onboardingStarterBlind === '1';
+      await handleOnboardingDismiss({ silent: true });
+      switchView('chat');
+      const box = $('msgInput') || $('msgBody');
+      if (box) {
+        state.blindCompose = isBlind;
+        box.value = prompt;
+        box.dispatchEvent(new Event('input', { bubbles: true }));
+        box.focus();
+        box.setSelectionRange(box.value.length, box.value.length);
+      }
+      showToast('Starter prompt ready — press Enter to send', 'success', 2800);
+    }
+  });
+}
+
+function getSpeechRecognitionCtor() {
+  if (typeof window === 'undefined') return null;
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+function syncVoiceDictationUI() {
+  const btn = $('voiceDictateBtn');
+  const pill = $('voiceLivePill');
+  const textEl = $('voiceLiveText');
+  const supported = Boolean(getSpeechRecognitionCtor());
+  const active = Boolean(state.voice.active);
+  if (btn) {
+    btn.setAttribute('aria-pressed', String(active));
+    btn.classList.toggle('is-recording', active);
+    btn.classList.toggle('is-unsupported', !supported);
+    btn.title = !supported
+      ? 'Voice dictation requires Chrome, Edge, or Desktop WebView2 Speech API'
+      : active
+        ? 'Stop voice dictation (Alt+V or Esc)'
+        : 'Voice dictation (Alt+V)';
+  }
+  if (pill) {
+    pill.hidden = !active;
+  }
+  if (textEl) {
+    textEl.textContent = state.voice.interim
+      ? state.voice.interim
+      : 'Listening… speak now (Alt+V or Esc to stop)';
+  }
+}
+
+function appendVoiceTranscript(rawTranscript) {
+  const snippet = String(rawTranscript || '').trim();
+  if (!snippet) return;
+  const box = $('msgInput') || $('msgBody');
+  if (!box || box.disabled) return;
+  const prev = box.value;
+  const sep = prev && !/[\s\n]$/.test(prev) ? ' ' : '';
+  box.value = `${prev}${sep}${snippet}`;
+  box.dispatchEvent(new Event('input', { bubbles: true }));
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+}
+
+function stopVoiceDictation() {
+  const rec = state.voice.recognition;
+  state.voice.recognition = null;
+  state.voice.active = false;
+  state.voice.interim = '';
+  if (rec) {
+    try {
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      rec.stop();
+    } catch {
+      /* ignore already stopped recognition */
+    }
+  }
+  syncVoiceDictationUI();
+}
+
+function toggleVoiceDictation() {
+  if (state.voice.active) {
+    stopVoiceDictation();
+    return;
+  }
+  const SpeechRecognitionCtor = getSpeechRecognitionCtor();
+  if (!SpeechRecognitionCtor) {
+    syncVoiceDictationUI();
+    showToast('Voice dictation requires Chrome, Edge, or Desktop WebView2 Speech API', 'info', 4200);
+    return;
+  }
+  const box = $('msgInput') || $('msgBody');
+  if (box?.disabled) {
+    showToast('This channel is archived and read-only.', 'info', 2400);
+    return;
+  }
+  try {
+    const rec = new SpeechRecognitionCtor();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = (typeof navigator !== 'undefined' && navigator.language) || 'en-US';
+    rec.onstart = () => {
+      state.voice.active = true;
+      state.voice.interim = '';
+      syncVoiceDictationUI();
+    };
+    rec.onresult = (event) => {
+      let finalChunk = '';
+      let interimChunk = '';
+      const startIdx = Number(event?.resultIndex || 0);
+      const results = event?.results || [];
+      for (let i = startIdx; i < results.length; i++) {
+        const res = results[i];
+        const text = String(res?.[0]?.transcript || '');
+        if (!text) continue;
+        if (res.isFinal) finalChunk += `${finalChunk ? ' ' : ''}${text.trim()}`;
+        else interimChunk += `${interimChunk ? ' ' : ''}${text.trim()}`;
+      }
+      if (finalChunk) appendVoiceTranscript(finalChunk);
+      state.voice.interim = interimChunk.trim();
+      syncVoiceDictationUI();
+    };
+    rec.onerror = (event) => {
+      const code = String(event?.error || '');
+      if (code === 'not-allowed' || code === 'service-not-allowed') {
+        showToast('Microphone permission denied — allow mic access to use voice dictation', 'error', 4200);
+      } else if (code && code !== 'aborted' && code !== 'no-speech') {
+        showToast(`Voice dictation error: ${code}`, 'error', 3600);
+      }
+      if (state.voice.recognition === rec) stopVoiceDictation();
+    };
+    rec.onend = () => {
+      if (state.voice.recognition === rec) {
+        state.voice.recognition = null;
+        state.voice.active = false;
+        state.voice.interim = '';
+        syncVoiceDictationUI();
+      }
+    };
+    state.voice.recognition = rec;
+    state.voice.active = true;
+    state.voice.interim = '';
+    syncVoiceDictationUI();
+    rec.start();
+  } catch (err) {
+    stopVoiceDictation();
+    showToast(err?.message || 'Could not start voice dictation', 'error', 3600);
+  }
+}
+
+function bindVoiceDictationEvents() {
+  syncVoiceDictationUI();
+  $('voiceDictateBtn')?.addEventListener('click', toggleVoiceDictation);
+  $('voiceStopBtn')?.addEventListener('click', stopVoiceDictation);
+}
+
 // ---------------- Command Palette (Ctrl+K) ----------------
 
 const PALETTE_GROUPS = [
@@ -9488,7 +9988,10 @@ function buildPaletteItems(query) {
       ? [{ group: 'Agents', icon: 'bot', label: isSimple ? 'Add / Configure Built-in AIs' : 'Add / Configure Built-in Agents', meta: 'runners', keywords: 'agents runners cli acp models', run: () => openAgentsModal() }]
       : []),
     ...(!isTeammate
-      ? [{ group: 'Agents', icon: 'plug', label: 'Connect AI Apps (36 MCP / CLI apps)', meta: 'setup', keywords: 'connect apps mcp claude codex cursor chatgpt hermes antigravity', run: () => openConnectDialog() }]
+      ? [
+          { group: 'Agents', icon: 'sparkles', label: 'Run 30-Second Setup Wizard', meta: 'wizard', keywords: 'onboarding first run setup wizard connect all lock guards starter prompts', run: () => openOnboardingWizard({ refresh: true }) },
+          { group: 'Agents', icon: 'plug', label: 'Connect AI Apps (36 MCP / CLI apps)', meta: 'setup', keywords: 'connect apps mcp claude codex cursor chatgpt hermes antigravity', run: () => openConnectDialog() },
+        ]
       : []),
     ...(!isSimple
       ? state.agents
@@ -9591,6 +10094,17 @@ function buildPaletteItems(query) {
     { group: 'Tools', icon: 'book', label: 'Add Memory Note', meta: 'memory', keywords: 'tool memory remember note', run: () => openMemoryDialog(null, 'notes') },
     {
       group: 'Tools',
+      icon: 'zap',
+      label: state.voice.active ? 'Stop Voice Dictation' : 'Start Voice Dictation (Push-to-Talk)',
+      shortcut: 'Alt+V',
+      keywords: 'voice dictation speech microphone push to talk',
+      run: () => {
+        switchView('chat');
+        toggleVoiceDictation();
+      },
+    },
+    {
+      group: 'Tools',
       icon: 'search',
       label: state.mentionsOnly ? 'Show all messages (clear @Mentions)' : 'Only messages mentioning me (@me)',
       meta: '@me',
@@ -9622,6 +10136,7 @@ function buildPaletteItems(query) {
     ...(!isTeammate
       ? [
           { group: 'Settings', icon: 'settings', label: 'Open Agent Hub Settings', shortcut: formatKeyCombo('mod+,'), keywords: 'settings preferences tools updates backups remote access chatgpt', run: () => openSettingsDialog('general') },
+          { group: 'Settings', icon: 'shield', label: 'Computer Use Safety & Kill-Switch', meta: 'safety', keywords: 'computer use desktop automation approval kill switch audit log', run: () => openSettingsDialog('safety') },
           ...(!isSimple
             ? [
                 { group: 'Settings', icon: 'sliders', label: 'AI Tools, Live Models & CLI Auto-Updates', meta: 'tools', keywords: 'settings cli update models', run: () => openSettingsDialog('tools') },
@@ -9891,6 +10406,11 @@ function renderSettingsModal() {
       agents: snap.agents || [],
       allAgents: state.agents || [],
       runnersEnabled: Boolean(state.publicConfig.runnersEnabled),
+      computerStatus: state.computerStatus || null,
+      computerBusy: Boolean(state.computerBusy),
+      computerExporting: Boolean(state.computerExporting),
+      computerAuditVerified: state.computerAuditVerified,
+      isOwner: !isTeammateSession(),
     });
   } else if (tab === 'connections') {
     dynPane.innerHTML = renderConnectionsSettingsTab({
@@ -9930,7 +10450,7 @@ function renderSettingsModal() {
 async function loadSettingsData({ refreshProviders = false } = {}) {
   if (isTeammateSession()) return;
   const runnersOn = Boolean(state.publicConfig.runnersEnabled);
-  const [settingsRes, provRes, rulesRes, sysRes, webhooksRes, backupsRes, tgRes, invitesRes, remoteRes] = await Promise.all([
+  const [settingsRes, provRes, rulesRes, sysRes, webhooksRes, backupsRes, tgRes, invitesRes, remoteRes, computerRes] = await Promise.all([
     api('/api/settings').catch(() => null),
     runnersOn ? api(`/api/runner/providers${refreshProviders ? '?refresh=true' : ''}`).catch(() => null) : Promise.resolve(null),
     runnersOn ? api('/api/runner/rules').catch(() => null) : Promise.resolve(null),
@@ -9940,6 +10460,7 @@ async function loadSettingsData({ refreshProviders = false } = {}) {
     api('/api/bridges/telegram').catch(() => null),
     listInvites().catch(() => null),
     getRemoteAccess().catch(() => null),
+    getComputerUseStatus().catch(() => null),
   ]);
   if (settingsRes) state.settingsData = settingsRes;
   if (provRes?.providers) state.settingsProviders = provRes.providers;
@@ -9950,6 +10471,7 @@ async function loadSettingsData({ refreshProviders = false } = {}) {
   if (tgRes) state.settingsTelegramBridge = tgRes.bridge || tgRes.config || tgRes;
   if (invitesRes && Array.isArray(invitesRes.invites)) state.settingsInvites = invitesRes.invites;
   if (remoteRes && remoteRes.ok !== false) state.remoteAccess = remoteRes;
+  if (computerRes && computerRes.ok !== false) state.computerStatus = computerRes;
   if ($('settingsDialog')?.open) renderSettingsModal();
 }
 
@@ -10009,7 +10531,14 @@ function bindSettingsDialog() {
     state.settingsTab = jump.dataset.settingsJumpTab;
     renderSettingsModal();
   });
-  $('settingsTabDynamic')?.addEventListener('change', (e) => {
+  $('settingsTabDynamic')?.addEventListener('change', async (e) => {
+    const compReadCb = e.target.closest('[data-toggle-computer-read-approval]');
+    if (compReadCb) {
+      await handleToggleComputerUse(Boolean(state.computerStatus?.enabled), {
+        requireApprovalForRead: Boolean(compReadCb.checked),
+      });
+      return;
+    }
     const kindSel = e.target.closest('[data-webhook-kind]');
     if (kindSel) {
       const form = kindSel.closest('[data-settings-webhook-form]');
@@ -10261,6 +10790,16 @@ function bindSettingsDialog() {
       $('settingsDialog').close();
       if (openOther.dataset.settingsOpen === 'connect') openConnectDialog();
       else if (openOther.dataset.settingsOpen === 'agents') openAgentsModal();
+      else if (openOther.dataset.settingsOpen === 'onboarding') openOnboardingWizard({ refresh: true });
+      return;
+    }
+    const toggleCompBtn = e.target.closest('[data-toggle-computer-use]');
+    if (toggleCompBtn) {
+      await handleToggleComputerUse(toggleCompBtn.dataset.toggleComputerUse === 'enable');
+      return;
+    }
+    if (e.target.closest('[data-export-computer-audit]')) {
+      await handleExportComputerAudit();
       return;
     }
     const testTgBtn = e.target.closest('[data-settings-test-telegram]');
@@ -13143,6 +13682,8 @@ function bindEvents() {
   bindAutomationsEvents();
   bindNeedsYouAndRelayEvents();
   bindBrowserDrawerEvents();
+  bindOnboardingWizardEvents();
+  bindVoiceDictationEvents();
   $('workspaceGitBar')?.addEventListener('click', (e) => {
     if (e.target.closest('[data-open-diff-drawer]')) openDiffDrawer();
   });
@@ -13446,6 +13987,15 @@ function bindEvents() {
         },
       },
       {
+        id: 'voice-dictation',
+        combo: 'alt+v',
+        label: 'Toggle Push-to-Talk Voice Dictation',
+        category: 'Composer',
+        allowInInput: true,
+        when: () => noOpenDialog() && state.view === 'chat',
+        run: () => toggleVoiceDictation(),
+      },
+      {
         id: 'escape',
         combo: 'escape',
         label: 'Cancel Edit / Close Drawers',
@@ -13453,7 +14003,8 @@ function bindEvents() {
         allowInInput: true,
         when: () =>
           noOpenDialog() &&
-          (state.editingSeq != null ||
+          (state.voice.active ||
+            state.editingSeq != null ||
             state.attentionExpanded ||
             state.threadSeq != null ||
             state.inspectedAgentId != null ||
@@ -13465,6 +14016,10 @@ function bindEvents() {
             !$('mentionPopup').classList.contains('hidden') ||
             ($('mobileOverflowMenu') && !$('mobileOverflowMenu').classList.contains('hidden'))),
         run: () => {
+          if (state.voice.active) {
+            stopVoiceDictation();
+            return;
+          }
           if (state.editingSeq != null) {
             state.editingSeq = null;
             renderMessages({ stickToBottom: false });
@@ -13537,6 +14092,7 @@ async function bootstrap(attempt = 1) {
     loadWorkspaceSkills().catch(() => {});
     loadReachability().catch(() => {});
     loadChannelMembers().catch(() => {});
+    checkOnboardingAutoOpen().catch(() => {});
     connectSSE();
   } catch (err) {
     if (err?.status === 401) {

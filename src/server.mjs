@@ -21,6 +21,7 @@ import {
 import { AutoWakeEngine } from './auto-wake.mjs';
 import { AgentBusBridge, TELEGRAM_TOKEN_KEY, TelegramBridge } from './bridge.mjs';
 import { createBrowserCdpManager } from './browser-cdp.mjs';
+import { createComputerUseManager, verifyComputerAuditChain } from './computer-use.mjs';
 import {
   VERSION,
   compareSemver,
@@ -1270,6 +1271,7 @@ export function createHubServer(options = {}) {
   let bridge = null;
   let runner = null;
   let autoWake = null;
+  let computerUse = null;
 
   function getAttentionPayload({ agent = config.defaultHuman, workspaceId = null } = {}) {
     const cleanAgent = normalizeAgent(agent || config.defaultHuman, config.aliases) || config.defaultHuman;
@@ -1286,10 +1288,12 @@ export function createHubServer(options = {}) {
         runnerApprovals = [];
       }
     }
+    const computerApprovals = computerUse ? computerUse.listPendingApprovals() : [];
     return {
       ...summary,
       runner_approvals: runnerApprovals,
-      count: summary.count + runnerApprovals.length,
+      computer_approvals: computerApprovals,
+      count: summary.count + runnerApprovals.length + computerApprovals.length,
     };
   }
 
@@ -1747,6 +1751,19 @@ export function createHubServer(options = {}) {
 
   browserCdp = createBrowserCdpManager(options.browserCdpOptions || {});
 
+  computerUse = createComputerUseManager({
+    db,
+    driver: options.computerUseDriver || null,
+    approvalTimeoutMs: options.computerUseApprovalTimeoutMs,
+    onApprovalChanged: () => {
+      broadcastEvent('computer_approval_updated', computerUse.status(), null, true);
+      broadcastAttention();
+    },
+    onAuditEntry: (entry) => {
+      broadcastEvent('computer_audit_entry', entry, null, true);
+    },
+  });
+
   telegramBridge = new TelegramBridge({
     db,
     secretKeychain,
@@ -1866,6 +1883,7 @@ export function createHubServer(options = {}) {
     bridge,
     terminalManager,
     browserCdp,
+    computerUse,
     automationEngine,
     telegramBridge,
     autoWake,
@@ -2061,6 +2079,383 @@ export function createHubServer(options = {}) {
     } catch {
       /* non-fatal */
     }
+  }
+
+  const ONBOARDING_STARTER_PROMPTS = Object.freeze([
+    Object.freeze({
+      id: 'blind-review',
+      label: 'Blind Compare Architecture Review',
+      prompt: 'Compare two approaches to implement the next feature in this repo and highlight top risks before editing code.',
+      blind: true,
+    }),
+    Object.freeze({
+      id: 'parallel-split',
+      label: 'Parallel Backend + Frontend Split',
+      prompt: 'Split the task into non-overlapping backend and frontend scopes, claim glob file leases with hub_claim, and build in parallel.',
+      blind: false,
+    }),
+    Object.freeze({
+      id: 'bug-audit',
+      label: 'Blind Security & Bug Audit',
+      prompt: 'Independently audit the API routes, auth boundaries, and edge cases in this repository and report concrete findings.',
+      blind: true,
+    }),
+    Object.freeze({
+      id: 'test-hardening',
+      label: 'Test Coverage & Edge Cases',
+      prompt: 'Identify missing unit or integration test cases, claim test files with hub_claim, and add reliable regression tests.',
+      blind: false,
+    }),
+  ]);
+
+  const DESKTOP_CLIENT_INVENTORY_MAP = Object.freeze({
+    'claude code cli': 'claude',
+    'claude code': 'claude',
+    'claude desktop': 'claude-desktop',
+    'codex cli': 'codex',
+    'codex desktop': 'codex',
+    'gemini cli': 'gemini-cli',
+    cursor: 'cursor',
+    antigravity: 'antigravity',
+    windsurf: 'windsurf',
+    'vs code': 'vscode',
+    'visual studio code': 'vscode',
+    'lm studio': 'lmstudio',
+    zed: 'zed',
+    'zed editor': 'zed',
+    'trae ide': 'trae',
+    trae: 'trae',
+    'trae cn': 'trae-cn',
+    'warp terminal': 'warp',
+    warp: 'warp',
+  });
+
+  function buildLocalSetupOptions({ scope = 'user', cwd = config.rootDir } = {}) {
+    const defaultDataDir = path.resolve(resolveDefaultDataDir(config.rootDir));
+    const currentDataDir = path.resolve(config.dataDir);
+    const isDefaultDataDir =
+      process.platform === 'win32'
+        ? currentDataDir.toLowerCase() === defaultDataDir.toLowerCase()
+        : currentDataDir === defaultDataDir;
+    const explicitDataDir = isDefaultDataDir ? '' : currentDataDir;
+    const isDefaultUrl = host === '127.0.0.1' && Number(serverPort) === 18790;
+    const explicitUrl = isDefaultUrl ? '' : `http://${host}:${serverPort}`;
+
+    const setupEnv = options.setupEnv || process.env;
+    const setupHomeDir = options.setupHomeDir || undefined;
+    const setupAppDataDir =
+      options.setupAppDataDir ||
+      (options.setupEnv && options.setupEnv.APPDATA) ||
+      (setupHomeDir ? path.join(setupHomeDir, 'AppData', 'Roaming') : undefined);
+    const detectCli =
+      options.setupDetectCli !== undefined
+        ? Boolean(options.setupDetectCli)
+        : options.setupEnv !== undefined
+          ? true
+          : !setupHomeDir;
+
+    return {
+      config,
+      port: serverPort,
+      scope,
+      cwd,
+      homeDir: setupHomeDir,
+      appDataDir: setupAppDataDir,
+      env: setupEnv,
+      detectCli,
+      nodePath: process.execPath,
+      stdioPath: path.join(config.rootDir, 'mcp-stdio.mjs'),
+      explicitDataDir,
+      explicitUrl,
+    };
+  }
+
+  function readOnboardingMeta() {
+    const defaults = { dismissed: false, completed: false, dismissed_at: null, completed_at: null };
+    try {
+      const row = db.db.prepare("SELECT value FROM hub_meta WHERE key = 'onboarding_v1'").get();
+      if (!row?.value) return defaults;
+      const parsed = JSON.parse(row.value);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return {
+          dismissed: parsed.dismissed === true,
+          completed: parsed.completed === true,
+          dismissed_at: typeof parsed.dismissed_at === 'string' ? parsed.dismissed_at : null,
+          completed_at: typeof parsed.completed_at === 'string' ? parsed.completed_at : null,
+        };
+      }
+    } catch {
+      /* ignore malformed meta */
+    }
+    return defaults;
+  }
+
+  function writeOnboardingMeta(next) {
+    const clean = {
+      dismissed: Boolean(next?.dismissed),
+      completed: Boolean(next?.completed),
+      dismissed_at: typeof next?.dismissed_at === 'string' ? next.dismissed_at : null,
+      completed_at: typeof next?.completed_at === 'string' ? next.completed_at : null,
+    };
+    db.db
+      .prepare("INSERT INTO hub_meta (key, value) VALUES ('onboarding_v1', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(JSON.stringify(clean));
+    return clean;
+  }
+
+  function computeUsageWindowsPayload({ workspaceId = null } = {}) {
+    const cleanWs =
+      workspaceId && String(workspaceId).trim() && String(workspaceId).trim().toLowerCase() !== 'all'
+        ? String(workspaceId).trim().toLowerCase()
+        : null;
+    const wsFilterSql = cleanWs ? ' AND channel IN (SELECT name FROM channels WHERE workspace_id = ?)' : '';
+    const wsParams = cleanWs ? [cleanWs] : [];
+
+    const nowMs = Date.now();
+    const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
+    const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+    const since5hIso = new Date(nowMs - FIVE_HOURS_MS).toISOString();
+    const nowDate = new Date(nowMs);
+    const todayStartMs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate());
+    const todayStartIso = new Date(todayStartMs).toISOString();
+    const nextMidnightIso = new Date(todayStartMs + 24 * 60 * 60 * 1000).toISOString();
+    const since7dIso = new Date(nowMs - SEVEN_DAYS_MS).toISOString();
+
+    const emptyAgg = { tokens_in: 0, tokens_out: 0, total_tokens: 0, cost_usd: 0, runs: 0 };
+    const hasRunsTable = db.hasTable('runner_runs');
+
+    const queryAggregate = (sinceIso, includeOldest = false) => {
+      if (!hasRunsTable) {
+        return includeOldest ? { ...emptyAgg, oldest_started_at: null } : { ...emptyAgg };
+      }
+      const sql = includeOldest
+        ? `SELECT COALESCE(SUM(input_tokens), 0) AS tokens_in,
+                  COALESCE(SUM(output_tokens), 0) AS tokens_out,
+                  COALESCE(SUM(cost_usd), 0) AS cost_usd,
+                  COUNT(*) AS runs,
+                  MIN(started_at) AS oldest_started_at
+           FROM runner_runs
+           WHERE started_at >= ?${wsFilterSql}`
+        : `SELECT COALESCE(SUM(input_tokens), 0) AS tokens_in,
+                  COALESCE(SUM(output_tokens), 0) AS tokens_out,
+                  COALESCE(SUM(cost_usd), 0) AS cost_usd,
+                  COUNT(*) AS runs
+           FROM runner_runs
+           WHERE started_at >= ?${wsFilterSql}`;
+      const row = db.db.prepare(sql).get(sinceIso, ...wsParams) || {};
+      const tokensIn = Number(row.tokens_in || 0);
+      const tokensOut = Number(row.tokens_out || 0);
+      const out = {
+        tokens_in: tokensIn,
+        tokens_out: tokensOut,
+        total_tokens: tokensIn + tokensOut,
+        cost_usd: Number(Number(row.cost_usd || 0).toFixed(6)),
+        runs: Number(row.runs || 0),
+      };
+      if (includeOldest) out.oldest_started_at = row.oldest_started_at || null;
+      return out;
+    };
+
+    const agg5h = queryAggregate(since5hIso, true);
+    const oldest5hMs = agg5h.runs > 0 && agg5h.oldest_started_at ? Date.parse(agg5h.oldest_started_at) : NaN;
+    const resets5hAt = Number.isFinite(oldest5hMs) ? new Date(oldest5hMs + FIVE_HOURS_MS).toISOString() : null;
+    const window_5h = {
+      since: since5hIso,
+      tokens_in: agg5h.tokens_in,
+      tokens_out: agg5h.tokens_out,
+      total_tokens: agg5h.total_tokens,
+      cost_usd: agg5h.cost_usd,
+      runs: agg5h.runs,
+      resets_at: resets5hAt,
+      resets_in_ms: resets5hAt ? Math.max(0, Date.parse(resets5hAt) - nowMs) : null,
+    };
+
+    const agg24h = queryAggregate(todayStartIso, false);
+    const window_24h = {
+      since: todayStartIso,
+      tokens_in: agg24h.tokens_in,
+      tokens_out: agg24h.tokens_out,
+      total_tokens: agg24h.total_tokens,
+      cost_usd: agg24h.cost_usd,
+      runs: agg24h.runs,
+      resets_at: nextMidnightIso,
+      resets_in_ms: Math.max(0, Date.parse(nextMidnightIso) - nowMs),
+    };
+
+    const agg7d = queryAggregate(since7dIso, false);
+    const window_7d = {
+      since: since7dIso,
+      tokens_in: agg7d.tokens_in,
+      tokens_out: agg7d.tokens_out,
+      total_tokens: agg7d.total_tokens,
+      cost_usd: agg7d.cost_usd,
+      runs: agg7d.runs,
+    };
+
+    const byAgent5h = new Map();
+    const byAgentToday = new Map();
+    if (hasRunsTable) {
+      const rows5h = db.db
+        .prepare(
+          `SELECT agent_id,
+                  COALESCE(SUM(input_tokens), 0) AS tokens_in,
+                  COALESCE(SUM(output_tokens), 0) AS tokens_out,
+                  COALESCE(SUM(cost_usd), 0) AS cost_usd,
+                  COUNT(*) AS runs,
+                  MIN(started_at) AS oldest_started_at
+           FROM runner_runs
+           WHERE started_at >= ?${wsFilterSql}
+           GROUP BY agent_id`,
+        )
+        .all(since5hIso, ...wsParams);
+      for (const r of rows5h) {
+        byAgent5h.set(r.agent_id, {
+          tokens_in: Number(r.tokens_in || 0),
+          tokens_out: Number(r.tokens_out || 0),
+          cost_usd: Number(r.cost_usd || 0),
+          runs: Number(r.runs || 0),
+          oldest_started_at: r.oldest_started_at || null,
+        });
+      }
+
+      const rowsToday = db.db
+        .prepare(
+          `SELECT agent_id,
+                  COALESCE(SUM(cost_usd), 0) AS cost_usd,
+                  COUNT(*) AS runs
+           FROM runner_runs
+           WHERE started_at >= ?${wsFilterSql}
+           GROUP BY agent_id`,
+        )
+        .all(todayStartIso, ...wsParams);
+      for (const r of rowsToday) {
+        byAgentToday.set(r.agent_id, {
+          cost_usd: Number(r.cost_usd || 0),
+          runs: Number(r.runs || 0),
+        });
+      }
+    }
+
+    const managedList = runner && typeof runner.listAgents === 'function' ? runner.listAgents() : [];
+    const agents = [];
+    const seenAgentIds = new Set();
+
+    for (const m of managedList) {
+      const cfg = m?.config || {};
+      const st = m?.state || {};
+      const id = cfg.id;
+      if (!id) continue;
+      seenAgentIds.add(id);
+
+      const dailyBudgetUsd = cfg.dailyBudgetUsd ?? null;
+      const todayCostUsd = Number((byAgentToday.get(id)?.cost_usd || 0).toFixed(6));
+      const budgetPct =
+        dailyBudgetUsd != null && dailyBudgetUsd > 0
+          ? Number(((todayCostUsd / dailyBudgetUsd) * 100).toFixed(1))
+          : null;
+
+      const w5 = byAgent5h.get(id);
+      const w5OldestMs = w5 && w5.runs > 0 && w5.oldest_started_at ? Date.parse(w5.oldest_started_at) : NaN;
+      const w5ResetsAt = Number.isFinite(w5OldestMs) ? new Date(w5OldestMs + FIVE_HOURS_MS).toISOString() : null;
+
+      agents.push({
+        id,
+        provider: cfg.provider || '',
+        model: cfg.model || '',
+        daily_budget_usd: dailyBudgetUsd,
+        today_cost_usd: todayCostUsd,
+        budget_pct: budgetPct,
+        window_5h_tokens: w5 ? w5.tokens_in + w5.tokens_out : 0,
+        window_5h_cost_usd: Number((w5?.cost_usd || 0).toFixed(6)),
+        window_5h_resets_at: w5ResetsAt,
+        auth_paused: Boolean(st.auth_paused),
+        budget_paused: Boolean(st.budget_paused),
+        circuit_open: Boolean(autoWake?.circuitOpen?.get(id)),
+        status: st.status || 'idle',
+        fallback_models: Array.isArray(cfg.fallbackModels) ? [...cfg.fallbackModels] : [],
+      });
+    }
+
+    // Include any non-managed agent_ids present in recent runs so totals reconcile
+    for (const id of new Set([...byAgentToday.keys(), ...byAgent5h.keys()])) {
+      if (seenAgentIds.has(id)) continue;
+      const todayCostUsd = Number((byAgentToday.get(id)?.cost_usd || 0).toFixed(6));
+      const w5 = byAgent5h.get(id);
+      const w5OldestMs = w5 && w5.runs > 0 && w5.oldest_started_at ? Date.parse(w5.oldest_started_at) : NaN;
+      const w5ResetsAt = Number.isFinite(w5OldestMs) ? new Date(w5OldestMs + FIVE_HOURS_MS).toISOString() : null;
+      agents.push({
+        id,
+        provider: '',
+        model: '',
+        daily_budget_usd: null,
+        today_cost_usd: todayCostUsd,
+        budget_pct: null,
+        window_5h_tokens: w5 ? w5.tokens_in + w5.tokens_out : 0,
+        window_5h_cost_usd: Number((w5?.cost_usd || 0).toFixed(6)),
+        window_5h_resets_at: w5ResetsAt,
+        auth_paused: false,
+        budget_paused: false,
+        circuit_open: Boolean(autoWake?.circuitOpen?.get(id)),
+        status: 'external',
+        fallback_models: [],
+      });
+    }
+
+    const alerts = [];
+    for (const a of agents) {
+      if (a.budget_paused) {
+        alerts.push({
+          agent_id: a.id,
+          kind: 'budget_paused',
+          severity: 'critical',
+          message: `@${a.id} is paused (daily budget cap reached)`,
+          budget_pct: a.budget_pct,
+          today_cost_usd: a.today_cost_usd,
+          daily_budget_usd: a.daily_budget_usd,
+        });
+      } else if (a.budget_pct !== null && a.budget_pct >= 80) {
+        alerts.push({
+          agent_id: a.id,
+          kind: 'budget_high',
+          severity: a.budget_pct >= 100 ? 'critical' : 'warning',
+          message: `@${a.id} has used ${a.budget_pct}% of its $${a.daily_budget_usd} daily budget`,
+          budget_pct: a.budget_pct,
+          today_cost_usd: a.today_cost_usd,
+          daily_budget_usd: a.daily_budget_usd,
+        });
+      }
+      if (a.auth_paused) {
+        alerts.push({
+          agent_id: a.id,
+          kind: 'auth_paused',
+          severity: 'critical',
+          message: `@${a.id} is paused due to an authentication error`,
+        });
+      }
+      if (a.circuit_open) {
+        alerts.push({
+          agent_id: a.id,
+          kind: 'circuit_open',
+          severity: 'warning',
+          message: `@${a.id} auto-wake circuit breaker is open`,
+        });
+      }
+    }
+
+    return {
+      ok: true,
+      generated_at: new Date(nowMs).toISOString(),
+      window_5h,
+      window_24h,
+      window_7d,
+      windows: {
+        '5h': window_5h,
+        '24h': window_24h,
+        '7d': window_7d,
+      },
+      agents,
+      alerts,
+    };
   }
 
   const baseConfigOrigins = parseAllowedOrigins(config.allowedOrigins || []);
@@ -2609,13 +3004,17 @@ export function createHubServer(options = {}) {
           throw new HttpError(403, what);
         }
       };
-      const requireLocalOwner = (reqObj, what) => {
+      const requireLocalOwner = (
+        reqObj,
+        what,
+        remoteWhat = 'Automatic app setup is only available directly on the computer running Agent Hub',
+      ) => {
         requireOwner(what);
         if (boundAgent || actor !== 'human') {
           throw new HttpError(403, what);
         }
         if (!isDirectLoopbackRequest(reqObj)) {
-          throw new HttpError(403, 'Automatic app setup is only available directly on the computer running Agent Hub');
+          throw new HttpError(403, remoteWhat);
         }
       };
       const requireBoundMatch = (claimed, fieldName = 'agent') => {
@@ -4635,6 +5034,88 @@ export function createHubServer(options = {}) {
         }
       }
 
+      // ---------------- v3.8.0 Opt-In Approval-Gated Computer Use (/api/computer/*, owner-only) ----------------
+      if (pathname.startsWith('/api/computer/')) {
+        if (req.method === 'GET' && pathname === '/api/computer/status') {
+          requireOwner('Viewing Computer Use status is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+          return sendJson(res, 200, computerUse.status());
+        }
+
+        if (req.method === 'POST' && pathname === '/api/computer/toggle') {
+          requireLocalOwner(
+            req,
+            'Toggling Computer Use is limited to the local owner in the web UI',
+            'Computer Use controls are only available directly on the computer running Agent Hub',
+          );
+          const body = await readJsonBody(req);
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            throw new HttpError(400, 'Request body must be a JSON object');
+          }
+          if (typeof body.enabled !== 'boolean') {
+            throw new HttpError(400, 'enabled must be a boolean');
+          }
+          if (body.requireApprovalForRead !== undefined && typeof body.requireApprovalForRead !== 'boolean') {
+            throw new HttpError(400, 'requireApprovalForRead must be a boolean');
+          }
+          const updated = computerUse.setEnabled(body.enabled, {
+            requireApprovalForRead: body.requireApprovalForRead,
+            actor: config.defaultHuman || 'human',
+          });
+          broadcastEvent('computer_status_updated', updated, null, true);
+          return sendJson(res, 200, updated);
+        }
+
+        if (req.method === 'GET' && pathname === '/api/computer/approvals') {
+          requireOwner('Viewing Computer Use approvals is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+          return sendJson(res, 200, { ok: true, approvals: computerUse.listPendingApprovals() });
+        }
+
+        const cuApproveMatch = /^\/api\/computer\/approvals\/([^/]+)$/.exec(pathname);
+        if (req.method === 'POST' && cuApproveMatch) {
+          requireLocalOwner(
+            req,
+            'Deciding Computer Use approvals is limited to the local owner in the web UI',
+            'Computer Use approval decisions are only available directly on the computer running Agent Hub',
+          );
+          let approvalId;
+          try {
+            approvalId = decodeURIComponent(cuApproveMatch[1]);
+          } catch {
+            throw new HttpError(400, 'Malformed approval id');
+          }
+          const body = await readJsonBody(req);
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            throw new HttpError(400, 'Request body must be a JSON object');
+          }
+          const approval = await computerUse.decideApproval(approvalId, {
+            decision: body.decision,
+            decidedBy: config.defaultHuman || 'human',
+            note: typeof body.note === 'string' ? body.note : '',
+          });
+          return sendJson(res, 200, { ok: true, approval });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/computer/audit') {
+          requireOwner('Viewing Computer Use audit logs is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+          const allEntries = computerUse.getAuditLog();
+          const check = verifyComputerAuditChain(allEntries);
+          const rawLimit = urlObj.searchParams.get('limit');
+          const limitNum =
+            rawLimit != null && rawLimit !== ''
+              ? Math.max(1, Math.min(Number(rawLimit) || allEntries.length, 500))
+              : null;
+          const entries = limitNum && allEntries.length > limitNum ? allEntries.slice(-limitNum) : allEntries;
+          return sendJson(res, 200, {
+            ok: true,
+            entries,
+            count: entries.length,
+            total_count: allEntries.length,
+            root_hash: check.root_hash ?? computerUse.status().auditRootHash,
+            verified: check.ok,
+          });
+        }
+      }
+
       // ---------------- v3.0 Attachments (Bounded 5MB Upload + Safe Retrieval) ----------------
       const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
       const BLOCKED_ATTACHMENT_EXTS = new Set([
@@ -5070,6 +5551,12 @@ export function createHubServer(options = {}) {
       }
 
       // ---------------- Token Usage & Cost Telemetry ----------------
+      if (pathname === '/api/usage/windows' && req.method === 'GET') {
+        requireOwner('Viewing live usage windows is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+        const wsId = urlObj.searchParams.get('workspace_id') || null;
+        return sendJson(res, 200, computeUsageWindowsPayload({ workspaceId: wsId }));
+      }
+
       if (pathname === '/api/usage' && req.method === 'GET') {
         const wsId = urlObj.searchParams.get('workspace_id') || null;
         const runnerAgents = runner ? runner.listAgents() : [];
@@ -5354,70 +5841,257 @@ export function createHubServer(options = {}) {
         return sendJson(res, 200, { ok: true, invite });
       }
 
+      // ---------------- v3.8.0 30-Second First-Run Onboarding Wizard (/api/onboarding/*, owner-only) ----------------
+      if (pathname.startsWith('/api/onboarding/')) {
+        if (req.method === 'GET' && pathname === '/api/onboarding/status') {
+          requireOwner('Viewing onboarding status is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+          const setupOpts = buildLocalSetupOptions({ scope: 'user' });
+          const listing = listSetupClients({ ...setupOpts, port: serverPort });
+          const clients = listing.clients.map((c) => ({
+            ...c,
+            detectedBy: [...c.detectedBy],
+            configuredPaths: [...c.configuredPaths],
+            restart_hint: c.restartHint,
+            supports_auto_connect: c.supportsAutoConnect !== false,
+          }));
+          const byId = new Map(clients.map((c) => [c.id, c]));
+          const byLowerLabel = new Map(clients.map((c) => [c.label.toLowerCase(), c]));
+          try {
+            const invFile =
+              options.desktopInventoryFile !== undefined
+                ? options.desktopInventoryFile
+                : options.setupHomeDir
+                  ? null
+                  : desktopInventoryFile();
+            if (invFile) {
+              const inv = await readDesktopClients(invFile);
+              if (inv.available && Array.isArray(inv.clients)) {
+                for (const rawName of inv.clients) {
+                  const key = String(rawName || '').trim().toLowerCase();
+                  if (!key) continue;
+                  const mappedId = DESKTOP_CLIENT_INVENTORY_MAP[key] || resolveSetupClientId(key);
+                  const entry = (mappedId ? byId.get(mappedId) : null) || byLowerLabel.get(key) || null;
+                  if (entry) {
+                    entry.detected = true;
+                    if (!entry.detectedBy.includes('desktop-app')) entry.detectedBy.push('desktop-app');
+                  }
+                }
+              }
+            }
+          } catch {
+            /* ignore optional desktop inventory errors */
+          }
+
+          const detectedClients = clients.filter((c) => c.detected);
+          const unconnectedCount = detectedClients.filter((c) => c.supportsAutoConnect !== false && !c.configured).length;
+          const effectiveHome = setupOpts.homeDir || os.homedir();
+          const hooksStatus = getHooksStatus({
+            hubUrl: `http://${host}:${serverPort}`,
+            cliPath: path.join(config.rootDir, 'cli.mjs'),
+            homeDir: effectiveHome,
+          });
+          const claudeDetected =
+            detectedClients.some((c) => c.id === 'claude') || fs.existsSync(path.join(effectiveHome, '.claude'));
+          const cursorDetected =
+            detectedClients.some((c) => c.id === 'cursor') || fs.existsSync(path.join(effectiveHome, '.cursor'));
+
+          const detectedClis = autoWake
+            ? autoWake.listDetectedClis().map((c) => ({
+                id: c.id,
+                label: c.label,
+                provider: c.provider,
+                found: Boolean(c.found),
+                path: c.path || null,
+              }))
+            : [];
+
+          const meta = readOnboardingMeta();
+          const totalMessages = db.getTotalMessageCount();
+          const nonSystemMessages = Number(
+            db.db.prepare("SELECT COUNT(*) AS c FROM messages WHERE deleted_at IS NULL AND sender != 'system'").get()?.c || 0,
+          );
+          const isFreshRoom = nonSystemMessages === 0;
+          const showWizard = !meta.dismissed && !meta.completed && (isFreshRoom || unconnectedCount > 0);
+
+          return sendJson(res, 200, {
+            ok: true,
+            dismissed: meta.dismissed,
+            completed: meta.completed,
+            showWizard,
+            isFreshRoom,
+            messageCount: totalMessages,
+            nonSystemMessageCount: nonSystemMessages,
+            detectedClients,
+            detectedClis,
+            unconnectedCount,
+            hooksAvailable: {
+              claudeCode: claudeDetected,
+              cursor: cursorDetected,
+            },
+            hooksStatus: {
+              claudeCode: hooksStatus.clients?.['claude-code'] || null,
+              cursor: hooksStatus.clients?.cursor || null,
+            },
+            starterPrompts: ONBOARDING_STARTER_PROMPTS,
+          });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/onboarding/connect-all') {
+          requireLocalOwner(
+            req,
+            'Connecting local AI apps is limited to the local owner in the web UI',
+            'Automatic app setup is only available directly on the computer running Agent Hub',
+          );
+          const body = await readJsonBody(req).catch(() => ({}));
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            throw new HttpError(400, 'Request body must be a JSON object');
+          }
+          if (body.path !== undefined || body.targetPath !== undefined || body.homeDir !== undefined) {
+            throw new HttpError(400, 'Raw config paths are not allowed');
+          }
+          const includeLockGuards = body.includeLockGuards !== false;
+          const setupOpts = buildLocalSetupOptions({ scope: 'user' });
+          const effectiveHome = setupOpts.homeDir || os.homedir();
+          const listing = listSetupClients({ ...setupOpts, port: serverPort });
+
+          const detectedAuto = listing.clients.filter((c) => c.detected && c.supportsAutoConnect !== false);
+          const detectedManual = listing.clients.filter((c) => c.detected && c.supportsAutoConnect === false);
+          const clientIds = detectedAuto.map((c) => c.id);
+
+          const connected = [];
+          const skipped = detectedManual.map((c) => ({
+            client: c.id,
+            label: c.label,
+            reason: `${c.label} requires manual remote MCP connector setup`,
+          }));
+          const backups = [];
+          const errors = [];
+
+          if (clientIds.length > 0) {
+            const report = setupClients({
+              ...setupOpts,
+              clients: clientIds,
+              dryRun: false,
+              uninstall: false,
+            });
+            for (const r of report.results) {
+              if (r.backup) backups.push(r.backup);
+              if (r.status === 'created' || r.status === 'updated' || r.status === 'unchanged') {
+                connected.push({
+                  client: r.client,
+                  label: r.label,
+                  agent: r.agent,
+                  path: r.path,
+                  format: r.format || null,
+                  status: r.status,
+                  backup: r.backup || null,
+                });
+              } else if (r.status === 'skipped') {
+                skipped.push({
+                  client: r.client,
+                  label: r.label,
+                  reason: r.reason || 'Skipped',
+                });
+              } else if (r.status === 'error') {
+                errors.push({
+                  client: r.client,
+                  label: r.label,
+                  error: r.error || 'Failed to configure client',
+                });
+              }
+            }
+          }
+
+          const hooksInstalled = [];
+          if (includeLockGuards) {
+            const claudeDetected =
+              clientIds.includes('claude') || fs.existsSync(path.join(effectiveHome, '.claude'));
+            const cursorDetected =
+              clientIds.includes('cursor') || fs.existsSync(path.join(effectiveHome, '.cursor'));
+
+            for (const [shouldInstall, hookClient] of [
+              [claudeDetected, 'claude-code'],
+              [cursorDetected, 'cursor'],
+            ]) {
+              if (!shouldInstall) continue;
+              try {
+                const hookRes = applyHooksConfig({
+                  client: hookClient,
+                  action: 'install',
+                  includeAsyncRewake: true,
+                  hubUrl: `http://${host}:${serverPort}`,
+                  cliPath: path.join(config.rootDir, 'cli.mjs'),
+                  homeDir: effectiveHome,
+                  nodePath: process.execPath,
+                });
+                if (hookRes.backup) backups.push(hookRes.backup);
+                hooksInstalled.push({
+                  client: hookRes.client,
+                  path: hookRes.path,
+                  installed: Boolean(hookRes.installed),
+                  leaseGuardInstalled: Boolean(hookRes.leaseGuardInstalled),
+                  backup: hookRes.backup || null,
+                });
+              } catch (err) {
+                skipped.push({
+                  client: hookClient,
+                  label: hookClient === 'claude-code' ? 'Claude Code Lock Guard' : 'Cursor Lock Guard',
+                  reason: err?.message || 'Failed to install lock guard hook',
+                });
+              }
+            }
+          }
+
+          const curMeta = readOnboardingMeta();
+          writeOnboardingMeta({
+            ...curMeta,
+            completed: true,
+            completed_at: nowIso(),
+          });
+
+          broadcastEvent(
+            'setup_updated',
+            {
+              onboarding: true,
+              connected: connected.map((c) => c.client),
+              hooksInstalled: hooksInstalled.map((h) => h.client),
+            },
+            null,
+            true,
+          );
+          autoWake?.broadcastReachability();
+
+          const summary = `Connected ${connected.length} app(s)${
+            hooksInstalled.length ? `, installed ${hooksInstalled.length} lock guard(s)` : ''
+          }${backups.length ? ` (${backups.length} backup(s) saved)` : ''}.`;
+
+          return sendJson(res, 200, {
+            ok: errors.length === 0,
+            connected,
+            skipped,
+            hooksInstalled,
+            backups,
+            summary,
+            ...(errors.length ? { errors } : {}),
+          });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/onboarding/dismiss') {
+          requireOwner('Dismissing onboarding is limited to the owner in the web UI (set AGENT_HUB_API_ADMIN=1 for automation)');
+          await readJsonBody(req).catch(() => ({}));
+          const curMeta = readOnboardingMeta();
+          const saved = writeOnboardingMeta({
+            ...curMeta,
+            dismissed: true,
+            dismissed_at: nowIso(),
+          });
+          broadcastEvent('onboarding_updated', { dismissed: true }, null, true);
+          return sendJson(res, 200, { ok: true, dismissed: true, dismissed_at: saved.dismissed_at });
+        }
+      }
+
       // ---------------- 1-Click Local App Auto-Setup (/api/setup/*, loopback owner-only) ----------------
       if (pathname.startsWith('/api/setup/')) {
-        const DESKTOP_CLIENT_INVENTORY_MAP = {
-          'claude code cli': 'claude',
-          'claude code': 'claude',
-          'claude desktop': 'claude-desktop',
-          'codex cli': 'codex',
-          'codex desktop': 'codex',
-          'gemini cli': 'gemini-cli',
-          cursor: 'cursor',
-          antigravity: 'antigravity',
-          windsurf: 'windsurf',
-          'vs code': 'vscode',
-          'visual studio code': 'vscode',
-          'lm studio': 'lmstudio',
-          zed: 'zed',
-          'zed editor': 'zed',
-          'trae ide': 'trae',
-          trae: 'trae',
-          'trae cn': 'trae-cn',
-          'warp terminal': 'warp',
-          warp: 'warp',
-        };
-
-        const buildLocalSetupOptions = ({ scope = 'user', cwd = config.rootDir } = {}) => {
-          const defaultDataDir = path.resolve(resolveDefaultDataDir(config.rootDir));
-          const currentDataDir = path.resolve(config.dataDir);
-          const isDefaultDataDir =
-            process.platform === 'win32'
-              ? currentDataDir.toLowerCase() === defaultDataDir.toLowerCase()
-              : currentDataDir === defaultDataDir;
-          const explicitDataDir = isDefaultDataDir ? '' : currentDataDir;
-          const isDefaultUrl = host === '127.0.0.1' && Number(serverPort) === 18790;
-          const explicitUrl = isDefaultUrl ? '' : `http://${host}:${serverPort}`;
-
-          const setupEnv = options.setupEnv || process.env;
-          const setupHomeDir = options.setupHomeDir || undefined;
-          const setupAppDataDir =
-            options.setupAppDataDir ||
-            (options.setupEnv && options.setupEnv.APPDATA) ||
-            (setupHomeDir ? path.join(setupHomeDir, 'AppData', 'Roaming') : undefined);
-          const detectCli =
-            options.setupDetectCli !== undefined
-              ? Boolean(options.setupDetectCli)
-              : options.setupEnv !== undefined
-                ? true
-                : !setupHomeDir;
-
-          return {
-            config,
-            port: serverPort,
-            scope,
-            cwd,
-            homeDir: setupHomeDir,
-            appDataDir: setupAppDataDir,
-            env: setupEnv,
-            detectCli,
-            nodePath: process.execPath,
-            stdioPath: path.join(config.rootDir, 'mcp-stdio.mjs'),
-            explicitDataDir,
-            explicitUrl,
-          };
-        };
-
         const parseSetupPayload = (body, { allowMultiple = false } = {}) => {
           if (!body || typeof body !== 'object' || Array.isArray(body)) {
             throw new HttpError(400, 'Request body must be a JSON object');
@@ -5901,9 +6575,14 @@ export function createHubServer(options = {}) {
           unmerged_worktrees = [];
         }
 
+        const computer_approvals = computerUse ? computerUse.listPendingApprovals() : [];
+        const usageWindows = computeUsageWindowsPayload();
+        const usage_alerts = Array.isArray(usageWindows.alerts) ? usageWindows.alerts : [];
+
         const total_count =
           pending_relays.length +
           pending_approvals.length +
+          computer_approvals.length +
           paused_agents.length +
           expiring_leases.length +
           ready_blind_rounds.length +
@@ -5914,6 +6593,8 @@ export function createHubServer(options = {}) {
           total_count,
           pending_relays,
           pending_approvals,
+          computer_approvals,
+          usage_alerts,
           paused_agents,
           expiring_leases,
           ready_blind_rounds,
@@ -7631,6 +8312,7 @@ export function createHubServer(options = {}) {
     runtime,
     terminalManager,
     browserCdp,
+    computerUse,
     automationEngine,
     telegramBridge,
     autoWake,
@@ -7670,6 +8352,7 @@ export function createHubServer(options = {}) {
       await automationEngine?.shutdown().catch(() => {});
       await terminalManager?.shutdown().catch(() => {});
       await browserCdp?.close().catch(() => {});
+      computerUse?.close();
       await runner?.close();
       for (const w of [...waiters]) {
         clearTimeout(w.timer);

@@ -462,3 +462,120 @@ export function closeBrowserPreview() {
     body: JSON.stringify({}),
   });
 }
+
+/**
+ * Fetch 30-second first-run onboarding status, detected clients, hooks availability, and starter prompts (owner only).
+ * @returns {Promise<{ ok: boolean, dismissed: boolean, showWizard: boolean, isFreshRoom: boolean, detectedClients: Array<object>, unconnectedCount: number, hooksAvailable: { claudeCode?: boolean, cursor?: boolean }, starterPrompts: Array<object> }>}
+ */
+export function getOnboardingStatus() {
+  return api('/api/onboarding/status');
+}
+
+/**
+ * Connect all detected supported AI tools in one click and optionally enable Claude Code & Cursor lock guards (owner only).
+ * @param {{ includeLockGuards?: boolean }} [payload]
+ * @returns {Promise<{ ok: boolean, connected: Array<object>, skipped: Array<object>, hooksInstalled: Array<object>, backups: Array<string>, summary: string }>}
+ */
+export function onboardingConnectAll(payload = {}) {
+  const body = {};
+  if (typeof payload?.includeLockGuards === 'boolean') {
+    body.includeLockGuards = payload.includeLockGuards;
+  }
+  return api('/api/onboarding/connect-all', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+/**
+ * Dismiss the first-run setup wizard so it no longer auto-opens (owner only).
+ * @returns {Promise<{ ok: boolean, dismissed: boolean }>}
+ */
+export function dismissOnboarding() {
+  return api('/api/onboarding/dismiss', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+/**
+ * Fetch rolling 5h, 24h, and 7d usage windows, per-agent budget progress, reset times, and quota alerts (owner only).
+ * @param {{ workspace_id?: string }} [opts]
+ * @returns {Promise<{ ok: boolean, window_5h: object, window_24h: object, window_7d: object, agents: Array<object>, alerts: Array<object> }>}
+ */
+export function getUsageWindows(opts = {}) {
+  const qs = toQueryString({
+    workspace_id: opts?.workspace_id,
+  });
+  return api(`/api/usage/windows${qs}`);
+}
+
+/**
+ * Fetch opt-in approval-gated Computer Use status and audit chain summary (owner only).
+ * @returns {Promise<{ ok: boolean, enabled: boolean, requireApprovalForRead: boolean, pendingCount: number, auditCount: number, auditRootHash?: string, platform?: string }>}
+ */
+export function getComputerUseStatus() {
+  return api('/api/computer/status');
+}
+
+/**
+ * Enable or kill-switch disable opt-in Computer Use, or toggle read-action approvals (owner only).
+ * @param {{ enabled: boolean, requireApprovalForRead?: boolean }} payload
+ * @returns {Promise<{ ok: boolean, enabled: boolean, requireApprovalForRead: boolean, pendingCount: number, auditCount: number, auditRootHash?: string, platform?: string }>}
+ */
+export function toggleComputerUse({ enabled, requireApprovalForRead } = {}) {
+  const body = { enabled: Boolean(enabled) };
+  if (typeof requireApprovalForRead === 'boolean') {
+    body.requireApprovalForRead = requireApprovalForRead;
+  }
+  return api('/api/computer/toggle', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+/**
+ * Fetch pending approval-gated Computer Use desktop action requests (owner only).
+ * @returns {Promise<{ ok: boolean, approvals: Array<object> }>}
+ */
+export function getComputerApprovals() {
+  return api('/api/computer/approvals');
+}
+
+/**
+ * Approve or deny a pending Computer Use desktop action request (owner only).
+ * Accepts `(id, { decision, note })` or `(id, 'approve' | 'deny', note)`.
+ * @param {string|number} id
+ * @param {{ decision?: 'approve'|'deny', note?: string }|'approve'|'deny'} [decisionOrOpts]
+ * @param {string} [maybeNote]
+ * @returns {Promise<{ ok: boolean, approval: object }>}
+ */
+export function decideComputerApproval(id, decisionOrOpts = {}, maybeNote) {
+  const opts =
+    typeof decisionOrOpts === 'string'
+      ? { decision: decisionOrOpts, note: maybeNote }
+      : decisionOrOpts && typeof decisionOrOpts === 'object'
+        ? decisionOrOpts
+        : {};
+  const decision = String(opts.decision || '').trim().toLowerCase() === 'approve' ? 'approve' : 'deny';
+  const body = { decision };
+  if (opts.note !== undefined && String(opts.note).trim() !== '') {
+    body.note = String(opts.note).trim();
+  }
+  return api(`/api/computer/approvals/${encodeURIComponent(String(id))}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+/**
+ * Fetch the SHA-256 hash-chained Computer Use audit log and verification state (owner only).
+ * @param {{ limit?: number }} [opts]
+ * @returns {Promise<{ ok: boolean, entries: Array<object>, count: number, root_hash?: string, verified: boolean }>}
+ */
+export function getComputerAudit(opts = {}) {
+  const qs = toQueryString({
+    limit: opts?.limit,
+  });
+  return api(`/api/computer/audit${qs}`);
+}

@@ -699,12 +699,12 @@ test('v3.7.0 MCP 6 browser tools over POST /mcp (2026-07-28): inline image block
   const mock = await startMockCdpServer();
   const ctx = await startBrowserTestHub(mock.wsUrl);
   try {
-    // 1. tools/list has all 40 tools including all 6 hub_browser_* tools
-    assert.equal(MCP_TOOLS.length, 40);
+    // 1. tools/list has all 44 tools including all 6 hub_browser_* tools
+    assert.equal(MCP_TOOLS.length, 44);
     const listRes = await ctx.mcpRpc('tools/list', {}, { protocolVersion: '2026-07-28', id: 1 });
     assert.equal(listRes.status, 200);
     assert.equal(listRes.json.result.resultType, 'complete');
-    assert.equal(listRes.json.result.tools.length, 40);
+    assert.equal(listRes.json.result.tools.length, 44);
     const byName = new Map(listRes.json.result.tools.map((t) => [t.name, t]));
     const browserTools = [
       'hub_browser_open',

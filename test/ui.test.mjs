@@ -29,12 +29,14 @@ import {
   renderMessageWakeStrip,
   renderMissionCard,
   renderNeedsYouDrawer,
+  renderOnboardingWizard,
   renderPlaybookCards,
   renderRoomStage,
   renderRosterList,
   renderScopedTokensList,
   renderScopesKanban,
   renderSoulProfileEditor,
+  renderUsageWindowsSummary,
 } from '../src/public/assets/views.js';
 import { DIFF_SCOPES, renderDiffDrawer, renderGitHubIssuesAndPrs } from '../src/public/assets/diff-drawer.js';
 import {
@@ -42,18 +44,26 @@ import {
   clickBrowserPreview,
   closeBrowserPreview,
   createInvite,
+  decideComputerApproval,
+  dismissOnboarding,
   dropRelay,
   getBrowserConsole,
   getBrowserScreenshot,
   getBrowserStatus,
+  getComputerApprovals,
+  getComputerAudit,
+  getComputerUseStatus,
   getGitHubIssues,
   getGitHubPrs,
   getNeedsYou,
+  getOnboardingStatus,
   getPendingRelays,
   getPrFeedback,
   getRemoteAccess,
+  getUsageWindows,
   inspectBrowserAt,
   listInvites,
+  onboardingConnectAll,
   openBrowserPreview,
   resumeHopCeiling,
   revokeInvite,
@@ -62,6 +72,7 @@ import {
   sendPrFeedback,
   setChannelRelayMode,
   startIssueWorktree,
+  toggleComputerUse,
   typeBrowserPreview,
   updateRemoteOrigins,
 } from '../src/public/assets/api.js';
@@ -104,6 +115,7 @@ import { buildBoardModel, renderBoardView, renderDiskAlert, renderJobsPanel, ren
 import { formatDesktopNotification, shouldNotifyDesktop } from '../src/public/assets/notifications.js';
 import {
   formatBytes,
+  renderComputerUseSection,
   renderConnectionsSettingsTab,
   renderDataSettingsTab,
   renderRemoteAccessSection,
@@ -3506,5 +3518,375 @@ test('v3.7.0 API helpers (all 9 endpoints), index.html strict CSP, app.js canvas
   assert.match(v370Section, /@media\s*\(max-width:\s*780px\)/);
   for (const fm of v370Section.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
     assert.ok(Number(fm[1]) >= 11, `v3.7.0 CSS font-size ${fm[1]}px must be >= 11px`);
+  }
+});
+
+test('v3.8.0 renderOnboardingWizard renders detected/connected/unconnected tools, lock-guard checkbox, 1-click setup, starter prompts, XSS escaping & strict CSP', () => {
+  // 1. Default detected tools + lock guards checked + starter prompts + XSS payloads
+  const wizardHtml = renderOnboardingWizard(
+    {
+      ok: true,
+      dismissed: false,
+      showWizard: true,
+      isFreshRoom: true,
+      unconnectedCount: 2,
+      hooksAvailable: { claudeCode: true, cursor: true },
+      detectedClients: [
+        { id: 'claude', label: 'Claude Code', installed: true, configured: true, supportsAutoConnect: true },
+        { id: 'codex', label: 'Codex CLI', installed: true, configured: false, supportsAutoConnect: true },
+        { id: 'cursor', label: 'Cursor <IDE>', installed: true, configured: false, supportsAutoConnect: true },
+        { id: 'zed', label: 'Zed', installed: false, configured: false, supportsAutoConnect: true },
+      ],
+      starterPrompts: [
+        {
+          id: 'blind-diff',
+          label: 'Blind-compare my last diff with @claude and @codex',
+          prompt: '/blind @claude @codex Audit <script>xss()</script> diff',
+          blind: true,
+        },
+        {
+          id: 'parallel',
+          label: 'Split work in parallel',
+          prompt: '@claude @codex Claim globs and build',
+          blind: false,
+        },
+      ],
+    },
+    { includeLockGuards: true },
+  );
+
+  assert.match(wizardHtml, /Detected Tools/);
+  assert.match(wizardHtml, /Claude Code[\s\S]*?onboarding-client-status is-connected">Connected<\/span>/);
+  assert.match(wizardHtml, /Codex CLI[\s\S]*?onboarding-client-status is-ready">Ready to connect<\/span>/);
+  assert.match(wizardHtml, /Cursor &lt;IDE&gt;/);
+  assert.doesNotMatch(wizardHtml, />Zed</, 'uninstalled tools are omitted from detected pills');
+  assert.match(wizardHtml, /id="onboardingLockGuardsCheck"[^>]*checked/);
+  assert.match(wizardHtml, /Also enable Claude Code &amp; Cursor Pre-Edit File-Lock Guards/);
+  assert.match(wizardHtml, /data-onboarding-connect-all="1"[^>]*>[\s\S]*?Connect All \+ Enable Lock Guards/);
+  assert.match(wizardHtml, /data-onboarding-starter-prompt="\/blind @claude @codex Audit &lt;script&gt;xss\(\)&lt;\/script&gt; diff"[^>]*data-onboarding-starter-blind="1"/);
+  assert.match(wizardHtml, /Blind-compare my last diff with @claude and @codex/);
+  assert.match(wizardHtml, /data-onboarding-starter-prompt="@claude @codex Claim globs and build"[^>]*data-onboarding-starter-blind="0"/);
+  assert.match(wizardHtml, /data-onboarding-dismiss="1"[^>]*>Skip for now<\/button>/);
+  assert.equal(wizardHtml.toLowerCase().includes('<script'), false);
+  assert.doesNotMatch(wizardHtml, /\sstyle=/i);
+  assert.doesNotMatch(wizardHtml, /\son[a-z]+=/i);
+
+  // 2. Live progress state and post-connect summary
+  const connectingHtml = renderOnboardingWizard({ detectedClients: [] }, { connecting: true });
+  assert.match(connectingHtml, /data-onboarding-connect-all="1"[^>]*disabled/);
+  assert.match(connectingHtml, /onboarding-progress/);
+  assert.doesNotMatch(connectingHtml, /\sstyle=/i);
+
+  const doneHtml = renderOnboardingWizard(
+    { detectedClients: [{ id: 'codex', label: 'Codex CLI', installed: true, configured: true, supportsAutoConnect: true }], unconnectedCount: 0 },
+    {
+      connectResult: {
+        ok: true,
+        connected: [{ id: 'codex' }],
+        skipped: [],
+        hooksInstalled: [{ client: 'claude-code' }],
+        backups: ['/tmp/config.bak'],
+        summary: 'Connected 1 tool & enabled <lock> guard',
+      },
+    },
+  );
+  assert.match(doneHtml, /onboarding-result-box is-success/);
+  assert.match(doneHtml, /Connected 1 tool &amp; enabled &lt;lock&gt; guard/);
+  assert.match(doneHtml, /1 connected · 1 lock guard · 1 \.bak backup/);
+  assert.doesNotMatch(doneHtml, /\sstyle=/i);
+  assert.doesNotMatch(doneHtml, /\son[a-z]+=/i);
+});
+
+test('v3.8.0 renderUsageWindowsSummary renders 5h/24h/7d tiles, strict-CSP <progress> meters, >= 80% / paused chips & XSS escaping', () => {
+  const now = Date.parse('2026-12-10T12:00:00Z');
+  const iso = (deltaMs) => new Date(now + deltaMs).toISOString();
+
+  assert.equal(renderUsageWindowsSummary(null), '');
+
+  const html = renderUsageWindowsSummary(
+    {
+      ok: true,
+      window_5h: { tokens_in: 12000, tokens_out: 4500, total_tokens: 16500, cost_usd: 0.42, runs: 5, resets_at: iso(135 * 60000) },
+      window_24h: { tokens_in: 48000, tokens_out: 18000, total_tokens: 66000, cost_usd: 1.85, runs: 19, resets_at: iso(12 * 3600000) },
+      window_7d: { tokens_in: 210000, tokens_out: 90000, total_tokens: 300000, cost_usd: 8.5, runs: 72 },
+      agents: [
+        {
+          id: 'claude-1',
+          provider: 'claude',
+          model: 'opus-4',
+          daily_budget_usd: 5.0,
+          today_cost_usd: 4.25,
+          budget_pct: 85,
+          window_5h_tokens: 11000,
+          window_5h_cost_usd: 0.3,
+          window_5h_resets_at: iso(90 * 60000),
+          auth_paused: false,
+          budget_paused: false,
+          circuit_open: false,
+          status: 'idle',
+          fallback_models: ['sonnet-4'],
+        },
+        {
+          id: 'codex-<xss>',
+          provider: 'codex',
+          model: 'gpt-5',
+          daily_budget_usd: 2.0,
+          today_cost_usd: 2.1,
+          budget_pct: 105,
+          window_5h_tokens: 5500,
+          window_5h_cost_usd: 0.12,
+          auth_paused: true,
+          budget_paused: true,
+          circuit_open: false,
+          status: 'paused',
+          fallback_models: [],
+        },
+      ],
+      alerts: [
+        { agent_id: 'claude-1', kind: 'budget_warn', message: 'Reached 85% of daily cap <alert>' },
+      ],
+    },
+    { nowMs: now },
+  );
+
+  assert.match(html, /5h Rolling Window/);
+  assert.match(html, /\$0\.42 · 16\.5k tok/);
+  assert.match(html, /Resets in 2h 15m/);
+  assert.match(html, /24h Today/);
+  assert.match(html, /\$1\.85 · 66\.0k tok/);
+  assert.match(html, /Resets in 12h \(UTC\)/);
+  assert.match(html, /7-Day Total/);
+  assert.match(html, /\$8\.50 · 300\.0k tok/);
+  assert.match(html, /<progress class="usage-meter-bar is-warn" value="85" max="100"/);
+  assert.match(html, /<progress class="usage-meter-bar is-over" value="100" max="100"/);
+  assert.match(html, /&gt;= 80%/);
+  assert.match(html, /Budget paused/);
+  assert.match(html, /Auth paused/);
+  assert.match(html, /@codex-&lt;xss&gt;/);
+  assert.match(html, /Reached 85% of daily cap &lt;alert&gt;/);
+  assert.equal(html.toLowerCase().includes('<script'), false);
+  assert.doesNotMatch(html, /\sstyle=/i);
+  assert.doesNotMatch(html, /\son[a-z]+=/i);
+});
+
+test('v3.8.0 renderComputerUseSection renders disabled default, enabled kill-switch, read-approval toggle, SHA-256 hash, owner gating & strict CSP', () => {
+  // 1. Hidden for teammates (owner-only)
+  assert.equal(renderComputerUseSection({ enabled: true }, { isOwner: false }), '');
+  const teammateSafety = renderSafetySettingsTab({ isOwner: false, computerStatus: { enabled: true } });
+  assert.doesNotMatch(teammateSafety, /data-toggle-computer-use/);
+
+  // 2. Disabled safe default
+  const offHtml = renderComputerUseSection(
+    {
+      ok: true,
+      enabled: false,
+      requireApprovalForRead: true,
+      pendingCount: 0,
+      auditCount: 0,
+      auditRootHash: '',
+      platform: 'win32',
+    },
+    { isOwner: true },
+  );
+  assert.match(offHtml, /Disabled \(Safe Default\)/);
+  assert.match(offHtml, /data-toggle-computer-use="enable"[^>]*aria-pressed="false"/);
+  assert.match(offHtml, /data-toggle-computer-read-approval="1"[^>]*checked/);
+  assert.match(offHtml, /Require approval for screenshots &amp; window lists too/);
+  assert.match(offHtml, /data-export-computer-audit="1"[^>]*>[\s\S]*?Export Computer Audit/);
+  assert.doesNotMatch(offHtml, /\sstyle=/i);
+  assert.doesNotMatch(offHtml, /\son[a-z]+=/i);
+
+  // 3. Enabled approval-gated with Kill-Switch & SHA-256 verified root hash + XSS safety
+  const onHtml = renderSafetySettingsTab({
+    isOwner: true,
+    computerStatus: {
+      ok: true,
+      enabled: true,
+      requireApprovalForRead: false,
+      pendingCount: 2,
+      auditCount: 14,
+      auditRootHash: 'a1b2c3d4e5f60708090a<xss>',
+      platform: 'darwin',
+    },
+    computerAuditVerified: true,
+  });
+  assert.match(onHtml, /Enabled \(Approval-Gated\)/);
+  assert.match(onHtml, /data-toggle-computer-use="disable"[^>]*aria-pressed="true"/);
+  assert.match(onHtml, /Kill-Switch: Disable Computer Use/);
+  assert.match(onHtml, /14 audit entries/);
+  assert.match(onHtml, /2 pending/);
+  assert.match(onHtml, /SHA-256 Verified · a1b2c3d4e5f607…/);
+  assert.match(onHtml, /data-export-computer-audit="1"/);
+  assert.doesNotMatch(onHtml, /<xss>/);
+  assert.doesNotMatch(onHtml, /\sstyle=/i);
+  assert.doesNotMatch(onHtml, /\son[a-z]+=/i);
+
+  // 4. Settings -> Connections renders owner-only Open Setup Wizard button
+  const ownerConn = renderConnectionsSettingsTab({ effective: { baseUrl: 'http://127.0.0.1:18790' }, isOwner: true });
+  assert.match(ownerConn, /data-settings-open="onboarding"[^>]*>Open Setup Wizard<\/button>/);
+  const teamConn = renderConnectionsSettingsTab({ effective: { baseUrl: 'http://127.0.0.1:18790' }, isOwner: false });
+  assert.doesNotMatch(teamConn, /data-settings-open="onboarding"/);
+});
+
+test('v3.8.0 renderNeedsYouDrawer puts Computer Use Approvals bucket at the top with Approve/Deny/Kill-Switch & renders Usage Summary below', () => {
+  const now = Date.parse('2026-12-10T12:00:00Z');
+  const iso = (deltaMs) => new Date(now + deltaMs).toISOString();
+
+  const html = renderNeedsYouDrawer(
+    {
+      total_count: 2,
+      computer_approvals: [
+        {
+          id: 'ca_99',
+          agent: 'claude',
+          action: 'click',
+          summary: 'Click Save button on <Settings>',
+          params_redacted: { x: 420, y: 185 },
+          created_at: iso(-15000),
+          expires_at: iso(120000),
+        },
+      ],
+      pending_relays: [
+        {
+          id: 'rel_7',
+          channel: 'general',
+          from_agent: 'claude',
+          target_agent: 'codex',
+          original_body: 'Check diff',
+          status: 'pending',
+        },
+      ],
+      pending_approvals: [],
+      paused_agents: [],
+      ready_blind_rounds: [],
+      expiring_leases: [],
+      unmerged_worktrees: [],
+      usage_alerts: [{ agent_id: 'claude', kind: 'budget_warn', message: '85% daily cap used' }],
+    },
+    {
+      nowMs: now,
+      usageWindows: {
+        window_5h: { total_tokens: 9000, cost_usd: 0.25, runs: 3, resets_at: iso(120 * 60000) },
+        window_24h: { total_tokens: 24000, cost_usd: 0.9, runs: 8, resets_at: iso(10 * 3600000) },
+        window_7d: { total_tokens: 95000, cost_usd: 3.1, runs: 30 },
+        agents: [{ id: 'claude', daily_budget_usd: 1.0, today_cost_usd: 0.85, budget_pct: 85 }],
+        alerts: [],
+      },
+    },
+  );
+
+  const compIdx = html.indexOf('data-needs-bucket="computer_approvals"');
+  const relayIdx = html.indexOf('ny-section-relays');
+  const usageIdx = html.indexOf('usage-windows-summary');
+  assert.ok(compIdx > 0 && relayIdx > compIdx, 'Computer Use Approvals bucket renders above Pending Relays');
+  assert.ok(usageIdx > relayIdx, 'Usage Windows summary renders below action queues');
+  assert.match(html, /Computer Use Approvals/);
+  assert.match(html, /@claude/);
+  assert.match(html, /click \(420, 185\)/);
+  assert.match(html, /Click Save button on &lt;Settings&gt;/);
+  assert.match(html, /data-computer-approve="ca_99"[^>]*>Approve<\/button>/);
+  assert.match(html, /data-computer-deny="ca_99"[^>]*>Deny<\/button>/);
+  assert.match(html, /data-computer-killswitch="1"[^>]*>[\s\S]*?Kill-Switch/);
+  assert.match(html, /85% daily cap used/);
+  assert.match(html, /<progress class="usage-meter-bar is-warn" value="85" max="100"/);
+  assert.doesNotMatch(html, /\sstyle=/i);
+  assert.doesNotMatch(html, /\son[a-z]+=/i);
+});
+
+test('v3.8.0 API helpers (all 9 endpoints), index.html markup, app.js wizard/voice/usage/computer-use/SSE/teammate wiring & CSS integrity', async () => {
+  // 1. Verify all 9 v3.8.0 API helpers hit exact locked backend contract routes & payloads
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null });
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  try {
+    await getOnboardingStatus();
+    await onboardingConnectAll({ includeLockGuards: true });
+    await dismissOnboarding();
+    await getUsageWindows();
+    await getComputerUseStatus();
+    await toggleComputerUse({ enabled: true, requireApprovalForRead: true });
+    await getComputerApprovals();
+    await decideComputerApproval('ca_42', { decision: 'approve', note: 'looks good' });
+    await getComputerAudit();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  assert.equal(calls.length, 9);
+  assert.equal(calls[0].method, 'GET');
+  assert.equal(calls[0].url, '/api/onboarding/status');
+  assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[1].url, '/api/onboarding/connect-all');
+  assert.deepEqual(calls[1].body, { includeLockGuards: true });
+  assert.equal(calls[2].method, 'POST');
+  assert.equal(calls[2].url, '/api/onboarding/dismiss');
+  assert.equal(calls[3].method, 'GET');
+  assert.equal(calls[3].url, '/api/usage/windows');
+  assert.equal(calls[4].method, 'GET');
+  assert.equal(calls[4].url, '/api/computer/status');
+  assert.equal(calls[5].method, 'POST');
+  assert.equal(calls[5].url, '/api/computer/toggle');
+  assert.deepEqual(calls[5].body, { enabled: true, requireApprovalForRead: true });
+  assert.equal(calls[6].method, 'GET');
+  assert.equal(calls[6].url, '/api/computer/approvals');
+  assert.equal(calls[7].method, 'POST');
+  assert.equal(calls[7].url, '/api/computer/approvals/ca_42');
+  assert.deepEqual(calls[7].body, { decision: 'approve', note: 'looks good' });
+  assert.equal(calls[8].method, 'GET');
+  assert.equal(calls[8].url, '/api/computer/audit');
+
+  // 2. Verify index.html v3.8.0 elements & strict CSP (zero inline style=/on*=)
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = path.resolve(import.meta.dirname, '..');
+  const html = fs.readFileSync(path.join(root, 'src/public/index.html'), 'utf8');
+  assert.match(html, /<dialog id="onboardingDialog" class="modal onboarding-modal" aria-label="30-Second First-Run Setup Wizard">/);
+  assert.match(html, /id="onboardingBody"/);
+  assert.match(html, /<button type="button" id="voiceDictateBtn" class="icon-btn voice-btn" aria-label="Voice dictation \(Alt\+V\)" aria-pressed="false"/);
+  assert.match(html, /<div id="voiceLivePill" class="voice-live-pill"[^>]*hidden>/);
+  assert.doesNotMatch(html, /\sstyle=/i, 'index.html must contain zero inline style attributes');
+  assert.doesNotMatch(html, /\son[a-z]+=/i, 'index.html must contain zero inline event handlers');
+
+  // 3. Verify app.js v3.8.0 wiring (wizard, voice dictation, usage windows, computer use, SSE, teammate gating)
+  const appJs = fs.readFileSync(path.join(root, 'src/public/assets/app.js'), 'utf8');
+  assert.match(appJs, /function openOnboardingWizard\(/);
+  assert.match(appJs, /function checkOnboardingAutoOpen\(/);
+  assert.match(appJs, /Run 30-Second Setup Wizard/);
+  assert.match(appJs, /window\.SpeechRecognition \|\| window\.webkitSpeechRecognition/);
+  assert.match(appJs, /function toggleVoiceDictation\(/);
+  assert.match(appJs, /function stopVoiceDictation\(/);
+  assert.match(appJs, /Voice dictation requires Chrome, Edge, or Desktop WebView2 Speech API/);
+  assert.match(appJs, /combo:\s*'alt\+v'/);
+  assert.match(appJs, /function loadUsageWindows\(/);
+  assert.match(appJs, /function handleToggleComputerUse\(/);
+  assert.match(appJs, /function handleDecideComputerApproval\(/);
+  assert.match(appJs, /function handleExportComputerAudit\(/);
+  assert.match(appJs, /es\.addEventListener\('computer_approval_updated'/);
+  assert.match(appJs, /if \(\$?\('onboardingDialog'\)\?\.open\) \$\('onboardingDialog'\)\.close\(\)/);
+  assert.match(appJs, /if \(isTeammateSession\(\) \|\| state\.onboardingAutoChecked\) return;/);
+
+  // 4. Verify app.css zero undefined CSS custom properties & all v3.8.0 font-sizes >= 11px
+  const css = fs.readFileSync(path.join(root, 'src/public/assets/app.css'), 'utf8');
+  const defs = new Set([...css.matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((m) => m[1]));
+  for (const m of css.matchAll(/var\((--[a-z0-9-]+)(?:,[^)]+)?\)/gi)) {
+    assert.ok(defs.has(m[1]), `app.css undefined CSS var ${m[1]}`);
+  }
+  const v380Idx = css.indexOf('v3.8.0: First-Run Wizard, Voice Dictation, Usage Windows & Computer Use');
+  assert.ok(v380Idx > 0, 'v3.8.0 CSS section exists');
+  const v380Section = css.slice(v380Idx);
+  assert.match(v380Section, /\.onboarding-modal\b/);
+  assert.match(v380Section, /\.voice-btn\.is-recording\b/);
+  assert.match(v380Section, /\.voice-live-pill\[hidden\]\s*\{\s*display:\s*none;/);
+  assert.match(v380Section, /\.usage-meter-bar\b/);
+  assert.match(v380Section, /\.usage-meter-bar\.is-warn\b/);
+  assert.match(v380Section, /\.usage-meter-bar\.is-over\b/);
+  assert.match(v380Section, /\.computer-use-card\b/);
+  assert.match(v380Section, /\.ny-section-computer\b/);
+  assert.match(v380Section, /@media\s*\(max-width:\s*780px\)/);
+  for (const fm of v380Section.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
+    assert.ok(Number(fm[1]) >= 11, `v3.8.0 CSS font-size ${fm[1]}px must be >= 11px`);
   }
 });

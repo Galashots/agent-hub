@@ -4,6 +4,23 @@ All notable changes to Agent Hub are documented here.
 
 ## [Unreleased]
 
+## [3.8.0] - 2026-12-10
+
+### Added
+- **30-Second First-Run Setup Wizard (`src/server.mjs`, `src/public/index.html`, `src/public/assets/{api,views,settings,app}.js`, `test/v3-v380.test.mjs`, `test/ui.test.mjs`)**:
+  - Added owner-only `GET /api/onboarding/status`, loopback-only local-owner `POST /api/onboarding/connect-all` (connects detected local MCP apps with timestamped `.bak` backups and optionally enables both Claude Code and Cursor `preToolUse` file-lock guards), and `POST /api/onboarding/dismiss`.
+  - Added `#onboardingDialog` (auto-opens once on fresh rooms for owners; reopenable via `Ctrl+K` or Settings -> Connections) with detected tool badges, 1-click **Connect All + Enable Lock Guards**, and 1-click starter prompts (including sealed `/blind` compare).
+- **Push-to-Talk Voice Dictation (`src/public/index.html`, `src/public/assets/{app.js,app.css}`)**:
+  - Added `#voiceDictateBtn` (`Alt+V` shortcut) and live interim transcript pill `#voiceLivePill` powered by standard browser/WebView2 `SpeechRecognition` (zero cloud lock-in, zero dependencies, graceful fallback toast when unsupported).
+- **Live Usage & Provider Window Reset Tracker (`src/server.mjs`, `src/public/assets/{api,views,app}.js`, `test/v3-v380.test.mjs`)**:
+  - Added owner-only `GET /api/usage/windows` aggregating local runner token burn and spend across rolling **5-hour**, **24-hour UTC**, and **7-day** windows, per-agent budget utilization, estimated reset timestamps, and `>= 80%` / paused alerts.
+  - Rendered strict-CSP `<progress>` budget meters and window reset countdowns directly inside the **Needs You** drawer.
+- **Opt-In Approval-Gated Computer Use (`src/computer-use.mjs`, `src/mcp-core.mjs`, `src/server.mjs`, `src/public/assets/*`, `test/v3-v380.test.mjs`)**:
+  - Built `createComputerUseManager` strictly **OFF by default** (`hub_meta`), with a global **Kill-Switch** (`POST /api/computer/toggle { enabled: false }` immediately cancels all pending approvals), mandatory human owner approval in **Needs You** for mutating actions (`click`, `type`), optional read-action approval gating, strict coordinate/button/key allowlists (`shell: false`), secret redaction, and a verifiable **SHA-256 hash-chained audit log** (`GET /api/computer/audit`, `verifyComputerAuditChain`).
+  - Added 4 Computer Use MCP tools (`hub_computer_screenshot`, `hub_computer_windows`, `hub_computer_click`, `hub_computer_type` — **44 MCP tools total**), strictly forbidden for teammates and scoped tokens (`403`).
+- **v3.8.0 Test Suite (`test/v3-v380.test.mjs`, `package.json`)**:
+  - Added `test/v3-v380.test.mjs` and wired it into `npm test`, expanding verification to **18** zero-dependency test suites.
+
 ## [3.7.0] - 2026-12-10
 
 ### Added

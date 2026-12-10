@@ -1509,6 +1509,171 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: 'hub_computer_screenshot',
+    title: 'Capture Desktop Screenshot',
+    description:
+      'Capture a desktop screenshot when opt-in Computer Use is enabled in Settings -> Safety (OFF by default). Returns metadata plus an inline MCP image block.',
+    annotations: {
+      title: 'Capture Desktop Screenshot',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        approved: { type: 'boolean' },
+        action: { type: 'string' },
+        mimeType: { type: 'string' },
+        bytes: { type: 'integer' },
+        width: { type: ['integer', 'null'] },
+        height: { type: ['integer', 'null'] },
+        audit_hash: { type: 'string' },
+        status: { type: 'string' },
+        reason: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'hub_computer_windows',
+    title: 'List Desktop Windows',
+    description:
+      'List visible desktop windows (title, app, bounds) when opt-in Computer Use is enabled in Settings -> Safety (OFF by default).',
+    annotations: {
+      title: 'List Desktop Windows',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        approved: { type: 'boolean' },
+        action: { type: 'string' },
+        count: { type: 'integer' },
+        windows: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              app: { type: 'string' },
+              bounds: { type: ['object', 'null'] },
+            },
+          },
+        },
+        audit_hash: { type: 'string' },
+        status: { type: 'string' },
+        reason: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'hub_computer_click',
+    title: 'Click Desktop Coordinate (Approval-Gated)',
+    description:
+      'Request a desktop mouse click at (x, y). Requires Computer Use opt-in AND explicit human owner approval in Needs You before executing.',
+    annotations: {
+      title: 'Click Desktop Coordinate (Approval-Gated)',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      required: ['x', 'y'],
+      properties: {
+        x: { type: 'integer', minimum: 0, maximum: 7680, description: 'Screen X coordinate in pixels (0..7680).' },
+        y: { type: 'integer', minimum: 0, maximum: 4320, description: 'Screen Y coordinate in pixels (0..4320).' },
+        button: { type: 'string', enum: ['left', 'right', 'double'], description: 'Mouse button (default: left).' },
+        reason: { type: 'string', description: 'Short explanation shown to the human owner in the approval card.' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        approved: { type: 'boolean' },
+        action: { type: 'string' },
+        x: { type: 'integer' },
+        y: { type: 'integer' },
+        button: { type: 'string' },
+        approval_id: { type: 'string' },
+        status: { type: 'string' },
+        reason: { type: 'string' },
+        audit_hash: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'hub_computer_type',
+    title: 'Type Text or Key on Desktop (Approval-Gated)',
+    description:
+      'Request typing bounded text (<=500 chars) and/or sending an allowlisted key on the desktop. Requires Computer Use opt-in AND explicit human owner approval in Needs You. Never echoes secret plaintext.',
+    annotations: {
+      title: 'Type Text or Key on Desktop (Approval-Gated)',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', maxLength: 500, description: 'Text to type (max 500 characters, no null bytes). Either text or key is required.' },
+        key: {
+          type: 'string',
+          enum: [
+            'Enter',
+            'Tab',
+            'Escape',
+            'Backspace',
+            'Space',
+            'ArrowUp',
+            'ArrowDown',
+            'ArrowLeft',
+            'ArrowRight',
+            'Ctrl+C',
+            'Ctrl+V',
+            'Ctrl+A',
+            'Cmd+C',
+            'Cmd+V',
+            'Cmd+A',
+          ],
+          description: 'Allowlisted special key or shortcut to press.',
+        },
+        reason: { type: 'string', description: 'Short explanation shown to the human owner in the approval card.' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        approved: { type: 'boolean' },
+        action: { type: 'string' },
+        typed_length: { type: 'integer' },
+        key: { type: ['string', 'null'] },
+        approval_id: { type: 'string' },
+        status: { type: 'string' },
+        reason: { type: 'string' },
+        audit_hash: { type: 'string' },
+      },
+    },
+  },
 ];
 
 export const MCP_RESOURCE_TEMPLATES = [
@@ -1762,6 +1927,10 @@ const TEAMMATE_FORBIDDEN_TOOLS = new Set([
   'hub_browser_type',
   'hub_browser_screenshot',
   'hub_browser_console',
+  'hub_computer_screenshot',
+  'hub_computer_windows',
+  'hub_computer_click',
+  'hub_computer_type',
 ]);
 
 export async function executeTool(runtime, toolName, args = {}, defaultAgent = '', signal = null, authCtx = {}) {
@@ -2866,6 +3035,62 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
         level: args.level,
         clear: Boolean(args.clear),
       });
+    }
+
+    case 'hub_computer_screenshot': {
+      if (boundAgent) {
+        throw statusError(403, `Scoped token for @${boundAgent} cannot invoke Computer Use tool 'hub_computer_screenshot'`);
+      }
+      if (caller && caller !== 'system') db.assertAgentAllowed(caller);
+      if (!runtime.computerUse) throw statusError(503, 'Computer Use manager is unavailable');
+      const shot = await runtime.computerUse.screenshot({ agent: caller || 'mcp', signal });
+      if (!shot?.ok) return shot;
+      const { base64, ...meta } = shot;
+      const result = {
+        ...meta,
+        mimeType: meta.mimeType || 'image/png',
+      };
+      if (base64) {
+        Object.defineProperty(result, '_inlineImage', {
+          value: { data: base64, mimeType: result.mimeType },
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      return result;
+    }
+
+    case 'hub_computer_windows': {
+      if (boundAgent) {
+        throw statusError(403, `Scoped token for @${boundAgent} cannot invoke Computer Use tool 'hub_computer_windows'`);
+      }
+      if (caller && caller !== 'system') db.assertAgentAllowed(caller);
+      if (!runtime.computerUse) throw statusError(503, 'Computer Use manager is unavailable');
+      return runtime.computerUse.windows({ agent: caller || 'mcp', signal });
+    }
+
+    case 'hub_computer_click': {
+      if (boundAgent) {
+        throw statusError(403, `Scoped token for @${boundAgent} cannot invoke Computer Use tool 'hub_computer_click'`);
+      }
+      if (caller && caller !== 'system') db.assertAgentAllowed(caller);
+      if (!runtime.computerUse) throw statusError(503, 'Computer Use manager is unavailable');
+      return runtime.computerUse.click(
+        { x: args.x, y: args.y, button: args.button, reason: args.reason },
+        { agent: caller || 'mcp', signal },
+      );
+    }
+
+    case 'hub_computer_type': {
+      if (boundAgent) {
+        throw statusError(403, `Scoped token for @${boundAgent} cannot invoke Computer Use tool 'hub_computer_type'`);
+      }
+      if (caller && caller !== 'system') db.assertAgentAllowed(caller);
+      if (!runtime.computerUse) throw statusError(503, 'Computer Use manager is unavailable');
+      return runtime.computerUse.type(
+        { text: args.text, key: args.key, reason: args.reason },
+        { agent: caller || 'mcp', signal },
+      );
     }
 
     default:

@@ -4200,17 +4200,69 @@ function describePauseReason(entry) {
 }
 
 /**
- * Render the Unified "Needs You" Drawer body (up to 6 collapsible non-empty sections + clean All clear empty state).
+ * Render the Unified "Needs You" Drawer body (Computer Use Approvals + 6 action buckets + optional Live Usage & Window Reset Tracker).
  */
-export function renderNeedsYouDrawer(data = {}, { nowMs = Date.now(), drafts = null, busyIds = null } = {}) {
+export function renderNeedsYouDrawer(data = {}, { nowMs = Date.now(), drafts = null, busyIds = null, usageWindows = null } = {}) {
+  const computerApprovals = Array.isArray(data?.computer_approvals) ? data.computer_approvals : [];
   const pendingRelays = Array.isArray(data?.pending_relays) ? data.pending_relays : [];
   const pendingApprovals = Array.isArray(data?.pending_approvals) ? data.pending_approvals : [];
   const pausedAgents = Array.isArray(data?.paused_agents) ? data.paused_agents : [];
   const readyBlindRounds = Array.isArray(data?.ready_blind_rounds) ? data.ready_blind_rounds : [];
   const expiringLeases = Array.isArray(data?.expiring_leases) ? data.expiring_leases : [];
   const unmergedWorktrees = Array.isArray(data?.unmerged_worktrees) ? data.unmerged_worktrees : [];
+  const rawUsageAlerts = Array.isArray(data?.usage_alerts) ? data.usage_alerts : [];
 
   const sections = [];
+
+  // 0. Computer Use Approvals (highest priority safety gate)
+  if (computerApprovals.length) {
+    const killBusy = isBusyId(busyIds, 'computer:killswitch');
+    const itemsHtml = computerApprovals
+      .map((ca) => {
+        const id = String(ca?.id ?? '');
+        const agentId = String(ca?.agent || ca?.agent_id || 'agent').trim();
+        const baseAction = String(ca?.action || 'action').trim();
+        const params = ca?.params_redacted && typeof ca.params_redacted === 'object' ? ca.params_redacted : null;
+        const actionLabel =
+          params &&
+          params.x != null &&
+          params.y != null &&
+          Number.isFinite(Number(params.x)) &&
+          Number.isFinite(Number(params.y)) &&
+          !baseAction.includes('(')
+            ? `${baseAction} (${Math.round(Number(params.x))}, ${Math.round(Number(params.y))})`
+            : baseAction;
+        const summary =
+          String(ca?.summary || '').trim() ||
+          (params ? JSON.stringify(params) : '');
+        const expLease = ca?.expires_at ? formatLeaseExpiry(ca.expires_at, nowMs) : null;
+        const busy = isBusyId(busyIds, `computer:${id}`) || isBusyId(busyIds, id);
+        return `<article class="ny-item ny-computer-item" data-ny-computer-id="${escHtml(id)}">
+          <div class="ny-item-top">
+            <div class="ny-item-title-group">
+              <strong class="ny-agent-handle">@${escHtml(agentId)}</strong>
+              <span class="tag-pill ny-computer-action-pill">${escHtml(actionLabel)}</span>
+              ${expLease && expLease.tone !== 'neutral' ? `<span class="lease-ttl-pill is-${escHtml(expLease.tone)}">${escHtml(expLease.text)}</span>` : ''}
+            </div>
+            ${ca?.created_at ? `<span class="mono-meta">${escHtml(formatRelativeTime(ca.created_at))}</span>` : ''}
+          </div>
+          ${summary ? `<div class="ny-item-summary"><code>${escHtml(summary)}</code></div>` : ''}
+          <div class="ny-item-actions">
+            <button type="button" class="btn-primary btn-xs" data-computer-approve="${escHtml(id)}"${busy ? ' disabled' : ''}>Approve</button>
+            <button type="button" class="btn-danger btn-xs" data-computer-deny="${escHtml(id)}"${busy ? ' disabled' : ''}>Deny</button>
+            <button type="button" class="btn-danger btn-xs ny-killswitch-btn" data-computer-killswitch="1"${killBusy ? ' disabled' : ''} title="Immediately disable Computer Use and deny pending desktop actions">${iconSvg('stop')}<span>Kill-Switch</span></button>
+          </div>
+        </article>`;
+      })
+      .join('');
+    sections.push(`<details class="ny-section ny-section-computer" data-needs-bucket="computer_approvals" open>
+      <summary class="ny-section-head">
+        <span class="ny-section-title">${iconSvg('shield')}<span>Computer Use Approvals</span></span>
+        <span class="ny-section-count">${computerApprovals.length}</span>
+      </summary>
+      <div class="ny-section-list">${itemsHtml}</div>
+    </details>`);
+  }
 
   // 1. Pending Relays
   if (pendingRelays.length) {
@@ -4434,15 +4486,33 @@ export function renderNeedsYouDrawer(data = {}, { nowMs = Date.now(), drafts = n
     </details>`);
   }
 
+  const resolvedWindows = usageWindows || data?.usage_windows || null;
+  let usageHtml = '';
+  if (resolvedWindows && typeof resolvedWindows === 'object') {
+    const winAlerts = Array.isArray(resolvedWindows.alerts) ? resolvedWindows.alerts : [];
+    const seen = new Set(winAlerts.map((a) => `${a?.agent_id || ''}|${a?.kind || ''}|${a?.message || ''}`));
+    const mergedAlerts = [...winAlerts];
+    for (const al of rawUsageAlerts) {
+      const key = `${al?.agent_id || ''}|${al?.kind || ''}|${al?.message || ''}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        mergedAlerts.push(al);
+      }
+    }
+    usageHtml = renderUsageWindowsSummary({ ...resolvedWindows, alerts: mergedAlerts }, { nowMs });
+  } else if (rawUsageAlerts.length) {
+    usageHtml = renderUsageWindowsSummary({ alerts: rawUsageAlerts }, { nowMs });
+  }
+
   if (!sections.length) {
     return `<div class="empty-state compact ny-all-clear">
       <div class="ny-clear-icon" aria-hidden="true">${iconSvg('checkCircle')}</div>
       <h3>All clear</h3>
       <p>No pending relays, tool approvals, paused agents, ready blind rounds, expiring file leases, or unmerged worktrees need your attention right now.</p>
-    </div>`;
+    </div>${usageHtml}`;
   }
 
-  return `<div class="ny-sections">${sections.join('')}</div>`;
+  return `<div class="ny-sections">${sections.join('')}</div>${usageHtml}`;
 }
 
 export const SOUL_PROFILE_LIMIT = 4000;
@@ -4824,4 +4894,327 @@ export function renderBrowserInspectorPane(browserState = {}, opts = {}) {
       </div>
     </div>
   </div>`;
+}
+
+/* ==========================================================================
+   v3.8.0: 30-Second First-Run Wizard & Live Usage / Window Reset Tracker
+   ========================================================================== */
+
+const DEFAULT_ONBOARDING_STARTERS = [
+  {
+    id: 'blind-diff',
+    label: 'Blind-compare my last diff with @claude and @codex',
+    prompt: '/blind @claude @codex Review my last diff independently for bugs, security risks, and edge cases.',
+    blind: true,
+  },
+  {
+    id: 'parallel-split',
+    label: 'Split a feature in parallel with file-lock guards',
+    prompt: '@claude @codex Split this task in parallel: claim non-overlapping file globs via hub_claim before editing, then share test results.',
+    blind: false,
+  },
+  {
+    id: 'second-opinion',
+    label: 'Ask two AIs for a side-by-side second opinion',
+    prompt: '/compare @claude @codex Compare trade-offs and recommend the cleanest minimal approach for: ',
+    blind: false,
+  },
+];
+
+function formatWindowResetLabel(iso, nowMs = Date.now(), fallback = 'Window idle') {
+  if (!iso) return fallback;
+  const ms = Date.parse(String(iso));
+  if (Number.isNaN(ms)) return String(iso);
+  const diffMs = ms - nowMs;
+  if (diffMs <= 0) return 'Resets now';
+  const mins = Math.max(1, Math.ceil(diffMs / 60000));
+  if (mins < 60) return `Resets in ${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem > 0 ? `Resets in ${hrs}h ${rem}m` : `Resets in ${hrs}h`;
+}
+
+/**
+ * Pure renderer for the 30-Second First-Run Setup Wizard modal body (strict CSP, XSS-safe).
+ */
+export function renderOnboardingWizard(onboardingState = {}, opts = {}) {
+  const st = onboardingState && typeof onboardingState === 'object' ? onboardingState : {};
+  const connecting = Boolean(opts?.connecting);
+  const connectResult = opts?.connectResult || null;
+  const includeLockGuards = opts?.includeLockGuards !== false;
+  const rawClients = Array.isArray(st.detectedClients) ? st.detectedClients : [];
+  const installedClients = rawClients.filter((c) => c && c.installed !== false);
+  const hooksAvail = st.hooksAvailable && typeof st.hooksAvailable === 'object' ? st.hooksAvailable : {};
+  const hookTargets = [
+    hooksAvail.claudeCode ? 'Claude Code' : '',
+    hooksAvail.cursor ? 'Cursor' : '',
+  ].filter(Boolean);
+  const hooksHint = hookTargets.length
+    ? `Available for ${hookTargets.join(' & ')} — blocks edits on files leased by another AI before touching disk.`
+    : 'Installs PreToolUse / preToolUse lock guards whenever Claude Code or Cursor is detected.';
+
+  const computedUnconnected = installedClients.filter((c) => !c.configured && c.supportsAutoConnect !== false).length;
+  const unconnectedCount =
+    typeof st.unconnectedCount === 'number' && Number.isFinite(st.unconnectedCount)
+      ? Math.max(0, st.unconnectedCount)
+      : computedUnconnected;
+
+  const clientPillsHtml = installedClients.length
+    ? `<div class="onboarding-client-pills" role="list" aria-label="Detected AI tools">
+        ${installedClients
+          .map((c) => {
+            const label = String(c.label || c.id || 'AI Tool');
+            const isConnected = Boolean(c.configured);
+            const canAuto = c.supportsAutoConnect !== false;
+            const statusCls = isConnected ? 'is-connected' : canAuto ? 'is-ready' : 'is-manual';
+            const statusLabel = isConnected ? 'Connected' : canAuto ? 'Ready to connect' : 'Manual setup';
+            return `<span class="onboarding-client-pill ${statusCls}" role="listitem">
+              <span class="onboarding-client-dot" aria-hidden="true"></span>
+              <span class="onboarding-client-name">${escHtml(label)}</span>
+              <span class="onboarding-client-status ${statusCls}">${escHtml(statusLabel)}</span>
+            </span>`;
+          })
+          .join('')}
+      </div>`
+    : `<p class="onboarding-empty-note">No local AI CLIs or IDEs were auto-detected yet. You can still browse all 36 supported apps in <strong>Connect Apps</strong> or add a built-in AI runner.</p>`;
+
+  const setupMetaText =
+    installedClients.length === 0
+      ? 'Runs safely with automatic .bak backups whenever configs are updated.'
+      : unconnectedCount > 0
+        ? `${unconnectedCount} detected ${unconnectedCount === 1 ? 'tool' : 'tools'} ready for 1-click connection (automatic .bak backups saved).`
+        : 'All detected tools are already connected! Click to refresh configs or enable lock guards.';
+
+  let resultBoxHtml = '';
+  if (connecting) {
+    resultBoxHtml = `<div class="onboarding-progress" role="status" aria-live="polite">
+      <span>Connecting detected AI tools and writing safe <code>.bak</code> backups…</span>
+    </div>`;
+  } else if (connectResult) {
+    if (connectResult.ok !== false && !connectResult.error) {
+      const connectedList = Array.isArray(connectResult.connected) ? connectResult.connected : [];
+      const hooksList = Array.isArray(connectResult.hooksInstalled) ? connectResult.hooksInstalled : [];
+      const backupsList = Array.isArray(connectResult.backups) ? connectResult.backups : [];
+      const summary =
+        String(connectResult.summary || '').trim() ||
+        `Connected ${connectedList.length} ${connectedList.length === 1 ? 'tool' : 'tools'}${hooksList.length ? ` and enabled ${hooksList.length} lock ${hooksList.length === 1 ? 'guard' : 'guards'}` : ''}.`;
+      const detailParts = [
+        connectedList.length ? `${connectedList.length} connected` : '',
+        hooksList.length ? `${hooksList.length} lock ${hooksList.length === 1 ? 'guard' : 'guards'}` : '',
+        backupsList.length ? `${backupsList.length} .bak ${backupsList.length === 1 ? 'backup' : 'backups'}` : '',
+      ].filter(Boolean);
+      resultBoxHtml = `<div class="onboarding-result-box is-success" role="status" aria-live="polite">
+        <div class="onboarding-result-head">
+          ${iconSvg('checkCircle')}
+          <strong>${escHtml(summary)}</strong>
+        </div>
+        ${detailParts.length ? `<span class="mono-meta">${escHtml(detailParts.join(' · '))}</span>` : ''}
+      </div>`;
+    } else {
+      resultBoxHtml = `<div class="onboarding-result-box is-error" role="alert">
+        <span>${escHtml(String(connectResult.error || 'Could not complete 1-click setup. Open Connect Apps for manual config.'))}</span>
+      </div>`;
+    }
+  }
+
+  const starters =
+    Array.isArray(st.starterPrompts) && st.starterPrompts.length
+      ? st.starterPrompts
+      : DEFAULT_ONBOARDING_STARTERS;
+
+  const starterCardsHtml = starters
+    .map((sp) => {
+      const label = String(sp?.label || sp?.title || sp?.id || 'Try starter prompt');
+      const prompt = String(sp?.prompt || '').trim();
+      const isBlind = Boolean(sp?.blind);
+      return `<button type="button" class="onboarding-starter-card" data-onboarding-starter-prompt="${escHtml(prompt)}" data-onboarding-starter-blind="${isBlind ? '1' : '0'}">
+        <span class="onboarding-starter-head">
+          <strong class="onboarding-starter-label">${escHtml(label)}</strong>
+          ${isBlind ? `<span class="tag-pill tag-blind-sealed">${iconSvg('eyeOff')}<span>Blind</span></span>` : '<span class="tag-pill">1-Click</span>'}
+        </span>
+        ${prompt ? `<span class="onboarding-starter-preview mono-meta">${escHtml(prompt)}</span>` : ''}
+      </button>`;
+    })
+    .join('');
+
+  return `<div class="onboarding-wizard">
+    <section class="onboarding-step" aria-label="Step 1: Detected Tools">
+      <div class="onboarding-step-head">
+        <span class="onboarding-step-num" aria-hidden="true">1</span>
+        <div>
+          <h3 class="onboarding-step-title">Detected Tools</h3>
+          <p class="onboarding-step-sub">Local CLIs and IDEs found on this machine.</p>
+        </div>
+      </div>
+      ${clientPillsHtml}
+      <label class="onboarding-lock-check" for="onboardingLockGuardsCheck">
+        <input id="onboardingLockGuardsCheck" type="checkbox"${includeLockGuards ? ' checked' : ''}${connecting ? ' disabled' : ''} />
+        <span class="onboarding-lock-copy">
+          <strong>Also enable Claude Code &amp; Cursor Pre-Edit File-Lock Guards</strong>
+          <span class="onboarding-lock-hint">${escHtml(hooksHint)}</span>
+        </span>
+      </label>
+    </section>
+
+    <section class="onboarding-step" aria-label="Step 2: 1-Click Setup">
+      <div class="onboarding-step-head">
+        <span class="onboarding-step-num" aria-hidden="true">2</span>
+        <div>
+          <h3 class="onboarding-step-title">1-Click Setup</h3>
+          <p class="onboarding-step-sub">${escHtml(setupMetaText)}</p>
+        </div>
+      </div>
+      <div class="onboarding-setup-actions">
+        <button type="button" class="btn-primary onboarding-connect-btn" data-onboarding-connect-all="1"${connecting ? ' disabled' : ''}>
+          ${iconSvg('plug')}
+          <span>${connecting ? 'Connecting tools &amp; enabling lock guards…' : 'Connect All + Enable Lock Guards'}</span>
+        </button>
+      </div>
+      ${resultBoxHtml}
+    </section>
+
+    <section class="onboarding-step" aria-label="Step 3: Try a Starter Prompt">
+      <div class="onboarding-step-head">
+        <span class="onboarding-step-num" aria-hidden="true">3</span>
+        <div>
+          <h3 class="onboarding-step-title">Try a Starter Prompt</h3>
+          <p class="onboarding-step-sub">Pick a prompt to watch two agents collaborate immediately in this room.</p>
+        </div>
+      </div>
+      <div class="onboarding-starter-grid">${starterCardsHtml}</div>
+    </section>
+
+    <footer class="onboarding-footer">
+      <button type="button" class="btn-secondary btn-xs" data-onboarding-open-connect="1">Browse all 36 apps…</button>
+      <button type="button" class="btn-secondary btn-sm" data-onboarding-dismiss="1">Skip for now</button>
+    </footer>
+  </div>`;
+}
+
+/**
+ * Pure renderer for the Live Usage & Window Reset Tracker (5h rolling, 24h today, 7d total + per-agent strict-CSP <progress> meters).
+ */
+export function renderUsageWindowsSummary(usageWindows = null, { nowMs = Date.now() } = {}) {
+  if (!usageWindows || typeof usageWindows !== 'object') return '';
+  const w5 = usageWindows.window_5h && typeof usageWindows.window_5h === 'object' ? usageWindows.window_5h : null;
+  const w24 = usageWindows.window_24h && typeof usageWindows.window_24h === 'object' ? usageWindows.window_24h : null;
+  const w7 = usageWindows.window_7d && typeof usageWindows.window_7d === 'object' ? usageWindows.window_7d : null;
+  const agents = Array.isArray(usageWindows.agents) ? usageWindows.agents : [];
+  const alerts = Array.isArray(usageWindows.alerts) ? usageWindows.alerts : [];
+
+  if (!w5 && !w24 && !w7 && !agents.length && !alerts.length) return '';
+
+  const totalTokensFor = (w) => {
+    if (!w) return 0;
+    if (w.total_tokens != null && Number.isFinite(Number(w.total_tokens))) return Math.max(0, Number(w.total_tokens));
+    return Math.max(0, Number(w.tokens_in || 0) + Number(w.tokens_out || 0));
+  };
+
+  const tilesHtml =
+    w5 || w24 || w7
+      ? `<div class="usage-window-tiles">
+          <div class="usage-window-tile">
+            <span class="usage-window-label">5h Rolling Window</span>
+            <strong class="usage-window-val">${escHtml(fmtSpendUsd(w5?.cost_usd || 0))} · ${escHtml(fmtSpendTok(totalTokensFor(w5)))} tok</strong>
+            <span class="usage-window-meta mono-meta">${Number(w5?.runs || 0)} ${Number(w5?.runs || 0) === 1 ? 'run' : 'runs'} · ${escHtml(formatWindowResetLabel(w5?.resets_at, nowMs, 'Window idle'))}</span>
+          </div>
+          <div class="usage-window-tile">
+            <span class="usage-window-label">24h Today</span>
+            <strong class="usage-window-val">${escHtml(fmtSpendUsd(w24?.cost_usd || 0))} · ${escHtml(fmtSpendTok(totalTokensFor(w24)))} tok</strong>
+            <span class="usage-window-meta mono-meta">${Number(w24?.runs || 0)} ${Number(w24?.runs || 0) === 1 ? 'run' : 'runs'} · ${escHtml(w24?.resets_at ? `${formatWindowResetLabel(w24.resets_at, nowMs, 'Resets 00:00 UTC')} (UTC)` : 'Resets 00:00 UTC')}</span>
+          </div>
+          <div class="usage-window-tile">
+            <span class="usage-window-label">7-Day Total</span>
+            <strong class="usage-window-val">${escHtml(fmtSpendUsd(w7?.cost_usd || 0))} · ${escHtml(fmtSpendTok(totalTokensFor(w7)))} tok</strong>
+            <span class="usage-window-meta mono-meta">${Number(w7?.runs || 0)} ${Number(w7?.runs || 0) === 1 ? 'run' : 'runs'}</span>
+          </div>
+        </div>`
+      : '';
+
+  const alertsHtml = alerts.length
+    ? `<ul class="usage-window-alerts" aria-label="Quota and usage alerts">
+        ${alerts
+          .map((al) => {
+            const aid = String(al?.agent_id || al?.agent || '').trim();
+            const kind = String(al?.kind || 'alert').trim();
+            const msg = String(al?.message || '').trim();
+            const isOver = /pause|exceed|over|auth|100/i.test(kind);
+            return `<li class="usage-window-alert ${isOver ? 'is-over' : 'is-warn'}">
+              ${aid ? `<strong>@${escHtml(aid)}</strong>` : ''}
+              <span class="tag-pill usage-status-chip ${isOver ? 'is-over' : 'is-warn'}">${escHtml(kind.replace(/_/g, ' '))}</span>
+              <span class="usage-window-alert-msg">${escHtml(msg)}</span>
+            </li>`;
+          })
+          .join('')}
+      </ul>`
+    : '';
+
+  const agentsHtml = agents.length
+    ? `<div class="usage-window-agents" aria-label="Per-agent budget meters">
+        ${agents
+          .map((a) => {
+            const aid = String(a?.id || a?.agent_id || 'agent');
+            const cap = Number(a?.daily_budget_usd || 0);
+            const hasCap = Number.isFinite(cap) && cap > 0;
+            const todayCost = Number(a?.today_cost_usd || 0);
+            const rawPct =
+              a?.budget_pct != null && Number.isFinite(Number(a.budget_pct))
+                ? Number(a.budget_pct)
+                : hasCap
+                  ? (todayCost / cap) * 100
+                  : 0;
+            const pct = Math.max(0, Math.round(rawPct));
+            const barValue = Math.min(100, pct);
+            const isOver = Boolean(a?.budget_paused || (hasCap && rawPct >= 100));
+            const isWarn = Boolean(!isOver && hasCap && rawPct >= 80);
+            const barCls = isOver ? 'usage-meter-bar is-over' : isWarn ? 'usage-meter-bar is-warn' : 'usage-meter-bar';
+
+            const chips = [];
+            if (a?.budget_paused) chips.push('<span class="tag-pill usage-status-chip is-over">Budget paused</span>');
+            if (a?.auth_paused) chips.push('<span class="tag-pill usage-status-chip is-over">Auth paused</span>');
+            if (a?.circuit_open) chips.push('<span class="tag-pill usage-status-chip is-warn">Circuit open</span>');
+            if (hasCap && rawPct >= 80) {
+              chips.push(`<span class="tag-pill usage-status-chip ${isOver ? 'is-over' : 'is-warn'}">&gt;= 80%</span>`);
+            }
+
+            const modelMeta = [a?.provider, a?.model].filter(Boolean).join(' · ');
+            const budgetMeta = hasCap
+              ? `${fmtSpendUsd(todayCost)} / $${cap.toFixed(2)} (${pct}%)`
+              : `${fmtSpendUsd(todayCost)} today · No daily cap`;
+            const w5Tok = Number(a?.window_5h_tokens || 0);
+            const w5Cost = Number(a?.window_5h_cost_usd || 0);
+            const w5Meta =
+              w5Tok > 0 || w5Cost > 0
+                ? `5h: ${fmtSpendTok(w5Tok)} tok · ${fmtSpendUsd(w5Cost)}${a?.window_5h_resets_at ? ` · ${formatWindowResetLabel(a.window_5h_resets_at, nowMs, '')}` : ''}`
+                : '';
+            const fallbacks = Array.isArray(a?.fallback_models) && a.fallback_models.length
+              ? `fallbacks: ${a.fallback_models.join(', ')}`
+              : '';
+
+            return `<article class="usage-window-agent-row${isOver ? ' is-over' : isWarn ? ' is-warn' : ''}" data-usage-agent="${escHtml(aid)}">
+              <div class="usage-window-agent-head">
+                <div class="usage-window-agent-ident">
+                  <strong>@${escHtml(aid)}</strong>
+                  ${modelMeta ? `<span class="mono-meta">${escHtml(modelMeta)}</span>` : ''}
+                  ${chips.join('')}
+                </div>
+                <span class="mono-meta usage-window-agent-cost">${escHtml(budgetMeta)}</span>
+              </div>
+              <progress class="${barCls}" value="${barValue}" max="100" aria-label="Daily budget usage for @${escHtml(aid)}"></progress>
+              ${w5Meta || fallbacks ? `<div class="usage-window-agent-sub mono-meta">${escHtml([w5Meta, fallbacks].filter(Boolean).join(' · '))}</div>` : ''}
+            </article>`;
+          })
+          .join('')}
+      </div>`
+    : '';
+
+  return `<section class="usage-windows-summary" aria-label="Live Usage and Window Reset Tracker">
+    <div class="usage-windows-head">
+      <span class="usage-windows-title">${iconSvg('dollar')}<span>Usage &amp; Window Resets</span></span>
+      ${alerts.length ? `<span class="tag-pill usage-status-chip is-warn">${alerts.length} ${alerts.length === 1 ? 'alert' : 'alerts'}</span>` : ''}
+    </div>
+    ${alertsHtml}
+    ${tilesHtml}
+    ${agentsHtml}
+  </section>`;
 }

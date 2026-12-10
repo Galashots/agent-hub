@@ -717,10 +717,18 @@
           <button type="button" id="removeScreenshot" class="btn-secondary btn-xs">Clear images</button>
         </div>
         <input id="screenshotFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif,.txt,.md,.json,.csv,.log,.pdf,.js,.mjs,.ts,.tsx,.jsx,.py,.rs,.go,.sol,.html,.css,.yml,.yaml,.toml,.sql" multiple hidden />
+        <div id="voiceLivePill" class="voice-live-pill" role="status" aria-live="polite" hidden>
+          <span class="voice-live-dot" aria-hidden="true"></span>
+          <span id="voiceLiveText" class="voice-live-text">Listening…</span>
+          <button type="button" id="voiceStopBtn" class="btn-secondary btn-xs">Stop</button>
+        </div>
         <div class="composer-editor-shell">
           <div id="mentionPopup" class="mention-popup hidden" role="listbox" aria-label="Mention and command suggestions"></div>
           <button type="button" id="attachImageBtn" class="ghost-icon-btn composer-attach-btn" title="Attach files or screenshots (images, code, markdown, JSON, PDF, or paste / drag-drop)" aria-label="Attach files or screenshots">
             <span data-icon="paperclip"></span>
+          </button>
+          <button type="button" id="voiceDictateBtn" class="icon-btn voice-btn" aria-label="Voice dictation (Alt+V)" aria-pressed="false" title="Voice dictation (Alt+V)">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v5"/><path d="M8 22h8"/></svg>
           </button>
           <textarea id="msgInput" class="composer-box" rows="2" aria-label="Message room" placeholder="Ask your AIs anything… (type @ to mention an AI)"></textarea>
           <button type="button" id="composerOptionsBtn" class="ghost-icon-btn composer-opt-btn" aria-expanded="false" aria-controls="composerOptions" title="Composer options (post as, category, subject, files, @chips)" aria-label="Composer options">
@@ -1676,6 +1684,7 @@
           <h3>Messaging &amp; Composer</h3>
           <dl class="shortcuts-list">
             <div><dt><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></dt><dd>Send message / insert newline (drafts save per channel)</dd></div>
+            <div><dt><kbd>Alt</kbd>+<kbd>V</kbd></dt><dd>Toggle push-to-talk voice dictation (Web Speech API)</dd></div>
             <div><dt><kbd>↑</kbd> (empty box)</dt><dd>Quick-edit your most recent message in this channel</dd></div>
             <div data-dev-only="1"><dt><kbd>Tab</kbd> (empty box)</dt><dd>Toggle Plan (read-only) vs Build mode</dd></div>
             <div data-dev-only="1"><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd> / <kbd>E</kbd> / <kbd>A</kbd></dt><dd>Cycle Model, Reasoning Effort, or Permission Mode</dd></div>
@@ -1836,7 +1845,7 @@
             <h2 id="needsYouTitle">Needs You</h2>
             <span id="needsYouCountBadge" class="needs-you-count-badge">0</span>
           </div>
-          <p class="modal-desc tight">Pending relays, tool approvals, paused agents, ready blind rounds, expiring leases, and unmerged worktrees.</p>
+          <p class="modal-desc tight">Computer use &amp; tool approvals, pending relays, paused agents, ready blind rounds, expiring leases, worktrees, and live usage windows.</p>
         </div>
         <div class="panel-head-actions">
           <button type="button" id="refreshNeedsYouBtn" class="btn-secondary btn-xs" title="Refresh Needs You">
@@ -1849,6 +1858,23 @@
         </div>
       </div>
       <div id="needsYouBody" class="needs-you-body"></div>
+    </div>
+  </dialog>
+
+  <!-- 30-SECOND FIRST-RUN SETUP WIZARD (v3.8.0) -->
+  <dialog id="onboardingDialog" class="modal onboarding-modal" aria-label="30-Second First-Run Setup Wizard">
+    <div class="modal-card onboarding-card">
+      <div class="modal-head">
+        <div>
+          <span class="onboarding-eyebrow">30-Second First-Run Setup</span>
+          <h2 id="onboardingTitle">Connect Your AI Team</h2>
+          <p class="modal-desc tight">Auto-detect installed AI CLIs &amp; IDEs, connect them with automatic backups, and run your first multi-agent prompt.</p>
+        </div>
+        <button type="button" id="closeOnboardingBtn" class="ghost-icon-btn" aria-label="Close setup wizard">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+      <div id="onboardingBody" class="onboarding-body"></div>
     </div>
   </dialog>
 

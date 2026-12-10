@@ -226,7 +226,83 @@ function summarizeAgentPermission(entry) {
   return { writable, network, whenAsks, mode };
 }
 
-export function renderSafetySettingsTab({ settings = {}, paused = false, rules = [], protectedFolders = [], agents = [], allAgents = [], runnersEnabled = true } = {}) {
+export function renderComputerUseSection(computerStatus = null, opts = {}) {
+  const isOwner = opts?.isOwner !== false;
+  if (!isOwner) return '';
+  const st = computerStatus && typeof computerStatus === 'object' ? computerStatus : {};
+  const enabled = Boolean(st.enabled);
+  const requireApprovalForRead = st.requireApprovalForRead !== false;
+  const pendingCount = Math.max(0, Number(st.pendingCount || 0));
+  const auditCount = Math.max(0, Number(st.auditCount || 0));
+  const auditRootHash = String(st.auditRootHash || st.root_hash || '').trim();
+  const platform = String(st.platform || '').trim();
+  const busy = Boolean(opts?.busy);
+  const exporting = Boolean(opts?.exporting);
+  const verified = opts?.auditVerified !== false && st.verified !== false;
+  const shortHash = auditRootHash ? `${auditRootHash.slice(0, 14)}${auditRootHash.length > 14 ? '…' : ''}` : '';
+
+  const statusBadgeHtml = enabled
+    ? '<span class="tag-pill computer-status-badge is-enabled">Enabled (Approval-Gated)</span>'
+    : '<span class="tag-pill computer-status-badge is-disabled">Disabled (Safe Default)</span>';
+
+  const toggleBtnHtml = enabled
+    ? `<button type="button" class="btn-danger btn-xs computer-toggle-btn is-killswitch" data-toggle-computer-use="disable" aria-pressed="true"${busy ? ' disabled' : ''}>${iconSvg('stop')}<span>${busy ? 'Disabling…' : 'Kill-Switch: Disable Computer Use'}</span></button>`
+    : `<button type="button" class="btn-primary btn-xs computer-toggle-btn" data-toggle-computer-use="enable" aria-pressed="false"${busy ? ' disabled' : ''}>${iconSvg('shield')}<span>${busy ? 'Enabling…' : 'Enable Computer Use'}</span></button>`;
+
+  const hashBadgeHtml = shortHash
+    ? `<span class="tag-pill computer-hash-badge ${verified ? 'is-verified' : 'is-warn'}" title="${escHtml(auditRootHash)}">${iconSvg('checkCircle')}<span>${verified ? 'SHA-256 Verified' : 'SHA-256 Hash'} · ${escHtml(shortHash)}</span></span>`
+    : '<span class="mono-meta">No desktop actions recorded yet</span>';
+
+  return `
+    <section class="settings-card computer-use-card${enabled ? ' is-enabled' : ''}" aria-label="Approval-Gated Computer Use">
+      <div class="settings-card-head">
+        <div>
+          <div class="computer-use-title-row">
+            <h3>Computer Use (Approval-Gated Desktop Control)</h3>
+            ${statusBadgeHtml}
+          </div>
+          <p class="mono-meta">Strictly opt-in (OFF by default). Every mouse, keyboard, or desktop action pauses in <strong>Needs You</strong> for explicit human approval and is chained into a tamper-evident SHA-256 audit log.</p>
+        </div>
+      </div>
+
+      <div class="computer-use-controls">
+        ${toggleBtnHtml}
+        <label class="computer-read-check">
+          <input type="checkbox" data-toggle-computer-read-approval="1"${requireApprovalForRead ? ' checked' : ''}${busy ? ' disabled' : ''} />
+          <span>Require approval for screenshots &amp; window lists too</span>
+        </label>
+      </div>
+
+      <div class="computer-use-audit-bar">
+        <div class="computer-use-audit-meta">
+          <span class="tag-pill mono-meta">${auditCount} ${auditCount === 1 ? 'audit entry' : 'audit entries'}</span>
+          ${pendingCount > 0 ? `<span class="tag-pill computer-pending-pill">${pendingCount} pending</span>` : ''}
+          ${platform ? `<span class="tag-pill mono-meta">${escHtml(platform)}</span>` : ''}
+          ${hashBadgeHtml}
+        </div>
+        <button type="button" class="btn-secondary btn-xs computer-audit-btn" data-export-computer-audit="1"${exporting ? ' disabled' : ''}>
+          ${iconSvg('download')}
+          <span>${exporting ? 'Exporting…' : 'Export Computer Audit'}</span>
+        </button>
+      </div>
+    </section>
+  `;
+}
+
+export function renderSafetySettingsTab({
+  settings = {},
+  paused = false,
+  rules = [],
+  protectedFolders = [],
+  agents = [],
+  allAgents = [],
+  runnersEnabled = true,
+  computerStatus = null,
+  computerBusy = false,
+  computerExporting = false,
+  computerAuditVerified = null,
+  isOwner = true,
+} = {}) {
   const mode = settings.defaultApprovalMode || 'ask';
   const maxHops = settings.maxHops || 4;
   const agentList = Array.isArray(agents) ? agents : [];
@@ -329,6 +405,12 @@ export function renderSafetySettingsTab({ settings = {}, paused = false, rules =
         : ''
     }
     ${restrictedSection}
+    ${renderComputerUseSection(computerStatus, {
+      isOwner,
+      busy: computerBusy,
+      exporting: computerExporting,
+      auditVerified: computerAuditVerified,
+    })}
     <form class="settings-card" data-settings-safety-form="1">
       <h3>Defaults &amp; Limits</h3>
       <div class="form-grid two-col">
@@ -680,6 +762,7 @@ export function renderConnectionsSettingsTab({
         <dt>Allowed Remote Origins</dt><dd>${origins.length ? origins.map((o) => `<code>${escHtml(o)}</code>`).join(', ') : '<span class="mono-meta">Loopback only (127.0.0.1)</span>'}</dd>
       </dl>
       <div class="settings-action-row">
+        ${isOwner ? '<button type="button" class="btn-primary btn-xs" data-settings-open="onboarding">Open Setup Wizard</button>' : ''}
         <button type="button" class="btn-secondary btn-xs" data-settings-open="connect">Connect External Apps &amp; Scoped Tokens…</button>
         ${effective.runnersEnabled ? '<button type="button" class="btn-secondary btn-xs" data-settings-open="agents">Configure Built-in Agents…</button>' : ''}
       </div>
