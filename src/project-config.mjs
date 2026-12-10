@@ -435,18 +435,6 @@ export function initProjectConfig(rootDir, { dryRun = false, overwrite = false }
   }
 
   const targetPath = path.join(rootReal, 'agent-hub.json');
-  if (fs.existsSync(targetPath) && !overwrite) {
-    throw statusError(409, 'agent-hub.json already exists; pass overwrite: true to replace it');
-  }
-  try {
-    const existingLst = fs.lstatSync(targetPath);
-    if (existingLst.isSymbolicLink()) {
-      throw statusError(400, 'Refusing to overwrite symlinked agent-hub.json');
-    }
-  } catch (err) {
-    if (err?.code !== 'ENOENT') throw err;
-  }
-
   const { scripts, hasNodeProject } = detectStarterScripts(rootReal);
   const sharedDirectories = hasNodeProject || fs.existsSync(path.join(rootReal, 'node_modules')) ? ['node_modules'] : [];
 
@@ -464,6 +452,17 @@ export function initProjectConfig(rootDir, { dryRun = false, overwrite = false }
 
   const jsonText = `${JSON.stringify(config, null, 2)}\n`;
   if (dryRun) {
+    try {
+      const existingLst = fs.lstatSync(targetPath);
+      if (existingLst.isSymbolicLink()) {
+        throw statusError(400, 'Refusing to overwrite symlinked agent-hub.json');
+      }
+      if (!overwrite) {
+        throw statusError(409, 'agent-hub.json already exists; pass overwrite: true to replace it');
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
     return {
       ok: true,
       dryRun: true,
@@ -474,7 +473,28 @@ export function initProjectConfig(rootDir, { dryRun = false, overwrite = false }
     };
   }
 
-  fs.writeFileSync(targetPath, jsonText, { encoding: 'utf8', flag: overwrite ? 'w' : 'wx' });
+  const openFlags =
+    (overwrite
+      ? fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC
+      : fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL) |
+    (fs.constants.O_NOFOLLOW || 0);
+  let fd;
+  try {
+    fd = fs.openSync(targetPath, openFlags, 0o600);
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      throw statusError(409, 'agent-hub.json already exists; pass overwrite: true to replace it');
+    }
+    if (err?.code === 'ELOOP') {
+      throw statusError(400, 'Refusing to overwrite symlinked agent-hub.json');
+    }
+    throw err;
+  }
+  try {
+    fs.writeFileSync(fd, jsonText, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
   return {
     ok: true,
     dryRun: false,
@@ -486,45 +506,58 @@ export function initProjectConfig(rootDir, { dryRun = false, overwrite = false }
 
 function classifyGitEntry(dirPath) {
   const dotGit = path.join(dirPath, '.git');
-  let st;
+  const readFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  let fd;
   try {
-    st = fs.lstatSync(dotGit);
-  } catch {
+    fd = fs.openSync(dotGit, readFlags);
+  } catch (err) {
+    if (err?.code === 'EISDIR' || err?.code === 'EPERM') {
+      try {
+        fs.readlinkSync(dotGit);
+        return 'none';
+      } catch {
+        // Not a symlink; confirm it is a readable directory
+      }
+      try {
+        fs.readdirSync(dotGit);
+        return 'repo';
+      } catch {
+        return 'none';
+      }
+    }
     return 'none';
   }
-  if (st.isSymbolicLink()) return 'none';
-  if (st.isDirectory()) return 'repo';
-  if (st.isFile()) {
+  try {
+    const st = fs.fstatSync(fd);
+    if (st.isDirectory()) return 'repo';
+    if (!st.isFile()) return 'none';
+    const buf = Buffer.alloc(1024);
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    const raw = buf.subarray(0, bytesRead).toString('utf8');
+    const match = /^gitdir:\s*(.+)$/im.exec(raw);
+    if (!match) return 'none';
+    const gitdirRaw = match[1].trim().replace(/\\/g, '/');
+    if (!gitdirRaw) return 'none';
+    // Skip secondary git worktrees pointing into `/.git/worktrees/`
+    if (/(?:^|\/)\.git\/worktrees(?:\/|$)/i.test(gitdirRaw)) {
+      return 'worktree';
+    }
+    const resolvedGitDir = path.isAbsolute(gitdirRaw)
+      ? path.normalize(gitdirRaw).replace(/\\/g, '/')
+      : path.resolve(dirPath, gitdirRaw).replace(/\\/g, '/');
+    if (/(?:^|\/)\.git\/worktrees(?:\/|$)/i.test(resolvedGitDir)) {
+      return 'worktree';
+    }
+    return 'repo';
+  } catch {
+    return 'none';
+  } finally {
     try {
-      const fd = fs.openSync(dotGit, 'r');
-      let raw = '';
-      try {
-        const buf = Buffer.alloc(1024);
-        const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-        raw = buf.subarray(0, bytesRead).toString('utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
-      const match = /^gitdir:\s*(.+)$/im.exec(raw);
-      if (!match) return 'none';
-      const gitdirRaw = match[1].trim().replace(/\\/g, '/');
-      if (!gitdirRaw) return 'none';
-      // Skip secondary git worktrees pointing into `/.git/worktrees/`
-      if (/(?:^|\/)\.git\/worktrees(?:\/|$)/i.test(gitdirRaw)) {
-        return 'worktree';
-      }
-      const resolvedGitDir = path.isAbsolute(gitdirRaw)
-        ? path.normalize(gitdirRaw).replace(/\\/g, '/')
-        : path.resolve(dirPath, gitdirRaw).replace(/\\/g, '/');
-      if (/(?:^|\/)\.git\/worktrees(?:\/|$)/i.test(resolvedGitDir)) {
-        return 'worktree';
-      }
-      return 'repo';
+      fs.closeSync(fd);
     } catch {
-      return 'none';
+      /* ignore */
     }
   }
-  return 'none';
 }
 
 function makeRepoId(relPath, usedIds) {

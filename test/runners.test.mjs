@@ -228,6 +228,41 @@ test('resolveCommand finds absolute executables and refuses unknown names', () =
   const node = resolveCommand(process.execPath);
   assert.equal(node.file, process.execPath);
   assert.equal(resolveCommand('definitely-not-a-real-cli-xyz', { env: { PATH: os.tmpdir() } }), null);
+
+  // GUI-launched desktop fallback: finds codex in %APPDATA%\npm / ~/.npm-global/bin even when PATH is bare
+  const fakeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ahub-path-fallback-'));
+  try {
+    const winAppData = path.join(fakeRoot, 'appdata');
+    const winNpm = path.join(winAppData, 'npm');
+    const winCodexPkg = path.join(winNpm, 'node_modules', '@openai', 'codex', 'bin');
+    fs.mkdirSync(winCodexPkg, { recursive: true });
+    const fakeJs = path.join(winCodexPkg, 'codex.js');
+    fs.writeFileSync(fakeJs, '#!/usr/bin/env node\nconsole.log("ok");\n', 'utf8');
+    fs.writeFileSync(path.join(winNpm, 'codex.cmd'), '@ECHO off\r\nnode "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n', 'utf8');
+    const foundWin = resolveCommand('codex', { env: { PATH: '', APPDATA: winAppData }, platform: 'win32' });
+    assert.ok(foundWin, 'must resolve codex.cmd from %APPDATA%\\npm even when GUI PATH is empty');
+    assert.equal(foundWin.file, process.execPath);
+    assert.equal(foundWin.prefixArgs[0], fakeJs);
+
+    // Also resolves Windows quoted PATH entries ("C:\dir")
+    const quotedDir = path.join(fakeRoot, 'quoted-bin');
+    fs.mkdirSync(quotedDir, { recursive: true });
+    const fakeExe = path.join(quotedDir, 'mycli.exe');
+    fs.writeFileSync(fakeExe, Buffer.from([0x4d, 0x5a, 0x00, 0x00]));
+    const foundQuoted = resolveCommand('mycli', { env: { PATH: `"${quotedDir}"` }, platform: 'win32' });
+    assert.deepEqual(foundQuoted, { file: fakeExe, prefixArgs: [] });
+
+    // POSIX (macOS/Linux GUI): finds codex under ~/.npm-global/bin even when Finder PATH is /usr/bin:/bin
+    const posixHome = path.join(fakeRoot, 'posix-home');
+    const posixNpmBin = path.join(posixHome, '.npm-global', 'bin');
+    fs.mkdirSync(posixNpmBin, { recursive: true });
+    const fakePosixCodex = path.join(posixNpmBin, 'codex');
+    fs.writeFileSync(fakePosixCodex, '#!/usr/bin/env node\n', 'utf8');
+    const foundPosix = resolveCommand('codex', { env: { PATH: '/usr/bin:/bin', HOME: posixHome }, platform: 'darwin' });
+    assert.deepEqual(foundPosix, { file: fakePosixCodex, prefixArgs: [] });
+  } finally {
+    fs.rmSync(fakeRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  }
 });
 
 // ---------------- E2E: managed agent through HTTP + SSE with the fake CLI ----------------

@@ -105,6 +105,18 @@ export function buildChildEnv(extra = {}, baseEnv = process.env, { platform = pr
     if (v === undefined || v === null) removeKey(k);
     else setKey(k, String(v));
   }
+  // When running from a GUI desktop app (where Finder/Explorer passes a bare PATH), ensure existing
+  // standard CLI/node directories are appended to child PATH so `#!/usr/bin/env node` shims succeed.
+  if (baseEnv === process.env && !Object.keys(extra).some((k) => k.toLowerCase() === 'path')) {
+    const augmented = augmentChildPath(out, {
+      platform,
+      extraDirs: getStandardCliDirs({ env: out, platform }),
+    });
+    if (augmented) {
+      const pathKey = caseInsensitive ? keyByLower.get('path') || 'PATH' : 'PATH';
+      setKey(pathKey, augmented);
+    }
+  }
   return out;
 }
 
@@ -116,6 +128,144 @@ function readEnvPath(env = process.env) {
     if (k.toLowerCase() === 'path' && v) return String(v);
   }
   return '';
+}
+
+function readEnvInsensitive(env, key) {
+  if (!env || typeof env !== 'object') return '';
+  if (env[key]) return String(env[key]);
+  const lower = key.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === lower && v) return String(v);
+  }
+  return '';
+}
+
+function collectVersionedNvmBinDirs(nvmVersionsDir) {
+  try {
+    const entries = fs.readdirSync(nvmVersionsDir, { withFileTypes: true });
+    const parsed = [];
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(ent.name);
+      if (!m) continue;
+      parsed.push({
+        major: Number(m[1]),
+        minor: Number(m[2]),
+        patch: Number(m[3]),
+        dir: path.join(nvmVersionsDir, ent.name, 'bin'),
+      });
+    }
+    parsed.sort((a, b) => (b.major - a.major) || (b.minor - a.minor) || (b.patch - a.patch));
+    return parsed.slice(0, 4).map((p) => p.dir);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Standard per-OS CLI/package-manager directories that GUI-launched desktop apps
+ * (macOS Finder .dmg, Linux .AppImage, Windows .exe) frequently omit from PATH.
+ */
+export function getStandardCliDirs({ env = process.env, platform = process.platform } = {}) {
+  const dirs = [];
+  const seen = new Set();
+  const push = (d) => {
+    const clean = String(d || '').trim().replace(/^"|"$/g, '');
+    if (!clean) return;
+    const key = platform === 'win32' ? clean.toLowerCase() : clean;
+    if (seen.has(key)) return;
+    seen.add(key);
+    dirs.push(clean);
+  };
+
+  const isHostEnv = env === process.env;
+  const home =
+    readEnvInsensitive(env, platform === 'win32' ? 'USERPROFILE' : 'HOME') ||
+    readEnvInsensitive(env, 'HOME') ||
+    (isHostEnv ? process.env.HOME || process.env.USERPROFILE || '' : '');
+
+  if (isHostEnv && process.execPath) {
+    push(path.dirname(process.execPath));
+  }
+
+  if (platform === 'win32') {
+    const appData = readEnvInsensitive(env, 'APPDATA');
+    const localAppData = readEnvInsensitive(env, 'LOCALAPPDATA');
+    const nvmSymlink = readEnvInsensitive(env, 'NVM_SYMLINK');
+    if (appData) push(path.join(appData, 'npm'));
+    if (localAppData) {
+      push(path.join(localAppData, 'Programs', 'OpenAI', 'Codex', 'bin'));
+      push(path.join(localAppData, 'pnpm'));
+      push(path.join(localAppData, 'Programs', 'nodejs'));
+    }
+    if (nvmSymlink) push(nvmSymlink);
+    if (home) {
+      push(path.join(home, '.local', 'bin'));
+      push(path.join(home, '.bun', 'bin'));
+      push(path.join(home, '.volta', 'bin'));
+      push(path.join(home, '.cargo', 'bin'));
+      push(path.join(home, 'scoop', 'shims'));
+      push(path.join(home, '.npm-global', 'bin'));
+    }
+    if (isHostEnv) push('C:\\Program Files\\nodejs');
+  } else {
+    if (isHostEnv || home) {
+      if (platform === 'darwin') {
+        push('/opt/homebrew/bin');
+        push('/opt/homebrew/sbin');
+        push('/Applications/Codex.app/Contents/Resources/bin');
+      }
+      push('/usr/local/bin');
+    }
+    if (home) {
+      push(path.join(home, '.local', 'bin'));
+      push(path.join(home, '.npm-global', 'bin'));
+      push(path.join(home, '.npm', 'bin'));
+      push(path.join(home, '.volta', 'bin'));
+      push(path.join(home, '.bun', 'bin'));
+      push(path.join(home, '.cargo', 'bin'));
+      push(path.join(home, '.asdf', 'shims'));
+      push(path.join(home, '.mise', 'shims'));
+      if (platform === 'darwin') {
+        push(path.join(home, 'Library', 'pnpm'));
+      } else {
+        push(path.join(home, '.local', 'share', 'pnpm'));
+      }
+      for (const nvmBin of collectVersionedNvmBinDirs(path.join(home, '.nvm', 'versions', 'node'))) {
+        push(nvmBin);
+      }
+    }
+  }
+  return dirs;
+}
+
+/**
+ * Ensure child processes launched from GUI desktop apps inherit node & standard CLI dirs in PATH
+ * so `#!/usr/bin/env node` shims (e.g. codex, claude, gemini) work even when Finder strips PATH.
+ */
+export function augmentChildPath(envObj, { platform = process.platform, extraDirs = [] } = {}) {
+  const delim = platform === 'win32' ? ';' : ':';
+  const currentRaw = readEnvPath(envObj);
+  const existing = currentRaw
+    .split(delim)
+    .map((d) => d.trim().replace(/^"|"$/g, ''))
+    .filter(Boolean);
+  const seen = new Set(existing.map((d) => (platform === 'win32' ? d.toLowerCase() : d)));
+  const merged = [...existing];
+  for (const rawDir of extraDirs) {
+    const clean = String(rawDir || '').trim().replace(/^"|"$/g, '');
+    if (!clean) continue;
+    const key = platform === 'win32' ? clean.toLowerCase() : clean;
+    if (seen.has(key)) continue;
+    try {
+      if (!fs.statSync(clean).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    seen.add(key);
+    merged.push(clean);
+  }
+  return merged.join(delim);
 }
 
 function isPeExecutable(file) {
@@ -143,7 +293,7 @@ function hasNodeShebang(file) {
  * user text). We prefer `.exe`, and for `.cmd`/`.bat` shims we resolve the underlying `node script.js`.
  * Returns { file, prefixArgs } or null when not found.
  */
-export function resolveCommand(name, { env = process.env, platform = process.platform } = {}) {
+export function resolveCommand(name, { env = process.env, platform = process.platform, includeStandardDirs = true } = {}) {
   if (!name) return null;
   if (path.isAbsolute(name) || name.includes('/') || name.includes('\\')) {
     const probeExts = platform === 'win32' && !path.extname(name) ? ['', '.exe', '.com', '.cmd', '.bat'] : [''];
@@ -154,7 +304,23 @@ export function resolveCommand(name, { env = process.env, platform = process.pla
     }
     return null;
   }
-  const dirs = readEnvPath(env).split(path.delimiter).filter(Boolean);
+  const delim = platform === 'win32' ? ';' : ':';
+  const rawPathDirs = readEnvPath(env)
+    .split(delim)
+    .map((d) => d.trim().replace(/^"|"$/g, ''))
+    .filter(Boolean);
+  const dirs = [];
+  const seen = new Set();
+  const pushDir = (d) => {
+    const key = platform === 'win32' ? d.toLowerCase() : d;
+    if (!d || seen.has(key)) return;
+    seen.add(key);
+    dirs.push(d);
+  };
+  for (const d of rawPathDirs) pushDir(d);
+  if (includeStandardDirs) {
+    for (const d of getStandardCliDirs({ env, platform })) pushDir(d);
+  }
   const hasExt = Boolean(path.extname(name));
   const exts = platform === 'win32' ? (hasExt ? [''] : ['.exe', '.com', '.cmd', '.bat']) : [''];
   // Dir-outer, ext-inner so earlier PATH directories win just like OS PATH resolution
